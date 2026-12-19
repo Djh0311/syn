@@ -6,6 +6,75 @@ import type {
 import { ACTIVE_STREAM_WINDOW_MS, type EngineHost, type Item, type Session, type Turn } from "./types";
 
 export const COMMAND_WAIT_DEBOUNCE_MS = 1_500;
+const MAX_WAIT_LABEL_CHARS = 60;
+const SHELL_BOILERPLATE_LINE_RE =
+  /^(?:set\s+[-+][a-zA-Z]+(?:\s+-o\s+\S+)*|shopt\s+.*|#!.*|#.*)$/;
+
+function truncateWaitLabel(text: string, maxChars = MAX_WAIT_LABEL_CHARS): string {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  if (!collapsed) return "";
+  const chars = Array.from(collapsed);
+  if (chars.length <= maxChars) return collapsed;
+  return chars.slice(0, maxChars - 1).join("").trimEnd() + "…";
+}
+
+function extractRawInputSummary(rawInput: unknown): string | undefined {
+  let obj: Record<string, unknown> | undefined;
+  if (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)) {
+    obj = rawInput as Record<string, unknown>;
+  } else if (typeof rawInput === "string" && rawInput.trim().startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(rawInput);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  if (!obj) return undefined;
+  for (const key of ["toolSummary", "summary", "description", "title"] as const) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Format a concise single-line wait label for background tool/command tasks.
+ * Prefers human-readable `rawInput.toolSummary`/`description`, skips shell boilerplate
+ * like `set -e` in multiline scripts, strips heredoc tails, and caps at 60 chars.
+ */
+export function formatBackgroundWaitLabel(
+  rawTitle?: string | null,
+  rawInput?: unknown,
+  fallback = "命令执行中",
+): string {
+  const inputSummary = extractRawInputSummary(rawInput);
+  if (inputSummary) {
+    const cleanSummary = truncateWaitLabel(inputSummary);
+    if (cleanSummary) return cleanSummary;
+  }
+  const source = typeof rawTitle === "string" ? rawTitle.trim() : "";
+  if (!source) return fallback;
+
+  const lines = source
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length) return fallback;
+
+  let chosen = lines.find((line) => !SHELL_BOILERPLATE_LINE_RE.test(line)) ?? lines[0]!;
+  // Strip trailing line-continuation backslash or heredoc opener for cleaner display.
+  chosen = chosen
+    .replace(/\s*<<[-~]?\s*['"]?[A-Za-z0-9_]+['"]?.*$/, "")
+    .replace(/\s*\\$/, "")
+    .trim();
+  const formatted = truncateWaitLabel(chosen || lines[0]!);
+  return formatted || fallback;
+}
 
 interface TrackedCommandTool {
   toolCallId: string;
@@ -190,7 +259,9 @@ export function projectThreadBackgroundWait(
         tracked?.turnId === liveTurn.turnId
           ? tracked.startedAt
           : safeIsoTimestamp(tool.createdAt) ?? new Date(startedAtMs).toISOString();
-      const label = (tracked?.label || tool.title || "命令执行中").trim() || "命令执行中";
+      const label =
+        tracked?.label ||
+        formatBackgroundWaitLabel(tool.title, tool.rawInput, "命令执行中");
       pushTask({
         id: `command:${tool.toolCallId}`,
         kind: "command",
@@ -373,7 +444,9 @@ export function noteTurnToolLifecycle(
   host: EngineHost,
   threadId: string,
   turn: Turn,
-  item: Pick<Item<"tool_call">, "toolCallId" | "title" | "status" | "createdAt">,
+  item: Pick<Item<"tool_call">, "toolCallId" | "title" | "status" | "createdAt"> & {
+    rawInput?: unknown;
+  },
 ): void {
   if (turn.internal) return;
   const tracker = getTracker(host);
@@ -385,12 +458,13 @@ export function noteTurnToolLifecycle(
     }
     const existing = state.tools.get(item.toolCallId);
     const nowMs = Date.now();
+    const formattedLabel = formatBackgroundWaitLabel(item.title, item.rawInput, existing?.label || "命令执行中");
     if (existing && existing.turnId === turn.turnId) {
-      existing.label = item.title?.trim() || existing.label;
+      existing.label = formattedLabel;
     } else {
       state.tools.set(item.toolCallId, {
         toolCallId: item.toolCallId,
-        label: item.title?.trim() || "命令执行中",
+        label: formattedLabel,
         startedAt: safeIsoTimestamp(item.createdAt) ?? new Date(nowMs).toISOString(),
         startedAtMs: nowMs,
         turnId: turn.turnId,

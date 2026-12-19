@@ -489,14 +489,14 @@ export function OpsDeviceDrawer({
                   {wait?.tasks.length ? (
                     <ul className="mt-1 space-y-1">
                       {wait.tasks.map((task) => (
-                        <li key={task.id} className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                          <span>{task.label}</span><Tag>{task.kind}</Tag>
-                          {task.startedAt && <span className="text-muted-foreground">开始于 {time(task.startedAt)}</span>}
+                        <li key={task.id} className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px]">
+                          <span className="min-w-0 max-w-full truncate" title={task.label}>{task.label}</span><Tag>{task.kind}</Tag>
+                          {task.startedAt && <span className="shrink-0 text-muted-foreground">开始于 {time(task.startedAt)}</span>}
                         </li>
                       ))}
                     </ul>
                   ) : (
-                    <p className="mt-1 text-[11px] text-muted-foreground">{wait?.primaryLabel || "任务名称未提供"} · {wait?.count ?? 0} 项</p>
+                    <p className="mt-1 truncate text-[11px] text-muted-foreground" title={wait?.primaryLabel || undefined}>{wait?.primaryLabel || "任务名称未提供"} · {wait?.count ?? 0} 项</p>
                   )}
                 </div>
               ))}
