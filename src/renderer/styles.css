@@ -1,0 +1,327 @@
+@import "tailwindcss" source(none);
+@source "./";
+
+
+@custom-variant dark (&:where(:root:not(.light), :root:not(.light) *));
+
+@theme inline {
+  --font-sans: "PingFang SC", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "SF Mono", "Consolas", "JetBrains Mono", ui-monospace, monospace;
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-2xl: calc(var(--radius) + 8px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--foreground);
+  --color-popover: var(--card);
+  --color-popover-foreground: var(--foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--foreground);
+  --color-muted: var(--secondary);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--foreground);
+  --color-border: var(--border);
+  --color-input: var(--border);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-chat: var(--chat-surface);
+  --color-warn: var(--warn);
+  --color-ok: var(--ok);
+  --color-p1: var(--p1);
+  --color-p2: var(--p2);
+  --color-p3: var(--p3);
+  --color-p4: var(--p4);
+  --color-term: var(--term);
+}
+
+:root {
+  --radius: 0.625rem;
+  --background: oklch(0.145 0.003 265); /* Deep studio canvas */
+  --chat-surface: oklch(0.145 0.003 265); /* Chat canvas matches dark studio */
+  --sidebar: oklch(0.172 0.004 265);    /* Distinct tonal rail/sidebar */
+  --card: oklch(0.205 0.005 265);       /* Cleanly lifted surface */
+  --secondary: oklch(0.238 0.005 265);
+  --accent: oklch(0.275 0.006 265);
+  --foreground: oklch(0.94 0.003 286);  /* #ECECEE */
+  --muted-foreground: oklch(0.64 0.008 286); /* #8E8E93 */
+  --primary: oklch(0.94 0.003 286);
+  --primary-foreground: oklch(0.145 0.003 265);
+  --border: oklch(1 0 0 / 5%);
+  --ring: oklch(1 0 0 / 22%);
+  --destructive: oklch(0.65 0.19 25);
+  --warn: oklch(0.8 0.14 75);
+  --ok: oklch(0.74 0.15 155);
+  --p1: oklch(0.91972855 0.00403148 286.32023168); /* #E4E4E7 */
+  --p2: oklch(0.71181479 0.01293705 286.06650367); /* #A1A1AA */
+  --p3: oklch(0.50245899 0.01256342 285.93894231); /* #63636B */
+  --p4: oklch(0.37032340 0.01187991 285.80537897); /* #3F3F46 */
+  --term: oklch(0.14 0 0);
+}
+
+.light {
+  --background: oklch(0.966 0.002 260); /* Soft studio gray-white canvas so pure white cards pop without borders */
+  --chat-surface: oklch(1 0 0);         /* Pure white chat page canvas */
+  --sidebar: oklch(0.942 0.003 260);    /* Distinct calm tonal sidebar/rail */
+  --card: oklch(1 0 0);                 /* Crisp pure white card surfaces */
+  --secondary: oklch(0.935 0.003 260);
+  --accent: oklch(0.908 0.004 260);
+  --foreground: oklch(0.2 0.005 286);
+  --muted-foreground: oklch(0.5 0.01 286);
+  --primary: oklch(0.2 0.005 286);
+  --primary-foreground: oklch(0.99 0 0);
+  --border: oklch(0 0 0 / 5%);
+  --ring: oklch(0 0 0 / 20%);
+  --warn: oklch(0.5 0.15 62);
+  --ok: oklch(0.55 0.14 155);
+  --term: oklch(0.2 0.005 286);
+  --p1: oklch(0.21033093 0.00586037 285.88515294); /* #18181B */
+  --p2: oklch(0.44186101 0.01461695 285.78637661); /* #52525B */
+  --p3: oklch(0.71181479 0.01293705 286.06650367); /* #A1A1AA */
+  --p4: oklch(0.87110790 0.00545143 286.28602268); /* #D4D4D8 */
+}
+
+/* Windows 端字体高清专项修复：严格作用域 html[data-platform="win32"]，Mac 与默认 :root 保持原样 */
+html[data-platform="win32"] {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Noto Sans SC", "MiSans", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --default-font-family: var(--font-sans);
+  --muted-foreground: oklch(0.69 0.008 286);
+  font-synthesis: style;
+  font-synthesis-weight: none;
+}
+html[data-platform="win32"].light {
+  --muted-foreground: oklch(0.45 0.01 286);
+}
+html[data-platform="win32"],
+html[data-platform="win32"] body,
+html[data-platform="win32"] .font-sans {
+  font-family: var(--font-sans);
+}
+html[data-platform="win32"] body {
+  -webkit-font-smoothing: subpixel-antialiased;
+}
+html[data-platform="win32"] .text-\[11px\],
+html[data-platform="win32"] .text-\[10\.5px\] {
+  letter-spacing: 0.008em;
+}
+
+@layer base {
+  * {
+    border-color: var(--color-border);
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+  *:hover,
+  *:focus-visible,
+  [data-scrolling="true"] {
+    scrollbar-color: color-mix(in srgb, var(--muted-foreground) 32%, transparent) transparent;
+  }
+  :focus-visible { outline: 2px solid color-mix(in srgb,var(--ring) 65%,transparent); outline-offset: 2px; }
+  body {
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: auto;
+  }
+  @media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi) {
+    body {
+      -webkit-font-smoothing: antialiased;
+    }
+  }
+  ::-webkit-scrollbar { width: 6px; height: 6px; background: transparent; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-corner { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: transparent;
+    border-radius: 8px;
+    transition: background-color 180ms ease;
+  }
+  *:hover::-webkit-scrollbar-thumb,
+  *:focus-visible::-webkit-scrollbar-thumb,
+  [data-scrolling="true"]::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--muted-foreground) 32%, transparent);
+  }
+  ::-webkit-scrollbar-thumb:hover,
+  ::-webkit-scrollbar-thumb:active {
+    background: color-mix(in srgb, var(--muted-foreground) 52%, transparent);
+  }
+}
+
+@utility num { font-variant-numeric: tabular-nums; font-family: var(--font-mono); }
+@utility hairline { border: 1px solid color-mix(in oklch, var(--color-border) 80%, transparent); }
+
+/* Avoid CSS display-locking (content-visibility auto-skip) — triggers Chromium/Electron Blink AX crash (ax_block_flow_iterator.cc ComputeNeighborOnLine SIGTRAP code=5) on macOS when Accessibility/TextInputUI is active; Syn already paginates transcripts at 26 items per page. */
+.syn-turn-card {
+  content-visibility: visible;
+}
+
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; } }
+
+@keyframes syn-backdrop-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes syn-modal-pop {
+  from { opacity: 0; transform: scale(0.97) translateY(4px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+@keyframes syn-drawer-slide {
+  from { opacity: 0; transform: translateX(24px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes syn-new-chat-pulse {
+  0% { transform: scale(1); }
+  45% { transform: scale(0.985); }
+  100% { transform: scale(1); }
+}
+.syn-backdrop-in { animation: syn-backdrop-fade 140ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+.syn-modal-in { animation: syn-modal-pop 160ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+.syn-drawer-in { animation: syn-drawer-slide 180ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+.syn-new-chat-pulse { animation: syn-new-chat-pulse 260ms cubic-bezier(0.16, 1, 0.3, 1) both; }
+.syn-pulse-fast { animation-duration: 1s; }
+@keyframes syn-lamp-breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.42; }
+}
+.syn-lamp-pulse {
+  animation: syn-lamp-breathe 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .syn-lamp-pulse {
+    animation: none !important;
+  }
+}
+
+/* Apple-grade @dnd-kit sortable overlay & spring displacement */
+.syn-sortable-item {
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
+}
+.syn-sortable-overlay {
+  transform: scale(1.02);
+  box-shadow: 0 12px 30px -8px oklch(0 0 0 / 0.28), 0 4px 12px -2px oklch(0 0 0 / 0.16);
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+.light .syn-sortable-overlay {
+  box-shadow: 0 12px 28px -8px oklch(0.15 0 0 / 0.16), 0 4px 10px -2px oklch(0.15 0 0 / 0.08);
+}
+@media (prefers-reduced-motion: reduce) {
+  .syn-sortable-item,
+  .syn-sortable-overlay {
+    transition: none !important;
+    animation: none !important;
+  }
+  .syn-sortable-overlay {
+    transform: none !important;
+  }
+}
+
+:root {color-scheme: dark}
+.light {color-scheme: light}
+button:not(:disabled),summary {cursor:pointer}
+button:disabled {opacity:.45}
+.plan-ultra { background: color-mix(in oklch, oklch(0.62 0.22 295) 16%, transparent); border-color: color-mix(in oklch, oklch(0.62 0.22 295) 40%, transparent); color: oklch(0.82 0.16 295); }
+.light .plan-ultra { color: oklch(0.45 0.2 295); }
+.plan-pro { background: color-mix(in oklch, oklch(0.65 0.17 240) 15%, transparent); border-color: color-mix(in oklch, oklch(0.65 0.17 240) 38%, transparent); color: oklch(0.8 0.13 240); }
+.light .plan-pro { color: oklch(0.44 0.17 240); }
+.plan-codex-pro { background: color-mix(in oklch, oklch(0.68 0.17 162) 15%, transparent); border-color: color-mix(in oklch, oklch(0.68 0.17 162) 38%, transparent); color: oklch(0.8 0.14 162); }
+.light .plan-codex-pro { color: oklch(0.42 0.16 162); }
+.plan-codex-plus { background: color-mix(in oklch, oklch(0.68 0.15 215) 15%, transparent); border-color: color-mix(in oklch, oklch(0.68 0.15 215) 38%, transparent); color: oklch(0.8 0.12 215); }
+.light .plan-codex-plus { color: oklch(0.44 0.15 215); }
+.plan-claude { background: color-mix(in oklch, oklch(0.7 0.16 45) 16%, transparent); border-color: color-mix(in oklch, oklch(0.7 0.16 45) 40%, transparent); color: oklch(0.82 0.13 45); }
+.light .plan-claude { color: oklch(0.48 0.16 45); }
+.plan-starter { background: color-mix(in oklch, var(--muted-foreground) 12%, transparent); border-color: color-mix(in oklch, var(--muted-foreground) 25%, transparent); color: var(--muted-foreground); }
+
+@layer components {
+  .field { @apply w-full rounded-md border bg-background px-2.5 py-1.5 text-sm transition-colors hover:border-muted-foreground/50 focus-visible:border-ring; }
+}
+.markdown {overflow-wrap:anywhere;line-height:1.72;font-size:0.96em}
+.markdown > * + *,
+.markdown section[data-file-paths] > * + * {margin-top:.85em}
+.markdown > :first-child,
+.markdown section[data-file-paths] > :first-child {margin-top:0}
+.markdown p {line-height:1.72;margin:0}
+.markdown p + p {margin-top:.85em}
+.markdown h1,.markdown h2,.markdown h3,.markdown h4 {font-weight:650;line-height:1.35;letter-spacing:-0.01em;color:var(--foreground);margin-bottom:.42em}
+.markdown h1 {font-size:1.38em;margin-top:1.35em}
+.markdown h2 {font-size:1.2em;margin-top:1.45em}
+.markdown h3 {font-size:1.08em;margin-top:1.2em}
+.markdown h4 {font-size:1em;margin-top:1.05em}
+.markdown h1:first-child,.markdown h2:first-child,.markdown h3:first-child,.markdown h4:first-child,
+.markdown section[data-file-paths] > h1:first-child,.markdown section[data-file-paths] > h2:first-child {margin-top:0}
+.markdown ul,.markdown ol {margin:.6em 0}
+.markdown ul {list-style:disc;padding-left:1.45em}
+.markdown ol {list-style:decimal;padding-left:2.25em}
+.markdown ul ul,.markdown ul ol,.markdown ol ul,.markdown ol ol {margin:.3em 0}
+.markdown ul ul,.markdown ol ul {padding-left:1.35em}
+.markdown ul ol,.markdown ol ol {padding-left:2.1em}
+.markdown ul ul {list-style:circle}
+.markdown ul ul ul {list-style:square}
+.markdown li {margin-top:.38em;padding-left:.15em;line-height:1.7}
+.markdown li:first-child {margin-top:0}
+.markdown li > p + p {margin-top:.45em}
+.markdown li > input[type="checkbox"] {margin:0 .45em 0 0;vertical-align:-.08em}
+.markdown :not(pre) > code {background:var(--markdown-inline-code-bg);border:1px solid color-mix(in srgb,var(--border) 120%,transparent);border-radius:5px;padding:.1em .38em;font-size:.86em;line-height:inherit;font-family:var(--font-mono);overflow-wrap:anywhere;word-break:break-word}
+.markdown-code-block {margin:.95em 0;max-width:100%;min-width:0;border:1px solid var(--markdown-code-border);border-radius:10px;background:var(--markdown-code-bg);overflow:hidden}
+.markdown-code-header {display:flex;align-items:center;justify-content:space-between;gap:1em;min-height:32px;padding:0 .5em 0 .85em;border-bottom:1px solid var(--markdown-code-border);background:var(--markdown-code-header-bg);font-size:11px;color:var(--muted-foreground)}
+.markdown-code-language {font-family:var(--font-mono);letter-spacing:.02em}
+.markdown-code-copy {border-radius:5px;padding:.25em .55em;color:var(--muted-foreground)}
+.markdown-code-copy:hover {background:var(--accent);color:var(--foreground)}
+.markdown-code-block pre {margin:0;padding:.8em .95em;max-width:100%;overflow-x:hidden;font-family:var(--font-mono);font-size:.84em;line-height:1.62;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
+.markdown-code-block pre code {display:block;min-width:0;max-width:100%;white-space:inherit;overflow-wrap:inherit}
+.markdown-table-wrap {max-width:100%;overflow-x:auto;margin:.95em 0;border:1px solid var(--markdown-row-border);border-radius:10px}
+.markdown table {width:max-content;min-width:100%;border-collapse:collapse;font-size:.9em}
+.markdown thead {background:color-mix(in oklab,var(--muted) 55%,transparent)}
+.markdown th {font-weight:600;text-align:left;color:var(--foreground);white-space:nowrap}
+.markdown td,.markdown th {padding:.55em .85em;border-bottom:1px solid var(--markdown-row-border);vertical-align:top;overflow-wrap:normal;word-break:normal}
+.markdown td {max-width:28rem}
+.markdown tbody tr:hover td {background:color-mix(in oklab,var(--muted) 25%,transparent)}
+.markdown tbody tr:last-child td {border-bottom:0}
+.markdown blockquote {margin:.95em 0;border-left:3px solid var(--markdown-quote-accent);border-radius:0 8px 8px 0;background:var(--markdown-quote-bg);padding:.6em .95em;color:var(--muted-foreground)}
+.markdown blockquote > :first-child {margin-top:0}
+.markdown blockquote p + p {margin-top:.5em}
+.markdown hr {height:1px;border:0;background:var(--border);margin:1.35em 0}
+.markdown a {overflow-wrap:anywhere}
+:root {--markdown-inline-code-bg:oklch(0.29 0.015 260 / 0.52);--markdown-code-bg:oklch(0.205 0.012 260);--markdown-code-header-bg:oklch(0.245 0.014 260);--markdown-code-border:oklch(0.38 0.015 260 / 0.5);--markdown-row-border:oklch(1 0 0 / 0.12);--markdown-quote-accent:oklch(0.55 0.05 260 / 0.8);--markdown-quote-bg:oklch(1 0 0 / 0.045)}
+:root.light {--markdown-inline-code-bg:oklch(0.93 0.012 260);--markdown-code-bg:oklch(0.968 0.003 260);--markdown-code-header-bg:oklch(0.945 0.006 260);--markdown-code-border:oklch(0.87 0.012 260);--markdown-row-border:oklch(0.3 0.02 260 / 0.13);--markdown-quote-accent:oklch(0.65 0.05 260 / 0.8);--markdown-quote-bg:oklch(0.95 0.008 260 / 0.75)}
+.tok-kw {color:var(--tok-kw)}
+.tok-str {color:var(--tok-str)}
+.tok-num {color:var(--tok-num)}
+.tok-com {color:var(--tok-com);font-style:italic}
+.tok-fn {color:var(--tok-fn)}
+.tok-type {color:var(--tok-type)}
+.tok-op {color:var(--tok-op)}
+.tok-prop {color:var(--tok-prop)}
+:root {--tok-kw:oklch(0.78 0.16 310);--tok-str:oklch(0.82 0.12 145);--tok-num:oklch(0.82 0.12 65);--tok-com:oklch(0.68 0.025 260);--tok-fn:oklch(0.84 0.11 220);--tok-type:oklch(0.82 0.11 190);--tok-op:oklch(0.84 0.07 300);--tok-prop:oklch(0.84 0.1 95)}
+:root.light {--tok-kw:oklch(0.48 0.18 305);--tok-str:oklch(0.42 0.13 145);--tok-num:oklch(0.43 0.14 55);--tok-com:oklch(0.5 0.025 260);--tok-fn:oklch(0.42 0.13 230);--tok-type:oklch(0.42 0.13 195);--tok-op:oklch(0.44 0.12 300);--tok-prop:oklch(0.43 0.13 95)}
+
+
+
+.m54-panel { min-width: 0; overflow-wrap: anywhere; }
+.m54-table { width: 100%; text-align: left; font-size: 12px; }
+.m54-table th, .m54-table td { padding: 8px; border-bottom: 1px solid var(--border); }
+.m54-panel a { text-decoration: underline; text-underline-offset: 3px; }
+
+/* Frameless window: top bars double as the window drag handle; anything clickable inside opts out. */
+.app-drag { -webkit-app-region: drag; user-select: none; }
+.app-no-drag, .app-drag button, .app-drag input, .app-drag textarea, .app-drag a, .app-drag [role="button"], .app-drag [role="switch"], .app-drag [role="menu"], .app-drag [role="listbox"], .app-drag [role="dialog"] { -webkit-app-region: no-drag; }
+@keyframes syn-slide-down { from { opacity: 0; transform: translateY(-4px); max-height: 0; } to { opacity: 1; transform: none; max-height: 240px; } }
+.syn-slide-down { animation: syn-slide-down .18s ease-out; }
+html.mascot-window, html.mascot-window body, html.mascot-menu-window, html.mascot-menu-window body { background: transparent !important; overflow: hidden !important; }
+/* Override Tailwind's [hidden] in its own layer. Clip the zero-width pane instead
+   of toggling inherited styles (visibility/inert) across 2000+ sidebar DOM nodes. */
+@layer base {
+  #workbench-sidebar[hidden] {
+    display: flex !important;
+    width: 0 !important;
+    min-width: 0;
+    overflow: clip;
+  }
+}

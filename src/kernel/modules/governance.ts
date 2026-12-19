@@ -1,0 +1,286 @@
+import { guardThreadWorktree } from "../gitWorktree";
+import { defineDomain } from "./domain";
+import type { KernelContext, DomainRequest } from "./context";
+import { redactSecrets } from "../../shared/redaction";
+import { listRedlines } from "../../infra/gateway/redlineGate";
+import { publishSettings, undoConnectionUpdate } from "./settingsMcp";
+import { invalidateOpsResponseCaches } from "./machinesOpsRead";
+import { docPath as renewalPath } from "../memory/renewals";
+import { getSnapshot } from "../gitSnapshot";
+import { purgeExpiredLocalArtifacts } from "../maintenanceCleanup";
+import {
+  GavelAccountDeleteRedeemRequest,
+  GavelAccountDeleteRedeemResponse,
+} from "../../infra/gateway/gavelGate";
+import fs from "node:fs";
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import * as P from "../../shared/protocol";
+import { httpError } from "../db";
+export async function handle(ctx: KernelContext, req: DomainRequest): Promise<any> {
+  const {
+    mcp,
+    db,
+    dir,
+    config,
+    gavel,
+    audit,
+    trash,
+    capabilities,
+    registry,
+    bus,
+    restore,
+    updateThread,
+    restoreConfig,
+    resources,
+    memory,
+    publishMemory,
+    recipePath,
+    bots,
+    tickets,
+    sockets,
+  } = ctx;
+  const { section, id, action, method, data, auth, dispatch, current } = req;
+  if (section === "gavel" && id === "internal" && action === "redeem-account-delete" && !req.sub && method === "POST") {
+    const body = GavelAccountDeleteRedeemRequest.parse(data ?? {});
+    if (!body.verifyOnly && body.poolRemoved === false) {
+      throw httpError(409, "账号尚未从号池移除，禁止核销删号票据");
+    }
+    gavel.redeemConsumedAccountDelete(body.ticketId, body.input, body.target, {
+      verifyOnly: body.verifyOnly === true,
+    });
+    return GavelAccountDeleteRedeemResponse.parse({
+      ok: true,
+      ticketId: body.ticketId,
+      redeemedAt: new Date().toISOString(),
+      ...(body.verifyOnly === true ? { verified: true } : {}),
+    });
+  }
+  if (section === "gavel" && method === "GET" && id && !action)
+    return (
+      gavel.getTicket(id) ??
+      (() => {
+        throw httpError(404, "Unknown ticket");
+      })()
+    );
+  if (method === "GET" && !id) {
+    if (section === "capabilities") return capabilities.listCapabilities();
+    if (section === "gavel") return gavel.listTickets();
+    if (section === "redlines") return listRedlines();
+    if (section === "audit") return audit.list();
+    if (section === "trash") return trash.list();
+    if (section === "tokens") return config.authStore.listTokens();
+  }
+  if (method === "POST" && section === "tokens" && id === "issue") {
+    if (auth.caller === "mcp") throw httpError(403, "MCP 不能签发口令");
+    const issued = config.authStore.issueToken(
+      P.PublicTokenRecord.pick({ caller: true, label: true }).parse(data),
+    );
+    current().issued = issued.token;
+    return { ...issued, token: "[REDACTED]" };
+  }
+  if (method === "POST" && section === "gavel" && (action === "confirm" || action === "reject")) {
+    if (action === "confirm" && !["desktop", "legacy", "remote"].includes(auth.caller))
+      throw Object.assign(httpError(403, "落槌只能在桌面界面确认"), {
+        code: "GAVEL_DESKTOP_ONLY",
+        hint: "请前往 Syn 桌面端确认落槌票据",
+      });
+    const ticket =
+      action === "confirm"
+        ? gavel.confirmTicket(id, auth.tokenId)
+        : gavel.rejectTicket(id, auth.tokenId, z.string().optional().parse(data.reason));
+    bus.emit({ type: "gavel-resolved", ticket });
+    return ticket;
+  }
+  if (section === "trash" && method === "DELETE" && id && !action) {
+    trash.permanentlyDelete(id);
+    return { ok: true };
+  }
+  if (section === "trash" && method === "POST" && id === "purge-expired")
+    return { count: trash.purgeExpired() };
+  if (section === "trash" && method === "POST" && action === "restore") return restore(id);
+  if (section === "audit" && method === "POST" && action === "undo")
+    return audit.undo(id, {
+      "trash-restore": (s) => restore(s.trashId),
+      "thread-unarchive": (s) =>
+        s.previousArchived
+          ? updateThread(s.threadId, { archived: true })
+          : ctx.domains.sessions.unarchiveThreads(s.threadId, s.childThreadIds ?? []),
+      "config-restore": (s, record) => {
+        if (record.capabilityId === "update_settings") {
+          const restored = ctx.settings.restore(s.snapshotId);
+          publishSettings(ctx, true);
+          return restored;
+        }
+        const file = s.afterHash && getSnapshot(s.snapshotId, dir)?.files[0]?.relPath;
+        const restored = restoreConfig(
+          s.snapshotId,
+          s.afterHashes ?? (file && s.afterHash ? { [file]: s.afterHash } : undefined),
+        );
+        if (record.capabilityId.startsWith("ops_")) {
+          invalidateOpsResponseCaches();
+          bus.emit({ type: "ops-updated" });
+        }
+        return restored;
+      },
+      "kb-revert": (s) => {
+        const ids=[...(s.changeIds ?? [s.changeId!])].reverse();
+        const simulated=new Map<string,string|null>();
+        const touchedPaths = new Set<string>();
+        for(const id of ids) {
+          const change=memory.getHistoryDetail(id);
+          if(change.revertedAt) continue;
+          const touchesProtected = change.files.some(
+            (file) =>
+              file.relPath.toLowerCase() === "我是谁.md" ||
+              (file.relPath.toLowerCase() === "教训.md" &&
+                ((file.beforeContent && file.beforeContent.includes("已经否决")) ||
+                  (file.afterContent && file.afterContent.includes("已经否决")))),
+          );
+          if (touchesProtected && !req.consumedGavel) {
+            throw Object.assign(httpError(428, "撤销个人画像或已否决规矩修改需要落槌确认"), {
+              code: "GAVEL_REQUIRED",
+              hint: "高风险操作仅限桌面端人工确认：请前往 Syn 桌面端确认落槌票据后再重试（CLI/API 无法直接确认，避免后续 409）。",
+            });
+          }
+          for(const file of change.files) {
+            memory.assertWritable(file.relPath);
+            const current=simulated.has(file.relPath)?simulated.get(file.relPath):memory.readOptional(file.relPath);
+            if(current!==(file.deleted?null:file.afterContent)) throw httpError(409,"文件已变更，无法整批撤销");
+            simulated.set(file.relPath,file.beforeContent);
+            touchedPaths.add(file.relPath);
+          }
+        }
+        for (const changeId of ids) {
+          memory.revertChange(changeId);
+        }
+        if (touchedPaths.has(renewalPath)) ctx.syncRenewalNotifications();
+        publishMemory("undo", true);
+      },
+      "row-restore": (s) => {
+        const resource = Object.values(resources).find(([table, key]) => s.table === table && s.key === key);
+        if (!resource) throw Error("Unknown restore table");
+        const [table, key, kind] = resource;
+        db.transaction(() => {
+          const live = db.sql.prepare("SELECT * FROM " + table + " WHERE " + key + "=?").get(s.id);
+          if (!live) throw httpError(409, "原记录已删除");
+          const columns = Object.keys(s.row).filter((k) => k !== key);
+          if (!columns.every((k) => /^[a-z_]+$/.test(k) && Object.hasOwn(live, k)))
+            throw Error("Invalid restore column");
+          const values = columns.map((k) => {
+            const stored = s.row[k];
+            if (stored && typeof stored === "object") {
+              const { sha256 } = z.object({ masked: z.literal(true), sha256: z.string() }).parse(stored);
+              if (createHash("sha256").update(String(live[k])).digest("hex") !== sha256)
+                throw httpError(409, "原值已遮蔽，无法安全恢复");
+              return live[k];
+            }
+            const value = z.union([z.string(), z.number(), z.null()]).parse(stored);
+            if (typeof value === "string" && value.includes("[REDACTED]")) {
+              if (redactSecrets(String(live[k])) !== value) throw httpError(409, "原值已遮蔽，无法安全恢复");
+              return live[k];
+            }
+            return value;
+          });
+          db.sql
+            .prepare(
+              "UPDATE " + table + " SET " + columns.map((k) => k + "=?").join(",") + " WHERE " + key + "=?",
+            )
+            .run(...values, s.id);
+        });
+        if (kind === "thread") bus.emit({ type: "thread-updated", thread: db.thread(s.id) });
+        if (kind === "bot") bus.emit({ type: "bot-updated", bot: db.bot(s.id) });
+        if (kind === "project") bus.emit({ type: "project-updated", project: db.project(s.id) });
+        if (kind === "tool") bus.emit({ type: "tool-updated", tool: db.tool(s.id) });
+        if (kind === "schedule") bus.emit({ type: "schedule-updated", schedule: db.schedule(s.id) });
+      },
+      custom: async (s) => {
+        const key = z.string().parse(s.id);
+        if (s.section === "mcp-create" || s.section === "mcp-update") {
+          if (mcp.get(key).updatedAt !== s.updatedAt) throw httpError(409, "MCP connection changed");
+          if (s.section === "mcp-create") return mcp.delete(key);
+          if (mcp.list().some((c) => c.id !== key && c.name === s.previousName))
+            throw httpError(409, "Duplicate MCP name");
+          const result = undoConnectionUpdate(dir, key, z.uuid().parse(s.snapshotId));
+          bus.emit({type:"mcp-updated",version:Date.now()});
+          return result;
+        }
+        if (s.section === "bot-recipe") {
+          if (!s.preservedRecipe) return bots.saveRecipe(key, z.string().parse(s.content));
+          const recipe = recipePath(key);
+          fs.renameSync(recipe + "." + z.uuid().parse(s.preservedRecipe) + ".undo", recipe);
+          return;
+        }
+        if (s.section === "threads") {
+          if (ctx.engine.busy(key)) throw httpError(409,"对话运行中，不能撤销");
+          await guardThreadWorktree(ctx.engine.meta,key,{cwd:db.project(db.thread(key).projectId).cwd});
+          return updateThread(key, { archived: true });
+        }
+        if (!["projects", "tools", "bots", "schedules"].includes(String(s.section)))
+          throw Error("不支持的撤销方式");
+        return dispatch(
+          new URL("/api/" + s.section + "/" + encodeURIComponent(key), "http://localhost"),
+          "DELETE",
+          {},
+          {},
+        );
+      },
+    });
+  if (section === "tokens" && id === "revoke" && !action && method === "POST") {
+    const target = P.RevokeTokenRequest.parse(data);
+    const result = config.authStore.revokeToken(target.tokenId ?? target.token ?? auth.tokenId);
+    for (const [k, v] of tickets) if (v.tokenId === result.tokenId) tickets.delete(k);
+    for (const [ws, t] of sockets) if (t === result.tokenId) ws.close(1008, "revoked");
+    return { ok: true, revoked: result.revoked, rotated: !!result.rotated };
+  }
+  if (section === "commands" && !action) {
+    if (!id && method === "GET") return registry.listCommands();
+    if (id === "invoke" && method === "POST") {
+      const req = P.InvokeCommandRequest.parse(data);
+      return { ok: true, result: await registry.invokeCommand(req.commandId, req.input) };
+    }
+  }
+  throw httpError(404, "Not found");
+}
+
+export default defineDomain(
+  "governance",
+  ["capabilities", "gavel", "redlines", "audit", "trash", "tokens", "commands", "upgrade"],
+  handle,
+  init,
+);
+
+function init(ctx: KernelContext) {
+  const id = "governance";
+  const { jobs, trash } = ctx;
+  trash.purgeExpired();
+  jobs.registerPeriodic({
+    id: "trash.purgeExpired",
+    intervalMs: 86400000,
+    run: () => ctx.guard(id, () => trash.purgeExpired()),
+  });
+
+  const runMaintenancePurge = () =>
+    ctx.guard(id, () => {
+      if (ctx.closing || ctx.shutdown?.signal?.aborted) return;
+      return purgeExpiredLocalArtifacts({
+        dataDir: ctx.dir,
+        audit: ctx.audit,
+        trash: ctx.trash,
+        db: ctx.db,
+      });
+    });
+
+  jobs.registerPeriodic({
+    id: "maintenance.purgeExpiredLocal",
+    intervalMs: 86_400_000,
+    run: runMaintenancePurge,
+  });
+
+  const startupTimer = setTimeout(() => {
+    if (ctx.closing || ctx.shutdown?.signal?.aborted) return;
+    runMaintenancePurge();
+  }, 15_000);
+  startupTimer.unref?.();
+  ctx.shutdown?.signal?.addEventListener("abort", () => clearTimeout(startupTimer), { once: true });
+}

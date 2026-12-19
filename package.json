@@ -1,0 +1,77 @@
+{
+  "name": "syn-v2",
+  "version": "0.3.11",
+  "private": true,
+  "type": "module",
+  "main": "dist/main/main.cjs",
+  "bin": {
+    "syn": "dist/main/syn.cjs",
+    "manus-task": "./dist/main/syn.cjs"
+  },
+  "description": "Syn v2 desktop workbench",
+  "author": "Syn contributors",
+  "scripts": {
+    "dev:renderer": "vite",
+    "build:renderer": "vite build && node scripts/write-build-manifest.mjs",
+    "build:main": "tsdown",
+    "build": "pnpm run build:renderer && pnpm run build:main && node scripts/build-stamp.mjs",
+    "typecheck": "tsc --noEmit",
+    "verify:arch": "node scripts/verify-arch.mjs",
+    "verify:smoke-real": "node scripts/verify-smoke-real.mjs",
+    "pretest": "pnpm run build:main && pnpm run build:renderer && node scripts/build-stamp.mjs",
+    "test": "vitest run",
+    "dist:mac": "node scripts/build-desktop.mjs --platform mac",
+    "dist:win": "node scripts/build-desktop.mjs --platform win"
+  },
+  "dependencies": {
+    "@dnd-kit/core": "^6.3.1",
+    "@dnd-kit/sortable": "^10.0.0",
+    "@dnd-kit/utilities": "^3.2.2",
+    "@opencode/codemode": "2.5.1",
+    "@sentry/browser": "^11.20.0",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "three": "^0.187.0",
+    "ws": "^8.21.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4",
+    "@types/node": "^24",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@types/three": "^0.187.0",
+    "@types/ws": "^8",
+    "@vitejs/plugin-react": "^6",
+    "electron": "43.1.0",
+    "electron-builder": "^26",
+    "happy-dom": "^21.0.4",
+    "lucide-react": "^1.23.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "sonner": "^2.0.7",
+    "tailwindcss": "^4",
+    "tsdown": "^0.22.14",
+    "typescript": "^7.0.2",
+    "vite": "^8",
+    "vitest": "^4.1.10",
+    "zustand": "^5.0.14"
+  },
+  "packageManager": "pnpm@10.33.2",
+  "pnpm": {
+    "overrides": {
+      "@opencode/codemode": "2.5.1",
+      "psychoscript": "0.16.0",
+      "effect": "4.1.0",
+      "acorn": "8.15.0"
+    },
+    "onlyBuiltDependencies": [
+      "electron"
+    ],
+    "ignoredBuiltDependencies": [
+      "electron-winstaller"
+    ]
+  }
+}

@@ -1,0 +1,259 @@
+import { createContext } from "react";
+import {
+  FILE_ERROR_CODES,
+  type MessageFileErrorKind,
+  type ResolveFilesResponse,
+} from "../../shared/fileLinkProtocol";
+import { RemoteHttpError } from "../../shared/remoteClient";
+import { openFilePreview, resolveProjectFiles, type NodeView } from "./workbenchStore";
+
+export type MessageShellKind = "main" | "bot_shortcut" | "spotlight";
+export const MessageShellContext = createContext<MessageShellKind>("main");
+
+export interface MessageOriginInfo {
+  nodeId?: string;
+  machineId?: string;
+  projectId?: string;
+  threadId?: string;
+  offline?: boolean;
+  sourceLabel?: string;
+}
+export const MessageOriginContext = createContext<MessageOriginInfo | undefined>(undefined);
+
+export function formatNodeSourceLabel(node?: NodeView): string {
+  const osKind = node?.snapshot?.machine?.osKind;
+  if (osKind === "mac") return "Mac";
+  if (osKind === "wsl") return "WSL";
+  if (osKind === "win") return "Windows";
+  if (osKind === "linux") return "Linux";
+  return node?.config?.label || "来源设备";
+}
+
+export function resolveNodeListForOrigin(nodes: Record<string, NodeView>) {
+  return Object.values(nodes).map((n) => ({
+    nodeId: n.config.nodeId,
+    machineId: n.snapshot?.machine?.machineId ?? null,
+    status: n.status,
+  }));
+}
+
+export function isNodeExplicitlyOffline(status?: string): boolean {
+  return status === "offline" || status === "error";
+}
+
+export function resolveMessageOriginNodeId(
+  origin: { nodeId?: string | null; machineId?: string | null },
+  nodes: readonly { nodeId: string; machineId?: string | null; status?: string }[],
+): { nodeId: string | null; offline: boolean } {
+  const wantedNode = origin.nodeId?.trim() || "";
+  const wantedMachine = origin.machineId?.trim() || "";
+  const explicitNode = wantedNode ? nodes.find((n) => n.nodeId === wantedNode) : undefined;
+  if (explicitNode && (!wantedMachine || !explicitNode.machineId || explicitNode.machineId === wantedMachine)) {
+    return { nodeId: explicitNode.nodeId, offline: isNodeExplicitlyOffline(explicitNode.status) };
+  }
+  if (wantedMachine) {
+    const matches = nodes.filter((n) => n.machineId === wantedMachine);
+    const chosen = matches.find((n) => !isNodeExplicitlyOffline(n.status)) ?? matches[0];
+    if (chosen) {
+      return { nodeId: chosen.nodeId, offline: isNodeExplicitlyOffline(chosen.status) };
+    }
+    return { nodeId: null, offline: true };
+  }
+  return { nodeId: null, offline: true };
+}
+
+export function classifyMessageFileError(
+  error: unknown,
+  opts?: { nodeStatus?: string; isBareFilename?: boolean; status?: string; incomplete?: boolean },
+): { kind: MessageFileErrorKind; label: string; detail?: string } {
+  const errObj = error && typeof error === "object" ? (error as { code?: unknown; status?: unknown; statusCode?: unknown; detail?: unknown; reason?: unknown; message?: unknown }) : undefined;
+  const code = typeof errObj?.code === "string" ? errObj.code : undefined;
+  const httpStatus = error instanceof RemoteHttpError
+    ? error.status
+    : typeof errObj?.status === "number"
+      ? errObj.status
+      : typeof errObj?.statusCode === "number"
+        ? errObj.statusCode
+        : undefined;
+  const msg = [
+    error instanceof Error ? error.message : typeof error === "string" ? error : "",
+    typeof errObj?.detail === "string" ? errObj.detail : "",
+    typeof errObj?.reason === "string" ? errObj.reason : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  if (
+    opts?.status === "outside" ||
+    code === FILE_ERROR_CODES.OUTSIDE_SCOPE ||
+    (httpStatus === 403 && !/unauthorized|revoked|凭证/i.test(msg))
+  ) {
+    return {
+      kind: "preview_forbidden",
+      label: "当前无权预览",
+      detail: "文件在当前项目与知识库授权目录之外",
+    };
+  }
+  if (opts?.status === "ambiguous" || (opts?.status === "missing" && opts?.isBareFilename)) {
+    return {
+      kind: "ambiguous_location",
+      label: "位置不明确",
+      detail: opts?.incomplete
+        ? "目录较大未扫描完，请提供包含目录的完整路径"
+        : "仅给出了文件名或存在多个同名文件，请提供所在目录",
+    };
+  }
+  if (
+    opts?.status === "missing" ||
+    code === FILE_ERROR_CODES.NOT_FOUND ||
+    code === FILE_ERROR_CODES.WORKTREE_UNAVAILABLE ||
+    code === "ENOENT" ||
+    httpStatus === 404 ||
+    (httpStatus === 409 && /worktree|工作副本/i.test(msg))
+  ) {
+    const worktreeDetail =
+      code === FILE_ERROR_CODES.WORKTREE_UNAVAILABLE || (httpStatus === 409 && /worktree|工作副本/i.test(msg))
+        ? ((error instanceof RemoteHttpError ? error.detail?.trim() : typeof errObj?.detail === "string" ? errObj.detail.trim() : "") ||
+            "原工作副本已清理或不可用")
+        : undefined;
+    return {
+      kind: "missing_original",
+      label: "原件已移走",
+      detail: worktreeDetail ?? "原文件可能已被移动、重命名或删除",
+    };
+  }
+  if (
+    isNodeExplicitlyOffline(opts?.nodeStatus) ||
+    httpStatus === 401 ||
+    httpStatus === 502 ||
+    httpStatus === 503 ||
+    httpStatus === 504 ||
+    /offline|unreachable|econnrefused|fetch|network|timeout|超时|离线|无法连接/i.test(msg)
+  ) {
+    return {
+      kind: "node_offline",
+      label: "来源设备离线",
+      detail: httpStatus === 401 ? "来源设备连接凭证已失效，请在「设置 → 机器」里重新连接" : "来源设备当前未连接，连上后可重试",
+    };
+  }
+  return {
+    kind: "missing_original",
+    label: "原件已移走",
+    detail: msg || "无法读取该文件",
+  };
+}
+
+export interface OpenMessageFileTargetInput {
+  nodeId: string;
+  projectId: string;
+  relPath: string;
+  threadId?: string | null;
+  line?: number;
+  kbRelPath?: string;
+  preserveMainSelection?: boolean;
+  shell?: MessageShellKind;
+}
+
+function detectWindowShell(): MessageShellKind {
+  if (typeof window === "undefined" || typeof window.location?.search !== "string") return "main";
+  return new URLSearchParams(window.location.search).get("window") === "spotlight" ? "spotlight" : "main";
+}
+
+export async function openMessageFileTarget(target: OpenMessageFileTargetInput): Promise<void> {
+  const shell = target.shell ?? detectWindowShell();
+  if (shell === "spotlight") {
+    const desktop = typeof window !== "undefined" ? window.synDesktop : undefined;
+    if (desktop?.spotlightOpenFile) {
+      await desktop.spotlightOpenFile({
+        nodeId: target.nodeId,
+        projectId: target.projectId,
+        relPath: target.relPath,
+        ...(target.threadId !== undefined ? { threadId: target.threadId } : {}),
+        ...(target.line !== undefined ? { line: target.line } : {}),
+        ...(target.kbRelPath ? { kbRelPath: target.kbRelPath } : {}),
+      });
+      return;
+    }
+  }
+  openFilePreview({
+    nodeId: target.nodeId,
+    projectId: target.projectId,
+    relPath: target.relPath,
+    threadId: target.threadId,
+    line: target.line,
+    kbRelPath: target.kbRelPath,
+    preserveMainSelection: target.preserveMainSelection ?? shell === "bot_shortcut",
+  });
+}
+
+export function subscribeSpotlightOpenFile(): (() => void) | undefined {
+  const desktop = typeof window !== "undefined" ? window.synDesktop : undefined;
+  return desktop?.onSpotlightOpenFile?.((target) => {
+    if (!target?.nodeId || !target?.projectId || !target?.relPath) return;
+    openFilePreview({
+      nodeId: target.nodeId,
+      projectId: target.projectId,
+      relPath: target.relPath,
+      threadId: target.threadId,
+      line: target.line,
+      kbRelPath: target.kbRelPath,
+      preserveMainSelection: true,
+    });
+  });
+}
+
+const requests = new Map<string, Promise<ResolveFilesResponse>>();
+const resolvedCache = new Map<string, ResolveFilesResponse>();
+type MessageKey = [nodeId: string, projectId: string, threadId: string | undefined, messageId: string, candidates: string[]];
+
+export function invalidateMessageFiles(...parts: MessageKey) {
+  const key = JSON.stringify(parts);
+  resolvedCache.delete(key);
+  requests.delete(key);
+}
+
+export function peekMessageFiles(...parts: MessageKey) {
+  const key = JSON.stringify(parts);
+  return resolvedCache.get(key);
+}
+export function resolveMessageFiles(...parts: MessageKey) {
+  const cached = peekMessageFiles(...parts);
+  if (cached) return Promise.resolve(cached);
+  const key = JSON.stringify(parts);
+  const pending = requests.get(key);
+  if (pending) return pending;
+  const [nodeId, projectId, threadId, , candidates] = parts;
+  function remember(response: ResolveFilesResponse) {
+    if (requests.get(key) !== batch || response.results.some((r) => r.status !== "resolved" || r.incomplete)) return response;
+    resolvedCache.set(key, response);
+    if (resolvedCache.size > 500) resolvedCache.delete(resolvedCache.keys().next().value!);
+    return response;
+  }
+  const batch = Promise.resolve()
+    .then(() => resolveProjectFiles(nodeId, projectId, { candidates, threadId }))
+    .then(remember)
+    .finally(() => { if (requests.get(key) === batch) requests.delete(key); });
+  requests.set(key, batch);
+  return batch;
+}
+
+const listeners = new Map<string, Set<() => void>>();
+export function watchProjectFileLinks(nodeId: string, projectId: string, refresh: () => void) {
+  const key = JSON.stringify([nodeId, projectId]);
+  const set = listeners.get(key) ?? new Set();
+  set.add(refresh);
+  listeners.set(key, set);
+  return () => {
+    set.delete(refresh);
+    if (!set.size) listeners.delete(key);
+  };
+}
+
+export function invalidateProjectFileLinks(nodeId: string, projectId: string) {
+  const scope = JSON.stringify([nodeId, projectId]);
+  const prefix = scope.slice(0, -1) + ",";
+  for (const map of [requests, resolvedCache]) {
+    for (const key of map.keys()) if (key.startsWith(prefix)) map.delete(key);
+  }
+  listeners.get(scope)?.forEach((refresh) => refresh());
+}

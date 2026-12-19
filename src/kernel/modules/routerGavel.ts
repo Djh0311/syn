@@ -1,0 +1,393 @@
+import { fixedCapabilityGavelCategory } from "../../shared/capabilitySummaries";
+import * as P from "../../shared/protocol";
+import type { AuditStore } from "../auditStore";
+import { httpError, type IndexDb } from "../db";
+import { worktreeStatus } from "../gitWorktree";
+import {
+  resolveProjectVerifyCommandForGavel,
+  type ResolvedVerifyCommandForGavel,
+} from "../harness/projectVerifyStore";
+import {
+  assertNotKillingPoracodeHost,
+  evaluateOperationalGavel,
+  evaluateOpsServiceGavel,
+  type GavelCategory,
+  type OperationalGavelMatch,
+} from "../gavelGate";
+import { needsDistillResolveGavel } from "../memory/distillApply";
+import { isProtectedRuleDocPath } from "../memory/markdownStorePaths";
+import { MorningService } from "../memory/morningReport";
+import * as O from "../ops";
+import { resolveDockerContainerNameForGavel } from "../ops/serviceActions";
+import { resolveUserEnvConfig } from "../userEnvConfig";
+import type { KernelContext } from "./context";
+import { formatThreadGavelSummary } from "./gavelSummaries";
+import { resolveLocalOpsMachine } from "./machines";
+
+export { fixedCapabilityGavelCategory };
+
+const verifiedCommandDigests = new WeakMap<object, string>();
+
+export function attachVerifiedCommandDigest(reqData: object, commandDigest: string): void {
+  verifiedCommandDigests.set(reqData, commandDigest);
+}
+
+export function consumeVerifiedCommandDigest(reqData: object): string | undefined {
+  const digest = verifiedCommandDigests.get(reqData);
+  if (digest !== undefined) verifiedCommandDigests.delete(reqData);
+  return digest;
+}
+
+export function resolveHarnessVerifyRunTarget(
+  ctx: Pick<KernelContext, "dir" | "db">,
+  projectId: string,
+  data: unknown,
+): ResolvedVerifyCommandForGavel | null {
+  const commandId =
+    data && typeof data === "object" && typeof (data as { commandId?: unknown }).commandId === "string"
+      ? (data as { commandId: string }).commandId.trim()
+      : "";
+  if (!projectId || !commandId) return null;
+  let projectCwd: string;
+  try {
+    projectCwd = ctx.db.project(projectId).cwd;
+  } catch {
+    return null;
+  }
+  return resolveProjectVerifyCommandForGavel(ctx.dir, projectId, projectCwd, commandId);
+}
+
+const OPERATIONAL_GAVEL_CAPABILITIES = new Set([
+  "create_tool",
+  "update_tool",
+  "run_tool",
+  "start_tool",
+  "create_mcp_connection",
+  "update_mcp_connection",
+  "merge_thread_worktree",
+  "discard_thread_worktree",
+  "abort_thread_worktree_merge",
+  "thread_worktree_cleanup",
+]);
+
+export function hasProtectedMemoryRevertFile(
+  memory: KernelContext["memory"],
+  changeId: string,
+): boolean {
+  const detail = memory.getHistoryDetail(changeId);
+  return detail.files.some((f) => {
+    if (isProtectedRuleDocPath(f.relPath)) return true;
+    const normalizedRel = f.relPath.replace(/\\/g, "/").replace(/^\/+/, "").replace(/^01-精华层\//, "");
+    const lower = normalizedRel.toLowerCase();
+    return (
+      lower === "教训.md" &&
+      ((f.beforeContent && f.beforeContent.includes("已经否决")) ||
+        (f.afterContent && f.afterContent.includes("已经否决")))
+    );
+  });
+}
+
+export function isReadOnlyOpsCapabilityCall(
+  capId: string | undefined,
+  payload: unknown,
+  includeServiceStatus = true,
+): boolean {
+  if (!payload || typeof payload !== "object") return false;
+  const action = (payload as Record<string, unknown>).action;
+  if (typeof action !== "string") return false;
+  if (includeServiceStatus && capId === "ops_service_action") return action === "status";
+  if (capId === "g4_call") return ["health", "status", "queue", "results", "history", "describe", "accounts", "instances", "ledger"].includes(action);
+  if (capId === "clip_hub_query") return ["status", "list_recent", "search", "failed"].includes(action);
+  if (capId === "intel_radar_query") {
+    return ["status", "digest_status", "claim_status", "candidates", "timers"].includes(action);
+  }
+  return false;
+}
+
+export function operationalGavelFor(
+  db: IndexDb,
+  id: string,
+  input: Record<string, unknown>,
+  dataDir?: string,
+): OperationalGavelMatch | undefined {
+  const isThreadWorktree = id === "create_thread" && input.worktree === true;
+  const isDirectOp = OPERATIONAL_GAVEL_CAPABILITIES.has(id) || isThreadWorktree || id.includes(".");
+  if (!isDirectOp) return undefined;
+  if (typeof input.command === "string") assertNotKillingPoracodeHost(input.command);
+  if (input.transport && typeof input.transport === "object") {
+    const t = input.transport as { type?: unknown; command?: unknown; args?: unknown[] };
+    if (t.type === "stdio" && typeof t.command === "string") {
+      assertNotKillingPoracodeHost([t.command, ...(Array.isArray(t.args) ? t.args : [])].join(" "));
+    }
+  }
+  let cwd = typeof input.cwd === "string" ? input.cwd : undefined;
+  if (!cwd && isThreadWorktree && typeof input.projectId === "string") {
+    try {
+      cwd = db.project(input.projectId).cwd;
+    } catch {
+      /* validated by handler */
+    }
+  }
+  if (!cwd && typeof input.threadId === "string" && id.includes("worktree")) {
+    try {
+      cwd = db.project(db.thread(input.threadId).projectId).cwd;
+    } catch {
+      /* validated by handler */
+    }
+  }
+  const userEnv = dataDir ? resolveUserEnvConfig(dataDir).ops : undefined;
+  return evaluateOperationalGavel({
+    capabilityId: id,
+    ...input,
+    mutating: true,
+    ...(cwd ? { cwd } : {}),
+    ...(userEnv
+      ? {
+          protectedServices: userEnv.protectedServices,
+          protectedPaths: userEnv.protectedPaths,
+          businessContainerPatterns: userEnv.businessContainerPatterns,
+        }
+      : {}),
+  });
+}
+
+export interface RouterGavelDeps {
+  ctx: KernelContext;
+  db: IndexDb;
+  audit: AuditStore;
+  getCallState: () => { capabilityId?: string; directRoute?: boolean; auth: { caller: string } } | undefined;
+  guardThreadWorktree: typeof import("../gitWorktree").guardThreadWorktree;
+}
+
+export async function resolveRouterGavelDecision(
+  deps: RouterGavelDeps,
+  id: string,
+  input: Record<string, unknown>,
+): Promise<OperationalGavelMatch | undefined> {
+  const { ctx, db, audit, getCallState, guardThreadWorktree } = deps;
+
+  if (id === "projects.harness-verify.run") {
+    const projectId = typeof input.projectId === "string" ? input.projectId : "";
+    const commandId = typeof input.commandId === "string" ? input.commandId : "";
+    let resolved: ResolvedVerifyCommandForGavel | null = null;
+    if (
+      typeof input.command === "string" &&
+      typeof input.cwd === "string" &&
+      typeof input.commandDigest === "string" &&
+      (input.kind === "check" || input.kind === "test")
+    ) {
+      resolved = {
+        projectId,
+        commandId,
+        name: typeof input.name === "string" ? input.name : commandId,
+        kind: input.kind,
+        scope: input.scope === "full" ? "full" : "partial",
+        command: input.command,
+        cwd: input.cwd,
+        commandDigest: input.commandDigest,
+      };
+    } else if (projectId && commandId) {
+      resolved = resolveHarnessVerifyRunTarget(ctx, projectId, { commandId });
+    }
+    if (!resolved) {
+      throw httpError(404, "未找到已登记的验收命令");
+    }
+    assertNotKillingPoracodeHost(resolved.command);
+    const match = operationalGavelFor(
+      db,
+      id,
+      {
+        ...input,
+        command: resolved.command,
+        cwd: resolved.cwd,
+        kind: resolved.kind,
+        commandDigest: resolved.commandDigest,
+      },
+      ctx.dir,
+    );
+    return match
+      ? {
+          ...match,
+          bind: {
+            commandId: resolved.commandId,
+            commandDigest: resolved.commandDigest,
+            command: resolved.command,
+            cwd: resolved.cwd,
+            kind: resolved.kind,
+          },
+        }
+      : undefined;
+  }
+
+  if (id === "discard_thread_worktree" && typeof input.threadId === "string") {
+    const wt = ctx.engine.meta.requireReadable().threads[input.threadId]?.worktree;
+    if (wt) {
+      if (wt.status === "handed_off") throw Object.assign(Error("工作副本已交给子对话，请在子对话中继续"), { status: 409 });
+      const status = await worktreeStatus(db.project(db.thread(input.threadId).projectId).cwd, wt);
+      if (status.hasUnmergedChanges) {
+        return {
+          category: "destructive_delete",
+          summary: formatThreadGavelSummary(db, "discard_worktree", input.threadId),
+        };
+      }
+    }
+  }
+  if (id === "update_thread" && input.archived === true) {
+    if (typeof input.threadId === "string") {
+      let cwd: string | undefined;
+      try {
+        cwd = db.project(db.thread(input.threadId).projectId).cwd;
+      } catch {
+        /* validated by handler */
+      }
+      await guardThreadWorktree(ctx.engine.meta, input.threadId, cwd ? { cwd, dryRun: true } : undefined);
+    }
+    const call = getCallState();
+    if (call?.directRoute && ["desktop", "remote", "legacy"].includes(call.auth.caller)) return undefined;
+    return { category: "archive_item", summary: formatThreadGavelSummary(db, "archive", input.threadId) };
+  }
+  if (id === "threads.delete" || id === "delete_thread") {
+    const call = getCallState();
+    if (call && (!call.capabilityId || call.directRoute) && ["desktop", "legacy"].includes(call.auth.caller)) {
+      return undefined;
+    }
+    return { category: "destructive_delete", summary: formatThreadGavelSummary(db, "delete", input.threadId) };
+  }
+  if (id === "gateway_account_reset_quota") {
+    const call = getCallState();
+    if (call?.directRoute && call.auth.caller === "desktop") return undefined;
+    return { category: "spend_or_billing", summary: "重置账号额度计数" };
+  }
+  if (id === "undo_action" && typeof input.id === "string") {
+    const record = audit.get(input.id);
+    const kbRevertProtected = (() => {
+      if (record?.undoSpec?.kind !== "kb-revert") return false;
+      const changeIds = record.undoSpec.changeIds ?? (record.undoSpec.changeId ? [record.undoSpec.changeId] : []);
+      for (const cid of changeIds) {
+        try {
+          if (hasProtectedMemoryRevertFile(ctx.memory, cid)) return true;
+        } catch {
+          // Let governance.ts verify if detail exists.
+        }
+      }
+      return false;
+    })();
+    if (
+      record &&
+      record.status !== "undone" &&
+      (record.capabilityId === "approve_whoami_proposal" ||
+        (record.capabilityId === "undo_morning_change" && record.gavelTicketId) ||
+        kbRevertProtected)
+    ) {
+      return { category: "identity_or_rules", summary: "撤销个人画像或规矩修改" };
+    }
+  }
+  if (id === "kb_write" || id === "kb.post" || id === "kb.put" || id === "kb.patch") {
+    const rawRelPath =
+      typeof input.kbRelPath === "string"
+        ? input.kbRelPath
+        : typeof input.relPath === "string"
+          ? input.relPath
+          : typeof input.path === "string"
+            ? input.path
+            : "";
+    if (rawRelPath && isProtectedRuleDocPath(rawRelPath)) {
+      return {
+        category: "identity_or_rules",
+        summary: `写入受保护长期规则文档（${rawRelPath}），需人工落槌确认`,
+      };
+    }
+  }
+  if (
+    id === "create_workflow" ||
+    id === "update_workflow" ||
+    id === "delete_workflow" ||
+    id === "workflows.post" ||
+    id === "workflows.patch" ||
+    id === "workflows.delete"
+  ) {
+    if (id === "update_workflow" || id === "delete_workflow" || id === "workflows.patch" || id === "workflows.delete") {
+      const wfId = typeof input.id === "string" ? input.id : "";
+      const existing = wfId ? ctx.workflows?.listWorkflows().items.find((item) => item.id === wfId) : undefined;
+      if (existing && (existing.readonly || existing.scope === "project")) {
+        throw httpError(403, "项目工作流为只读，请在项目目录维护");
+      }
+      return {
+        category: "identity_or_rules",
+        summary:
+          id === "delete_workflow" || id === "workflows.delete"
+            ? `删除通用工作流${wfId ? `（${wfId}）` : ""}，需人工落槌确认`
+            : `修改通用工作流${wfId ? `（${wfId}）` : ""}，需人工落槌确认`,
+      };
+    }
+    return {
+      category: "identity_or_rules",
+      summary: "新建通用工作流（写入 工作流/*.md），需人工落槌确认",
+    };
+  }
+  if (id === "undo_morning_change" && typeof input.entryId === "string") {
+    const entry = new MorningService(ctx.memory, ctx.ledger)
+      .report(P.MorningQuery.parse(input).date)
+      .changes.find((e) => e.entryId === input.entryId);
+    if (entry?.requiresGavel) return { category: "identity_or_rules", summary: "撤销将修改受保护个人画像、长期规则或已否决的规矩" };
+  }
+  if (id === "resolve_distill_item" && typeof input.itemId === "string") {
+    const parsed = P.ResolveDistillItemRequest.safeParse(input);
+    if (parsed.success) {
+      const decision = needsDistillResolveGavel(input.itemId, parsed.data, ctx.memory);
+      if (decision.requiresGavel) {
+        return {
+          category: "identity_or_rules",
+          summary: decision.reason ?? "修改个人画像或已否决规矩，请确认",
+          bind: {
+            targetRelPath: decision.targetRelPath ?? decision.targetPath ?? null,
+            contentHash: decision.contentHash ?? null,
+            ...(decision.targetBinding ? { target: decision.targetBinding } : {}),
+          },
+        };
+      }
+    }
+  }
+  if (id === "ops_dev_state_clean") {
+    const parsed = P.OpsDevStateCleanRequest.safeParse(input);
+    return parsed.success
+      ? O.resolveDevStateCleanGavelMeta(parsed.data, { runner: ctx.opsDeps?.exec })
+      : { category: "destructive_delete", summary: "清理开发态资源，请确认" };
+  }
+  if (id === "ops_service_action") {
+    const parsed = P.OpsServiceActionRequest.safeParse(input);
+    if (!parsed.success) return undefined;
+    let targetForGavel = parsed.data.target;
+    if (
+      parsed.data.source === "docker" &&
+      parsed.data.action !== "status" &&
+      /^[0-9a-f]{6,64}$/i.test(targetForGavel.trim())
+    ) {
+      const resolvedName = await resolveDockerContainerNameForGavel(parsed.data.host, targetForGavel, {
+        dataDir: ctx.dir,
+        runner: ctx.opsDeps?.exec,
+        localMachine: resolveLocalOpsMachine(ctx.machine.osKind),
+      });
+      if (!resolvedName) {
+        return {
+          category: "architecture_or_service_switch",
+          summary: `未能核实容器 ${parsed.data.target}（${parsed.data.host}）真实名称，为防止误停核心服务需人工落槌确认`,
+        };
+      }
+      targetForGavel = resolvedName;
+    }
+    const userEnv = resolveUserEnvConfig(ctx.dir).ops;
+    const match = evaluateOpsServiceGavel({
+      ...parsed.data,
+      target: targetForGavel,
+      protectedServices: userEnv.protectedServices,
+      businessContainerPatterns: userEnv.businessContainerPatterns,
+    });
+    if (!match) return undefined;
+    return { category: match.category, summary: match.summary };
+  }
+  const operational = operationalGavelFor(db, id, input, ctx.dir);
+  if (operational) return operational;
+  const fixed: GavelCategory | undefined = fixedCapabilityGavelCategory(id, input);
+  return fixed ? { category: fixed, summary: id } : undefined;
+}

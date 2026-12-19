@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Syn Cookie Bridge</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+    }
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 320px;
+      font-size: 13px;
+      line-height: 1.45;
+      background: #18181b;
+      color: #f4f4f5;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .site-box {
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #27272a;
+      border: 1px solid #3f3f46;
+      margin-bottom: 10px;
+      word-break: break-all;
+    }
+    .site-label {
+      font-size: 11px;
+      color: #a1a1aa;
+      margin-bottom: 2px;
+    }
+    label {
+      display: block;
+      font-size: 12px;
+      color: #d4d4d8;
+      margin-bottom: 4px;
+      margin-top: 8px;
+    }
+    input, select {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid #3f3f46;
+      background: #09090b;
+      color: #fafafa;
+      font-size: 12px;
+    }
+    button {
+      margin-top: 12px;
+      width: 100%;
+      padding: 9px 12px;
+      border: 0;
+      border-radius: 8px;
+      background: #2563eb;
+      color: #ffffff;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .status {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      display: none;
+    }
+    .status.ok {
+      display: block;
+      background: rgba(22, 163, 74, 0.18);
+      border: 1px solid rgba(34, 197, 94, 0.45);
+      color: #bbf7d0;
+    }
+    .status.err {
+      display: block;
+      background: rgba(220, 38, 38, 0.18);
+      border: 1px solid rgba(248, 113, 113, 0.45);
+      color: #fecaca;
+    }
+    .hint {
+      margin-top: 8px;
+      font-size: 11px;
+      color: #a1a1aa;
+    }
+  </style>
+</head>
+<body>
+  <h1>Syn 单站 Cookie 同步</h1>
+  <div class="site-box">
+    <div class="site-label">当前活动站点（仅读取此站 Cookie）</div>
+    <div id="siteHost">正在读取当前标签页...</div>
+  </div>
+
+  <label for="spaceSelect">目标 Space</label>
+  <select id="spaceSelect">
+    <option value="research">日常调研 (research)</option>
+    <option value="social">社媒内容 (social)</option>
+    <option value="dev">开发调试 (dev)</option>
+  </select>
+
+  <label for="bridgeUrl">Syn 本机 Bridge URL</label>
+  <input id="bridgeUrl" type="url" placeholder="http://127.0.0.1:xxxxx" autocomplete="off" />
+
+  <label for="bridgeToken">Bridge Token</label>
+  <input id="bridgeToken" type="password" placeholder="从 Syn 浏览器面板复制" autocomplete="off" />
+
+  <button id="sendBtn" type="button">1 键发送到 Syn</button>
+  <div id="statusBox" class="status"></div>
+  <div class="hint">安全边界：绝不读取其他网站 Cookie；网银支付与密码管理器域会被 Syn 服务端拦截。</div>
+  <script src="popup.js"></script>
+</body>
+</html>

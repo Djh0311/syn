@@ -1,0 +1,202 @@
+import { z } from "zod";
+
+export const MorningSourceLocator = z.object({
+  nodeId: z.string().optional(),
+  machineLabel: z.string().optional(),
+  projectId: z.string().optional(),
+  projectName: z.string(),
+  projectCardPath: z.string().nullable().optional(),
+  threadId: z.string().optional(),
+  itemId: z.string().optional(),
+  toolCallId: z.string().optional(),
+  approvalId: z.string().optional(),
+  artifactRelPath: z.string().optional(),
+  artifactVersion: z.string().optional(),
+  artifactSha256: z.string().optional(),
+  artifactMtimeMs: z.number().optional(),
+  artifactComparisonNote: z.string().optional(),
+  quoteExcerpt: z.string().optional(),
+  subsequentChangesSummary: z.string().optional(),
+  disagreementSummary: z.string().optional(),
+  uncertainEvidence: z.array(z.string()).optional(),
+});
+export type MorningSourceLocator = z.infer<typeof MorningSourceLocator>;
+
+export const MorningDecisionOption = z.object({
+  optionId: z.string(),
+  label: z.string(),
+  decisionText: z.string(),
+  kind: z.enum(["decide", "authorize_once", "accept_artifact", "reject_artifact"]).default("decide"),
+  resolution: z.enum(["confirmed", "rejected", "deferred"]).optional(),
+  requiresHighRiskConfirm: z.boolean().optional(),
+  coveredSubQuestionIds: z.array(z.string()).optional(),
+  remainingOverviewClause: z.string().optional(),
+  scopeNote: z.string().optional(),
+});
+export type MorningDecisionOption = z.infer<typeof MorningDecisionOption>;
+
+const MorningCardDetails = z.object({
+  before: z.string().optional(),
+  after: z.string().optional(),
+  blocker: z.string().optional(),
+  recommendation: z.string().optional(),
+  cost: z.string().optional(),
+  evidence: z.array(z.string()).optional(),
+});
+
+export const MorningCompanionDecision = MorningCardDetails.extend({
+  decisionId: z.string(),
+  overviewDecisionId: z.string().optional(),
+  subQuestionId: z.string().optional(),
+  subQuestionClause: z.string().optional(),
+  category: z.enum(["direction", "authorize_once", "answer_question", "accept_artifact"]),
+  title: z.string(),
+  summary: z.string(),
+  options: z.array(MorningDecisionOption),
+  locator: MorningSourceLocator,
+}).superRefine((val, ctx) => {
+  const hasApprovalId = Boolean(val.locator.approvalId?.trim());
+  if (val.category !== "authorize_once") {
+    if (hasApprovalId) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["locator", "approvalId"],
+        message: "approvalId is only permitted when category is authorize_once",
+      });
+    }
+    for (let i = 0; i < val.options.length; i += 1) {
+      if (val.options[i]?.kind === "authorize_once") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["options", i, "kind"],
+          message: "authorize_once option kind is only permitted when category is authorize_once",
+        });
+      }
+    }
+  }
+});
+export type MorningCompanionDecision = z.infer<typeof MorningCompanionDecision>;
+
+export const MorningCompanionHighlight = MorningCardDetails.extend({
+  id: z.string(),
+  section: z.enum(["change", "achievement", "opportunity", "attention", "risk", "content_topic"]),
+  title: z.string(),
+  summary: z.string(),
+  locator: MorningSourceLocator.optional(),
+});
+export type MorningCompanionHighlight = z.infer<typeof MorningCompanionHighlight>;
+
+export const MorningMissingSource = z.object({
+  sourceKind: z.enum(["project_assistant", "remote_node", "radar", "clips", "rooms", "ops"]),
+  label: z.string(),
+  nodeId: z.string().optional(),
+  projectId: z.string().optional(),
+  reason: z.string(),
+  coveredUntil: z.string().optional(),
+});
+export type MorningMissingSource = z.infer<typeof MorningMissingSource>;
+
+export const MorningCompanion = z.object({
+  schemaVersion: z.literal(1).default(1),
+  date: z.iso.date(),
+  finalizedAt: z.string(),
+  editorModel: z.string(),
+  featuredDecisions: z.array(MorningCompanionDecision),
+  highlights: z.array(MorningCompanionHighlight).default([]),
+  missingSources: z.array(MorningMissingSource).default([]),
+  projectBriefCount: z.number().int().nonnegative().default(0),
+  coverageNote: z.string().optional(),
+});
+export type MorningCompanion = z.infer<typeof MorningCompanion>;
+
+export const MorningThreadDeliveryReceipt = z.object({
+  attempted: z.boolean(),
+  delivered: z.boolean(),
+  deliveryKind: z.enum(["question_answer", "approval_resolution"]).optional(),
+  nodeId: z.string().optional(),
+  threadId: z.string().optional(),
+  skippedReason: z.enum(["archived", "not_waiting", "offline", "no_thread"]).optional(),
+});
+export type MorningThreadDeliveryReceipt = z.infer<typeof MorningThreadDeliveryReceipt>;
+
+export const MorningDeferredNote = z.object({
+  decisionId: z.string(),
+  overviewDecisionId: z.string().optional(),
+  subQuestionId: z.string().optional(),
+  subQuestionClause: z.string().optional(),
+  decisionText: z.string(),
+  userVerbatim: z.string(),
+  decidedAt: z.string(),
+  snoozeUntil: z.string(),
+  projectName: z.string().optional(),
+  sourceProjectId: z.string().optional(),
+  projectCardPath: z.string().nullable().optional(),
+  sourceNodeId: z.string().optional(),
+  sourceThreadId: z.string().optional(),
+  sourceItemId: z.string().optional(),
+  sourceToolCallId: z.string().optional(),
+  sourceApprovalId: z.string().optional(),
+  sourceOverviewHash: z.string().optional(),
+  sourceText: z.string().optional(),
+  writtenTo: z.string().optional(),
+  changeId: z.string().optional(),
+});
+export type MorningDeferredNote = z.infer<typeof MorningDeferredNote>;
+
+export const MorningDecisionReceipt = z.object({
+  decisionId: z.string(),
+  overviewDecisionId: z.string().optional(),
+  subQuestionId: z.string().optional(),
+  subQuestionClause: z.string().optional(),
+  status: z.enum(["decided", "authorized_once", "artifact_accepted", "artifact_rejected", "revoked", "deferred"]),
+  resolution: z.enum(["confirmed", "rejected", "deferred"]).optional(),
+  optionId: z.string().optional(),
+  decisionText: z.string(),
+  userVerbatim: z.string().optional(),
+  reason: z.string().optional(),
+  scopeNote: z.string().optional(),
+  coveredSubQuestionIds: z.array(z.string()).optional(),
+  artifactRelPath: z.string().optional(),
+  artifactVersion: z.string().optional(),
+  artifactSha256: z.string().optional(),
+  artifactMtimeMs: z.number().optional(),
+  sourceProjectId: z.string().optional(),
+  projectName: z.string().optional(),
+  projectCardPath: z.string().nullable().optional(),
+  sourceNodeId: z.string().optional(),
+  sourceThreadId: z.string().optional(),
+  sourceItemId: z.string().optional(),
+  sourceToolCallId: z.string().optional(),
+  sourceApprovalId: z.string().optional(),
+  sourceText: z.string().optional(),
+  decidedAt: z.string(),
+  snoozeUntil: z.string().optional(),
+  amendedAt: z.string().optional(),
+  revokedAt: z.string().optional(),
+  writtenTo: z.string().optional(),
+  fallbackReason: z.string().optional(),
+  changeId: z.string().optional(),
+  threadDelivery: MorningThreadDeliveryReceipt.optional(),
+});
+export type MorningDecisionReceipt = z.infer<typeof MorningDecisionReceipt>;
+
+export const MorningPersistedDecisionReceipt = MorningDecisionReceipt.extend({
+  status: z.enum(["decided", "authorized_once", "artifact_accepted", "artifact_rejected", "revoked"]),
+  resolution: z.enum(["confirmed", "rejected"]).optional(),
+});
+export type MorningPersistedDecisionReceipt = z.infer<typeof MorningPersistedDecisionReceipt>;
+
+export const MorningDecisionsDeferredDoc = z.object({
+  schemaVersion: z.literal(1).default(1),
+  updatedAt: z.string(),
+  deferredNotes: z.record(z.string(), MorningDeferredNote).default({}),
+});
+export type MorningDecisionsDeferredDoc = z.infer<typeof MorningDecisionsDeferredDoc>;
+
+export const MorningDecisionsLedgerDoc = z.object({
+  schemaVersion: z.literal(1).default(1),
+  updatedAt: z.string(),
+  receipts: z.record(z.string(), MorningPersistedDecisionReceipt).default({}),
+  deferredNotes: z.record(z.string(), MorningDeferredNote).optional(),
+});
+export type MorningDecisionsLedgerDoc = z.infer<typeof MorningDecisionsLedgerDoc>;

@@ -1,0 +1,232 @@
+import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
+import { attachBoundedJsonLines, Rpc, type RpcData } from "../acpRpc";
+import type { Entry } from "../acpEntries";
+import { httpError } from "../db";
+import { findExecutable, pathCandidates } from "../processHelpers";
+import { pureLaborContainerBridge } from "./pureLaborContainerBridge";
+import { PURE_LABOR_REQUEST_MAX } from "./pureLaborProxyPolicy";
+
+const exec = promisify(execFile);
+const CODEX_ACP = "/opt/codex-acp/node_modules/@agentclientprotocol/codex-acp/dist/index.js";
+const NODE = "/usr/local/bin/node";
+export const PURE_LABOR_CONTAINER_CWD = "/workspace";
+
+export function pureLaborContainerArgs(input: {
+  name: string;
+  workspaceDir: string;
+  image: string;
+  readOnly: boolean;
+  model?: string;
+  effort?: string;
+}): string[] {
+  const { name, workspaceDir, image, readOnly, model = "gpt-6.1-sol", effort = "xhigh" } = input;
+  if (!path.isAbsolute(workspaceDir) || /[,"\r\n]/.test(workspaceDir) || !/^[a-z0-9][a-z0-9._/-]*(?::[a-zA-Z0-9._-]+|@sha256:[0-9a-f]{64})?$/.test(image)) {
+    throw httpError(409, "苦力 Codex 的沙箱路径或本地镜像配置无效");
+  }
+  const uid = typeof process.getuid === "function" && process.getuid() !== 0 ? process.getuid() : 1000;
+  const gid = typeof process.getgid === "function" && process.getgid() !== 0 ? process.getgid() : 1000;
+  return [
+    "run", "--rm", "-i", "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL",
+    "--security-opt", "no-new-privileges", "--pids-limit", "256", "--memory", "2g",
+    "--name", name, "--user", `${uid}:${gid}`, "--init",
+    "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m,mode=1777",
+    "--tmpfs", "/state:rw,nosuid,nodev,size=256m,mode=1777",
+    "--mount", `type=bind,source=${workspaceDir},target=${PURE_LABOR_CONTAINER_CWD},bind-propagation=rprivate${readOnly ? ",readonly" : ""}`,
+    "--workdir", PURE_LABOR_CONTAINER_CWD,
+    "--env", "HOME=/state/home", "--env", "CODEX_HOME=/state/codex", "--env", "CODEX_PATH=/usr/local/bin/codex",
+    "--env", "SYN_LABOR_CODEX_LOCAL=syn-local-only",
+    "--env", "SYN_LABOR_CODEX_MODEL=" + model, "--env", "SYN_LABOR_CODEX_EFFORT=" + effort,
+    "--entrypoint", NODE, image, "-e", pureLaborContainerBridge,
+  ];
+}
+
+function dockerHostArgs(): string[] {
+  if (process.platform === "win32") return ["--host", "npipe:////./pipe/docker_engine"];
+  const macSocket = path.join(os.homedir(), ".docker", "run", "docker.sock");
+  return ["--host", "unix://" + (process.platform === "darwin" && fs.existsSync(macSocket) ? macSocket : "/var/run/docker.sock")];
+}
+
+function dockerRuntime() {
+  const command = findExecutable(pathCandidates(process.platform === "win32" ? "docker.exe" : "docker"));
+  if (!command) throw httpError(503, "本机没有苦力 Codex 所需的 Docker 隔离环境");
+  const host = dockerHostArgs();
+  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: os.homedir(), USERPROFILE: process.env.USERPROFILE };
+  return { command, host, env };
+}
+
+async function dockerEngineId({ command, host, env }: ReturnType<typeof dockerRuntime>): Promise<string> {
+  try {
+    const result = await exec(command, [...host, "info", "--format", "{{.ID}}"], { timeout: 7_000, windowsHide: true, env });
+    const id = result.stdout.trim();
+    if (/^[a-zA-Z0-9:_-]{1,128}$/.test(id)) return id;
+  } catch {
+    throw httpError(503, "无法核实苦力 Codex 原 Docker 宿主，已保留工作副本");
+  }
+  throw httpError(503, "无法核实苦力 Codex 原 Docker 宿主，已保留工作副本");
+}
+
+const LABOR_CONTAINER_LABEL = "com.syn.pure-labor";
+
+export async function stopIsolatedCodex(name: string, expectedEngineId: string): Promise<void> {
+  if (!/^syn-pure-labor-[a-f0-9-]{36}$/.test(name)) throw httpError(409, "苦力 Codex 沙箱登记无效");
+  const runtime = dockerRuntime();
+  if (await dockerEngineId(runtime) !== expectedEngineId)
+    throw httpError(409, "苦力 Codex Docker 宿主已经变化，已保留工作副本");
+  const { command, host, env } = runtime;
+  const options = { timeout: 10_000, windowsHide: true, env };
+  const absent = /no such (?:container|object)/i;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const check = await exec(command, [...host, "container", "inspect", "--format", '{{index .Config.Labels "com.syn.pure-labor"}}', name], options);
+      if (check.stdout.trim() !== name) throw httpError(409, "苦力 Codex 容器身份无法核实，已保留工作副本");
+      await exec(command, [...host, "container", "rm", "--force", name], options);
+      return;
+    } catch (error) {
+      if ((error as { status?: number }).status === 409) throw error;
+      const diagnostic = String((error as { stderr?: string }).stderr ?? "");
+      if (absent.test(diagnostic)) return;
+      if (!/removal .*already in progress/i.test(diagnostic)) break;
+      await delay(100);
+    }
+  }
+  throw httpError(503, "未能确认苦力 Codex 沙箱已停止，已保留工作副本");
+}
+
+type IsolatedCodexInput = {
+  workspaceDir: string;
+  dataDir: string;
+  relayOrigin: string;
+  token: string;
+  model: string;
+  effort: string;
+  readOnly: boolean;
+  receive: (message: RpcData) => void;
+  onExit: () => void;
+  containerName?: string;
+  beforeCreate?: (engineId: string) => void;
+  onStartupStopped?: () => Promise<void>;
+};
+
+export async function startIsolatedCodex(input: IsolatedCodexInput) {
+  const runtime = dockerRuntime();
+  const { command: docker, host, env: dockerEnv } = runtime;
+  const image = process.env.SYN_PURE_LABOR_IMAGE?.trim() || "syn-pure-labor:local";
+  const name = input.containerName ?? "syn-pure-labor-" + randomUUID();
+  const args = pureLaborContainerArgs({ name, workspaceDir: input.workspaceDir, image, model: input.model, effort: input.effort, readOnly: input.readOnly });
+  const engineId = await dockerEngineId(runtime);
+  input.beforeCreate?.(engineId);
+  let containerId: string;
+  try {
+    const result = await exec(docker, [...host, "create", "--label", LABOR_CONTAINER_LABEL + "=" + name, ...args.slice(1)], { timeout: 25_000, windowsHide: true, env: dockerEnv });
+    containerId = result.stdout.trim();
+    if (!/^[a-f0-9]{64}$/.test(containerId)) throw Error("Missing Docker container identity");
+  } catch {
+    await stopIsolatedCodex(name, engineId);
+    await input.onStartupStopped?.();
+    throw httpError(503, "苦力 Codex 隔离环境不可用，请检查 Docker 和预装镜像");
+  }
+  // Creation cannot run the worker. Once started, removal of this exact
+  // container prevents even a delayed start after kernel recovery.
+  const child = spawn(docker, [...host, "start", "-a", "-i", containerId], { windowsHide: true, stdio: "pipe", env: dockerEnv });
+  child.stderr.resume();
+  child.stdin.on("error", () => {});
+  const requests = new Map<number, http.ClientRequest>();
+  function destroyRequests() {
+    for (const request of requests.values()) request.destroy();
+    requests.clear();
+  }
+  let removal: Promise<void> | undefined;
+  const close = () => (removal ??= (async () => {
+    destroyRequests();
+    try {
+      await stopIsolatedCodex(name, engineId);
+      child.stdin.end();
+    } catch (error) {
+      removal = undefined;
+      throw error;
+    }
+  })());
+  const write = (message: object) => child.stdin.write(JSON.stringify(message) + "\n");
+  const ready = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(httpError(503, "苦力 Codex 隔离环境启动超时")), 25_000);
+    const failed = () => {
+      clearTimeout(timer);
+      destroyRequests();
+      reject(httpError(503, "苦力 Codex 隔离环境不可用，请检查 Docker 和预装镜像"));
+    };
+    child.once("error", failed);
+    child.once("close", failed);
+    attachBoundedJsonLines(child.stdout, line => {
+      let message: { ready?: unknown; id?: number; cancel?: boolean; body?: string };
+      try { message = JSON.parse(line); } catch { return; }
+      if (!message || typeof message !== "object") return;
+      if (message.ready === true) {
+        clearTimeout(timer);
+        resolve();
+        return;
+      }
+      const { id, body, cancel } = message;
+      if (typeof id !== "number" || !Number.isSafeInteger(id)) return;
+      if (cancel) {
+        requests.get(id)?.destroy();
+        requests.delete(id);
+        return;
+      }
+      if (requests.has(id) || requests.size >= 4 || typeof body !== "string" || Buffer.byteLength(body) > PURE_LABOR_REQUEST_MAX) return;
+      const request = http.request(new URL("/v1/responses", input.relayOrigin), {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + input.token,
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(body),
+        },
+      }, response => {
+        write({ id, status: response.statusCode ?? 502, headers: response.headers });
+        response.on("data", (chunk: Buffer) => {
+          if (write({ id, chunk: chunk.toString("base64") })) return;
+          response.pause();
+          child.stdin.once("drain", () => response.resume());
+        });
+        response.on("end", () => write({ id, end: true }));
+        response.on("error", () => write({ id, abort: true }));
+      });
+      requests.set(id, request);
+      request.on("error", () => write({ id, abort: true }));
+      request.on("close", () => requests.delete(id));
+      request.end(body);
+    }, failed, PURE_LABOR_REQUEST_MAX * 6 + 1024);
+  });
+  try {
+    await ready;
+    const entry: Entry = {
+      id: "pure-labor-codex",
+      label: "苦力 Codex",
+      command: docker,
+      args: [...host, "exec", "-i", containerId, NODE, CODEX_ACP],
+      installed: true,
+      models: [],
+      capabilities: { loadSession: false, mcp: false, cancel: true, nativeCompact: false },
+    };
+    const rpc = new Rpc(entry, input.workspaceDir, input.dataDir, input.receive, input.onExit, dockerEnv, true);
+    return { rpc, close };
+  } catch (error) {
+    await close();
+    await input.onStartupStopped?.();
+    throw error;
+  }
+}
+
+export async function newIsolatedCodexSession(rpc: Pick<Rpc, "call">, timeout?: number) {
+  const session = await rpc.call("session/new", { cwd: PURE_LABOR_CONTAINER_CWD, mcpServers: [] }, timeout);
+  // Docker provides the filesystem and network boundary. The ACP default
+  // would try to start a second sandbox and block local tool execution.
+  await rpc.call("session/set_mode", { sessionId: session.sessionId, modeId: "agent-full-access" }, timeout);
+  return { ...session, modes: undefined, configOptions: undefined };
+}

@@ -1,0 +1,10 @@
+{
+  "schema": "v025-a5-independent-reference-v1",
+  "sources": {
+    "cursor": { "pluginVersion": "0.2.44", "discoveryGranularity": "account", "entitlementModel": "per_account" },
+    "factory": { "pluginVersion": "1.0.0", "discoveryGranularity": "source", "entitlementModel": "source_unknown" },
+    "devin": { "pluginVersion": "0.1.0", "discoveryGranularity": "account", "entitlementModel": "per_account" },
+    "warp": { "pluginVersion": "0.1.0", "discoveryGranularity": "source", "entitlementModel": "source_unknown" }
+  },
+  "retiredSources": ["grok", "chatgpt-web"]
+}

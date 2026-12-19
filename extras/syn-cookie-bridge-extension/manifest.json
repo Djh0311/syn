@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Syn Cookie Bridge",
+  "version": "0.1.0",
+  "description": "1 键将当前活动标签页单站 Cookie 安全同步到 Syn 隔离浏览器 Space。",
+  "permissions": [
+    "cookies",
+    "activeTab",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "同步当前站点 Cookie 到 Syn"
+  }
+}

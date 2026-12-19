@@ -1,0 +1,361 @@
+import type { ProjectRecord } from "../../shared/protocol";
+
+export const PROJECT_ASSISTANT_RECIPE_MARKER = "[syn-role:project-assistant]";
+export const PROJECT_ASSISTANT_MANAGED_BEGIN = "<!-- SYN-ASSISTANT-MANAGED:BEGIN (v2) -->";
+export const PROJECT_ASSISTANT_MANAGED_END = "<!-- SYN-ASSISTANT-MANAGED:END -->";
+
+export type ProjectAssistantRecipeSyncMode =
+  | "managed_block"
+  | "legacy_template_upgraded"
+  | "unchanged"
+  | "preserved_unrecognized";
+
+export interface ProjectAssistantRecipeSyncPreview {
+  changed: boolean;
+  mode: ProjectAssistantRecipeSyncMode;
+  beforeSection: string | null;
+  afterSection: string | null;
+  mergedContent: string;
+  customPreserved?: boolean;
+}
+
+const MANAGED_BEGIN_RE = /<!--\s*SYN-ASSISTANT-MANAGED:BEGIN(?:\s*\([^)]*\))?\s*-->/;
+const MANAGED_END_RE = /<!--\s*SYN-ASSISTANT-MANAGED:END\s*-->/;
+
+const ROLE_MARKER_LINE = `- 角色标识：\`${PROJECT_ASSISTANT_RECIPE_MARKER}\``;
+const BIND_PROJECT_LINE_RE = /^- 绑定项目：[^`\n]+（`[a-zA-Z0-9_.:-]+`）$/;
+const PROJECT_CWD_LINE_RE = /^- 项目根目录：`[^`\n]+`$/;
+const V2_PLAN_TOOL_LINE_RE =
+  /^2\. \*\*按需读对项目计划与待办\*\*：涉及当前计划、总纲定位、待办清单或最近交接时，按需调用只读工具 `get_project_harness_plan\(\{ projectId: "[a-zA-Z0-9_.:-]+" \}\)`，严禁凭旧记忆猜进度。$/;
+
+const STANDARD_V1_EXACT_LINES: ReadonlyMap<number, string> = new Map([
+  [0, ROLE_MARKER_LINE],
+  [3, "- 唤醒原则：仅在每日晨报取材或用户本人主动发消息时工作；不主动打扰。"],
+  [4, "- 记忆与交接：沿用现有 8 KiB 薄记忆本、自动压缩与 2 小时空闲自动交接能力（仅整理自身会话）。"],
+  [5, ""],
+  [6, "## 严守边界（红线）"],
+  [7, "1. **禁止主动派工（不主动派工）**：不得替用户向其他机器人、线程或远端节点下达开发/执行任务。"],
+  [8, "2. **禁止代写正式决定**：不得擅自修改《总览.md》《项目卡-*.md》《最近动态.md》中的正式拍板/授权结论。"],
+  [
+    9,
+    "3. **调查与证据纪律**：必须区分“普通对话 / 已归档对话 / 文件与测试实态 / 失败教训与被否决方案”；超过 500 字的用户消息必须按 `itemId` 调 `read_thread` 读完整原话与后续改口，严禁臆测。",
+  ],
+]);
+
+const STANDARD_V2_EXACT_LINES: ReadonlyMap<number, string> = new Map([
+  [0, ROLE_MARKER_LINE],
+  [3, "- 唤醒原则：仅在每日晨报取材、讨论组正式拍板派发或用户本人主动发消息时工作；不主动打扰。"],
+  [4, "- 记忆与交接：沿用现有 8 KiB 薄记忆本、自动压缩与 2 小时空闲自动交接能力（仅整理自身会话）。"],
+  [5, ""],
+  [6, "## 严守边界与协作纪律"],
+  [
+    7,
+    "1. **禁止主动派工（不准擅自开新任务） vs 授权内可以分工**：严禁未经用户/老板授权擅自开启新任务或向外部节点/其他项目下达未授权工作；但在用户已明确拍板或当面授权的范围内，允许合理拆解并分工给子代理执行（子代理权限严格不超过当前主管）。",
+  ],
+  [
+    9,
+    "3. **读全本人原话与执行「以最新想法为准」**：涉及历史要求、临时改口或超过 500 字的用户消息，必须按 `threadId` / `itemId` 调用 `read_thread({ threadId, userOnly: true })` 回跳读取完整本人原话；同一议题前后变化时一律执行「以最新想法为准」。",
+  ],
+  [
+    10,
+    "4. **讨论组派发边界与禁止代写正式决定**：收到讨论组派发（`[讨论组拍板派发]`）时，仅执行已拍板且明确交办的部分；方向认可、待拍板与仅建议条目严格只读参考，严禁越界开工；不得擅自修改《总览.md》《项目卡-*.md》《最近动态.md》中的正式拍板/授权结论。",
+  ],
+  [
+    11,
+    "5. **调查与证据纪律**：必须区分“普通对话 / 已归档对话 / 文件与测试实态 / 失败教训与被否决方案”，所有结论与完成汇报以真实运行与文件证据为准。",
+  ],
+]);
+
+const DELEGATION_BOUNDARY = "1. **未授权禁止主动派工，授权内可以分工**。严禁未经用户/老板授权擅自开启新任务。子代理权限严格不超过当前主管，继承项目敏感限制、只读范围和待确认事项。";
+const PROJECT_ASSISTANT_DELEGATION_LINES = [
+  "6. 你负责统筹与记账。在轻量记忆本记录目标、阶段、决定、进度、卡点与下一步，交接只留结论和证据位置。",
+  "7. 已授权的大范围调查、排障、开发、测试要主动派子代理。先定分工和验收条件，开发和测试分开，收回结论、证据、风险与未验证项后自行裁决。晨报取材只派只读调查，不能借机开工。",
+  "8. 非敏感子任务用网关「苦力按序」xHigh。耗尽就把进度交回主管，核对已执行操作后再由主管依次改派自有 Gemini 4 Neon High、Codex GPT-6.2 Sol xHigh。敏感项目或材料只用自有订阅，不用苦力。无授权不得转按量付费。",
+] as const;
+
+function trimBlankEdgeLines(lines: readonly string[]): string[] {
+  let start = 0;
+  let end = lines.length;
+  while (start < end && lines[start]!.trim() === "") start++;
+  while (end > start && lines[end - 1]!.trim() === "") end--;
+  return lines.slice(start, end);
+}
+
+function isStandardLegacyV1Lines(rawLines: readonly string[]): boolean {
+  const lines = trimBlankEdgeLines(rawLines).map((line) => line.trim());
+  if (lines.length !== 10) return false;
+  if (!BIND_PROJECT_LINE_RE.test(lines[1]!)) return false;
+  if (!PROJECT_CWD_LINE_RE.test(lines[2]!)) return false;
+  for (const [idx, expected] of STANDARD_V1_EXACT_LINES) {
+    if (lines[idx] !== expected) return false;
+  }
+  return true;
+}
+
+function isStandardManagedV2Lines(rawLines: readonly string[]): boolean {
+  const lines = trimBlankEdgeLines(rawLines).map((line) => line.trim());
+  const current = lines.length === 12 + PROJECT_ASSISTANT_DELEGATION_LINES.length &&
+    PROJECT_ASSISTANT_DELEGATION_LINES.every((line, i) => lines[12 + i] === line);
+  if (!current && lines.length !== 12) return false;
+  if (!BIND_PROJECT_LINE_RE.test(lines[1]!)) return false;
+  if (!PROJECT_CWD_LINE_RE.test(lines[2]!)) return false;
+  if (!V2_PLAN_TOOL_LINE_RE.test(lines[8]!)) return false;
+  for (const [idx, expected] of STANDARD_V2_EXACT_LINES) {
+    if (lines[idx] !== (current && idx === 7 ? DELEGATION_BOUNDARY : expected)) return false;
+  }
+  return true;
+}
+
+function isKnownStandardManagedBody(innerBody: string): boolean {
+  const lines = innerBody.replace(/\r\n/g, "\n").split("\n");
+  return isStandardLegacyV1Lines(lines) || isStandardManagedV2Lines(lines);
+}
+
+function findStrictLegacyV1Range(normalizedExisting: string): { startOffset: number; endOffset: number } | null {
+  const lines = normalizedExisting.split("\n");
+  const starts: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i]!.trim() === ROLE_MARKER_LINE) starts.push(i);
+  }
+  if (starts.length !== 1) return null;
+  const startIdx = starts[0]!;
+  if (startIdx + 10 > lines.length) return null;
+  const candidate = lines.slice(startIdx, startIdx + 10);
+  if (!isStandardLegacyV1Lines(candidate)) return null;
+
+  // Reject if the user appended extra numbered rule items directly into ## 严守边界（红线）.
+  for (let j = startIdx + 10; j < lines.length; j++) {
+    const trimmed = lines[j]!.trim();
+    if (!trimmed) continue;
+    if (/^\d+\.\s/.test(trimmed)) return null;
+    break;
+  }
+
+  let startOffset = 0;
+  for (let i = 0; i < startIdx; i++) {
+    startOffset += lines[i]!.length + 1;
+  }
+  let endOffset = startOffset;
+  for (let i = startIdx; i < startIdx + 10; i++) {
+    endOffset += lines[i]!.length + (i < startIdx + 9 ? 1 : 0);
+  }
+  return { startOffset, endOffset };
+}
+
+function normalizeManagedBlock(nextManaged: string): string {
+  const normalized = nextManaged.replace(/\r\n/g, "\n").trim();
+  const beginMatch = MANAGED_BEGIN_RE.exec(normalized);
+  const endMatch = MANAGED_END_RE.exec(normalized);
+  if (beginMatch && endMatch && beginMatch.index < endMatch.index) {
+    return normalized.slice(beginMatch.index, endMatch.index + endMatch[0].length);
+  }
+  return [PROJECT_ASSISTANT_MANAGED_BEGIN, normalized, PROJECT_ASSISTANT_MANAGED_END].join("\n");
+}
+
+/** Build the managed generic section for a project assistant recipe (v2). */
+export function buildProjectAssistantManagedSection(
+  project: Pick<ProjectRecord, "projectId" | "name" | "cwd">,
+): string {
+  return [
+    PROJECT_ASSISTANT_MANAGED_BEGIN,
+    `- 角色标识：\`${PROJECT_ASSISTANT_RECIPE_MARKER}\``,
+    `- 绑定项目：${project.name}（\`${project.projectId}\`）`,
+    `- 项目根目录：\`${project.cwd}\``,
+    "- 唤醒原则：仅在每日晨报取材、讨论组正式拍板派发或用户本人主动发消息时工作；不主动打扰。",
+    "- 记忆与交接：沿用现有 8 KiB 薄记忆本、自动压缩与 2 小时空闲自动交接能力（仅整理自身会话）。",
+    "",
+    "## 严守边界与协作纪律",
+    DELEGATION_BOUNDARY,
+    `2. **按需读对项目计划与待办**：涉及当前计划、总纲定位、待办清单或最近交接时，按需调用只读工具 \`get_project_harness_plan({ projectId: "${project.projectId}" })\`，严禁凭旧记忆猜进度。`,
+    "3. **读全本人原话与执行「以最新想法为准」**：涉及历史要求、临时改口或超过 500 字的用户消息，必须按 `threadId` / `itemId` 调用 `read_thread({ threadId, userOnly: true })` 回跳读取完整本人原话；同一议题前后变化时一律执行「以最新想法为准」。",
+    "4. **讨论组派发边界与禁止代写正式决定**：收到讨论组派发（`[讨论组拍板派发]`）时，仅执行已拍板且明确交办的部分；方向认可、待拍板与仅建议条目严格只读参考，严禁越界开工；不得擅自修改《总览.md》《项目卡-*.md》《最近动态.md》中的正式拍板/授权结论。",
+    "5. **调查与证据纪律**：必须区分“普通对话 / 已归档对话 / 文件与测试实态 / 失败教训与被否决方案”，所有结论与完成汇报以真实运行与文件证据为准。",
+    ...PROJECT_ASSISTANT_DELEGATION_LINES,
+    PROJECT_ASSISTANT_MANAGED_END,
+  ].join("\n");
+}
+
+/** Build the standard persistent recipe for a project assistant (Gemini 4 Neon). */
+export function buildProjectAssistantRecipe(project: Pick<ProjectRecord, "projectId" | "name" | "cwd">): string {
+  return [`# 项目助手固定配方 · ${project.name}`, "", buildProjectAssistantManagedSection(project)].join("\n");
+}
+
+/**
+ * Pure diff/preview helper comparing an existing project assistant recipe against the latest
+ * managed generic section while strictly preserving all user-authored custom content outside anchors.
+ * Unrecognized legacy/custom layouts without anchors are preserved verbatim.
+ */
+export function previewProjectAssistantRecipeSync(
+  existing: string,
+  nextManaged: string,
+): ProjectAssistantRecipeSyncPreview {
+  const normalizedExisting = existing.replace(/\r\n/g, "\n");
+  const targetBlock = normalizeManagedBlock(nextManaged);
+
+  const beginMatch = MANAGED_BEGIN_RE.exec(normalizedExisting);
+  const endMatch = MANAGED_END_RE.exec(normalizedExisting);
+  if (beginMatch || endMatch) {
+    if (!beginMatch || !endMatch || beginMatch.index >= endMatch.index) {
+      return {
+        changed: false,
+        mode: "preserved_unrecognized",
+        beforeSection: null,
+        afterSection: null,
+        mergedContent: existing,
+        customPreserved: true,
+      };
+    }
+    const afterBegin = normalizedExisting.slice(beginMatch.index + beginMatch[0].length);
+    const afterEnd = normalizedExisting.slice(endMatch.index + endMatch[0].length);
+    if (MANAGED_BEGIN_RE.test(afterBegin) || MANAGED_END_RE.test(afterEnd)) {
+      return {
+        changed: false,
+        mode: "preserved_unrecognized",
+        beforeSection: null,
+        afterSection: null,
+        mergedContent: existing,
+        customPreserved: true,
+      };
+    }
+    const beforeSection = normalizedExisting.slice(beginMatch.index, endMatch.index + endMatch[0].length);
+    if (beforeSection === targetBlock) {
+      return {
+        changed: false,
+        mode: "unchanged",
+        beforeSection,
+        afterSection: targetBlock,
+        mergedContent: existing,
+      };
+    }
+    const innerBody = normalizedExisting.slice(beginMatch.index + beginMatch[0].length, endMatch.index);
+    if (!isKnownStandardManagedBody(innerBody)) {
+      return {
+        changed: false,
+        mode: "preserved_unrecognized",
+        beforeSection,
+        afterSection: null,
+        mergedContent: existing,
+        customPreserved: true,
+      };
+    }
+    const mergedContent =
+      normalizedExisting.slice(0, beginMatch.index) +
+      targetBlock +
+      normalizedExisting.slice(endMatch.index + endMatch[0].length);
+    return {
+      changed: true,
+      mode: "managed_block",
+      beforeSection,
+      afterSection: targetBlock,
+      mergedContent,
+    };
+  }
+
+  const legacyRange = findStrictLegacyV1Range(normalizedExisting);
+  if (legacyRange) {
+    const beforeSection = normalizedExisting.slice(legacyRange.startOffset, legacyRange.endOffset);
+    const mergedContent =
+      normalizedExisting.slice(0, legacyRange.startOffset) +
+      targetBlock +
+      normalizedExisting.slice(legacyRange.endOffset);
+    return {
+      changed: mergedContent !== normalizedExisting,
+      mode: "legacy_template_upgraded",
+      beforeSection,
+      afterSection: targetBlock,
+      mergedContent,
+    };
+  }
+
+  return {
+    changed: false,
+    mode: "preserved_unrecognized",
+    beforeSection: null,
+    afterSection: null,
+    mergedContent: existing,
+    customPreserved: true,
+  };
+}
+
+/** Pure merge helper returning the synced recipe content while preserving all user customizations. */
+export function mergeProjectAssistantRecipe(existing: string, nextManaged: string): string {
+  return previewProjectAssistantRecipeSync(existing, nextManaged).mergedContent;
+}
+
+/**
+ * Gently sync the managed section of an existing dedicated project assistant recipe,
+ * verifying the recipe still carries `PROJECT_ASSISTANT_RECIPE_MARKER` and was not concurrently modified.
+ */
+export function syncProjectAssistantRecipeIfNeeded(params: {
+  project: Pick<ProjectRecord, "projectId" | "name" | "cwd">;
+  botId: string;
+  getRecipe?: (botId: string) => { content: string };
+  saveRecipe?: (botId: string, content: string) => unknown;
+}): { updated: boolean; mode: ProjectAssistantRecipeSyncMode } {
+  const { project, botId, getRecipe, saveRecipe } = params;
+  if (!getRecipe || !saveRecipe) return { updated: false, mode: "unchanged" };
+  let beforeContent: string;
+  try {
+    beforeContent = getRecipe(botId).content;
+  } catch (err) {
+    console.warn("[projectAssistantRecipe] read existing assistant recipe failed:", botId, err);
+    return { updated: false, mode: "preserved_unrecognized" };
+  }
+  if (!beforeContent.includes(PROJECT_ASSISTANT_RECIPE_MARKER)) {
+    return { updated: false, mode: "preserved_unrecognized" };
+  }
+  const preview = previewProjectAssistantRecipeSync(beforeContent, buildProjectAssistantRecipe(project));
+  if (!preview.changed) {
+    return { updated: false, mode: preview.mode };
+  }
+  try {
+    const latestContent = getRecipe(botId).content;
+    if (latestContent !== beforeContent) {
+      return { updated: false, mode: "preserved_unrecognized" };
+    }
+    saveRecipe(botId, preview.mergedContent);
+    return { updated: true, mode: preview.mode };
+  } catch (err) {
+    console.warn("[projectAssistantRecipe] gentle recipe sync skipped:", botId, err);
+    return { updated: false, mode: "preserved_unrecognized" };
+  }
+}
+
+/**
+ * Async variant of `syncProjectAssistantRecipeIfNeeded` so both local and remote project assistant
+ * reuse paths enforce identical marker, strict template-match, and concurrent-modification checks.
+ */
+export async function syncProjectAssistantRecipeIfNeededAsync(params: {
+  project: Pick<ProjectRecord, "projectId" | "name" | "cwd">;
+  botId: string;
+  getRecipe?: (botId: string) => { content: string } | Promise<{ content: string }>;
+  saveRecipe?: (botId: string, content: string) => unknown | Promise<unknown>;
+}): Promise<{ updated: boolean; mode: ProjectAssistantRecipeSyncMode }> {
+  const { project, botId, getRecipe, saveRecipe } = params;
+  if (!getRecipe || !saveRecipe) return { updated: false, mode: "unchanged" };
+  let beforeContent: string;
+  try {
+    beforeContent = (await getRecipe(botId)).content;
+  } catch (err) {
+    console.warn("[projectAssistantRecipe] read existing assistant recipe failed:", botId, err);
+    return { updated: false, mode: "preserved_unrecognized" };
+  }
+  if (!beforeContent.includes(PROJECT_ASSISTANT_RECIPE_MARKER)) {
+    return { updated: false, mode: "preserved_unrecognized" };
+  }
+  const preview = previewProjectAssistantRecipeSync(beforeContent, buildProjectAssistantRecipe(project));
+  if (!preview.changed) {
+    return { updated: false, mode: preview.mode };
+  }
+  try {
+    const latestContent = (await getRecipe(botId)).content;
+    if (latestContent !== beforeContent) {
+      return { updated: false, mode: "preserved_unrecognized" };
+    }
+    await saveRecipe(botId, preview.mergedContent);
+    return { updated: true, mode: preview.mode };
+  } catch (err) {
+    console.warn("[projectAssistantRecipe] gentle recipe sync skipped:", botId, err);
+    return { updated: false, mode: "preserved_unrecognized" };
+  }
+}

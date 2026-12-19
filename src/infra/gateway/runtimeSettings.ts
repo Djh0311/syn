@@ -1,0 +1,167 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { z } from "zod";
+import { SynHubCodeModeSettingsSchema } from "../../shared/contracts/synHubCodeMode";
+import { KbPrimaryConfigSchema, KbWriteMode, OpsSettings } from "../../shared/protocol";
+
+export const defaultDataDir = () => process.env.SYN_V2_DATA_DIR || path.join(os.homedir(), ".syn-v2");
+
+export const GatewayRuntimeSettings = z.object({
+  ops: OpsSettings.optional(),
+  readOnlyMode: z.boolean().optional(),
+  kbDir: z.string().min(1).optional(),
+  kbWriteMode: KbWriteMode.optional(),
+  kbPublishRemote: z.string().min(1).optional(),
+  kbPrimary: KbPrimaryConfigSchema.optional(),
+  radarDir: z.string().min(1).optional(),
+  gatewayBackend: z.literal("own").optional(),
+  ownGatewayUrl: z.string().min(1).optional(),
+  ownMcpUrl: z.string().min(1).optional(),
+  quotaTierWeights: z.record(z.string(), z.record(z.string(), z.number().finite().positive().max(1000))).optional(),
+  claudeOfficialStopped: z.boolean().optional(),
+  gatewayPrimaryUrl: z.string().min(1).optional(),
+  gatewayRole: z.enum(["primary", "secondary", "standalone"]).optional(),
+  gatewayFallbackTimeoutMs: z.number().int().min(100).max(30000).optional(),
+  synHubCodeMode: SynHubCodeModeSettingsSchema.partial().optional(),
+});
+export type GatewayRuntimeSettings = z.infer<typeof GatewayRuntimeSettings>;
+
+export type GatewaySettingsErrorCode =
+  | "SETTINGS_READ_ERROR"
+  | "SETTINGS_CORRUPT_JSON"
+  | "SETTINGS_INVALID_ROOT"
+  | "SETTINGS_INVALID_READONLY_MODE";
+
+export class GatewayRuntimeSettingsError extends Error {
+  readonly status = 500;
+  readonly statusCode = 500;
+  readonly failClosedReadOnly = true;
+
+  constructor(
+    readonly code: GatewaySettingsErrorCode,
+    readonly file: string,
+    message: string,
+    cause?: unknown,
+  ) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = "GatewayRuntimeSettingsError";
+  }
+}
+
+export interface GatewayRuntimeSettingsLoadResult {
+  ok: boolean;
+  settings: GatewayRuntimeSettings;
+  error?: GatewayRuntimeSettingsError;
+  invalidFields: string[];
+}
+
+export function loadGatewayRuntimeSettingsWithStatus(
+  dir: string = defaultDataDir(),
+): GatewayRuntimeSettingsLoadResult {
+  const resolvedDir = path.resolve(dir);
+  const file = path.join(resolvedDir, "settings.json");
+
+  let rawText: string;
+  try {
+    rawText = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { ok: true, settings: {}, invalidFields: [] };
+    }
+    return {
+      ok: false,
+      settings: { readOnlyMode: true },
+      error: new GatewayRuntimeSettingsError(
+        "SETTINGS_READ_ERROR",
+        file,
+        `读取 settings.json 失败: ${err instanceof Error ? err.message : String(err)}`,
+        err,
+      ),
+      invalidFields: [],
+    };
+  }
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawText);
+  } catch (err) {
+    return {
+      ok: false,
+      settings: { readOnlyMode: true },
+      error: new GatewayRuntimeSettingsError(
+        "SETTINGS_CORRUPT_JSON",
+        file,
+        `settings.json JSON 语法损坏: ${err instanceof Error ? err.message : String(err)}`,
+        err,
+      ),
+      invalidFields: [],
+    };
+  }
+
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      ok: false,
+      settings: { readOnlyMode: true },
+      error: new GatewayRuntimeSettingsError(
+        "SETTINGS_INVALID_ROOT",
+        file,
+        "settings.json 顶层必须是 JSON 对象",
+      ),
+      invalidFields: [],
+    };
+  }
+
+  const source = raw as Record<string, unknown>;
+  if ("readOnlyMode" in source && source.readOnlyMode !== undefined && typeof source.readOnlyMode !== "boolean") {
+    return {
+      ok: false,
+      settings: { readOnlyMode: true },
+      error: new GatewayRuntimeSettingsError(
+        "SETTINGS_INVALID_READONLY_MODE",
+        file,
+        "settings.json 中 readOnlyMode 字段类型无效，已强制进入只读保护",
+      ),
+      invalidFields: ["readOnlyMode"],
+    };
+  }
+
+  const result: Record<string, unknown> = {};
+  const invalidFields: string[] = [];
+  for (const [key, fieldSchema] of Object.entries(GatewayRuntimeSettings.shape)) {
+    if (!(key in source) || source[key] === undefined) continue;
+    const rawValue =
+      key === "gatewayBackend" && (source[key] === "magpie" || source[key] === "hybrid")
+        ? "own"
+        : source[key];
+    const parsedField = fieldSchema.safeParse(rawValue);
+    if (parsedField.success && parsedField.data !== undefined) {
+      result[key] = parsedField.data;
+    } else {
+      invalidFields.push(key);
+    }
+  }
+  return {
+    ok: true,
+    settings: result as GatewayRuntimeSettings,
+    invalidFields,
+  };
+}
+
+/**
+ * Loads gateway runtime settings.
+ * Fail-closed: NEVER swallows corrupt/unreadable `settings.json` into `{}` (which would disable `readOnlyMode: true`).
+ * Throws `GatewayRuntimeSettingsError` with structured `code` when `settings.json` exists but cannot be parsed.
+ */
+export function loadGatewayRuntimeSettings(dir: string = defaultDataDir()): GatewayRuntimeSettings {
+  const loaded = loadGatewayRuntimeSettingsWithStatus(dir);
+  if (!loaded.ok && loaded.error) {
+    throw loaded.error;
+  }
+  return loaded.settings;
+}
+
+export function isGatewayReadOnly(dir: string = defaultDataDir()): boolean {
+  const loaded = loadGatewayRuntimeSettingsWithStatus(dir);
+  return !loaded.ok || loaded.settings.readOnlyMode === true;
+}
