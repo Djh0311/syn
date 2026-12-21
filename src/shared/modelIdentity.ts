@@ -232,6 +232,27 @@ export function stripModelEffortSuffix(rawModelId: string): {
 }
 
 /**
+ * Normalizes a model identifier to its lowercase effort-stripped base ID,
+ * returning `""` when the input is nullish or blank.
+ */
+export function normalizeBaseModelId(raw: string | null | undefined): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return "";
+  return stripModelEffortSuffix(trimmed).modelId.toLowerCase();
+}
+
+/**
+ * Compares two model identifiers by their normalized effort-stripped base ID.
+ * Nullish and blank values both normalize to `""`, so null/blank vs non-empty returns `false`.
+ */
+export function isSameBaseModelId(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  return normalizeBaseModelId(a) === normalizeBaseModelId(b);
+}
+
+/**
  * Returns true if the model ID already embeds a pre-baked effort suffix (`[effort]` or `-effort`).
  * Never treats `-ultra` or `-max` model tiers as pre-baked efforts.
  */

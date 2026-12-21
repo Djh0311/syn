@@ -85,12 +85,80 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         code: "GAVEL_DESKTOP_ONLY",
         hint: "请前往 Syn 桌面端确认落槌票据",
       });
-    const ticket =
-      action === "confirm"
-        ? gavel.confirmTicket(id, auth.tokenId)
-        : gavel.rejectTicket(id, auth.tokenId, z.string().optional().parse(data.reason));
+    if (action === "reject") {
+      const ticket = gavel.rejectTicket(id, auth.tokenId, z.string().optional().parse(data.reason));
+      bus.emit({ type: "gavel-resolved", ticket });
+      return ticket;
+    }
+    const autoExecute = z.object({ autoExecute: z.boolean().optional() }).parse(data ?? {}).autoExecute !== false;
+    if (!autoExecute) {
+      const ticket = gavel.confirmTicket(id, auth.tokenId);
+      bus.emit({ type: "gavel-resolved", ticket });
+      return ticket;
+    }
+    const claim = gavel.claimPendingForExecution(id, auth.tokenId);
+    if (claim.mode === "legacy") {
+      bus.emit({ type: "gavel-resolved", ticket: claim.ticket });
+      return claim.ticket;
+    }
+    const startedAt = Date.now();
+    let execution: P.GavelExecutionReceipt;
+    let rawResult: unknown;
+    try {
+      if (!ctx.executeFrozenGavel) throw Object.assign(Error("冻结命令执行器尚未就绪"), { code: "GAVEL_EXECUTOR_UNAVAILABLE" });
+      rawResult = await ctx.executeFrozenGavel(claim.frozen, { ticketId: id, actor: auth.tokenId });
+      const record = rawResult && typeof rawResult === "object" ? rawResult as Record<string, unknown> : {};
+      const result = record.result && typeof record.result === "object" ? record.result as Record<string, unknown> : {};
+      const actionReceipt = record.receipt && typeof record.receipt === "object" ? record.receipt as Record<string, unknown> :
+        result.receipt && typeof result.receipt === "object" ? result.receipt as Record<string, unknown> : {};
+      const failedPayload = record.ok === false ? record : result.ok === false ? result : undefined;
+      if (failedPayload) {
+        const jobObj = failedPayload.job && typeof failedPayload.job === "object"
+          ? failedPayload.job as Record<string, unknown>
+          : undefined;
+        const rawErr = failedPayload.error ?? jobObj?.error ?? failedPayload.message ?? "执行未成功";
+        const errMessage = typeof rawErr === "string"
+          ? rawErr
+          : rawErr && typeof rawErr === "object" && typeof (rawErr as Record<string, unknown>).message === "string"
+            ? String((rawErr as Record<string, unknown>).message)
+            : String(rawErr);
+        const rawCode = failedPayload.errorCode ?? failedPayload.code ?? jobObj?.errorCode ?? jobObj?.code;
+        execution = {
+          status: "failed",
+          error: redactSecrets(errMessage),
+          ...(typeof rawCode === "string" && rawCode ? { errorCode: redactSecrets(rawCode) } : {}),
+          ...(typeof actionReceipt.auditId === "string" ? { auditId: actionReceipt.auditId } : {}),
+          durationMs: Math.max(0, Date.now() - startedAt),
+          executedAt: new Date().toISOString(),
+        };
+      } else {
+        const summary = typeof record.summary === "string" ? record.summary :
+          typeof actionReceipt.summary === "string" ? actionReceipt.summary :
+          typeof result.summary === "string" ? result.summary : "已按冻结命令执行";
+        execution = {
+          status: "succeeded",
+          summary,
+          ...(typeof actionReceipt.auditId === "string" ? { auditId: actionReceipt.auditId } : {}),
+          durationMs: Math.max(0, Date.now() - startedAt),
+          executedAt: new Date().toISOString(),
+        };
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const errorCode = error && typeof error === "object" && "code" in error ? Reflect.get(error, "code") : undefined;
+      execution = {
+        status: "failed",
+        error: message,
+        ...(typeof errorCode === "string" ? { errorCode } : {}),
+        durationMs: Math.max(0, Date.now() - startedAt),
+        executedAt: new Date().toISOString(),
+      };
+    }
+    const ticket = gavel.recordExecutionResult(id, execution);
     bus.emit({ type: "gavel-resolved", ticket });
-    return ticket;
+    return execution.status === "succeeded" && rawResult !== undefined
+      ? { ...ticket, executionData: rawResult }
+      : ticket;
   }
   if (section === "trash" && method === "DELETE" && id && !action) {
     trash.permanentlyDelete(id);

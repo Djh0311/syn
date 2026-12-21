@@ -1,4 +1,5 @@
 import type { ThreadContextUsageState, ThreadRecord } from "../../shared/protocol";
+import { normalizeBaseModelId } from "../../shared/modelIdentity";
 import { now } from "../db";
 import type { EngineHost } from "./types";
 
@@ -26,6 +27,10 @@ function normalizeModelId(value: string | null | undefined): string | null {
   return trimmed ? trimmed : null;
 }
 
+function baseModelId(value: string | null | undefined): string | null {
+  return normalizeBaseModelId(value) || null;
+}
+
 function tryReadThread(host: EngineHost, threadId: string): ThreadRecord | undefined {
   try {
     return host.db.thread(threadId);
@@ -44,10 +49,11 @@ export function inferKnownModelContextWindow(
 ): number | null {
   const effectiveModel = normalizeModelId(modelId) ?? normalizeModelId(thread.modelId);
   if (!effectiveModel) return null;
+  const effectiveBaseModel = baseModelId(effectiveModel);
   try {
     const entry = host.lookup?.(thread.entryId);
     const matched = entry?.models?.find(
-      (m) => m.modelId === effectiveModel || m.familyId === effectiveModel,
+      (m) => [m.modelId, m.familyId].some((id) => baseModelId(id) === effectiveBaseModel),
     );
     if (typeof matched?.contextWindow === "number" && Number.isFinite(matched.contextWindow) && matched.contextWindow > 0) {
       return Math.floor(matched.contextWindow);

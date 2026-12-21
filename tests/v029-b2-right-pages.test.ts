@@ -4,8 +4,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KernelSnapshot } from "../src/shared/protocol";
 import { RemoteKernelClient } from "../src/shared/remoteClient";
-import { uiMetaEntry } from "../src/kernel/uiMetaStore";
-import { metaSchema } from "../src/renderer/store/uiMetaClient";
 import * as store from "../src/renderer/store/workbenchStore";
 import * as nodeConn from "../src/renderer/store/nodeConnectionStore";
 import { clearResourceStore } from "../src/renderer/store/resourceStore";
@@ -500,7 +498,7 @@ describe("v0.2.9 B2 right dock, FileDrawer, BotsView, CapabilitiesView, and sche
     expect(host.textContent).not.toContain("Mac 巡检助手");
   });
 
-  it("B2.6 CapabilitiesView: underline tabs, 手动添加 ▾ menu, 2-col 核心内置 cards, 3-col MCP/Toolbox cards, and kanbanColumn schema compat", async () => {
+  it("B2.6 CapabilitiesView: underline tabs, 手动添加 ▾ menu, 2-col 核心内置 cards, and 3-col MCP/Toolbox cards", async () => {
     const node = makeNode("n1", "WSL", "wsl", {
       tools: [
         {
@@ -572,10 +570,6 @@ describe("v0.2.9 B2 right dock, FileDrawer, BotsView, CapabilitiesView, and sche
     await clickEl(host.querySelector('[data-testid="capabilities-tab-toolbox"]'));
     await clickEl(host.querySelector('button[aria-label="添加工具"]') ?? [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("手动添加工具")));
     expect(document.querySelector('[role="dialog"]')).toBeTruthy();
-
-    // Backward-compatible ui-meta.json kanbanColumn schema check
-    expect(uiMetaEntry.parse({ pinned: true, unread: false, kanbanColumn: "doing" }).kanbanColumn).toBe("doing");
-    expect(metaSchema.parse({ t1: { pinned: true, kanbanColumn: "done" } }).t1.kanbanColumn).toBe("done");
   });
 
   it("BotSidebarPane renders 全部/Mac/WSL filter, top bar without pl-7 + collapse btn, ModelVendorIcon, and two-line Mira rows", async () => {

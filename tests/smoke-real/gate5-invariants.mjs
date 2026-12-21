@@ -185,6 +185,10 @@ export async function runGate5({ fixture, cdp, front, getGateway, setGateway, ge
     }, `${aliasText} deleted from SSOT`);
     await waitFor(() => cdp.js(`![...document.querySelectorAll('[data-testid="gateway-account-card"]')]
       .some(card => card.textContent.includes(${JSON.stringify(aliasText)}))`), `${aliasText} gone from account cards`);
+    if (await cdp.js(`!!document.querySelector('[data-testid="gavel-execution-receipt"]')`)) {
+      await clickByText(cdp, '[role="dialog"] button', "关闭");
+      await waitFor(() => cdp.js(`!document.querySelector('[role="dialog"]')`), `gavel receipt closed for ${aliasText}`);
+    }
   }
 
   // Restart BOTH kernel and account-gateway!

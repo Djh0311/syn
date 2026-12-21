@@ -103,7 +103,8 @@ test("stdio tools dispatch, project collision data, schedules, toolbox commands 
       return e.ticket!.id!;
     },
   );
-  await f.client.confirmGavelTicket(wfTicket);
+  // v0.3.13 explicit two-step mode for withGavelTicket retry
+  await f.client.confirmGavelTicket(wfTicket, { autoExecute: false });
   const workflows = await f.client.withGavelTicket(wfTicket).createWorkflow({ title: "发布", body: "运行验收测试" });
   const { kbSync: workflowSync, ...workflowStable } = workflows;
   for (const listed of [await cli(f, "workflows", "list"), await m.call("workflows_list")]) {

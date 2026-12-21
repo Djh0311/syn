@@ -258,9 +258,10 @@ export function RoomConclusionExportModal({
 
   async function handleExport(
     mode: RoomConclusionExportMode,
-    opts?: { retryReceipt?: RoomConclusionExportReceipt },
+    opts?: { retryReceipt?: RoomConclusionExportReceipt; syncHarnessOnly?: boolean },
   ) {
     const effectiveMode = opts?.retryReceipt?.mode ?? mode;
+    const syncHarnessOnly = Boolean(opts?.syncHarnessOnly);
     if (!targetProjectId) {
       setError("请选择目标项目");
       return;
@@ -270,7 +271,7 @@ export function RoomConclusionExportModal({
       pending: parseLines(pendingText),
       suggestions: parseLines(suggestionsText),
     };
-    if (effectiveMode === "dispatch_supervisor" && sections.approved.length === 0) {
+    if (effectiveMode === "dispatch_supervisor" && !syncHarnessOnly && sections.approved.length === 0) {
       setError("请至少确认一条「已拍板」执行项，或先点击「方案没问题」");
       return;
     }
@@ -290,6 +291,7 @@ export function RoomConclusionExportModal({
         ...(effectiveSummaryId ? { summaryMessageId: effectiveSummaryId } : {}),
         mode: effectiveMode,
         dispatchId: resolvedDispatchId,
+        ...(syncHarnessOnly ? { syncHarnessOnly: true } : {}),
         approveAllWithoutObjection: false,
         ...(bossNote.trim() ? { bossNote: bossNote.trim() } : {}),
         sections,
@@ -482,7 +484,12 @@ export function RoomConclusionExportModal({
                     loading={submittingMode === completedReceipt.mode}
                     disabled={busy || !targetProjectId}
                     data-testid="export-retry-harness-sync-btn"
-                    onClick={() => void handleExport(completedReceipt.mode, { retryReceipt: completedReceipt })}
+                    onClick={() =>
+                      void handleExport(completedReceipt.mode, {
+                        retryReceipt: completedReceipt,
+                        syncHarnessOnly: true,
+                      })
+                    }
                   >
                     重试同步到项目面板
                   </Btn>

@@ -248,7 +248,7 @@ describe("v0.3.5 S1-W2: Composer 4-state queue/steer, 4s active stream window, H
     expect(rowBadge?.getAttribute("data-background-waiting")).toBe("true");
     expect(rowBadge?.getAttribute("aria-label")).toBe("等待后台任务");
     expect(rowBadge?.classList.contains("syn-lamp-pulse")).toBe(true);
-    expect(host.querySelector('[data-testid="thread-background-waiting"]')?.textContent).toContain("正在等后台任务返回结果");
+    expect(host.querySelector('[data-testid="thread-background-waiting"]')?.textContent).toContain("正在等待后台任务返回结果");
   });
 
   it("disables input and shows readonly banner + handoff CTA for legacy Hermes across ActiveThreadView, BotDraftChatView, BotShortcut, and SpotlightApp", async () => {

@@ -77,7 +77,6 @@ function makeRoomSummary(roomId: string, title = `讨论组 ${roomId}`): Discuss
     members: [],
     archived: false,
     messageCount: 0,
-    trimmedCount: 0,
     createdAt: now,
     updatedAt: now,
   };

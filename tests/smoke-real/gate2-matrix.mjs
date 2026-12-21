@@ -586,6 +586,9 @@ export async function runGate2({ cdp, getKernel, front }) {
     const accs = await kernel.api("/api/gateway/accounts");
     return !accs.accounts.some((a) => a.email === "sh-shadow@example.test");
   }, "sh*** deleted from SSOT");
+  // v0.3.13: GavelModal now displays the real execution receipt after kernel auto-execution; verify and close it.
+  await waitFor(() => cdp.js(`!!document.querySelector('[data-testid="gavel-execution-receipt"]')`), "gavel execution receipt");
+  await clickButtonByText(cdp, '[role="dialog"] button', "关闭");
   await waitFor(() => cdp.js(`!document.querySelector('[role="dialog"]')`), "gavel modal closed");
   details.actionsTested.push("tombstoneDeleteMagpie");
 

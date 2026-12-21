@@ -1,5 +1,5 @@
 import { toast } from "sonner";
-import type { GavelTicket, KernelSnapshot, WsEventPayload } from "../../shared/protocol";
+import type { GavelConfirmResponse, GavelTicket, KernelSnapshot, WsEventPayload } from "../../shared/protocol";
 import { RemoteHttpError, type RemoteKernelClient } from "../../shared/remoteClient";
 import {
   client,
@@ -11,9 +11,14 @@ import {
 } from "./nodeConnectionStore";
 
 export type GavelDecision = Exclude<GavelTicket["status"], "pending"> | "interrupted" | "unverified";
-type Waiters = { finish: Set<(status: GavelDecision) => void>; timer: ReturnType<typeof setTimeout> };
+export type GavelWaitResult = { autoExecuted?: true; ticket?: GavelTicket; executionData?: unknown };
+type Waiters = {
+  finish: Set<(status: GavelDecision, ticket?: GavelTicket, executionData?: unknown) => void>;
+  timer: ReturnType<typeof setTimeout>;
+};
 
 const waiting = new Map<string, Waiters>();
+const inflightConfirms = new Set<string>();
 const verifying = new WeakMap<RemoteKernelClient, Map<string, Promise<void>>>();
 
 const gavelKey = (nodeId: string, ticketId: string) => JSON.stringify([nodeId, ticketId]);
@@ -29,12 +34,12 @@ function clearGavelFocus(key: string) {
   if (focus && gavelKey(focus.nodeId, focus.ticketId) === key) setState({ focusedGavel: undefined });
 }
 
-export function settleGavel(key: string, status: GavelDecision) {
+export function settleGavel(key: string, status: GavelDecision, ticket?: GavelTicket, executionData?: unknown) {
   const group = waiting.get(key);
   if (!group) return;
   waiting.delete(key);
   clearTimeout(group.timer);
-  for (const finish of group.finish) finish(status);
+  for (const finish of group.finish) finish(status, ticket, executionData);
   const { focusedGavel, gavelOutcomes } = getState();
   if (
     status === "interrupted" ||
@@ -46,6 +51,9 @@ export function settleGavel(key: string, status: GavelDecision) {
 }
 
 export function cancelNodeWaits(id: string) {
+  for (const key of inflightConfirms) {
+    if (JSON.parse(key)[0] === id) inflightConfirms.delete(key);
+  }
   for (const key of waiting.keys()) {
     if (JSON.parse(key)[0] === id) settleGavel(key, "interrupted");
   }
@@ -64,16 +72,17 @@ export async function handleGavelRequired(
   ticket: GavelTicket,
   signal: AbortSignal | undefined,
   isClientCurrent: () => boolean,
-): Promise<void> {
+): Promise<GavelWaitResult> {
   const key = gavelKey(id, ticket.id);
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<GavelWaitResult>((resolve, reject) => {
     const group =
       waiting.get(key) ??
       {
-        finish: new Set<(status: GavelDecision) => void>(),
+        finish: new Set<(status: GavelDecision, ticket?: GavelTicket, executionData?: unknown) => void>(),
         timer: setTimeout(() => {
+          if (inflightConfirms.has(key)) return;
           const finishGroup = (status: GavelDecision) => {
-            if (waiting.get(key) === group) settleGavel(key, status);
+            if (waiting.get(key) === group && !inflightConfirms.has(key)) settleGavel(key, status);
           };
           void reconcileGavel(id, ticket.id).then(
             () => finishGroup("expired"),
@@ -81,7 +90,7 @@ export async function handleGavelRequired(
           );
         }, Math.max(0, ticket.expiresAt - Date.now())),
       };
-    const finish = (status: GavelDecision) => {
+    const finish = (status: GavelDecision, resolvedTicket?: GavelTicket, executionData?: unknown) => {
       group.finish.delete(finish);
       if (!group.finish.size && waiting.get(key) === group) {
         waiting.delete(key);
@@ -89,8 +98,10 @@ export async function handleGavelRequired(
         if (status === "interrupted") clearGavelFocus(key);
       }
       signal?.removeEventListener("abort", abort);
-      if (status === "confirmed") resolve();
-      else {
+      if (status === "confirmed") resolve({});
+      else if (status === "consumed" && resolvedTicket?.execution) {
+        resolve({ autoExecuted: true, ticket: resolvedTicket, executionData });
+      } else {
         reject(
           new WorkbenchInputError(
             {
@@ -108,8 +119,9 @@ export async function handleGavelRequired(
     waiting.set(key, group);
     group.finish.add(finish);
     if (signal?.aborted) return abort();
-    const observed = getState().gavelOutcomes[id + ":" + ticket.id];
-    if (observed) return finish(observed);
+    const observedKey = id + ":" + ticket.id;
+    const observed = getState().gavelOutcomes[observedKey];
+    if (observed) return finish(observed, getState().gavelReceipts[observedKey]);
     signal?.addEventListener("abort", abort, { once: true });
     if (!isClientCurrent()) return finish("interrupted");
     dispatchEvent?.(id, { type: "gavel-requested", ticket });
@@ -164,30 +176,69 @@ export function verifyOpenTickets(nodeId: string, snapshot?: KernelSnapshot) {
   }
 }
 
-async function decideGavel(nodeId: string, id: string, confirm: boolean) {
+async function decideGavel(nodeId: string, id: string, confirm: boolean, opts?: { autoExecute?: boolean }) {
   const remote = client(nodeId);
-  const local = waiting.has(gavelKey(nodeId, id));
-  let ticket: GavelTicket;
+  const wKey = gavelKey(nodeId, id);
+  const local = waiting.has(wKey);
+  const autoExecute = opts?.autoExecute ?? true;
+  if (confirm && autoExecute) inflightConfirms.add(wKey);
+  let rawResponse: GavelConfirmResponse;
   try {
-    ticket = confirm ? await remote.confirmGavelTicket(id) : await remote.rejectGavelTicket(id);
+    rawResponse = confirm
+      ? await remote.confirmGavelTicket(id, { autoExecute })
+      : await remote.rejectGavelTicket(id);
   } catch (error) {
+    inflightConfirms.delete(wKey);
     if (error instanceof RemoteHttpError && error.code === "GAVEL_INVALID") await reconcileGavel(nodeId, id);
-    else if (connections.get(nodeId)?.client === remote) settleGavel(gavelKey(nodeId, id), "unverified");
+    else if (connections.get(nodeId)?.client === remote) settleGavel(wKey, "unverified");
     throw error;
   }
-  if (connections.get(nodeId)?.client !== remote) return;
+  inflightConfirms.delete(wKey);
+  const executionData = confirm && "executionData" in rawResponse ? rawResponse.executionData : undefined;
+  const ticket: GavelTicket =
+    confirm && "executionData" in rawResponse
+      ? (() => {
+          const { executionData: _transient, ...rest } = rawResponse;
+          return rest;
+        })()
+      : rawResponse;
+  if (connections.get(nodeId)?.client !== remote) return ticket;
+  const key = nodeId + ":" + id;
+  setState((s) => ({
+    gavelReceipts: { ...s.gavelReceipts, [key]: ticket },
+    ...(ticket.status === "pending" ? {} : { gavelOutcomes: { ...s.gavelOutcomes, [key]: ticket.status } }),
+  }));
+  if (confirm && ticket.status === "consumed" && ticket.execution) {
+    settleGavel(wKey, ticket.status, ticket, executionData);
+  }
   dispatchEvent?.(nodeId, { type: "gavel-resolved", ticket });
+  if (confirm && ticket.execution) focusGavel(nodeId, ticket.id);
   if (!confirm) toast.success("已拒绝，本次操作已取消");
+  else if (ticket.execution?.status === "succeeded") toast.success("已确认并自动执行完成");
+  else if (ticket.execution?.status === "failed") toast.error("确认后执行失败：" + (ticket.execution.error ?? "请查看执行回执"));
+  else if (ticket.execution?.status === "skipped_legacy") toast.success(ticket.execution.summary ?? "旧版确认单已确认，请原发起方重试");
   else if (!local) toast.success("已确认，调用方可继续执行");
+  return ticket;
 }
 
-export const confirmGavelTicket = (nodeId: string, id: string) => decideGavel(nodeId, id, true);
-export const rejectGavelTicket = (nodeId: string, id: string) => decideGavel(nodeId, id, false);
+export const confirmGavelTicket = async (nodeId: string, id: string, opts?: { autoExecute?: boolean }): Promise<void> => {
+  await decideGavel(nodeId, id, true, opts);
+};
+export const confirmGavelTicketWithReceipt = (nodeId: string, id: string, opts?: { autoExecute?: boolean }) =>
+  decideGavel(nodeId, id, true, opts);
+export const rejectGavelTicket = async (nodeId: string, id: string): Promise<void> => {
+  await decideGavel(nodeId, id, false);
+};
 
 export function settleGavelFromEvent(nodeId: string, ticket: GavelTicket): void {
   if (ticket.status === "pending") return;
   const key = nodeId + ":" + ticket.id;
   const status = getState().gavelOutcomes[key] === "consumed" ? "consumed" : ticket.status;
-  setState((s) => ({ gavelOutcomes: { ...s.gavelOutcomes, [key]: status } }));
-  settleGavel(gavelKey(nodeId, ticket.id), status);
+  setState((s) => ({
+    gavelOutcomes: { ...s.gavelOutcomes, [key]: status },
+    gavelReceipts: { ...s.gavelReceipts, [key]: ticket },
+  }));
+  const wKey = gavelKey(nodeId, ticket.id);
+  if (status === "consumed" && inflightConfirms.has(wKey)) return;
+  settleGavel(wKey, status, ticket);
 }

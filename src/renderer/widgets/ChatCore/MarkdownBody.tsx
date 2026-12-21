@@ -48,6 +48,97 @@ function hasGfmSyntax(text: string): boolean {
   return GFM_SYNTAX_RE.test(text);
 }
 
+function parseFenceContainerPrefix(prefix: string): { quoteDepth: number; indentLength: number } {
+  let cursor = prefix;
+  let quoteDepth = 0;
+  while (true) {
+    const match = cursor.match(/^[ \t]*> ?/);
+    if (!match) break;
+    quoteDepth += 1;
+    cursor = cursor.slice(match[0].length);
+  }
+  let indentLength = 0;
+  for (const ch of cursor) {
+    indentLength += ch === "\t" ? 4 : 1;
+  }
+  return { quoteDepth, indentLength };
+}
+
+function stripFenceContainerPrefix(
+  line: string,
+  quoteDepth: number,
+  indentLength: number,
+): { matchedQuotes: boolean; rest: string } {
+  let rest = line;
+  for (let i = 0; i < quoteDepth; i++) {
+    const match = rest.match(/^[ \t]*> ?/);
+    if (!match) return { matchedQuotes: false, rest };
+    rest = rest.slice(match[0].length);
+  }
+  if (indentLength > 0) {
+    let remaining = indentLength;
+    let idx = 0;
+    while (idx < rest.length && remaining > 0) {
+      if (rest[idx] === " ") {
+        remaining -= 1;
+        idx += 1;
+      } else if (rest[idx] === "\t") {
+        remaining = Math.max(0, remaining - 4);
+        idx += 1;
+      } else {
+        break;
+      }
+    }
+    rest = rest.slice(idx);
+  }
+  return { matchedQuotes: true, rest };
+}
+
+function unclosedMermaidSource(text: string, isStreaming: boolean): string | undefined {
+  if (!isStreaming) return undefined;
+  const normalized = text
+    .replace(/\r\n?/g, "\n")
+    .replace(/(?:^|\n)`{1,2}$/, (match) => (match.startsWith("\n") ? "\n" : ""));
+  let fence:
+    | { char: "`" | "~"; length: number; language: string; quoteDepth: number; indentLength: number; body: string[] }
+    | undefined;
+  const lines = normalized.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (fence) {
+      const stripped = stripFenceContainerPrefix(line, fence.quoteDepth, fence.indentLength);
+      if (fence.quoteDepth > 0 && !stripped.matchedQuotes) {
+        if (i === lines.length - 1 && /^[ \t]*$/.test(line)) continue;
+        fence = undefined;
+      } else {
+        const closing = stripped.rest.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+        if (closing && closing[1][0] === fence.char && closing[1].length >= fence.length) {
+          fence = undefined;
+        } else {
+          fence.body.push(stripped.rest);
+        }
+        continue;
+      }
+    }
+    const opening = line.match(/^([\s>]*(?:(?:[-*+]|\d+[.)])\s+)?)(`{3,}|~{3,})(.*)$/);
+    if (!opening) continue;
+    const { quoteDepth, indentLength } = parseFenceContainerPrefix(opening[1]);
+    const marker = opening[2];
+    const char = marker[0] as "`" | "~";
+    const info = opening[3];
+    if (char === "`" && info.includes("`")) continue;
+    fence = {
+      char,
+      length: marker.length,
+      language: info.trim().split(/\s+/, 1)[0]?.toLowerCase().replace(/^language-/, "") ?? "",
+      quoteDepth,
+      indentLength,
+      body: [],
+    };
+  }
+  return fence?.language === "mermaid" ? fence.body.join("\n") : undefined;
+}
+
 const components: Components = {
   section: ({ node, children, ...props }) =>
     typeof node?.properties?.["data-file-paths"] === "string" ? (
@@ -223,9 +314,10 @@ const MarkdownBody = memo(function MarkdownBody({
 }: { text: string } & RichTextContext) {
   const [image, setImage] = useState<string>();
   const markdownRootRef = useRef<HTMLDivElement>(null);
+  const streamingMermaidSource = useMemo(() => unclosedMermaidSource(text, isStreaming), [text, isStreaming]);
   const context = useMemo(
-    () => ({ nodeId, projectId, threadId, messageId, isStreaming, kbDocPath, kbPaths, onOpenKbDoc, setImage }),
-    [nodeId, projectId, threadId, messageId, isStreaming, kbDocPath, kbPaths, onOpenKbDoc],
+    () => ({ nodeId, projectId, threadId, messageId, isStreaming, kbDocPath, kbPaths, onOpenKbDoc, setImage, streamingMermaidSource }),
+    [nodeId, projectId, threadId, messageId, isStreaming, kbDocPath, kbPaths, onOpenKbDoc, streamingMermaidSource],
   );
   const markdownText = useMemo(
     () => normalizeMarkdownFileLinks(stabilizeStreamingMarkdown(text, isStreaming)),

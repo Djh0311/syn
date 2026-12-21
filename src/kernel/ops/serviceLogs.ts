@@ -19,7 +19,7 @@ import {
   redactLine,
   createRedactLineState,
   redactSecrets,
-} from "./networkGuard";
+} from "./opsSanitizeGuard";
 import type { ServiceLogTarget, ServiceLogTailResult } from "./types";
 
 function formatLogReadError(stderr?: string, knownSecrets?: readonly string[]): Error {

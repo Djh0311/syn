@@ -6,7 +6,7 @@ import {
 import { loadRuntimeSettings } from "../config";
 import { resolveUserEnvConfig } from "../userEnvConfig";
 import { run, runRemoteOpsCommand, type DetailedRunner, type Runner } from "./io";
-import { redactSecrets } from "./networkGuard";
+import { redactSecrets } from "./opsSanitizeGuard";
 import {
   ASSET_PROTECTION_CATALOG,
   DEFAULT_LOG_TZ_OFFSET,

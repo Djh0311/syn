@@ -18,7 +18,7 @@ const members: RoomMember[] = [
   { memberId: "m2", label: "乙", entryId: "codex", enabled: true },
 ];
 const room = (roomId: string): DiscussionRoom => ({
-  roomId, title: roomId, mode: "blind", archived: false, trimmedCount: 0, members,
+  roomId, title: roomId, mode: "blind", archived: false, members,
   messages: [], createdAt: at, updatedAt: at,
 });
 const changed = (label: string) => [{ ...members[0], label }, members[1]];

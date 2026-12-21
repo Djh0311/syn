@@ -44,7 +44,6 @@ export const RoomMetaFileSchema = z.object({
   targetProjectId: z.string().trim().min(1).nullable().optional(),
   members: z.array(RoomMemberSchema),
   archived: z.boolean(),
-  trimmedCount: z.number().int().nonnegative().default(0),
   messageCount: z.number().int().nonnegative().default(0),
   jsonlSize: z.number().int().nonnegative().optional(),
   lastSeq: z.number().int().nonnegative().default(0),
@@ -94,7 +93,6 @@ function pickRoomCommonFields(room: DiscussionRoom | RoomMetaFile) {
     ...(room.targetProjectId !== undefined ? { targetProjectId: room.targetProjectId } : {}),
     members: room.members,
     archived: room.archived,
-    trimmedCount: room.trimmedCount ?? 0,
     createdAt: room.createdAt,
     updatedAt: room.updatedAt,
   };
@@ -714,7 +712,7 @@ export class RoomStore {
     }));
     atomicWriteJson(legacyPath, {
       roomId: meta.roomId, title: meta.title, ...(meta.topic ? { topic: meta.topic } : {}),
-      mode: meta.mode, members: compatMembers, archived: meta.archived, trimmedCount: meta.trimmedCount ?? 0,
+      mode: meta.mode, members: compatMembers, archived: meta.archived,
       messages: [], createdAt: meta.createdAt, updatedAt: meta.updatedAt,
     }, realRooms);
   }
@@ -797,7 +795,7 @@ export class RoomStore {
       stewardEnabled: parsed.stewardEnabled ?? false,
       ...(parsed.stewardMemberId !== undefined ? { stewardMemberId: parsed.stewardMemberId } : {}),
       ...(parsed.targetProjectId !== undefined ? { targetProjectId: parsed.targetProjectId } : {}),
-      archived: false, trimmedCount: 0, messageCount: 0, jsonlSize: 0, lastSeq: 0, lastSettledSeq: 0, lastDistilledSeq: 0,
+      archived: false, messageCount: 0, jsonlSize: 0, lastSeq: 0, lastSettledSeq: 0, lastDistilledSeq: 0,
       unrevealedRoundIds: [], stagedBlindAnswers: {}, subchannels: {}, approvals: [], createdAt: now, updatedAt: now,
     };
     const paths = this.roomPaths(roomId);

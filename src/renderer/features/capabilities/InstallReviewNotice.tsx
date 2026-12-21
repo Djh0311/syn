@@ -3,13 +3,13 @@ import { AlertBanner } from "../../ui";
 
 export function InstallReviewNotice({ review }: { review: ExternalInstallReview }) {
   return (
-    <AlertBanner variant={review.blockers.length ? "error" : "warning"} compact dismissible={!review.blockers.length}>
-      <div className="min-w-0 space-y-1 break-words">
-        <p><strong>使用前检查</strong> · {review.source}</p>
-        <p>涉及权限　{review.permissions.join("、")}</p>
-        {review.risks.map((risk) => <p key={risk}>{risk}</p>)}
-        {review.blockers.map((reason) => <p key={reason}>已拦截　{reason}</p>)}
-      </div>
+    <AlertBanner variant={review.blockers.length ? "error" : "warning"} compact dismissible={!review.blockers.length} data-entry-error={review.blockers.length > 0 || undefined}>
+      <span className="block min-w-0 space-y-1 break-words">
+        <span className="block text-foreground/85"><strong>使用前检查</strong> · {review.source}</span>
+        <span className="block text-foreground/85">涉及权限　{review.permissions.join("、")}</span>
+        {review.risks.map((risk) => <span className="block text-foreground/85" key={risk}>{risk}</span>)}
+        {review.blockers.map((reason) => <span className="block font-medium text-destructive" key={reason}>已拦截　{reason}</span>)}
+      </span>
     </AlertBanner>
   );
 }

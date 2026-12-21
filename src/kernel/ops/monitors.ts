@@ -1,4 +1,4 @@
-import { redactSecrets, assertSafeTarget } from "./networkGuard";
+import { redactSecrets, assertSafeTarget } from "./opsSanitizeGuard";
 import type { MonitoringSummary } from "./types";
 import { getKomariProbe } from "./komariProbe";
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);

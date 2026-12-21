@@ -52,7 +52,7 @@ import {
 import { AlertBanner } from "../../ui/AlertBanner";
 import { ToolboxDiscovery, ToolCardMenu } from "./ToolboxDiscovery";
 import { wslDefaultBrowsePath, wslPath } from "../../widgets/MachineModal";
-import { Field, NodeForm, ProjectField, field } from "../../widgets/NodeForm";
+import { Field, NodeForm, ProjectField, field, useNodeFormValidation } from "../../widgets/NodeForm";
 
 const fail = (e: unknown) => toast.error(errorLabel(e));
 const kindLabel = { oneshot: "一键脚本", daemon: "常驻脚本" } as const;
@@ -102,7 +102,9 @@ function ToolFields({ node, tool }: { node: NodeView; tool?: ToolRecord }) {
   const [cwd, setCwd] = useState(tool?.cwd ?? "");
   const [command, setCommand] = useState(tool?.command ?? "");
   const reviewNeeded = !tool || command !== tool.command || cwd !== tool.cwd;
-  const review = reviewToolInstall({ command, cwd, source: tool ? "existing" : "manual" });
+  const review = command.trim() ? reviewToolInstall({ command, cwd, source: tool ? "existing" : "manual" }) : null;
+  const blockerMessage = review?.blockers.length ? review.blockers.join("；") : null;
+  useNodeFormValidation(blockerMessage);
   return (
     <>
       <Field label="名称">
@@ -148,7 +150,7 @@ function ToolFields({ node, tool }: { node: NodeView; tool?: ToolRecord }) {
       <Field label="底层启动命令">
         <input name="command" required className="field font-mono" value={command} onChange={(e) => setCommand(e.target.value)} />
       </Field>
-      {reviewNeeded && command.trim() && cwd.trim() && <InstallReviewNotice review={review} />}
+      {review && (reviewNeeded || review.blockers.length > 0) && <InstallReviewNotice review={review} />}
       <ProjectField node={node} optional value={tool?.projectId} />
     </>
   );

@@ -16,7 +16,9 @@ import {
   SummarizeRoomRoundRequestSchema,
   SwitchRoomMemberAccountRequestSchema,
   UpdateRoomRequestSchema,
+  type RoomConclusionExportReceipt,
 } from "../../shared/contracts/rooms";
+import type { ThreadRecord, TranscriptItem } from "../../shared/protocol";
 import type { ManagedModelResolver } from "../agent/types";
 import { exportRoomConclusion } from "../rooms/roomConclusionExporter";
 import { RoomRunner } from "../rooms/roomRunner";
@@ -32,6 +34,96 @@ interface RoomServices {
 }
 
 const servicesByCtx = new WeakMap<KernelContext, RoomServices>();
+type ActiveDispatchRef = { roomId: string; exportId: string };
+const activeDispatchesByCtx = new WeakMap<KernelContext, Map<string, ActiveDispatchRef[]>>();
+
+function isActiveDispatch(receipt: RoomConclusionExportReceipt): boolean {
+  return receipt.mode === "dispatch_supervisor" &&
+    (receipt.dispatchStatus === "queued" || receipt.dispatchStatus === "accepted" || receipt.dispatchStatus === "running") &&
+    Boolean(receipt.dispatchedThreadId);
+}
+
+function trackDispatch(map: Map<string, ActiveDispatchRef[]>, receipt: RoomConclusionExportReceipt): void {
+  if (!isActiveDispatch(receipt) || !receipt.dispatchedThreadId) return;
+  const refs = map.get(receipt.dispatchedThreadId) ?? [];
+  if (!refs.some((ref) => ref.roomId === receipt.roomId && ref.exportId === receipt.exportId)) {
+    map.set(receipt.dispatchedThreadId, [...refs, { roomId: receipt.roomId, exportId: receipt.exportId }]);
+  }
+}
+
+function cleanDispatchSnippet(value: string): string {
+  return redactSecrets(value).replaceAll("\n", " ").replaceAll("\r", " ").trim().slice(0, 300);
+}
+
+function isNonCloseoutUserItem(item: TranscriptItem): item is Extract<TranscriptItem, { type: "user" }> {
+  return item.type === "user" && item.createdBy !== "harness_closeout_auto";
+}
+
+function userItemMatchesDispatch(
+  user: Extract<TranscriptItem, { type: "user" }>,
+  receipt: RoomConclusionExportReceipt,
+): boolean {
+  const dispatchId = receipt.dispatchId?.trim();
+  if (!dispatchId) return false;
+  if (user.createdBy !== "room_dispatch" && user.creationSource !== "room") return false;
+  const reqIdRaw = (user as { requestId?: unknown }).requestId;
+  const reqId = typeof reqIdRaw === "string" && reqIdRaw.trim() ? reqIdRaw.trim() : undefined;
+  const itemId = typeof user.itemId === "string" && user.itemId.trim() ? user.itemId.trim() : undefined;
+  if (reqId || itemId) {
+    return reqId === dispatchId || itemId === dispatchId;
+  }
+  if (user.createdBy === "room_dispatch") {
+    return user.text.includes(`派发单号：${dispatchId}`);
+  }
+  return false;
+}
+
+function findLastUserItem(
+  items: readonly TranscriptItem[],
+): { index: number; item: Extract<TranscriptItem, { type: "user" }> } | undefined {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
+    if (isNonCloseoutUserItem(item)) return { index: i, item };
+  }
+  return undefined;
+}
+
+function findSettledUserTurn(
+  items: readonly TranscriptItem[],
+  engineBusy: boolean,
+): { user: Extract<TranscriptItem, { type: "user" }>; turnItems: TranscriptItem[] } | undefined {
+  const userIndices: number[] = [];
+  for (let i = 0; i < items.length; i++) {
+    if (isNonCloseoutUserItem(items[i]!)) userIndices.push(i);
+  }
+  if (!userIndices.length) return undefined;
+  let targetPos = userIndices.length - 1;
+  if (engineBusy && userIndices.length >= 2) {
+    const lastIdx = userIndices[targetPos]!;
+    const afterLast = items.slice(lastIdx + 1);
+    const lastHasSettledOutput = afterLast.some(
+      (item) => (item.type === "assistant" && item.status !== "streaming") || item.type === "system_error",
+    );
+    if (!lastHasSettledOutput) {
+      targetPos -= 1;
+    }
+  }
+  const startIdx = userIndices[targetPos]!;
+  const endIdx = targetPos + 1 < userIndices.length ? userIndices[targetPos + 1]! : items.length;
+  const user = items[startIdx]!;
+  if (user.type !== "user") return undefined;
+  return { user, turnItems: items.slice(startIdx + 1, endIdx) };
+}
+
+async function updateDispatchReceipt(
+  service: RoomService,
+  receipt: RoomConclusionExportReceipt,
+  patch: Partial<RoomConclusionExportReceipt>,
+): Promise<RoomConclusionExportReceipt> {
+  const updated = { ...receipt, ...patch, dispatchUpdatedAt: new Date().toISOString() };
+  await service.recordConclusionExport(receipt.roomId, updated);
+  return updated;
+}
 
 function getServices(ctx: KernelContext): RoomServices {
   let svc = servicesByCtx.get(ctx);
@@ -155,7 +247,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<un
     }
     if (id && action === "export-conclusion" && method === "POST") {
       const parsed = ExportRoomConclusionRequestSchema.parse(data ?? {});
-      return await exportRoomConclusion(id, parsed, {
+      const result = await exportRoomConclusion(id, parsed, {
         service,
         getProject: (projectId) => {
           try {
@@ -246,9 +338,11 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<un
             creationSource: "room",
             createdBy: "room_dispatch",
           })) as { threadId?: string; thread?: { threadId?: string }; queued?: boolean; deduplicated?: boolean } | undefined;
+          const threadId = res?.threadId ?? res?.thread?.threadId ?? null;
           return {
-            threadId: res?.threadId ?? res?.thread?.threadId ?? null,
+            threadId,
             queued: Boolean(res?.queued),
+            active: Boolean(threadId && ctx.engine.busy(threadId)),
             deduplicated: Boolean(res?.deduplicated),
           };
         },
@@ -311,10 +405,20 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<un
           return {
             threadId: resolvedThreadId,
             queued: Boolean(sent?.queued),
+            active: ctx.engine.busy(resolvedThreadId),
             deduplicated: Boolean(sent?.deduplicated),
           };
         },
       });
+      if (parsed.mode === "dispatch_supervisor") {
+        let activeMap = activeDispatchesByCtx.get(ctx);
+        if (!activeMap) {
+          activeMap = new Map();
+          activeDispatchesByCtx.set(ctx, activeMap);
+        }
+        trackDispatch(activeMap, result.exportReceipt);
+      }
+      return result;
     }
     throw httpError(404, "Not found");
   } catch (error) {
@@ -331,7 +435,85 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<un
 }
 
 function init(ctx: KernelContext): void {
-  const { runner } = getServices(ctx);
+  const { runner, service } = getServices(ctx);
+  const activeDispatchesByThreadId = new Map<string, ActiveDispatchRef[]>();
+  activeDispatchesByCtx.set(ctx, activeDispatchesByThreadId);
+  for (const summary of service.listRooms(true)) {
+    let meta;
+    try {
+      meta = service.getRoomMeta(summary.roomId);
+    } catch (error) {
+      console.warn(`[rooms] failed to load room meta on startup for room=${summary.roomId}:`, error);
+      continue;
+    }
+    for (const receipt of meta.exports ?? []) trackDispatch(activeDispatchesByThreadId, receipt);
+  }
+
+  const unsubscribeStarted = ctx.engine.onTurnStarted((thread) => {
+    const refs = activeDispatchesByThreadId.get(thread.threadId) ?? [];
+    if (!refs.length) return;
+    const activeUser = findLastUserItem(ctx.engine.items(thread.threadId));
+    if (!activeUser) return;
+    void (async () => {
+      for (const ref of refs) {
+        const receipt = service.getRoomMeta(ref.roomId).exports?.find((item) => item.exportId === ref.exportId);
+        if (!receipt || (receipt.dispatchStatus !== "queued" && receipt.dispatchStatus !== "accepted")) continue;
+        if (!userItemMatchesDispatch(activeUser.item, receipt)) continue;
+        await updateDispatchReceipt(service, receipt, { dispatchStatus: "running" });
+        break;
+      }
+    })().catch((error) => console.warn("[rooms] failed to promote dispatch receipt:", error));
+  });
+
+  ctx.events.on("thread.settled", "rooms", (payload) => {
+    const { thread, outcome, willContinueCloseout } = payload as {
+      thread: ThreadRecord;
+      outcome: "ok" | "error" | "cancelled";
+      willContinueCloseout?: boolean;
+    };
+    if (outcome === "ok" && willContinueCloseout) return;
+    const refs = activeDispatchesByThreadId.get(thread.threadId) ?? [];
+    if (!refs.length) return;
+    const transcript: TranscriptItem[] = ctx.engine.items(thread.threadId);
+    const engineBusy = typeof ctx.engine.busy === "function" ? ctx.engine.busy(thread.threadId) : false;
+    const settledTurn = findSettledUserTurn(transcript, engineBusy);
+    void (async () => {
+      const processed: ActiveDispatchRef[] = [];
+      let matchedOne = false;
+      for (const ref of refs) {
+        const receipt = service.getRoomMeta(ref.roomId).exports?.find((item) => item.exportId === ref.exportId);
+        if (!receipt || !isActiveDispatch(receipt)) {
+          processed.push(ref);
+          continue;
+        }
+        if (matchedOne || !settledTurn || !userItemMatchesDispatch(settledTurn.user, receipt)) continue;
+        matchedOne = true;
+        const turnItems = settledTurn.turnItems;
+        const assistantText = turnItems
+          .filter((item: TranscriptItem): item is Extract<TranscriptItem, { type: "assistant" }> => item.type === "assistant" && item.status !== "streaming")
+          .map((item) => item.text)
+          .join(" ");
+        const latestError = [...turnItems].reverse().find((item: TranscriptItem): item is Extract<TranscriptItem, { type: "system_error" }> => item.type === "system_error");
+        const dispatchCompletedAt = new Date().toISOString();
+        await updateDispatchReceipt(service, receipt, {
+          dispatchStatus: outcome === "ok" ? "completed" : "failed",
+          dispatchOutcome: outcome,
+          dispatchCompletedAt,
+          ...(outcome === "ok"
+            ? { dispatchSummary: cleanDispatchSnippet(assistantText), dispatchError: null }
+            : { dispatchError: cleanDispatchSnippet(latestError?.type === "system_error" ? latestError.message : assistantText) || "主管执行" + (outcome === "cancelled" ? "已取消" : "失败") }),
+        });
+        processed.push(ref);
+      }
+      if (processed.length) {
+        const remaining = (activeDispatchesByThreadId.get(thread.threadId) ?? []).filter(
+          (ref) => !processed.some((done) => done.roomId === ref.roomId && done.exportId === ref.exportId),
+        );
+        if (remaining.length) activeDispatchesByThreadId.set(thread.threadId, remaining);
+        else activeDispatchesByThreadId.delete(thread.threadId);
+      }
+    })().catch((error) => console.warn("[rooms] failed to settle dispatch receipt:", error));
+  });
   ctx.switchGuard.roomBusy = () => runner.hasActiveWork();
 
   const timer = setInterval(() => {
@@ -344,6 +526,7 @@ function init(ctx: KernelContext): void {
     "abort",
     () => {
       clearInterval(timer);
+      unsubscribeStarted();
     },
     { once: true },
   );

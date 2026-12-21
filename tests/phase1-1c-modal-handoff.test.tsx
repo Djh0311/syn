@@ -674,7 +674,8 @@ describe("Phase 1 1C: modal handoff & auto-send first message", () => {
     };
     const wfGavel = await c.createWorkflow(wfReq).catch((e) => e);
     expect(wfGavel).toMatchObject({ status: 428, code: "GAVEL_REQUIRED", ticket: { category: "identity_or_rules" } });
-    await c.confirmGavelTicket(wfGavel.ticket.id);
+    // v0.3.13 explicit two-step mode for withGavelTicket retry
+    await c.confirmGavelTicket(wfGavel.ticket.id, { autoExecute: false });
     const wfCreated = await c.withGavelTicket(wfGavel.ticket.id).createWorkflow(wfReq);
     const wfId = wfCreated.items[0]!.id;
 

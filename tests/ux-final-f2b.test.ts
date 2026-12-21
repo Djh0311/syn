@@ -30,7 +30,7 @@ import { act, createElement as h } from "react";
 import { createRoot } from "react-dom/client";
 import { useWorkbench, type NodeView } from "../src/renderer/store/workbenchStore";
 import { refreshUiMeta } from "../src/renderer/store/uiMetaClient";
-import { Sidebar, collapsedProjectColor, sortSidebarRows, snoozeTime } from "../src/renderer/widgets/AppShell/Sidebar";
+import { Sidebar, collapsedProjectColor, sortSidebarRows } from "../src/renderer/widgets/AppShell/Sidebar";
 import { handle } from "../src/kernel/modules/core";
 import type { KernelContext, DomainRequest } from "../src/kernel/modules/context";
 
@@ -44,11 +44,20 @@ afterEach(() => {vi.useRealTimers(); vi.clearAllMocks(); dirs.splice(0).forEach(
 describe("ui-meta safe persistence", () => {
   it("persists all fields at the exact path with private file and directory modes", () => {
     const {dir, store, file} = fixture();
-    store.patch({threadId:"a", patch:{pinned:true, unread:true, snoozeUntil:999999, kanbanColumn:"done"}});
-    expect(new UiMetaStore(dir).read().a).toEqual({pinned:true, unread:true, snoozeUntil:999999, snoozeFiredAt:null, kanbanColumn:"done"});
+    store.patch({threadId:"a", patch:{pinned:true, unread:true, snoozeUntil:999999}});
+    expect(new UiMetaStore(dir).read().a).toEqual({pinned:true, unread:true, snoozeUntil:999999, snoozeFiredAt:null});
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
     expect(fs.statSync(path.dirname(file)).mode & 0o777).toBe(0o700);
     expect(fs.readdirSync(path.dirname(file)).filter(n => n.endsWith(".tmp"))).toEqual([]);
+  });
+  it("reads legacy ui-meta.json fields without quarantining or losing live unread state", () => {
+    const {store, file} = fixture();
+    fs.mkdirSync(path.dirname(file), {recursive:true});
+    fs.writeFileSync(file, JSON.stringify({legacy:{pinned:true, unread:true, kanbanColumn:"doing"}}), "utf8");
+
+    expect(store.read().legacy).toEqual({pinned:true, unread:true});
+    expect(fs.existsSync(file)).toBe(true);
+    expect(fs.readdirSync(path.dirname(file)).some(name => name.startsWith("ui-meta.corrupt-"))).toBe(false);
   });
   it.each(["{broken", "[]", '{"a":{"pinned":"yes"}}'])("backs up invalid JSON/structure %s without throwing", content => {
     const {store, file} = fixture(); store.patch({threadId:"a", patch:{pinned:true}});
@@ -62,11 +71,11 @@ describe("ui-meta safe persistence", () => {
   it("concurrent endpoint PATCH merges fields and independent thread records", async () => {
     const {dir, store} = fixture();
     const ctx = {dir} as KernelContext;
-    const patches = [{pinned:true}, {unread:true}, {kanbanColumn:"review"}, {snoozeUntil:999999}];
+    const patches = [{pinned:true}, {unread:true}, {snoozeUntil:999999}];
     await Promise.all(patches.map(patch => handle(ctx, {section:"ui-meta", id:"", method:"PATCH", data:{threadId:"same", patch}} as DomainRequest)));
     await Promise.all(Array.from({length:30}, (_, i) => handle(ctx, {section:"ui-meta", id:"", method:"PATCH", data:{threadId:"t"+i, patch:{pinned:true}}} as DomainRequest)));
     expect(Object.keys(store.read())).toHaveLength(31);
-    expect(store.read().same).toMatchObject({pinned:true, unread:true, kanbanColumn:"review", snoozeUntil:999999});
+    expect(store.read().same).toMatchObject({pinned:true, unread:true, snoozeUntil:999999});
     expect(await handle(ctx, {section:"ui-meta", id:"", method:"GET"} as DomainRequest)).toEqual(store.read());
   });
   it("rejects arbitrary fields and prototype keys", () => {
@@ -164,14 +173,6 @@ describe("sidebar and thread drag", () => {
   it("emits the shared thread drag MIME payload", () => {
     const setData = vi.fn(); writeThreadDrag({setData}, "machine", {threadId:"t",title:"标题"});
     expect(setData).toHaveBeenCalledWith("application/x-syn-thread", JSON.stringify({threadId:"t",nodeId:"machine",title:"标题"}));
-  });
-  it("supports hours, next morning and positive custom minutes", () => {
-    const now = new Date(2026,10,27,23).getTime();
-    expect(snoozeTime("hours",0,now)).toBe(now+7200000);
-    expect(snoozeTime("minutes",2,now)).toBe(now+120000);
-    expect(new Date(snoozeTime("morning",0,now)).getHours()).toBe(9);
-    expect(new Date(snoozeTime("morning",0,now)).getDate()).toBe(28);
-    expect(()=>snoozeTime("minutes",0,now)).toThrow();
   });
 });
 

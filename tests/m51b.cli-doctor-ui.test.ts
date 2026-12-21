@@ -72,7 +72,8 @@ it("stages, probes, blocks a broken build and rolls back a forced CLI activation
       {env:{...process.env,SYN_V2_AUTH_TOKEN:"",NODE_NO_WARNINGS:"1"}});
     const blocked=await run([]).then(()=>{throw Error("Expected ticket")},e=>JSON.parse(e.stderr));
     expect(blocked.code).toBe("GAVEL_REQUIRED");
-    await f.client.confirmGavelTicket(blocked.ticket.id);
+    // v0.3.13 explicit two-step mode for CLI --gavel-ticket retry
+    await f.client.confirmGavelTicket(blocked.ticket.id, { autoExecute: false });
     const status=await run(["--gavel-ticket",blocked.ticket.id]).then(({stdout})=>{
       expect(JSON.parse(stdout).rescueCommand).toContain(path.join(dir,"rollback-launcher.mjs"));
       return 0;

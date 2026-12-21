@@ -101,7 +101,8 @@ test("F27 upgrade_apply completes and replays through the kernel capability endp
     {version:"v1", sourceDir, nodeBin:process.execPath, skipProbe:true}, {...options, gavelTicketId});
   await expect(call()).rejects.toMatchObject({code:"GAVEL_REQUIRED"});
   const [ticket] = await f.client.listGavelTickets();
-  await f.client.confirmGavelTicket(ticket.id);
+  // v0.3.13 explicit two-step mode for gavelTicketId retry & idempotent replay coverage
+  await f.client.confirmGavelTicket(ticket.id, { autoExecute: false });
   const first = await call(ticket.id);
   expect(first).toMatchObject({result:{state:{activeVersion:"v1"}}, idempotentReplay:false});
   expect(await call()).toMatchObject({result:first.result, idempotentReplay:true});

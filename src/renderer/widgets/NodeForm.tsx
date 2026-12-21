@@ -8,6 +8,14 @@ import { AlertBanner } from "../ui";
 
 const NodeFormValidationContext = createContext<((msg: string | null) => void) | null>(null);
 
+export function useNodeFormValidation(error: string | null) {
+  const reportValidation = useContext(NodeFormValidationContext);
+  useEffect(() => {
+    reportValidation?.(error);
+    return () => reportValidation?.(null);
+  }, [error, reportValidation]);
+}
+
 function checkEntryModelBlocked(
   entry: AcpEntryDescriptor | undefined,
   modelId: string,

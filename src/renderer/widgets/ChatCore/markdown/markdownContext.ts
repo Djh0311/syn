@@ -20,7 +20,7 @@ export interface BatchState {
   refresh: () => void;
 }
 
-export const MessageContext = createContext<RichTextContext & { setImage?: (src: string) => void }>({});
+export const MessageContext = createContext<RichTextContext & { setImage?: (src: string) => void; streamingMermaidSource?: string }>({});
 export const MatchesContext = createContext<BatchState>({ results: [], loaded: false, error: false, refresh: () => {} });
 export type MediaVariant = "inline" | "card" | "gallery";
 export const MediaVariantContext = createContext<MediaVariant>("inline");

@@ -12,12 +12,19 @@ import {
   GavelRequiredError,
   type GavelCategory,
   type GavelTicket,
+  type FrozenGavelInvocation,
   withGovernanceLock,
 } from "./gavelGate";
 
 export type Permission = "normal" | "gavel" | "redline";
 export interface InvocationContext {
   consumedGavel?:boolean;
+  authCaller?: string;
+  preConsumedGavelTicket?: boolean;
+  expectedGavelArgsDigest?: string;
+  expectedGavelCapabilityId?: string;
+  expectedGavelMethod?: string;
+  expectedGavelUrlPath?: string;
   /** Server-evaluated binding for side effects which must stay on the approved instance. */
   policyBinding?: Readonly<Record<string, unknown>>;
   caller: string;
@@ -187,6 +194,20 @@ export class CapabilityRegistry {
     const digest = digestArgs(args);
     let consumedGavel=false;
     const authorize = () => {
+      if (ctx.preConsumedGavelTicket) {
+        if (
+          (ctx.expectedGavelCapabilityId !== undefined && ctx.expectedGavelCapabilityId !== id) ||
+          !ctx.expectedGavelArgsDigest ||
+          ctx.expectedGavelArgsDigest !== digest
+        )
+          throw Object.assign(Error("确认单冻结命令与当前策略绑定不匹配"), { status: 409, statusCode: 409, code: "GAVEL_PAYLOAD_TAMPERED" });
+        if (d.permission !== "gavel" && policy?.permission !== "gavel")
+          throw Object.assign(Error("确认单对应的高危策略已变化，请重新发起"), { status: 409, statusCode: 409, code: "GAVEL_PAYLOAD_TAMPERED" });
+        const category = d.gavelCategory ?? policy?.gavelCategory;
+        if (!category) throw Error("Missing gavelCategory");
+        consumedGavel = true;
+        return;
+      }
       if (d.permission !== "gavel" && policy?.permission !== "gavel") return;
       const category = d.gavelCategory ?? policy?.gavelCategory;
       if (!category) throw Error("Missing gavelCategory");
@@ -198,6 +219,16 @@ export class CapabilityRegistry {
             caller: ctx.caller,
             category,
             summary: policy?.summary ?? d.title,
+            frozenInvocation: {
+              kind: "capability",
+              capabilityId: id,
+              args,
+              rawInput,
+              argsDigest: digest,
+              originalCaller: ctx.authCaller ?? ctx.caller,
+              originalTokenId: ctx.caller,
+              ...(typeof policy?.bind?.target === "string" ? { accountTarget: policy.bind.target } : {}),
+            } satisfies FrozenGavelInvocation,
           }),
         );
       const ticket = this.gavelGate.consumeConfirmedTicket(ctx.gavelTicketId, {

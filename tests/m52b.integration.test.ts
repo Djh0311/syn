@@ -136,7 +136,8 @@ test("replays a confirmed gavel action across restarts", async () => {
     options = { idempotencyKey: randomUUID() };
   const err = await f.client.invokeCapability("update_thread", input, options).catch((e) => e);
   expect(err).toBeInstanceOf(RemoteHttpError);
-  await f.client.confirmGavelTicket(err.ticket.id);
+  // v0.3.13 explicit two-step mode for gavelTicketId retry & idempotent replay coverage
+  await f.client.confirmGavelTicket(err.ticket.id, { autoExecute: false });
   const call = () =>
     f.client.invokeCapabilityWithReceipt("update_thread", input, {
       ...options,
@@ -260,7 +261,7 @@ test("workflow and bot writes deduplicate and trash restores tool logs and bot r
       // R1-B01 契约升级：旧预期 create_workflow 无需落槌直写 → 新预期写入 工作流/*.md 统一走 428 identity_or_rules 落槌确认
       const gavelErr = await c.invokeCapability(name, input, key).catch((e) => e);
       expect(gavelErr).toMatchObject({ status: 428, code: "GAVEL_REQUIRED", ticket: { category: "identity_or_rules" } });
-      await c.confirmGavelTicket(gavelErr.ticket.id);
+      await c.confirmGavelTicket(gavelErr.ticket.id, { autoExecute: false });
       await c.invokeCapability(name, input, { ...key, gavelTicketId: gavelErr.ticket.id });
     } else {
       await c.invokeCapability(name, input, key);
@@ -370,7 +371,7 @@ test("failed memory distill job exhausts retries without degrading memory or the
   await f.done(threadId);
   const op = () => f.client.invokeCapability("update_thread", { threadId, archived: true });
   const error = await op().catch((e) => e);
-  await f.client.confirmGavelTicket(error.ticket.id);
+  await f.client.confirmGavelTicket(error.ticket.id, { autoExecute: false });
   await f.client.invokeCapability(
     "update_thread",
     { threadId, archived: true },
@@ -520,7 +521,7 @@ test("upgrade replay retains the rescue command, versions and consumed WS ticket
       f.client.invokeCapability("upgrade_apply", input, { idempotencyKey, gavelTicketId });
     const err = await call().catch((e) => e);
     expect((await call().catch((e) => e)).ticket.id).toBe(err.ticket.id);
-    await f.client.confirmGavelTicket(err.ticket.id);
+    await f.client.confirmGavelTicket(err.ticket.id, { autoExecute: false });
     const first = await call(err.ticket.id);
     expect(first.result).toMatchObject({
       rescueCommand: expect.stringContaining(path.join(f.dataDir, "rollback-launcher.mjs")),

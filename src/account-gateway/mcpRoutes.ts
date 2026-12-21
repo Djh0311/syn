@@ -119,6 +119,17 @@ export function createMcpRouteHandler(deps: {
         caller: "mcp",
         summary: `删除 MCP 服务 ${serviceId}`,
         args: { serviceId },
+        frozenInvocation: {
+          kind: "http",
+          capabilityId: "gateway_mcp_service_delete",
+          args: { serviceId },
+          argsDigest: digestArgs({ serviceId }),
+          originalCaller: "mcp",
+          originalTokenId: "mcp",
+          method: "DELETE",
+          urlPath: `/api/mcp/${encodeURIComponent(serviceId)}`,
+          body: {},
+        },
       });
       json(
         res,

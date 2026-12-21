@@ -7,7 +7,7 @@ import {
   assertPublishable,
   assertSafeTarget,
   inventoryLines,
-} from "./networkGuard";
+} from "./opsSanitizeGuard";
 import { collectAllowedOpsHosts, resolveUserEnvConfig } from "../userEnvConfig";
 import {
   day,

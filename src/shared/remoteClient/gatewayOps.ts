@@ -125,7 +125,11 @@ export class RemoteKernelGatewayOpsClient extends RemoteKernelTransportBase {
     return this.request("/api/capabilities/" + encodeURIComponent(id) + "/invoke", z.object({ result: z.unknown(), idempotentReplay: z.boolean(), receipt: M3.ActionReceipt.optional() }), { method: "POST", headers, body: JSON.stringify({ input, ...body }) });
   }
   listGavelTickets() { return this.request(`/api/gavel`, M3.GavelTicket.array()); }
-  confirmGavelTicket(id: string) { return this.request(`/api/gavel/${encodeURIComponent(id)}/confirm`, M3.GavelTicket, { method: "POST" }); }
+  confirmGavelTicket(id: string, options?: { autoExecute?: boolean }) {
+    return this.request(`/api/gavel/${encodeURIComponent(id)}/confirm`, M3.GavelConfirmResponse, {
+      method: "POST", ...(options ? { body: JSON.stringify(options) } : {}),
+    });
+  }
   rejectGavelTicket(id: string, reason?: string) { return this.request(`/api/gavel/${encodeURIComponent(id)}/reject`, M3.GavelTicket, { method: "POST", body: JSON.stringify({ reason }) }); }
   listRedlines() { return this.request(`/api/redlines`, M3.RedlineRuleDescriptor.array()); }
   listAudit() { return this.request(`/api/audit`, M3.AuditRecord.array()); }

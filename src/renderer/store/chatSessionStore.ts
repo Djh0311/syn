@@ -72,6 +72,7 @@ declare module "./nodeConnectionStore" {
 }
 
 const nodeLastReconnectedAtById = new Map<string, string>();
+const everOnlineGenerationByNodeId = new Map<string, number | undefined>();
 export function getNodeLastReconnectedAt(nodeId: string): string | undefined {
   return getState().nodes[nodeId]?.lastReconnectedAt ?? nodeLastReconnectedAtById.get(nodeId);
 }
@@ -861,25 +862,54 @@ export function frontendMemoryStats() {
   };
 }
 
+const initializedSubscribes = new WeakSet<Function>();
+
 export function initChatSessionStoreSubscriptions(
   subscribe: typeof import("./nodeConnectionStore").useWorkbench.subscribe,
 ) {
+  for (const [nodeId, node] of Object.entries(getState().nodes)) {
+    if (node.status === "online") everOnlineGenerationByNodeId.set(nodeId, node.connectionGeneration);
+  }
+  if (initializedSubscribes.has(subscribe)) return;
+  initializedSubscribes.add(subscribe);
   installTranscriptWakeupListeners((reason) => {
     refreshSelectedThreadTail(undefined, reason);
   });
   subscribe((state, previous) => {
     if (state.nodes !== previous.nodes) {
+      for (const nodeId of nodeLastReconnectedAtById.keys()) {
+        if (!state.nodes[nodeId]) nodeLastReconnectedAtById.delete(nodeId);
+      }
+      for (const [nodeId, onlineGeneration] of everOnlineGenerationByNodeId) {
+        const node = state.nodes[nodeId];
+        if (!node) {
+          everOnlineGenerationByNodeId.delete(nodeId);
+        } else if (node.connectionGeneration !== onlineGeneration) {
+          everOnlineGenerationByNodeId.delete(nodeId);
+          nodeLastReconnectedAtById.delete(nodeId);
+          if (node.lastReconnectedAt) patchNodeView(nodeId, { lastReconnectedAt: undefined });
+        }
+      }
       for (const [nodeId, node] of Object.entries(state.nodes)) {
         const prevNode = previous.nodes[nodeId];
-        if (
+        const wasOnlineInGeneration =
+          everOnlineGenerationByNodeId.has(nodeId) &&
+          everOnlineGenerationByNodeId.get(nodeId) === node.connectionGeneration;
+        const returnedOnline =
           prevNode &&
           (prevNode.status === "reconnecting" || prevNode.status === "offline") &&
-          node.status === "online"
-        ) {
-          const reconnectedAt = new Date().toISOString();
-          nodeLastReconnectedAtById.set(nodeId, reconnectedAt);
-          patchNodeView(nodeId, { lastReconnectedAt: reconnectedAt });
-          refreshSelectedThreadTail(nodeId, "reconnect");
+          node.status === "online";
+        if (returnedOnline) {
+          if (wasOnlineInGeneration) {
+            const reconnectedAt = new Date().toISOString();
+            nodeLastReconnectedAtById.set(nodeId, reconnectedAt);
+            patchNodeView(nodeId, { lastReconnectedAt: reconnectedAt });
+            refreshSelectedThreadTail(nodeId, "reconnect");
+          } else {
+            everOnlineGenerationByNodeId.set(nodeId, node.connectionGeneration);
+          }
+        } else if (node.status === "online" && !wasOnlineInGeneration) {
+          everOnlineGenerationByNodeId.set(nodeId, node.connectionGeneration);
         }
       }
     }

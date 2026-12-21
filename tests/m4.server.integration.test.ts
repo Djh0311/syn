@@ -294,6 +294,7 @@ async function confirmed<T>(
       return error.ticket.id;
     },
   );
-  await client.confirmGavelTicket(ticket);
+  // v0.3.13 explicit two-step mode for withGavelTicket retry
+  await client.confirmGavelTicket(ticket, { autoExecute: false });
   return op(client.withGavelTicket(ticket));
 }

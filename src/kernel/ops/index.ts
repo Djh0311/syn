@@ -1,5 +1,5 @@
 export * from "./types";
-export * from "./networkGuard";
+export * from "./opsSanitizeGuard";
 export * from "./scanParser";
 export * from "./freshness";
 export * from "./certDomain";

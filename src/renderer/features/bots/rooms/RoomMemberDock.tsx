@@ -11,6 +11,7 @@ import { publishNodeQuota, useQuotaStore } from "../../../store/quotaStore";
 import { invokeCapability, loadGatewayQuotas } from "../../../store/workbenchStore";
 import { ThreadBrandIcon } from "../../../widgets/BrandIcons";
 import { entryDisplayName, groupEntryModelFamilies } from "../../../widgets/ChatCore/ModelPicker";
+import { isPureLaborModelBlocked, useProjectSensitivity } from "../../../widgets/ChatCore/ModelPickerLennyToggles";
 import { Btn, Modal, SelectMenu, Switch, Tag, cn } from "../../../ui";
 import { DEFAULT_EFFORT_OPTIONS, roomModelEffort, formatEffortLabel, shortModelLabel } from "./RoomGroupAvatar";
 import { RoomInlineModelPicker } from "./RoomInlineModelPicker";
@@ -86,6 +87,7 @@ interface RoomMemberDockProps {
   evalMode?: boolean;
   stewardEnabled?: boolean;
   stewardMemberId?: string | null;
+  targetProjectId?: string | null;
   expandedMemberId: string | null;
   hasActiveStreams: boolean;
   hasPendingDraft: boolean;
@@ -110,6 +112,7 @@ export function RoomMemberDock({
   evalMode = false,
   stewardEnabled = false,
   stewardMemberId = null,
+  targetProjectId = null,
   expandedMemberId,
   hasActiveStreams,
   hasPendingDraft,
@@ -123,6 +126,7 @@ export function RoomMemberDock({
   onChangeStewardMember,
   onMentionSteward,
 }: RoomMemberDockProps) {
+  const projectSensitivity = useProjectSensitivity(targetProjectId);
   const [editingMemberId, setEditingMemberId] = useState<string | null>(null);
   const [editingLabel, setEditingLabel] = useState("");
   const [stewardExpanded, setStewardExpanded] = useState(false);
@@ -178,23 +182,52 @@ export function RoomMemberDock({
     }
   }, [open, expandedMember?.memberId, expandedMember?.entryId, nodeId, nodeQuota]);
 
+  function pickFirstAllowedModel(entry?: AcpEntryDescriptor): string {
+    if (!entry) return "";
+    const isAllowed = (modelId?: string | null): boolean => {
+      if (!modelId) return false;
+      const raw = entry.models.find((mod) => mod.modelId === modelId);
+      return !isPureLaborModelBlocked(raw ?? { modelId }, projectSensitivity.sensitive);
+    };
+    if (entry.defaultModelId && isAllowed(entry.defaultModelId)) {
+      return entry.defaultModelId;
+    }
+    for (const fam of groupEntryModelFamilies(entry)) {
+      for (const variant of fam.variants) {
+        if (isAllowed(variant.modelId)) return variant.modelId;
+      }
+    }
+    for (const mod of entry.models) {
+      if (isAllowed(mod.modelId)) return mod.modelId;
+    }
+    return "";
+  }
+
   useEffect(() => {
     if (!addOpen) return;
     const fallbackEntry = selectableEntries[0];
     if (!fallbackEntry) return;
     if (!newEntryId || !selectableEntries.some((e) => e.id === newEntryId)) {
-      const fams = groupEntryModelFamilies(fallbackEntry);
-      const model = fallbackEntry.defaultModelId ?? fams[0]?.variants[0]?.modelId ?? fallbackEntry.models[0]?.modelId ?? "";
+      const model = pickFirstAllowedModel(fallbackEntry);
       setNewEntryId(fallbackEntry.id);
       setNewModelId(model);
       setNewEffort(roomModelEffort(fallbackEntry, model, undefined) ?? undefined);
     }
-  }, [addOpen, selectableEntries, newEntryId]);
+  }, [addOpen, selectableEntries, newEntryId, projectSensitivity.sensitive]);
 
   const availableBots = useMemo(() => {
     const usedBotIds = new Set(members.map((m) => m.botId).filter(Boolean));
     return bots.filter((b) => b.enabled !== false && !usedBotIds.has(b.botId));
   }, [bots, members]);
+
+  function isBotBlockedBySensitivity(bot: BotRecord): boolean {
+    if (!projectSensitivity.sensitive) return false;
+    const botEntry = entryById.get(bot.entryId);
+    const effectiveModelId = bot.modelId?.trim() || botEntry?.defaultModelId?.trim() || "";
+    if (!effectiveModelId) return false;
+    const rawModel = botEntry?.models.find((mod) => mod.modelId === effectiveModelId);
+    return isPureLaborModelBlocked(rawModel ?? { modelId: effectiveModelId }, true);
+  }
 
   function patchMember(memberId: string, updater: (m: RoomMember) => RoomMember) {
     onUpdateMembers(members.map((m) => (m.memberId === memberId ? updater(m) : m)));
@@ -248,6 +281,10 @@ export function RoomMemberDock({
   }
 
   function handleAddBot(bot: BotRecord) {
+    if (isBotBlockedBySensitivity(bot)) {
+      toast.warning(projectSensitivity.reason ?? "敏感项目已禁用外部高危纯苦力模型");
+      return;
+    }
     appendMember({
       label: bot.name,
       entryId: bot.entryId,
@@ -263,11 +300,19 @@ export function RoomMemberDock({
       return;
     }
     const entryObj = entryById.get(newEntryId);
+    const trimmedModelId = newModelId.trim();
+    if (trimmedModelId) {
+      const rawModel = entryObj?.models.find((mod) => mod.modelId === trimmedModelId);
+      if (isPureLaborModelBlocked(rawModel ?? { modelId: trimmedModelId }, projectSensitivity.sensitive)) {
+        toast.warning(projectSensitivity.reason ?? "敏感项目已禁用外部高危纯苦力模型");
+        return;
+      }
+    }
     const defaultLabel = `${entryDisplayName(entryObj ?? { id: newEntryId, label: newEntryId })} · ${shortModelLabel(entryObj, newModelId)}`;
     appendMember({
       label: newLabel.trim() || defaultLabel,
       entryId: newEntryId,
-      ...(newModelId.trim() ? { modelId: newModelId.trim() } : {}),
+      ...(trimmedModelId ? { modelId: trimmedModelId } : {}),
       ...(newEffort?.trim() ? { effort: newEffort.trim() } : {}),
       ...(newRoleHint.trim() ? { roleHint: newRoleHint.trim() } : {}),
     });
@@ -674,11 +719,7 @@ export function RoomMemberDock({
                         onChange={(nextEntryId) => {
                           const nextEntry = entryById.get(nextEntryId);
                           const nextFamilies = nextEntry ? groupEntryModelFamilies(nextEntry) : [];
-                          const firstModel =
-                            nextEntry?.defaultModelId ??
-                            nextFamilies[0]?.variants[0]?.modelId ??
-                            nextEntry?.models[0]?.modelId ??
-                            "";
+                          const firstModel = pickFirstAllowedModel(nextEntry);
                           const firstRaw = nextEntry?.models.find((mod) => mod.modelId === firstModel);
                           const nextEffort =
                             firstRaw?.variantEffort ??
@@ -701,6 +742,11 @@ export function RoomMemberDock({
                         variant="ghost"
                         searchable={families.length > 6}
                         className="w-full rounded-md border border-border bg-secondary text-[11px] text-foreground"
+                        menuClassName={
+                          projectSensitivity.sensitive
+                            ? "[&_[role=option][aria-disabled=true]]:line-through [&_[role=option][aria-disabled=true]]:cursor-not-allowed [&_[role=option][aria-disabled=true]]:text-muted-foreground [&_[role=option][aria-disabled=true]]:opacity-60"
+                            : undefined
+                        }
                         value={m.modelId ?? ""}
                         options={[
                           ...(!families.length && m.modelId
@@ -710,9 +756,27 @@ export function RoomMemberDock({
                           ...families.map((fam) => {
                             const primaryId = fam.variants[0]?.modelId ?? "";
                             const activeVariant = fam.variants.find((v) => v.modelId === m.modelId);
+                            const blocked = projectSensitivity.sensitive && fam.variants.some((v) => {
+                              const raw = entryObj?.models.find((mod) => mod.modelId === v.modelId);
+                              return isPureLaborModelBlocked(raw ?? { modelId: v.modelId }, true);
+                            });
                             return {
                               value: activeVariant?.modelId ?? primaryId,
                               label: fam.baseName,
+                              disabled: blocked,
+                              ...(blocked
+                                ? {
+                                    description: projectSensitivity.reason ?? "敏感项目禁用外部高危纯苦力模型",
+                                    badge: (
+                                      <span
+                                        data-sensitive-disabled="true"
+                                        className="shrink-0 rounded bg-secondary px-1 py-px text-[10px] text-muted-foreground line-through"
+                                      >
+                                        敏感禁用
+                                      </span>
+                                    ),
+                                  }
+                                : {}),
                             };
                           }),
                           ...(m.modelId &&
@@ -722,6 +786,8 @@ export function RoomMemberDock({
                             : []),
                         ]}
                         onChange={(nextModelId) => {
+                          const nextRawModel = entryObj?.models.find((mod) => mod.modelId === nextModelId);
+                          if (isPureLaborModelBlocked(nextRawModel ?? { modelId: nextModelId }, projectSensitivity.sensitive)) return;
                           const nextFamily = families.find((f) =>
                             f.variants.some((v) => v.modelId === nextModelId),
                           );
@@ -823,18 +889,30 @@ export function RoomMemberDock({
                   <div className="space-y-1">
                     <div className="text-[10.5px] font-medium text-muted-foreground">从现有助手一键加入</div>
                     <div className="flex flex-wrap gap-1.5">
-                      {availableBots.map((bot) => (
-                        <button
-                          key={bot.botId}
-                          type="button"
-                          data-testid={`dock-pick-bot-${bot.botId}`}
-                          onClick={() => handleAddBot(bot)}
-                          className="inline-flex max-w-full items-center gap-1 rounded-lg border border-border bg-secondary px-2 py-1 text-[11px] text-foreground hover:bg-accent"
-                        >
-                          <ThreadBrandIcon entryId={bot.entryId} modelId={bot.modelId} className="size-3 shrink-0" />
-                          <span className="truncate">{bot.name}</span>
-                        </button>
-                      ))}
+                      {availableBots.map((bot) => {
+                        const blocked = isBotBlockedBySensitivity(bot);
+                        return (
+                          <button
+                            key={bot.botId}
+                            type="button"
+                            disabled={blocked}
+                            aria-disabled={blocked ? "true" : undefined}
+                            data-sensitive-disabled={blocked ? "true" : undefined}
+                            title={blocked ? (projectSensitivity.reason ?? "敏感项目已禁用外部高危纯苦力模型") : undefined}
+                            data-testid={`dock-pick-bot-${bot.botId}`}
+                            onClick={() => handleAddBot(bot)}
+                            className={cn(
+                              "inline-flex max-w-full items-center gap-1 rounded-lg border border-border bg-secondary px-2 py-1 text-[11px]",
+                              blocked
+                                ? "cursor-not-allowed text-muted-foreground opacity-60 line-through"
+                                : "text-foreground hover:bg-accent",
+                            )}
+                          >
+                            <ThreadBrandIcon entryId={bot.entryId} modelId={bot.modelId} className="size-3 shrink-0" />
+                            <span className="truncate">{bot.name}</span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -858,11 +936,10 @@ export function RoomMemberDock({
                       variant="ghost"
                       className="w-full rounded-md border border-border bg-secondary text-[11px]"
                       value={newEntryId}
-                      options={selectableEntries.map((e) => ({ value: e.id, label: entryDisplayName(e) }))}
+                        options={selectableEntries.map((e) => ({ value: e.id, label: entryDisplayName(e) }))}
                       onChange={(nextId) => {
                         const nextE = entryById.get(nextId);
-                        const fams = nextE ? groupEntryModelFamilies(nextE) : [];
-                        const firstModel = nextE?.defaultModelId ?? fams[0]?.variants[0]?.modelId ?? nextE?.models[0]?.modelId ?? "";
+                        const firstModel = pickFirstAllowedModel(nextE);
                         setNewEntryId(nextId);
                         setNewModelId(firstModel);
                         setNewEffort(roomModelEffort(nextE, firstModel, undefined) ?? undefined);
@@ -874,15 +951,43 @@ export function RoomMemberDock({
                       variant="ghost"
                       searchable={newFamilies.length > 6}
                       className="w-full rounded-md border border-border bg-secondary text-[11px]"
+                      menuClassName={
+                        projectSensitivity.sensitive
+                          ? "[&_[role=option][aria-disabled=true]]:line-through [&_[role=option][aria-disabled=true]]:cursor-not-allowed [&_[role=option][aria-disabled=true]]:text-muted-foreground [&_[role=option][aria-disabled=true]]:opacity-60"
+                          : undefined
+                      }
                       value={newModelId}
                       options={[
                         ...(!newFamilies.length ? [{ value: newModelId || "", label: newModelId ? shortModelLabel(newEntryObj, newModelId) : "默认模型" }] : []),
                         ...newFamilies.map((fam) => {
                           const activeVar = fam.variants.find((v) => v.modelId === newModelId);
-                          return { value: activeVar?.modelId ?? fam.variants[0]?.modelId ?? "", label: fam.baseName };
+                          const blocked = projectSensitivity.sensitive && fam.variants.some((v) => {
+                            const raw = newEntryObj?.models.find((mod) => mod.modelId === v.modelId);
+                            return isPureLaborModelBlocked(raw ?? { modelId: v.modelId }, true);
+                          });
+                          return {
+                            value: activeVar?.modelId ?? fam.variants[0]?.modelId ?? "",
+                            label: fam.baseName,
+                            disabled: blocked,
+                            ...(blocked
+                              ? {
+                                  description: projectSensitivity.reason ?? "敏感项目禁用外部高危纯苦力模型",
+                                  badge: (
+                                    <span
+                                      data-sensitive-disabled="true"
+                                      className="shrink-0 rounded bg-secondary px-1 py-px text-[10px] text-muted-foreground line-through"
+                                    >
+                                      敏感禁用
+                                    </span>
+                                  ),
+                                }
+                              : {}),
+                          };
                         }),
                       ]}
                       onChange={(nextModel) => {
+                        const nextRaw = newEntryObj?.models.find((mod) => mod.modelId === nextModel);
+                        if (isPureLaborModelBlocked(nextRaw ?? { modelId: nextModel }, projectSensitivity.sensitive)) return;
                         setNewModelId(nextModel);
                         setNewEffort(roomModelEffort(newEntryObj, nextModel, newEffort) ?? undefined);
                       }}
@@ -946,6 +1051,7 @@ export function RoomMemberDock({
       <Modal wide open={pickerModalOpen} onClose={() => setPickerModalOpen(false)} title="选择新成员模型">
         <RoomInlineModelPicker
           entries={entries}
+          projectId={targetProjectId}
           open={pickerModalOpen}
           onPickMember={(pick) => {
             const entryObj = entryById.get(pick.entryId);

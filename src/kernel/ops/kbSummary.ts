@@ -5,7 +5,7 @@ import {
   maskKnownSecrets,
   assertPublishable,
   isCredentialPath,
-} from "./networkGuard";
+} from "./opsSanitizeGuard";
 import type { FleetDeviceDetail } from "./types";
 export function buildKbScanSummary(
   devices: FleetDeviceDetail[],

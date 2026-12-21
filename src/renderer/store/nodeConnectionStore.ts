@@ -4,18 +4,19 @@ import type { ZodType } from "zod";
 import type { DesktopAPI } from "../../shared/contracts/desktopBridge";
 import { CONFLICT_ERROR_CODES, type StructuredConflictCode } from "../../shared/errorEnvelope";
 import { FILE_ERROR_CODES } from "../../shared/fileLinkProtocol";
-import type {
-  DoctorReport,
-  GavelTicket,
-  HttpProxyRequest,
-  KernelHealth,
-  KernelNodeStatus,
-  KernelSnapshot,
-  MachineNodeConfig,
-  PermissionMode,
-  TranscriptItem,
-  UserPromptSummary,
-  WsEventPayload,
+import {
+  ActionReceipt,
+  type DoctorReport,
+  type GavelTicket,
+  type HttpProxyRequest,
+  type KernelHealth,
+  type KernelNodeStatus,
+  type KernelSnapshot,
+  type MachineNodeConfig,
+  type PermissionMode,
+  type TranscriptItem,
+  type UserPromptSummary,
+  type WsEventPayload,
 } from "../../shared/protocol";
 import {
   doctorOrigin,
@@ -231,6 +232,7 @@ export interface WorkbenchState {
   newChatPulseSeq: number;
   optimisticArchivedIds: Record<string, true>;
   gavelOutcomes: Record<string, Exclude<GavelTicket["status"], "pending">>;
+  gavelReceipts: Record<string, GavelTicket>;
   focusedGavel?: { nodeId: string; ticketId: string };
   memoryVersion: number;
   opsVersion: number;
@@ -282,6 +284,7 @@ export const useWorkbench = create<WorkbenchState>(() => ({
   optimisticArchivedIds: {},
   referencedIdsByKey: {},
   gavelOutcomes: {},
+  gavelReceipts: {},
   mcpRevision: 0,
   auditVersion: 0,
   trashVersion: 0,
@@ -345,7 +348,7 @@ export interface ConnectionCallbacks {
     ticket: GavelTicket,
     signal: AbortSignal | undefined,
     isClientCurrent: () => boolean,
-  ) => Promise<void>;
+  ) => Promise<void | { autoExecuted?: true; ticket?: GavelTicket; executionData?: unknown }>;
   onCancelNodeWaits?: (nodeId: string) => void;
   onVerifyOpenTickets?: (nodeId: string, snapshot?: KernelSnapshot) => void;
   onSnapshot?: (nodeId: string, config: MachineNodeConfig, next: KernelSnapshot, remote: RemoteKernelClient) => void;
@@ -388,7 +391,7 @@ class WorkbenchClient extends RemoteKernelClient {
       if (!connectionCallbacks.onGavelRequired) {
         throw new WorkbenchInputError("安全确认处理器尚未初始化");
       }
-      await connectionCallbacks.onGavelRequired(
+      const gavelResult = await connectionCallbacks.onGavelRequired(
         id,
         ticket,
         init.signal ?? undefined,
@@ -396,6 +399,43 @@ class WorkbenchClient extends RemoteKernelClient {
       );
       if (connections.get(id)?.client !== this || init.signal?.aborted) {
         throw new WorkbenchInputError("操作已中断，请重新操作");
+      }
+      if (gavelResult && "autoExecuted" in gavelResult && gavelResult.autoExecuted) {
+        if (gavelResult.ticket?.execution?.status === "failed") {
+          throw new WorkbenchInputError(gavelResult.ticket.execution.error ?? "确认后执行失败");
+        }
+        if (gavelResult.ticket?.execution?.status === "succeeded") {
+          const raw = gavelResult.executionData;
+          if (raw === undefined) {
+            throw new WorkbenchInputError("确认后命令已自动执行，请刷新查看最新状态");
+          }
+          const normalizedPath = new URL(path, "http://localhost").pathname;
+          const isCapabilityEnvelope =
+            typeof raw === "object" &&
+            raw !== null &&
+            !Array.isArray(raw) &&
+            "result" in raw &&
+            "idempotentReplay" in raw &&
+            typeof (raw as Record<string, unknown>).idempotentReplay === "boolean";
+          let payload: unknown = raw;
+          if (isCapabilityEnvelope) {
+            const rec = raw as Record<string, unknown>;
+            const receiptCheck = ActionReceipt.safeParse(rec.receipt);
+            if (receiptCheck.success) this.lastReceipt = receiptCheck.data;
+            if (/^\/api\/capabilities\/[^/]+\/invoke$/.test(normalizedPath)) {
+              payload = raw;
+            } else if (normalizedPath === "/api/commands/invoke") {
+              payload = { ok: true, result: rec.result };
+            } else {
+              payload = rec.result;
+            }
+          } else if (raw && typeof raw === "object" && "receipt" in raw) {
+            const receiptCheck = ActionReceipt.safeParse((raw as Record<string, unknown>).receipt);
+            if (receiptCheck.success) this.lastReceipt = receiptCheck.data;
+          }
+          return schema.parse(payload);
+        }
+        throw new WorkbenchInputError("确认后命令已自动执行；为避免重复操作，本次请求不会再次提交");
       }
       // A confirmation authorizes exactly one side effect, not one per waiter.
       if (Date.now() >= ticket.expiresAt) throw new WorkbenchInputError("确认已超时，操作没有执行");

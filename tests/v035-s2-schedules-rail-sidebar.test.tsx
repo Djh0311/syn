@@ -188,7 +188,6 @@ describe("v0.3.5-S2 9-item rail with independent schedules & aligned BotSidebarP
         ],
         archived: false,
         messageCount: 2,
-        trimmedCount: 0,
         createdAt: nowIso,
         updatedAt: nowIso,
       },

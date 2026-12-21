@@ -320,10 +320,10 @@ describe("Wave 2B B3 · 真子进程验收留档、防假绿、纯文档提交�
       expect(gavelTicketId).toBeTruthy();
     }
 
-    // Approve the gavel ticket via desktop/kernel confirm endpoint
+    // Approve the gavel ticket via desktop/kernel confirm endpoint (v0.3.13 explicit two-step mode so post-approval tamper -> 409 binding guard is exercised)
     await f.client.request(`/api/gavel/${encodeURIComponent(gavelTicketId)}/confirm`, z.any(), {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify({ autoExecute: false }),
     });
 
     // Tamper the registered command text AFTER approval -> old ticket MUST fail with 409!

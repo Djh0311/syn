@@ -12,8 +12,20 @@ import type { FleetClientLike, LocalFileActivity } from "./projectAssistantFleet
 const execFileAsync = promisify(execFile);
 const IGNORED_DIRS = new Set([
   ".git", "node_modules", "dist", "build", "coverage", ".cache", ".turbo", ".next", ".worktrees",
-  ".syn-memory", "晨报", ".harness", "cache", "tmp", "temp",
+  ".syn-memory", "晨报", ".harness", ".agents", ".claude", ".vscode", ".idea", "cache", "tmp", "temp",
 ]);
+const IGNORED_BASENAMES = new Set([
+  "agents.md", "claude.md", ".rgignore",
+  "tsconfig.json", ".editorconfig", ".gitignore", ".gitattributes", ".npmrc",
+  "pnpm-lock.yaml", "package-lock.json", "yarn.lock",
+]);
+const IGNORED_BASENAME_RES = [
+  /^tsconfig\..+\.json$/,
+  /^\.prettierrc/,
+  /^prettier\.config\..+$/,
+  /^\.eslintrc/,
+  /^eslint\.config\..+$/,
+];
 const DELIVERY_EXTENSIONS = new Set([
   ".psd", ".ai", ".fig", ".pdf", ".mov", ".mp4", ".webp", ".png", ".jpg", ".jpeg", ".wav", ".mp3", ".docx", ".xlsx", ".pptx", ".c", ".cc", ".cpp", ".css", ".drawio", ".excalidraw", ".go", ".h", ".hpp", ".html", ".java",
   ".js", ".json", ".jsx", ".kt", ".md", ".mdx", ".mjs", ".py", ".rs", ".scss", ".sql", ".svg",
@@ -39,7 +51,15 @@ function inWindow(value: string | number | undefined, window: MorningActivityWin
 }
 function ignoredFilePath(relPath: string): boolean {
   const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
-  return normalized.split("/").some((part) => IGNORED_DIRS.has(part) || part.startsWith(".tmp.")) || /^(?:modules\/morning\/|docs\/harness\/reports\/.*morning)/i.test(normalized);
+  if (!normalized) return true;
+  const parts = normalized.split("/");
+  const basename = parts.at(-1)?.toLowerCase() ?? "";
+  return parts.some((part) => IGNORED_DIRS.has(part.toLowerCase()) || part.startsWith(".tmp."))
+    || /^(?:modules\/morning\/|docs\/harness(?:\/|$))/i.test(normalized)
+    || IGNORED_BASENAMES.has(basename)
+    || IGNORED_BASENAME_RES.some((re) => re.test(basename))
+    || /(?:^|\/)docs\/tech_spec\.md$/i.test(normalized)
+    || basename.endsWith(".example.md");
 }
 export function isMorningDeliveryFilePath(relPath: string): boolean {
   if (ignoredFilePath(relPath)) return false;
@@ -91,7 +111,7 @@ export async function scanLocalMorningDeliveryFiles(cwd: string, window: Morning
     try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch (err) { checked = false; console.warn("[morningActivity] file scan failed:", err); return; }
     for (const entry of entries) {
       if (scanned >= 4000) { checked = false; break; }
-      if (entry.isSymbolicLink() || IGNORED_DIRS.has(entry.name)) continue;
+      if (entry.isSymbolicLink() || IGNORED_DIRS.has(entry.name.toLowerCase())) continue;
       scanned++;
       const full = path.join(dir, entry.name);
       const rel = relBase ? relBase + "/" + entry.name : entry.name;
@@ -147,7 +167,7 @@ export async function scanRemoteMorningDeliveryFiles(client: FleetClientLike, pr
       const res = await client.listProjectFiles?.(projectId, next.dir);
       for (const entry of res?.entries ?? []) {
         const name = entry.name ?? path.posix.basename(entry.relPath ?? "");
-        if (!name || IGNORED_DIRS.has(name)) continue;
+        if (!name || IGNORED_DIRS.has(name.toLowerCase())) continue;
         const rel = entry.relPath ?? (next.dir ? next.dir + "/" + name : name);
         if (entry.isDir) { if (next.depth < 3) queue.push({ dir: rel, depth: next.depth + 1 }); else checked = false; continue; }
         if (isMorningDeliveryFilePath(rel) && typeof entry.mtimeMs === "number" && inWindow(entry.mtimeMs, window) && include(rel, entry.mtimeMs)) {

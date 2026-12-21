@@ -146,7 +146,6 @@ describe("Wave 1A Rooms Kernel Clean Rewrite", () => {
           { memberId: "m2", label: "乙", entryId: "codex" },
         ],
         archived: false,
-        trimmedCount: 4,
         messages: [
           { messageId: "old-u1", kind: "user", roundId: "r0", mode: "mention", content: "老问题", status: "ok", createdAt: "2025-01-01T00:00:00.000Z" },
           { messageId: "old-a1", kind: "mention_reply", roundId: "r0", mode: "mention", memberId: "m1", memberLabel: "甲", content: "老回答", status: "ok", createdAt: "2025-01-01T00:00:01.000Z" },
@@ -173,7 +172,6 @@ describe("Wave 1A Rooms Kernel Clean Rewrite", () => {
     expect(fs.existsSync(path.join(store.roomsDir, `room-${legacyId}.meta.json`))).toBe(true);
     expect(fs.existsSync(path.join(store.roomsDir, `room-${legacyId}.jsonl`))).toBe(true);
     const migrated = service.getRoom(legacyId);
-    expect(migrated.trimmedCount).toBe(4);
     expect(migrated.messages.map((m) => m.seq)).toEqual([1, 2, 3, 4]);
   });
 
@@ -932,8 +930,11 @@ describe("Wave 1A Rooms Kernel Clean Rewrite", () => {
       expect(runner.getRoundState(fixRoom.roomId, rBlind.roundId).phase).toBe("settled");
     });
     const afterRound1 = rService.getRoom(fixRoom.roomId);
-    expect(afterRound1.messages.filter((m) => m.roundId === rBlind.roundId && m.kind === "steward_summary")).toHaveLength(1);
-    expect(afterRound1.messages.find((m) => m.roundId === rBlind.roundId && m.kind === "steward_summary")?.steward?.lateUpdatedFromSeats).toContain("m3");
+    // v0.3.13: calling AI steward a second time appends a new steward_summary instead of overwriting in place
+    const round1Summaries = afterRound1.messages.filter((m) => m.roundId === rBlind.roundId && m.kind === "steward_summary");
+    expect(round1Summaries).toHaveLength(2);
+    expect(round1Summaries.at(-1)?.steward?.lateUpdatedFromSeats).toContain("m3");
+    expect(round1Summaries.at(-1)?.content).toContain("同意推进");
     expect(stewardCount).toBe(2);
 
     // P1-01: when last seat in a blind round reveals, its done event already carries committed public seq

@@ -60,6 +60,7 @@ import {
 } from "../../store/workbenchStore";
 
 export function BotErrorRecoveryNotice({
+  botId,
   error,
   refreshing,
   resetting,
@@ -67,6 +68,7 @@ export function BotErrorRecoveryNotice({
   onNewSession,
   compact = false,
 }: {
+  botId?: string;
   error: string;
   refreshing: boolean;
   resetting: boolean;
@@ -74,6 +76,10 @@ export function BotErrorRecoveryNotice({
   onNewSession: () => void;
   compact?: boolean;
 }) {
+  const [dismissedFor, setDismissedFor] = useState<string | null>(null);
+  const recoveryKey = JSON.stringify([botId ?? "", error]);
+  useEffect(() => setDismissedFor(null), [botId, error]);
+  if (dismissedFor === recoveryKey) return null;
   return (
     <AlertBanner
       as="section"
@@ -81,22 +87,33 @@ export function BotErrorRecoveryNotice({
       variant="error"
       role="alert"
       bare
+      dismissible={false}
       className={cn("flex items-start gap-2 rounded-xl bg-secondary/55 text-xs dark:bg-secondary/35", compact ? "px-3 py-2" : "px-3.5 py-2.5")}
     >
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="min-w-0 flex-1">
+      <span className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+        <span className="block min-w-0 flex-1">
           <strong className="block text-[12px] font-medium text-foreground/90">助手上次运行没有顺利完成</strong>
-          <p className="mt-0.5 break-words leading-5 text-muted-foreground">{error}</p>
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+          <span className="mt-0.5 block break-words leading-5 text-muted-foreground">{error}</span>
+        </span>
+        <span className="flex shrink-0 items-center gap-1.5">
           <Btn size="xs" variant="solid" loading={refreshing} disabled={resetting} onClick={onRefresh}>
             刷新模型
           </Btn>
           <Btn size="xs" variant="outline" loading={resetting} disabled={refreshing} onClick={onNewSession}>
             新开会话
           </Btn>
-        </div>
-      </div>
+        </span>
+      </span>
+      <button
+        type="button"
+        aria-label="关闭报错提示"
+        data-testid="alert-banner-dismiss"
+        title="关闭报错提示"
+        onClick={() => setDismissedFor(recoveryKey)}
+        className="ml-auto grid size-6 shrink-0 self-start place-items-center rounded text-muted-foreground hover:bg-background/50 hover:text-foreground"
+      >
+        ×
+      </button>
     </AlertBanner>
   );
 }
@@ -551,6 +568,7 @@ export function BotDraftChatView({
         {bot?.status === "error" && (
           <div className={cn("mb-4 w-full", chatComposerWidthClass(winWide))}>
             <BotErrorRecoveryNotice
+              botId={bot.botId}
               compact
               error={bot.lastError || "上次运行出现错误"}
               refreshing={botRecovery.refreshing}

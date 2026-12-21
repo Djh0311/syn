@@ -711,7 +711,7 @@ describe("Wave 0.5 Astra R1 Regressions (P0-1, P1-1..5, P1-9..10, P2-1)", () => 
     expect(retryFailRun.results[0].error).toContain("HTTP 502 on push retry");
 
     // 3) Legacy 9-field peer refreshes models (advancing updatedAt, sending enabled:false & 1 key without group/apiKeys) -> Node A preserves pure_labor, enabled:true, and k2!
-    const newerIso = "2026-12-20T00:00:00.000Z";
+    const newerIso = new Date(Date.now() + 60_000).toISOString();
     const mergeRes = applyApiKeyProvidersSyncBundle(dirA, {
       version: 1,
       exportedAt: newerIso,

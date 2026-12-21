@@ -48,6 +48,7 @@ import {
   resolveHarnessVerifyRunTarget,
   resolveRouterGavelDecision,
 } from "./routerGavel";
+import { readGatewayStorageId } from "../gateway/ownGatewayBackend";
 import { buildPatchRowUndoSpec, handleCustomAuditUndo } from "./routerUndo";
 
 // N-14: capture the answering process identity when this module is loaded.  The
@@ -68,26 +69,7 @@ export async function readRequestBody(req: http.IncomingMessage, limit = 1024 * 
   }
 }
 export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelContext>) {
-  const {
-    saveDeleted,
-    db,
-    machine,
-    dir,
-    config,
-    gavel,
-    audit,
-    trash,
-    capabilities,
-    bus,
-    resources,
-    bots,
-    nodeConfigs,
-    nodeStatus,
-    started,
-    changes,
-    upgradeHealth,
-    configSnapshot,
-  } = ctx;
+  const { saveDeleted, db, machine, dir, config, gavel, audit, trash, capabilities, bus, resources, bots, nodeConfigs, nodeStatus, started, changes, upgradeHealth, configSnapshot } = ctx;
   type MemoryWrite = ReturnType<MarkdownStore["applyBatchChanges"]>;
   const calls = new AsyncLocalStorage<RouterCallContext>();
   const current = () => calls.getStore()!;
@@ -276,7 +258,9 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
             manusConnection: z.string().max(128).optional().parse(headers["x-syn-manus-connection"]),
           }
         : undefined;
-      const response = await capabilities.invoke(id, input, id === "ops_service_logs" ? {...call.options,idempotencyKey:undefined} : { ...call.options, ...manusContext });
+      const response = await capabilities.invoke(id, input, id === "ops_service_logs"
+        ? { ...call.options, authCaller: call.options.authCaller ?? call.auth.caller, idempotencyKey: undefined, ...manusContext }
+        : { ...call.options, authCaller: call.options.authCaller ?? call.auth.caller, ...manusContext });
       let result = response.result as Record<string, unknown>;
       if (id === "issue_token" && call.issued) result = { ...result, token: call.issued };
       if (id === "list_capabilities") return { ...response, result: capabilities.listCapabilities() };
@@ -354,8 +338,8 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
     delete data.gavelTicketId;
     delete data.idempotencyKey;
     const match = method === "POST" && /^\/api\/capabilities\/([^/]+)\/invoke$/.exec(url.pathname);
-    const isWork = hasBody && !match && !["/api/ws-ticket", "/api/threads/wait", "/api/commands/invoke"].includes(url.pathname)
-      && !readOnlyFileResolve(url, method);
+    const isWork = hasBody && !match && !(method === "POST" && /^\/api\/gavel\/[^/]+\/(?:confirm|reject)$/.test(url.pathname))
+      && !["/api/ws-ticket", "/api/threads/wait", "/api/commands/invoke"].includes(url.pathname) && !readOnlyFileResolve(url, method);
     const finishWrite = isWork ? ctx.switchGuard.beginWrite() : undefined;
     const requestAbort = new AbortController();
     const onClose = () => {
@@ -861,16 +845,32 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
             caller: auth.tokenId,
             capabilityId: gavelId,
             summary: gated.summary ?? gavelId,
+            frozenInvocation: {
+              kind: "http", capabilityId: gavelId, args, argsDigest: digestArgs(args),
+              originalCaller: auth.caller, originalTokenId: auth.tokenId,
+              method, urlPath: url.pathname + url.search, body: data,
+            },
           }),
         );
-      const ticket = gavel.consumeConfirmedTicket(options.gavelTicketId, {
-        caller: auth.tokenId,
-        category: gated.category,
-        capabilityId: gavelId,
-        argsDigest: digestArgs(args),
-      });
-      bus.emit({ type: "gavel-resolved", ticket });
+      if (options.preConsumedGavelTicket) {
+        const mismatch = options.expectedGavelArgsDigest !== digestArgs(args) ||
+          (options.expectedGavelCapabilityId !== undefined && options.expectedGavelCapabilityId !== gavelId) ||
+          (options.expectedGavelMethod !== undefined && options.expectedGavelMethod !== method) ||
+          (options.expectedGavelUrlPath !== undefined && options.expectedGavelUrlPath !== url.pathname + url.search);
+        if (mismatch) throw Object.assign(httpError(409, "确认单冻结命令与当前路由参数不匹配"), { code: "GAVEL_PAYLOAD_TAMPERED" });
+        current().consumedGavel = true;
+      } else {
+        const ticket = gavel.consumeConfirmedTicket(options.gavelTicketId, {
+          caller: auth.tokenId,
+          category: gated.category,
+          capabilityId: gavelId,
+          argsDigest: digestArgs(args),
+        });
+        bus.emit({ type: "gavel-resolved", ticket });
+      }
     }
+    if (options.preConsumedGavelTicket && !alreadyCheckedByCapability && !gated)
+      throw Object.assign(httpError(409, "确认单对应的高危策略已变化，请重新发起"), { code: "GAVEL_PAYLOAD_TAMPERED" });
     const configFile = write && section === "ops" && (id === "config" || id === "remote-machines") ? "settings.json" :
       write && section === "nodes"
         ? "nodes.json"
@@ -1139,5 +1139,57 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
       return response;
     }
   }
+  ctx.executeFrozenGavel = async (frozen, { ticketId }) => {
+    const parentHeaders = calls.getStore()?.headers;
+    const run = async () => {
+      const forwardedHeaders: http.IncomingHttpHeaders = {};
+      if (frozen.originalCaller === "desktop" && parentHeaders) {
+        if (parentHeaders["x-syn-desktop-ui"] !== undefined) forwardedHeaders["x-syn-desktop-ui"] = parentHeaders["x-syn-desktop-ui"];
+        if (parentHeaders.authorization !== undefined) forwardedHeaders.authorization = parentHeaders.authorization;
+      }
+      const options: RouterCallContext["options"] = {
+        caller: frozen.originalTokenId, authCaller: frozen.originalCaller, preConsumedGavelTicket: true,
+        gavelTicketId: ticketId, expectedGavelArgsDigest: frozen.argsDigest, expectedGavelCapabilityId: frozen.capabilityId,
+        expectedGavelMethod: frozen.method, expectedGavelUrlPath: frozen.urlPath, idempotencyKey: "gavel-exec:" + ticketId,
+      };
+      const auth: RouterCallContext["auth"] = {
+        caller: frozen.originalCaller as RouterCallContext["auth"]["caller"], tokenId: frozen.originalTokenId, label: frozen.originalTokenId,
+      };
+      return calls.run({ auth, options, headers: forwardedHeaders, capabilityId: undefined, consumedGavel: false, directRoute: frozen.kind === "http" }, async () => {
+        if (frozen.kind === "capability") {
+          if (!frozen.rawInput || typeof frozen.rawInput !== "object" || Array.isArray(frozen.rawInput))
+            throw Object.assign(Error("冻结能力参数格式无效"), { status: 409, statusCode: 409, code: "GAVEL_PAYLOAD_TAMPERED" });
+          return invoke(frozen.capabilityId, frozen.rawInput as Record<string, unknown>);
+        }
+        if (frozen.capabilityId === "gateway_mcp_service_delete") {
+          const parsed = z.object({ serviceId: z.string().min(1) }).safeParse(frozen.args);
+          if (!parsed.success || frozen.method !== "DELETE" || frozen.urlPath !== `/api/mcp/${encodeURIComponent(parsed.data.serviceId)}`)
+            throw Object.assign(Error("确认单冻结命令与 MCP 删除参数不匹配"), { status: 409, statusCode: 409, code: "GAVEL_PAYLOAD_TAMPERED" });
+          const { serviceId } = parsed.data;
+          const mcpUrl = ctx.control.getMcpHubUrl()?.replace(/\/mcp\/hub\/?$/, "").replace(/\/+$/, "");
+          if (!mcpUrl) throw Object.assign(httpError(502, "账号网关 MCP 服务不可达，无法删除网关 MCP 服务"), { code: "GATEWAY_UNAVAILABLE" });
+          const storageId = readGatewayStorageId(dir);
+          const finishWrite = ctx.switchGuard.beginWrite();
+          try {
+            const r = await fetch(`${mcpUrl}/api/mcp/services/${encodeURIComponent(serviceId)}`, {
+              method: "DELETE", headers: { "x-syn-mcp-confirm": "1", ...(storageId ? { "x-syn-storage-id": storageId } : {}) }, signal: AbortSignal.timeout(15_000),
+            }).catch((err) => {
+              throw Object.assign(httpError(502, `账号网关不可达，删除 MCP 服务失败: ${err instanceof Error ? err.message : String(err)}`), { code: "GATEWAY_UNAVAILABLE" });
+            });
+            if (!r.ok) throw httpError(r.status, (await r.text().catch(() => "")) || `删除网关 MCP 服务失败 (${r.status})`);
+            ctx.publishGatewayMcp();
+            return { ok: true, serviceId, summary: `已删除网关 MCP 服务 ${serviceId}` };
+          } finally { finishWrite(); }
+        }
+        if (!frozen.method || !frozen.urlPath)
+          throw Object.assign(Error("冻结 HTTP 命令不完整"), { status: 409, statusCode: 409, code: "GAVEL_PAYLOAD_TAMPERED" });
+        const finishWrite = ctx.switchGuard.beginWrite();
+        try {
+          return await dispatch(new URL(frozen.urlPath, "http://localhost"), frozen.method, structuredClone(frozen.body ?? {}), forwardedHeaders, undefined, false);
+        } finally { finishWrite(); }
+      });
+    };
+    return frozen.accountTarget ? atAccountTarget(frozen.accountTarget, run) : run();
+  };
   return route;
 }

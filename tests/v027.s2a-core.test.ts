@@ -210,7 +210,8 @@ describe("v0.2.7 S2-A kernel, alerts, trash, bots & tray deliverables", () => {
         (err) => err as { code?: string; ticket?: { id: string } },
       );
     expect(gavelErr?.code).toBe("GAVEL_REQUIRED");
-    await f.client.confirmGavelTicket(gavelErr!.ticket!.id);
+    // v0.3.13 explicit two-step mode for withGavelTicket retry
+    await f.client.confirmGavelTicket(gavelErr!.ticket!.id, { autoExecute: false });
     await f.client
       .withGavelTicket(gavelErr!.ticket!.id)
       .request(`/api/trash/${encodeURIComponent(trashed2.trashId)}`, z.unknown(), { method: "DELETE" });
@@ -385,7 +386,7 @@ describe("v0.2.7 S2-A kernel, alerts, trash, bots & tray deliverables", () => {
     const wfReq = { title: "晨间巡检", body: "1. 检查状态" };
     const wfGavel = await f.client.createWorkflow(wfReq).catch((e) => e);
     expect(wfGavel).toMatchObject({ status: 428, code: "GAVEL_REQUIRED", ticket: { category: "identity_or_rules" } });
-    await f.client.confirmGavelTicket(wfGavel.ticket.id);
+    await f.client.confirmGavelTicket(wfGavel.ticket.id, { autoExecute: false });
     await f.client.withGavelTicket(wfGavel.ticket.id).createWorkflow(wfReq);
     const snap = await f.client.snapshot();
     expect(Array.isArray(snap.workflows)).toBe(true);

@@ -153,13 +153,14 @@ it("F22: native deletion binds the authenticated gavel to storage identity", asy
   expect(control.accountGateway?.usesLocalAccountStore).toBe(true);
   expect(ticket.summary).toContain(control.accountAdminTarget);
   expect(JSON.parse(ticket.argsPreview).bind).toEqual({poolRemoved:true,target:control.accountAdminTarget});
-  await f.client.confirmGavelTicket(ticket.id);
+  // v0.3.13 explicit two-step mode so identity drift before withGavelTicket retry is tested
+  await f.client.confirmGavelTicket(ticket.id, { autoExecute: false });
   identity = randomUUID();
   await expect(f.client.withGavelTicket(ticket.id).gatewayAccountDelete(input)).rejects.toMatchObject({code:"GAVEL_INVALID"});
   expect(deleted).toBe(0);
   expect(control.accountGateway?.usesLocalAccountStore).toBe(false);
   const retry = await ask();
-  await f.client.confirmGavelTicket(retry.id);
+  await f.client.confirmGavelTicket(retry.id, { autoExecute: false });
   await expect(f.client.withGavelTicket(retry.id).gatewayAccountDelete(input)).resolves.toMatchObject({ok:true});
   expect(deleted).toBe(1);
 });

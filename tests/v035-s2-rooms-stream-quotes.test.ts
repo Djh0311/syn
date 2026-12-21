@@ -145,7 +145,6 @@ describe("roomQuoteBuilder two-level bounded quote context", () => {
       mode: "blind",
       members: BASE_MEMBERS,
       archived: false,
-      trimmedCount: 0,
       messages,
       createdAt: "2026-12-10T00:00:00.000Z",
       updatedAt: "2026-12-10T00:00:00.000Z",

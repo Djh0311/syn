@@ -31,6 +31,7 @@ import {
 } from "./ModelPickerLennyToggles";
 import { normalizeBrandId } from "../../../shared/brandCatalog";
 import { formatCompactTokens } from "../../../shared/format";
+import { lookupModelRoleTag } from "../../../shared/modelRoleTags";
 import type { AcpEntryDescriptor } from "../../../shared/protocol";
 import { ModelVendorIcon, ProviderBrandIcon } from "../BrandIcons";
 import { groupVisibleModelFamilies } from "../../store/apiKeyModelGrouping";
@@ -895,6 +896,7 @@ export function ModelPicker({
                         const ctxBadge = typeof family.contextWindow === "number" && Number.isFinite(family.contextWindow) && family.contextWindow > 0
                           ? formatCompactTokens(family.contextWindow, { decimals: 1, trimTrailingZero: true })
                           : null;
+                        const roleTag = lookupModelRoleTag(family.variants[0]?.modelId ?? family.key.split("::").slice(1).join("::"));
                         return (
                           <div
                             key={family.key}
@@ -947,6 +949,11 @@ export function ModelPicker({
                                   className="truncate text-[10px] text-warn"
                                 >
                                   {sensitiveReason}
+                                </div>
+                              )}
+                              {roleTag && (
+                                <div title={roleTag.shortTag} className="max-w-full truncate text-[10px] leading-4 text-muted-foreground">
+                                  {roleTag.shortTag}
                                 </div>
                               )}
                             </div>

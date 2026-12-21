@@ -124,7 +124,6 @@ function makeRoom(now: string, overrides?: Partial<DiscussionRoom>): DiscussionR
       { memberId: "m2", label: "架构审查官", entryId: "opencode", modelId: "openrouter/anthropic/claude-opus-5.5", effort: "high", enabled: true },
     ],
     archived: false,
-    trimmedCount: 0,
     messages: [
       { messageId: "u1", kind: "user", roundId: "r1", mode: "blind", content: "对比两种前端布局方案", status: "ok", createdAt: now },
       {
@@ -449,7 +448,6 @@ describe("v0.3.5 S2-W3 Magic Patterns Discussion Room UI Prototype", () => {
             mode: body.mode,
             members: (body.members as Array<Record<string, unknown>>).map((m, idx) => ({ ...m, memberId: m.memberId ?? `m${idx + 1}` })),
             archived: false,
-            trimmedCount: 0,
             messages: [],
             createdAt: now,
             updatedAt: now,
@@ -828,7 +826,8 @@ it("header steward switch toggles PATCH stewardEnabled, blind-mode @ offers AI�
       }
       if (reqPath === "/api/rooms/room-steward-proto/summarize" && method === "POST") {
         summarizeCalls.push(body);
-        return schema.parse({ room: currentRoom, roundId: String(body.roundId ?? "r1"), newMessages: [], streaming: true, activeMemberIds: ["__steward__"] });
+        const streaming = Boolean(currentRoom.stewardEnabled);
+        return schema.parse({ room: currentRoom, roundId: String(body.roundId ?? "r1"), newMessages: [], streaming, activeMemberIds: streaming ? ["__steward__"] : [] });
       }
       throw new Error(`Unexpected ${method} ${reqPath}`);
     },
@@ -852,7 +851,11 @@ it("header steward switch toggles PATCH stewardEnabled, blind-mode @ offers AI�
 
   await act(async () => root.render(h(DiscussionRoomView, { nodeId: "n-wsl", roomId: "room-steward-proto" })));
   expect(host.querySelector('[data-testid="dock-member-steward"]')).toBeNull();
-  expect(host.querySelector('[data-testid="summon-steward-btn-r1"]')).toBeNull();
+  const roundSummonBtn = host.querySelector<HTMLButtonElement>('[data-testid="summon-steward-btn-r1"]');
+  expect(roundSummonBtn).toBeTruthy();
+  await act(async () => roundSummonBtn!.click());
+  expect(summarizeCalls).toHaveLength(1);
+  expect(summarizeCalls[0]).toMatchObject({ roundId: "r1", partial: false });
 
   // Toggle header switch ON -> PATCH stewardEnabled: true & dock steward appears
   await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="room-steward-toggle"]')!.click());
@@ -880,9 +883,9 @@ it("header steward switch toggles PATCH stewardEnabled, blind-mode @ offers AI�
   expect(patchCalls.some((p) => p.stewardMemberId === "m2")).toBe(true);
 
   // Per-round quick summon button triggers POST /summarize
-  const roundSummonBtn = host.querySelector<HTMLButtonElement>('[data-testid="summon-steward-btn-r1"]')!;
-  expect(roundSummonBtn).toBeTruthy();
-  await act(async () => roundSummonBtn.click());
-  expect(summarizeCalls).toHaveLength(1);
-  expect(summarizeCalls[0]).toMatchObject({ roundId: "r1", partial: false, stewardMemberId: "m2" });
+  const enabledRoundSummonBtn = host.querySelector<HTMLButtonElement>('[data-testid="summon-steward-btn-r1"]')!;
+  expect(enabledRoundSummonBtn).toBeTruthy();
+  await act(async () => enabledRoundSummonBtn.click());
+  expect(summarizeCalls).toHaveLength(2);
+  expect(summarizeCalls[1]).toMatchObject({ roundId: "r1", partial: false, stewardMemberId: "m2" });
 });

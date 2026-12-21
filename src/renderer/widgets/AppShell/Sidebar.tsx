@@ -1179,14 +1179,3 @@ export function sortSidebarRows<T extends { node: { config: { nodeId: string } }
             : 0,
   );
 }
-export function snoozeTime(choice: "hours" | "morning" | "minutes", minutes = 0, now = Date.now()) {
-  if (choice === "hours") return now + 7200000;
-  if (choice === "minutes") {
-    if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 525600) throw new Error("请输入 1 到 525600 之间的分钟数");
-    return now + minutes * 60000;
-  }
-  const date = new Date(now);
-  date.setDate(date.getDate() + 1);
-  date.setHours(9, 0, 0, 0);
-  return date.getTime();
-}

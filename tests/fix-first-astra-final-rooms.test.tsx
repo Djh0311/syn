@@ -627,7 +627,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
         sections: { approved: ["队列异常恢复方案"], pending: [], suggestions: [] },
       }),
     });
-    expect(retry1.exportReceipt.dispatchStatus).toBe("accepted");
+    expect(retry1.exportReceipt.dispatchStatus).toBe("running");
     await expect.poll(async () => (await client.getThreadDetail(t1.thread.threadId)).thread.status).toBe("idle");
 
     // Scenario 2: Prior turn errors -> clearQueue wipes queued dispatch -> verifyOnly returns failed -> retry executes cleanly once
@@ -680,7 +680,8 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
         sections: { approved: ["队列异常恢复方案"], pending: [], suggestions: [] },
       }),
     });
-    expect(retry2.exportReceipt.dispatchStatus).toBe("accepted");
+    // v0.3.13: active dispatch transitions immediately to "running" instead of "accepted"
+    expect(retry2.exportReceipt.dispatchStatus).toBe("running");
     await expect.poll(async () => (await client.getThreadDetail(t1.thread.threadId)).thread.status).toBe("idle");
 
     const executedPrompts = fs

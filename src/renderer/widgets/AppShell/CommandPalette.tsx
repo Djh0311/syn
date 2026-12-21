@@ -10,7 +10,6 @@ import { Modal, cn } from "../../ui";
 import { viewNames, viewHints, type ViewId, type DialogName } from "./Sidebar";
 
 interface Props {
-  openHistory?: () => void;
   openKnowledge?: (nodeId: string, relPath: string, meta?: { line?: number; query?: string; snippet?: string }) => void;
   close: () => void;
   jumpAttention?: () => void;
@@ -31,7 +30,7 @@ const pageOrder: ViewId[] = ["chat", "bots", "schedules", "usage", "archived", "
 
 type AnyWorkflowShape = Partial<WorkflowItem> & { workflowId?: string; name?: string; description?: string };
 
-export function CommandPalette({ openHistory, openKnowledge, jumpAttention, showShortcuts, close, openThread, newChat, setView, openUsageTab, openOpsUpgrades, openMorningReport, toggleTheme, toggleBot, openDialog }: Props) {
+export function CommandPalette({ openKnowledge, jumpAttention, showShortcuts, close, openThread, newChat, setView, openUsageTab, openOpsUpgrades, openMorningReport, toggleTheme, toggleBot, openDialog }: Props) {
   const nodes = useWorkbench(s => s.nodes);
   const page = usePageNode();
   const [query, setQuery] = useState("");
@@ -120,7 +119,6 @@ export function CommandPalette({ openHistory, openKnowledge, jumpAttention, show
     { key: "new", shortcut: (window.synDesktop?.platform === "darwin" ? "⌘N" : "Ctrl+N"), title: "新建对话", icon: <MessageSquarePlus size={14}/>, open: () => newChat() },
     ...(jumpAttention?[{key:"attention",title:"下一个待处理",shortcut:mod+"Shift+U",icon:<ArrowRight size={14}/>,open:jumpAttention}]:[]),
     ...(toggleBot ? [{ key: "bot", title: "打开 / 收起总控助理", icon: <PanelRight size={14}/>, open: toggleBot }] : []),
-    ...(openHistory ? [{key:"history",title:"全文搜索历史对话",detail:"含外部终端历史",icon:<MessageSquare size={14}/>,open:openHistory}] : []),
     ...(setView ? [{ key: "history-undo", title: "历史与撤销", detail: "查看审计记录与回收站恢复", icon: <History size={14}/>, open: () => setView("audit") }] : []),
     ...(openUsageTab || setView ? [
       { key: "jump-usage-workbench", title: "用量总览", detail: "一屏总览、全渠道额度与号池管理", icon: <ArrowRight size={14}/>, open: () => (openUsageTab ? openUsageTab("usage") : setView?.("usage")) },
@@ -290,7 +288,7 @@ export function CommandPalette({ openHistory, openKnowledge, jumpAttention, show
     if (setView) for (const v of pageOrder)
       results.push({ key: "view:" + v, group: "跳转到页面", title: viewNames[v], detail: viewHints[v], icon: <ArrowRight size={14}/>, open: () => setView(v) });
   } else {
-    for (const a of actions) if (matches(a.title, a.detail, a.key === "history" ? "代理会话历史" : undefined)) results.push({ ...a, group: "常用操作" });
+    for (const a of actions) if (matches(a.title, a.detail)) results.push({ ...a, group: "常用操作" });
     if (setView) for (const v of pageOrder) if (matches(viewNames[v], viewHints[v]))
       results.push({ key: "view:" + v, group: "跳转到页面", title: viewNames[v], detail: viewHints[v], icon: <ArrowRight size={14}/>, open: () => setView(v) });
     results.push(...assetMatches.slice(0, 20));

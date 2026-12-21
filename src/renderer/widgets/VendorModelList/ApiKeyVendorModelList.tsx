@@ -9,6 +9,7 @@ import {
 import { isBooleanRecord, pruneRecordKeys, usePersistedState } from "../../store/persistedState";
 import { groupApiKeyProviderModelsByVendor } from "../../store/apiKeyModelGrouping";
 import { ModelVendorIcon } from "../BrandIcons";
+import { lookupModelRoleTag } from "../../../shared/modelRoleTags";
 import { Btn, Seg, Switch, Tag, cn } from "../../ui";
 
 export type ApiKeyModelFilter = "all" | "enabled" | "free";
@@ -195,6 +196,7 @@ export function ApiKeyVendorModelList({
                       const isFree = isFreeApiKeyModel(m);
                       const ctx = formatContextWindow(m.contextWindow);
                       const fullRouteId = formatApiKeyModelId(providerId, m.id);
+                      const roleTag = lookupModelRoleTag(m.id);
                       return (
                         <div
                           key={m.id}
@@ -222,6 +224,11 @@ export function ApiKeyVendorModelList({
                                 </Tag>
                               )}
                             </div>
+                            {roleTag && (
+                              <div title={roleTag.shortTag} className="max-w-full truncate text-[10px] text-muted-foreground">
+                                {roleTag.shortTag}
+                              </div>
+                            )}
                             {m.displayName && m.displayName !== m.id && (
                               <div className="truncate font-mono text-[10.5px] text-muted-foreground">
                                 {m.id}

@@ -9,7 +9,56 @@ import { createModuleStorage, withBoundedFileLock, type SyncOnlyResult } from ".
 const category = z.enum(["spend_or_billing", "architecture_or_service_switch", "destructive_delete", "identity_or_rules", "archive_item"]);
 export type GavelCategory = z.infer<typeof category>;
 
-const ticketSchema = z.object({
+export const gavelExecutionReceiptSchema = z.object({
+  status: z.enum(["succeeded", "failed", "skipped_legacy"]),
+  summary: z.string().optional(),
+  error: z.string().optional(),
+  errorCode: z.string().optional(),
+  auditId: z.string().optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  executedAt: z.string(),
+});
+export type GavelExecutionReceipt = z.infer<typeof gavelExecutionReceiptSchema>;
+
+const frozenInvocationSchema = z.object({
+  kind: z.enum(["capability", "http"]),
+  capabilityId: z.string(),
+  args: z.unknown(),
+  rawInput: z.unknown().optional(),
+  argsDigest: z.string(),
+  frozenIntegrityDigest: z.string().optional(),
+  originalCaller: z.string(),
+  originalTokenId: z.string(),
+  targetNode: z.string().optional(),
+  accountTarget: z.string().optional(),
+  method: z.string().optional(),
+  urlPath: z.string().optional(),
+  body: z.unknown().optional(),
+});
+export type FrozenGavelInvocation = z.infer<typeof frozenInvocationSchema>;
+
+function normalizeFrozenJson(value: unknown): unknown {
+  return value === undefined ? null : JSON.parse(JSON.stringify(value));
+}
+
+export function digestFrozenInvocation(frozen: Omit<FrozenGavelInvocation, "frozenIntegrityDigest">): string {
+  return digestArgs({
+    kind: frozen.kind,
+    capabilityId: frozen.capabilityId,
+    args: normalizeFrozenJson(frozen.args),
+    rawInput: normalizeFrozenJson(frozen.rawInput),
+    argsDigest: frozen.argsDigest,
+    originalCaller: frozen.originalCaller,
+    originalTokenId: frozen.originalTokenId,
+    targetNode: frozen.targetNode ?? null,
+    accountTarget: frozen.accountTarget ?? null,
+    method: frozen.method ?? null,
+    urlPath: frozen.urlPath ?? null,
+    body: normalizeFrozenJson(frozen.body),
+  });
+}
+
+const storedTicketSchema = z.object({
   id: z.string(),
   capabilityId: z.string(),
   caller: z.string(),
@@ -23,8 +72,28 @@ const ticketSchema = z.object({
   actor: z.string().optional(),
   reason: z.string().optional(),
   accountDeleteRedeemed: z.literal(true).optional(),
+  frozenInvocation: frozenInvocationSchema.optional(),
+  execution: gavelExecutionReceiptSchema.optional(),
 });
-export type GavelTicket = z.infer<typeof ticketSchema>;
+type StoredGavelTicket = z.infer<typeof storedTicketSchema>;
+export type GavelTicket = Omit<StoredGavelTicket, "frozenInvocation"> & { hasFrozenCommand: boolean };
+
+export function toPublicGavelTicket(row: StoredGavelTicket): GavelTicket {
+  const { frozenInvocation, ...ticket } = row;
+  return {
+    ...ticket,
+    hasFrozenCommand: Boolean(frozenInvocation),
+    ...(ticket.execution ? {
+      execution: {
+        ...ticket.execution,
+        ...(ticket.execution.summary ? { summary: redactSecrets(ticket.execution.summary) } : {}),
+        ...(ticket.execution.error ? { error: redactSecrets(ticket.execution.error) } : {}),
+        ...(ticket.execution.errorCode ? { errorCode: redactSecrets(ticket.execution.errorCode) } : {}),
+        ...(ticket.execution.auditId ? { auditId: redactSecrets(ticket.execution.auditId) } : {}),
+      },
+    } : {}),
+  };
+}
 
 export const GAVEL_ACCOUNT_DELETE_REDEEM_PATH = "/api/gavel/internal/redeem-account-delete";
 export const GavelAccountDeleteRedeemRequest = z.strictObject({
@@ -114,39 +183,47 @@ export class GavelGate {
     this.storage = createModuleStorage(dataDir, "governance");
     this.readOnly = opts?.readOnly === true;
   }
-  private transaction<T>(fn: (rows: GavelTicket[]) => SyncOnlyResult<T>): T {
+  private transaction<T>(fn: (rows: StoredGavelTicket[]) => SyncOnlyResult<T>): T {
     return withGovernanceLock(this.storage, "gavel.json", () => {
-      const rows = this.storage.readJson("gavel.json", ticketSchema.array()) ?? [];
+      const rows = this.storage.readJson("gavel.json", storedTicketSchema.array()) ?? [];
       const before = JSON.stringify(rows);
       for (const t of rows) if ((t.status === "pending" || t.status === "confirmed") && t.expiresAt <= Date.now()) t.status = "expired";
       try { return fn(rows); } finally { if (before !== JSON.stringify(rows)) this.storage.writeJson("gavel.json", rows); }
     });
   }
-  requestTicket(input: { capabilityId: string; category: GavelCategory; caller: string; summary: string; args: unknown }) {
+  requestTicket(input: { capabilityId: string; category: GavelCategory; caller: string; summary: string; args: unknown; frozenInvocation?: FrozenGavelInvocation }) {
+    const parsedFrozen = input.frozenInvocation ? frozenInvocationSchema.parse(structuredClone(input.frozenInvocation)) : undefined;
     const createdAt = Date.now();
-    const ticket = ticketSchema.parse({
-      ...input, id: randomUUID(), argsDigest: digestArgs(input.args),
+    const argsDigest = digestArgs(input.args);
+    if (parsedFrozen && (parsedFrozen.argsDigest !== argsDigest || digestArgs(parsedFrozen.args) !== argsDigest))
+      throw Error("冻结确认命令摘要不匹配");
+    const frozenInvocation = parsedFrozen
+      ? { ...parsedFrozen, frozenIntegrityDigest: digestFrozenInvocation(parsedFrozen) }
+      : undefined;
+    const ticket = storedTicketSchema.parse({
+      capabilityId: input.capabilityId, category: input.category, caller: input.caller,
+      frozenInvocation, id: randomUUID(), argsDigest,
       argsPreview: redactSecrets(JSON.stringify(input.args)).slice(0, 2048),
       summary: redactSecrets(input.summary), createdAt, expiresAt: createdAt + this.ttlMs, status: "pending",
     });
     return this.transaction((rows) => {
       const pending = rows.find((t) => t.status === "pending" && t.caller === ticket.caller && t.capabilityId === ticket.capabilityId && t.category === ticket.category && t.argsDigest === ticket.argsDigest);
-      if (pending) return pending;
+      if (pending) return toPublicGavelTicket(pending);
       rows.push(ticket);
-      return ticket;
+      return toPublicGavelTicket(ticket);
     });
   }
   listTickets({ status }: { status?: GavelTicket["status"] } = {}) {
     if (this.readOnly) {
       const now = Date.now();
-      const rows = (this.storage.readJson("gavel.json", ticketSchema.array()) ?? []).map((t) =>
+      const rows = (this.storage.readJson("gavel.json", storedTicketSchema.array()) ?? []).map((t) =>
         (t.status === "pending" || t.status === "confirmed") && t.expiresAt <= now
           ? { ...t, status: "expired" as const }
           : t,
       );
-      return rows.filter((t) => !status || t.status === status);
+      return rows.filter((t) => !status || t.status === status).map(toPublicGavelTicket);
     }
-    return this.transaction((rows) => rows.filter((t) => !status || t.status === status));
+    return this.transaction((rows) => rows.filter((t) => !status || t.status === status).map(toPublicGavelTicket));
   }
   redeemConsumedAccountDelete(id: string, input: unknown, target: string, opts?: { verifyOnly?: boolean }) {
     const digest = digestArgs({ input, bind: { poolRemoved: true, target } });
@@ -163,13 +240,13 @@ export class GavelGate {
       if (!opts?.verifyOnly) ticket.accountDeleteRedeemed = true;
     });
   }
-  getTicket(id: string) { return this.transaction((rows) => rows.find((t) => t.id === id)); }
-  private transition(id: string, from: GavelTicket["status"], update: (t: GavelTicket) => void) {
+  getTicket(id: string) { return this.transaction((rows) => { const ticket = rows.find((t) => t.id === id); return ticket && toPublicGavelTicket(ticket); }); }
+  private transition(id: string, from: GavelTicket["status"], update: (t: StoredGavelTicket) => void) {
     return this.transaction((rows) => {
       const t = rows.find((row) => row.id === id);
       if (!t || t.status !== from) throw Object.assign(Error("确认单无效：" + (t?.status ?? "unknown")), { status: 409, statusCode: 409, code: "GAVEL_INVALID" });
       update(t);
-      return t;
+      return toPublicGavelTicket(t);
     });
   }
   confirmTicket(id: string, actor?: string) { return this.transition(id, "pending", (t) => Object.assign(t, { status: "confirmed", actor })); }
@@ -184,6 +261,82 @@ export class GavelGate {
         (binding.category !== undefined && binding.category !== t.category)
       ) throw Object.assign(Error("确认单与当前调用不匹配"), { status: 409, statusCode: 409, code: "GAVEL_INVALID" });
       t.status = "consumed";
+    });
+  }
+  claimPendingForExecution(id: string, actor?: string):
+    | { mode: "legacy"; ticket: GavelTicket }
+    | { mode: "execute"; ticket: GavelTicket; frozen: FrozenGavelInvocation } {
+    return this.transaction((rows) => {
+      const ticket = rows.find((row) => row.id === id);
+      if (!ticket || ticket.status !== "pending")
+        throw Object.assign(Error("确认单无效：" + (ticket?.status ?? "unknown")), { status: 409, statusCode: 409, code: "GAVEL_INVALID" });
+      if (!ticket.frozenInvocation) {
+        ticket.status = "confirmed";
+        ticket.actor = actor;
+        ticket.execution = {
+          status: "skipped_legacy",
+          summary: "旧版确认单未保存冻结命令，已标记确认，请由原发起方重新执行",
+          executedAt: new Date().toISOString(),
+        };
+        return { mode: "legacy", ticket: toPublicGavelTicket(ticket) };
+      }
+      const frozen = ticket.frozenInvocation;
+      let payloadMatches = false;
+      try {
+        const digest = digestArgs(frozen.args);
+        const integrityMatches =
+          typeof frozen.frozenIntegrityDigest === "string" &&
+          frozen.frozenIntegrityDigest === digestFrozenInvocation(frozen);
+        let httpBindingMatches = true;
+        if (frozen.kind === "http") {
+          httpBindingMatches =
+            typeof frozen.method === "string" &&
+            frozen.method.trim().length > 0 &&
+            typeof frozen.urlPath === "string" &&
+            frozen.urlPath.startsWith("/");
+          if (httpBindingMatches && frozen.args && typeof frozen.args === "object" && !Array.isArray(frozen.args)) {
+            const argsObj = frozen.args as Record<string, unknown>;
+            const parsedUrl = new URL(frozen.urlPath!, "http://localhost");
+            if (typeof argsObj.path === "string" && parsedUrl.pathname !== argsObj.path) {
+              httpBindingMatches = false;
+            }
+            if (httpBindingMatches && Object.hasOwn(argsObj, "data")) {
+              httpBindingMatches = digestArgs(argsObj.data) === digestArgs(normalizeFrozenJson(frozen.body ?? {}));
+            }
+          }
+        }
+        payloadMatches =
+          digest === ticket.argsDigest &&
+          digest === frozen.argsDigest &&
+          frozen.capabilityId === ticket.capabilityId &&
+          frozen.originalTokenId === ticket.caller &&
+          integrityMatches &&
+          httpBindingMatches;
+      } catch {
+        payloadMatches = false;
+      }
+      if (!payloadMatches) {
+        throw Object.assign(Error("确认单冻结命令校验失败"), { status: 409, statusCode: 409, code: "GAVEL_PAYLOAD_TAMPERED" });
+      }
+      ticket.status = "consumed";
+      ticket.actor = actor;
+      return { mode: "execute", ticket: toPublicGavelTicket(ticket), frozen: structuredClone(frozen) };
+    });
+  }
+  recordExecutionResult(id: string, execution: GavelExecutionReceipt) {
+    const safe = gavelExecutionReceiptSchema.parse({
+      ...execution,
+      ...(execution.summary ? { summary: redactSecrets(execution.summary) } : {}),
+      ...(execution.error ? { error: redactSecrets(execution.error) } : {}),
+      ...(execution.errorCode ? { errorCode: redactSecrets(execution.errorCode) } : {}),
+      ...(execution.auditId ? { auditId: redactSecrets(execution.auditId) } : {}),
+    });
+    return this.transaction((rows) => {
+      const ticket = rows.find((row) => row.id === id);
+      if (!ticket || ticket.status !== "consumed")
+        throw Object.assign(Error("确认单未被消费，无法记录执行结果"), { status: 409, statusCode: 409, code: "GAVEL_INVALID" });
+      ticket.execution = safe;
+      return toPublicGavelTicket(ticket);
     });
   }
 }

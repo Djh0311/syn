@@ -6,7 +6,7 @@ import { redactSecrets } from "../../shared/redaction";
 import { loadRuntimeSettings } from "../config";
 import { resolveUserEnvConfig } from "../userEnvConfig";
 import { execCommandDetailed, isIsolatedTestRuntime, type DetailedRunner, type Runner } from "./io";
-import { assertSafeTarget } from "./networkGuard";
+import { assertSafeTarget } from "./opsSanitizeGuard";
 import { inspectG4InstancesPayload, isSafeCloudCliPath, parseExplicitUnmanagedCount, parseG4DescribePayload, resolveG4CallBin, resolveInstaboxBin } from "./cloudComputeAdapters";
 import { listCloudTasks } from "./cloudTaskLedger";
 import type { OpsComputePool, OpsComputeStatusResponse } from "./types";

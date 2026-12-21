@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { evaluateProjectSensitivity } from "../../shared/projectSensitivity";
 import type { CloudComputeTasksQuery, CloudTaskDispatchRequest, CloudTaskFinishRequest, CloudTaskRecord, CloudProviderKind } from "../../shared/contracts/cloudCompute";
 import { CloudArtifactEntry, CloudTaskDispatchRequest as DispatchSchema, CloudTaskFinishRequest as FinishSchema } from "../../shared/contracts/cloudCompute";
-import { isCredentialPath, redactSecrets } from "./networkGuard";
+import { isCredentialPath, redactSecrets } from "./opsSanitizeGuard";
 import * as L from "./cloudTaskLedger";
 import * as A from "./cloudComputeAdapters";
 import type { CloudAdapterDeps } from "./cloudComputeAdapters";

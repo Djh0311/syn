@@ -1,4 +1,5 @@
 import { z } from "zod";
+export { parseStewardMention, type StewardMentionParseResult } from "../roomMentionPolicy";
 
 export const ROOM_CANCELLED_MESSAGE = "本轮已取消";
 export const ROOM_SEAT_STOPPED_MESSAGE = "已手动停掉这一席";
@@ -168,7 +169,7 @@ export type RoomConclusionSections = z.infer<typeof RoomConclusionSectionsSchema
 export const RoomConclusionExportModeSchema = z.enum(["dispatch_supervisor", "save_followup"]);
 export type RoomConclusionExportMode = z.infer<typeof RoomConclusionExportModeSchema>;
 
-export const RoomDispatchStatusSchema = z.enum(["not_dispatched", "queued", "accepted", "failed", "unverified"]);
+export const RoomDispatchStatusSchema = z.enum(["not_dispatched", "queued", "accepted", "running", "completed", "failed", "unverified"]);
 export type RoomDispatchStatus = z.infer<typeof RoomDispatchStatusSchema>;
 
 export const RoomApprovalRecordSchema = z.object({
@@ -209,6 +210,10 @@ export const RoomConclusionExportReceiptSchema = z.object({
   dispatchId: z.string().optional(),
   dispatchStatus: RoomDispatchStatusSchema.optional(),
   dispatchError: z.string().nullable().optional(),
+  dispatchUpdatedAt: z.string().optional(),
+  dispatchCompletedAt: z.string().optional(),
+  dispatchSummary: z.string().max(2000).optional(),
+  dispatchOutcome: z.enum(["ok", "error", "cancelled"]).optional(),
   approvalId: z.string().nullable().optional(),
   summaryMessageId: z.string().nullable().optional(),
   summaryHash: z.string().nullable().optional(),
@@ -238,7 +243,6 @@ export const DiscussionRoomSummarySchema = z.object({
   members: z.array(RoomMemberSchema).min(1),
   archived: z.boolean(),
   messageCount: z.number().int().nonnegative().default(0),
-  trimmedCount: z.number().int().nonnegative().default(0),
   lastSeq: z.number().int().nonnegative().optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
@@ -256,7 +260,6 @@ export const DiscussionRoomSchema = z.object({
   targetProjectId: z.string().trim().min(1).nullable().optional(),
   members: z.array(RoomMemberSchema).min(1),
   archived: z.boolean(),
-  trimmedCount: z.number().int().nonnegative().default(0),
   lastSeq: z.number().int().nonnegative().optional(),
   unrevealedRoundIds: z.array(z.string().min(1)).optional(),
   draft: RoomDraftPayloadSchema.optional(),
@@ -323,6 +326,7 @@ export type JudgeRoundRequest = z.infer<typeof JudgeRoundRequestSchema>;
 export const SummarizeRoomRoundRequestSchema = z.object({
   roundId: z.string().trim().min(1).optional(),
   partial: z.boolean().optional(),
+  explicit: z.boolean().optional(),
   stewardMemberId: z.string().trim().min(1).optional(),
   prompt: z.string().trim().max(8000).optional(),
   async: z.boolean().optional(),
@@ -383,6 +387,7 @@ export const ExportRoomConclusionRequestSchema = z.object({
   dispatchId: z.string().uuid().optional(),
   summaryMessageId: z.string().trim().min(1).optional(),
   verifyOnly: z.boolean().optional(),
+  syncHarnessOnly: z.boolean().optional(),
   approveAllWithoutObjection: z.boolean().optional(),
   bossNote: z.string().trim().max(4000).optional(),
   sections: RoomConclusionSectionsSchema,

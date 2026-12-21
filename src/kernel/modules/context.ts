@@ -11,7 +11,7 @@ import { httpError, type IndexDb } from "../db";
 import { clearDoctorCaches } from "../doctor";
 import { EventBus } from "../eventBus";
 import { stampTranscriptItemOrigin } from "../fileLinkCrossResolve";
-import type { GavelGate } from "../gavelGate";
+import type { FrozenGavelInvocation, GavelGate } from "../gavelGate";
 import type { GatewayService } from "../gateway/gatewayService";
 import type { UpgradeOptions, UpgradeService } from "../gateway/upgradeService";
 import { type DistillModelRunner, type ReadOnlyShelf } from "../memory";
@@ -612,6 +612,7 @@ export async function assemble(
     wss: sessionsDomain.wss,
     upgradeHealth: systemDomain.upgradeHealth,
     send: (ws: WebSocket, frame: P.WsServerMessage) => sessionsDomain.send(ws, frame),
+    executeFrozenGavel: undefined as ((frozen: FrozenGavelInvocation, options: { ticketId: string; actor: string }) => Promise<unknown>) | undefined,
     setBaseUrl(url: string) {
       baseUrl = url;
       manus.start();

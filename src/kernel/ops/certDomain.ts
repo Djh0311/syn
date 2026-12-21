@@ -1,7 +1,7 @@
 import tls from "node:tls";
 import type { RenewalStore } from "../memory/renewals";
 import type { CertDomainSyncResult, DomainExpiry, TlsExpiry } from "./types";
-import { assertPublishable, assertSafeTarget, checkSecrets, redactSecrets } from "./networkGuard";
+import { assertPublishable, assertSafeTarget, checkSecrets, redactSecrets } from "./opsSanitizeGuard";
 const registries: Record<string, string> = {
   vip: "rdap.nic.vip",
   com: "rdap.verisign.com/com/v1",

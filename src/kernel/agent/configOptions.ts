@@ -20,13 +20,7 @@ import {
   translateSynPermissionToAgentValue,
 } from "../../shared/permissionTranslation";
 import { checkSecrets, redactImageData, redactSecrets, redactValue } from "../../shared/redaction";
-import {
-  hasPrebakedEffortModelId,
-  sanitizeDoubleEffortModelId,
-  splitHyphenEffortSuffix,
-  splitLegacyModelEffort,
-  stripModelEffortSuffix,
-} from "../../shared/modelIdentity";
+import { hasPrebakedEffortModelId, isSameBaseModelId, sanitizeDoubleEffortModelId, splitHyphenEffortSuffix, splitLegacyModelEffort, stripModelEffortSuffix } from "../../shared/modelIdentity";
 import { ClaudeCliRunner, splitModelEffort } from "../claudeAdapter";
 import { inspectEntryModelEnablement } from "../gateway/modelEnablementGuard";
 import type { Entry } from "../acpEntries";
@@ -869,7 +863,9 @@ export async function setConfigOption(
         const prevThreadModelId = host.db.thread(id).modelId;
         if (isModelTarget || persistedModelId !== prevThreadModelId) {
           host.update(id, { modelId: persistedModelId });
-          if (persistedModelId !== prevThreadModelId || (isModelTarget && persistedModelId !== prevModel)) invalidateContextUsage(host, id, "model_switched", persistedModelId);
+          if (!isSameBaseModelId(persistedModelId, prevThreadModelId) || (isModelTarget && !isSameBaseModelId(persistedModelId, prevModel))) {
+            invalidateContextUsage(host, id, "model_switched", persistedModelId);
+          }
         }
       }
     }

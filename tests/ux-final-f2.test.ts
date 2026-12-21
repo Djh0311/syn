@@ -40,10 +40,10 @@ describe("Stage F2 unified acceptance gate", () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "syn-f2-gate-"));
     tempDirs.push(dataDir);
     const store = new UiMetaStore(dataDir);
-    store.patch({ threadId: "thread-gate-1", patch: { pinned: true, unread: true, kanbanColumn: "done" } });
+    store.patch({ threadId: "thread-gate-1", patch: { pinned: true, unread: true } });
     const metaPath = path.join(dataDir, "modules", "conversations", "ui-meta.json");
     // U2 已按用户要求移除侧栏置顶和未读标记，持久化数据仍可供看板读取。
-    expect(new UiMetaStore(dataDir).read()["thread-gate-1"]).toMatchObject({ pinned: true, unread: true, kanbanColumn: "done" });
+    expect(new UiMetaStore(dataDir).read()["thread-gate-1"]).toMatchObject({ pinned: true, unread: true });
     expect(fs.existsSync(metaPath)).toBe(true);
     expect(fs.statSync(metaPath).mode & 0o777).toBe(0o600);
 

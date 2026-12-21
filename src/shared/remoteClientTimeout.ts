@@ -127,8 +127,13 @@ function extractInvokedIds(pathname: string, body: BodyInit | null | undefined):
   return ids;
 }
 
+const GAVEL_CONFIRM_PATH_RE = /^\/api\/gavel\/[^/]+\/confirm$/;
+
 function timeoutFloorMs(pathname: string, body?: BodyInit | null): number | undefined {
   if (LONG_TIMEOUT_EXACT_PATHS.has(pathname) || LONG_TIMEOUT_PATH_PATTERNS.some((re) => re.test(pathname))) {
+    return LONG_POLL_TIMEOUT_MS;
+  }
+  if (GAVEL_CONFIRM_PATH_RE.test(pathname) && parseJsonBody(body)?.autoExecute !== false) {
     return LONG_POLL_TIMEOUT_MS;
   }
   const ids = extractInvokedIds(pathname, body);

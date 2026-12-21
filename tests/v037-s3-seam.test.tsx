@@ -356,7 +356,6 @@ describe("v0.3.7 Stage 3 Cross-Station Real Seam Tests", () => {
           title: body.title,
           mode: body.mode,
           archived: false,
-          trimmedCount: 0,
           messages: [],
           createdAt: NOW_ISO,
           updatedAt: NOW_ISO,

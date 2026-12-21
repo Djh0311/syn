@@ -519,7 +519,6 @@ describe("v0.2.7 S2-B UI deliverables & bug fixes", () => {
     const setView = vi.fn();
     await renderEl(
       h(CommandPalette, {
-        openHistory: vi.fn(),
         openKnowledge: vi.fn(),
         jumpAttention: vi.fn(),
         showShortcuts: vi.fn(),

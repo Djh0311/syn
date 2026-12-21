@@ -64,7 +64,6 @@ function fallbackRoom(roomId: string, title = "讨论组"): DiscussionRoom {
     mode: "blind",
     members: [],
     archived: false,
-    trimmedCount: 0,
     messages: [],
     createdAt: now,
     updatedAt: now,

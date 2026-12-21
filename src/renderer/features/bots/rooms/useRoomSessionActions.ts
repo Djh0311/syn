@@ -9,6 +9,7 @@ import type {
   RoomMode,
   SummarizeRoomRoundRequest,
 } from "../../../../shared/contracts/rooms";
+import { parseStewardMention, ROOM_STEWARD_MEMBER_ID } from "../../../../shared/contracts/rooms";
 import {
   approveRoomConclusion,
   changeRoomRound,
@@ -33,6 +34,8 @@ import {
   patchRoomMetaOptimistic,
   rollbackOptimisticRound,
   queueRoomMembers,
+  patchRoomUiViewState,
+  useRoomUiViewState,
   useRoomMemberDraft,
   type RoomDetailCacheEntry,
 } from "../../../store/roomsStore";
@@ -49,55 +52,7 @@ export interface UseRoomSessionActionsInput {
   confirm: (opts: ConfirmOptions) => Promise<boolean>;
 }
 
-const STEWARD_MENTION_ALIASES = ["AI大管家", "AI管家", "大管家"] as const;
-const MENTION_BEFORE_RE = /[\s,，;；:：?!！？。、.()（）\[\]【】"'“”‘’「」『』《》]/;
-const MENTION_AFTER_RE = /[\s,，;；:：?!！？。、.()（）\[\]【】"'“”‘’「」『』《》]/;
-
-export function parseStewardMention(
-  prompt: string,
-  members?: readonly Pick<RoomMember, "label">[],
-): {
-  mentionsSteward: boolean;
-  promptWithoutSteward: string;
-  stewardPrompt: string;
-} {
-  const memberLabelsLower = new Set(
-    (members ?? []).map((m) => m.label.trim().toLowerCase()).filter(Boolean),
-  );
-  let mentionsSteward = false;
-  let result = "";
-  let i = 0;
-  while (i < prompt.length) {
-    if (prompt[i] === "@" && (i === 0 || MENTION_BEFORE_RE.test(prompt[i - 1]!))) {
-      const afterLower = prompt.slice(i + 1).toLowerCase();
-      let matchedLen = 0;
-      for (const alias of STEWARD_MENTION_ALIASES) {
-        const aliasLower = alias.toLowerCase();
-        if (!afterLower.startsWith(aliasLower)) continue;
-        const nextCh = afterLower[alias.length];
-        if (nextCh === undefined || MENTION_AFTER_RE.test(nextCh)) {
-          if (!memberLabelsLower.has(aliasLower)) matchedLen = alias.length;
-          break;
-        }
-      }
-      if (matchedLen > 0) {
-        mentionsSteward = true;
-        i += 1 + matchedLen;
-        if (result.length === 0 || /[ \t\n\r]$/.test(result)) {
-          while (i < prompt.length && (prompt[i] === " " || prompt[i] === "\t")) {
-            i += 1;
-          }
-        }
-        continue;
-      }
-    }
-    result += prompt[i]!;
-    i += 1;
-  }
-  const promptWithoutSteward = result.trim();
-  const stewardPrompt = promptWithoutSteward.replace(/^[,，:：;；!?！？ \t]+/, "").trim();
-  return { mentionsSteward, promptWithoutSteward, stewardPrompt };
-}
+export { parseStewardMention };
 
 export function isRunningRoomStream(stream: { phase?: string } | null | undefined): boolean {
   return stream?.phase === "started" || stream?.phase === "delta";
@@ -144,8 +99,15 @@ export function useRoomSessionActions({
   const room = detail?.room?.roomId === roomId ? detail.room : undefined;
   const [loading, setLoading] = useState(!room);
   const [loadError, setLoadError] = useState<string>();
-  const [submitting, setSubmitting] = useState(false);
-  const [judgingRound, setJudgingRound] = useState<string | null>(null);
+  const persistedUi = useRoomUiViewState(nodeId, roomId);
+  const submitting = Boolean(persistedUi.submitting);
+  const judgingRound = persistedUi.judgingRound ?? null;
+  const setSubmitting = useCallback((next: boolean) => {
+    patchRoomUiViewState(nodeId, roomId, { submitting: next });
+  }, [nodeId, roomId]);
+  const setJudgingRound = useCallback((next: string | null) => {
+    patchRoomUiViewState(nodeId, roomId, { judgingRound: next });
+  }, [nodeId, roomId]);
   const draftMembers = useRoomMemberDraft(nodeId, roomId);
   const hasPendingDraft = Boolean(draftMembers);
 
@@ -161,7 +123,7 @@ export function useRoomSessionActions({
   const activeMembers = draftMembers ?? room?.members ?? [];
   const activeStreams = useMemo(() => Object.values(detail?.activeStreams ?? {}), [detail?.activeStreams]);
   const hasActiveStreams = useMemo(() => activeStreams.some(isRunningRoomStream), [activeStreams]);
-  const canStartRound = !submitting && !hasActiveStreams && !judgingRound && !hasPendingDraft;
+  const canStartRound = !submitting && !judgingRound && (viewMode === "mention" || !hasActiveStreams);
   const memberById = useMemo(() => new Map(activeMembers.map((m) => [m.memberId, m])), [activeMembers]);
   const enabledSpeakers = useMemo(() => activeMembers.filter((m) => m.enabled !== false), [activeMembers]);
 
@@ -184,8 +146,6 @@ export function useRoomSessionActions({
   useEffect(() => {
     setLoading(!detailRef.current?.room || detailRef.current.room.roomId !== roomId);
     setLoadError(undefined);
-    setSubmitting(false);
-    setJudgingRound(null);
     sendingRef.current = false;
   }, [nodeId, roomId]);
 
@@ -205,11 +165,10 @@ export function useRoomSessionActions({
     quotedMessageIds: string[];
     onSent: () => void;
   }) {
-    if (!room || room.roomId !== roomId || !canStartRound || sendingRef.current || room.archived) return;
+    if (!room || room.roomId !== roomId || submitting || judgingRound || sendingRef.current || room.archived) return;
     const trimmed = input.prompt.trim();
     if (!trimmed) return;
 
-    const stewardEnabled = room.stewardEnabled === true;
     const stewardParsed = parseStewardMention(trimmed, activeMembers);
     const memberParsed = extractMentionedMemberIds(activeMembers, stewardParsed.promptWithoutSteward);
     const hasExplicitNormalTargets =
@@ -218,45 +177,45 @@ export function useRoomSessionActions({
       (viewMode === "mention" && Boolean(input.quotedRoundTargetMemberId && memberById.has(input.quotedRoundTargetMemberId)));
     const onlyMentionsSteward = stewardParsed.mentionsSteward && !hasExplicitNormalTargets;
 
-    if (onlyMentionsSteward) {
-      if (!stewardEnabled) {
-        toast.warning("请先打开「AI 大管家」开关再 @ 它");
-        return;
-      }
-      const explicitRoundId =
-        input.quotedRoundId ??
-        (input.quotedMessageIds.length > 0
-          ? room.messages.find((m) => m.messageId === input.quotedMessageIds[0])?.roundId
-          : undefined);
-      const ok = await summarizeReady(explicitRoundId, {
-        partial: false,
-        ...(stewardParsed.stewardPrompt ? { prompt: stewardParsed.stewardPrompt } : {}),
-      });
-      if (ok) input.onSent();
-      return;
-    }
-
     const effectiveMode: RoomMode =
-      viewMode === "mention" || (stewardParsed.mentionsSteward && hasExplicitNormalTargets) ? "mention" : viewMode;
-    const includeSteward = stewardParsed.mentionsSteward && stewardEnabled;
-    if (stewardParsed.mentionsSteward && !stewardEnabled) {
-      toast.info("「AI 大管家」开关未开启，本次仅通知已 @ 的群成员");
-    }
+      viewMode === "mention" || stewardParsed.mentionsSteward ? "mention" : viewMode;
+    const includeSteward = stewardParsed.mentionsSteward;
 
-    const resolved = resolveRoundSpeakers(
-      effectiveMode,
-      stewardParsed.promptWithoutSteward,
-      activeMembers,
-      enabledSpeakers,
-      memberById,
-      input.quotedRoundTargetMemberId,
-    );
+    const resolved = onlyMentionsSteward
+      ? { speakers: [] as RoomMember[], explicitTargetIds: [ROOM_STEWARD_MEMBER_ID] }
+      : resolveRoundSpeakers(
+          effectiveMode,
+          stewardParsed.promptWithoutSteward,
+          activeMembers,
+          enabledSpeakers,
+          memberById,
+          input.quotedRoundTargetMemberId,
+        );
     if (!resolved) {
       toast.error("请在右侧至少开启 1 位发言成员");
       onOpenDock();
       return;
     }
     const { speakers, explicitTargetIds } = resolved;
+    const targetedIds = includeSteward
+      ? [...new Set([...explicitTargetIds, ROOM_STEWARD_MEMBER_ID])]
+      : explicitTargetIds;
+    const busyTargets = activeStreams.filter(
+      (s) => targetedIds.includes(s.memberId) && isRunningRoomStream(s),
+    );
+    if (busyTargets.length > 0) {
+      const busyLabels = [
+        ...new Set(
+          busyTargets.map((s) =>
+            s.memberId === ROOM_STEWARD_MEMBER_ID
+              ? "AI大管家"
+              : (memberById.get(s.memberId)?.label ?? s.memberLabel ?? s.memberId),
+          ),
+        ),
+      ];
+      toast.info(`${busyLabels.join("、")} 正在回复中，请稍候或先向其他空闲成员提问`);
+      return;
+    }
     const optRoundId = `rnd_opt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const kind = effectiveMode === "blind" ? "blind_answer" : "mention_reply";
     const quotePayload = {
@@ -335,15 +294,18 @@ export function useRoomSessionActions({
       rollbackOptimisticRound(nodeId, room.roomId, optRoundId);
       if (activeKeyRef.current === targetKey) { toast.error(errorLabel(e)); }
     } finally {
-      if (activeKeyRef.current === targetKey) {
-        sendingRef.current = false;
-        setSubmitting(false);
-      }
+      if (activeKeyRef.current === targetKey) sendingRef.current = false;
+      setSubmitting(false);
     }
   }
 
   async function runJudge(targetRoundId: string, judgeMemberId: string) {
     if (!room || room.roomId !== roomId || !canStartRound || sendingRef.current || room.archived || !judgeMemberId) return;
+    if (activeStreams.some((s) => s.memberId === judgeMemberId && isRunningRoomStream(s))) {
+      const judgeLabel = memberById.get(judgeMemberId)?.label ?? judgeMemberId;
+      toast.info(`${judgeLabel} 正在回复中，请稍候再由其综合`);
+      return;
+    }
     const targetKey = `${nodeId}:${roomId}`;
     const judgeMember = memberById.get(judgeMemberId);
     sendingRef.current = true;
@@ -363,12 +325,26 @@ export function useRoomSessionActions({
         toast.error(errorLabel(e));
       }
     } finally {
-      if (activeKeyRef.current === targetKey) { sendingRef.current = false; setJudgingRound(null); }
+      if (activeKeyRef.current === targetKey) sendingRef.current = false;
+      setJudgingRound(null);
     }
   }
 
   async function controlRound(roundId: string, action: "retry" | "cancel") {
-    if (submitting || sendingRef.current || (action === "retry" && !canStartRound)) return;
+    if (submitting || sendingRef.current || (action === "retry" && Boolean(judgingRound))) return;
+    if (action === "retry" && room) {
+      const retryableIds = room.messages
+        .filter((m) => m.roundId === roundId && (m.kind === "blind_answer" || m.kind === "mention_reply") && m.status === "error" && m.memberId)
+        .map((m) => m.memberId!);
+      const busyRetry = activeStreams.filter(
+        (s) => (s.roundId === roundId || retryableIds.includes(s.memberId)) && isRunningRoomStream(s),
+      );
+      if (busyRetry.length > 0) {
+        const labels = [...new Set(busyRetry.map((s) => memberById.get(s.memberId)?.label ?? s.memberLabel ?? s.memberId))];
+        toast.info(`${labels.join("、")} 正在回复中，请稍候再重试`);
+        return;
+      }
+    }
     sendingRef.current = true;
     setSubmitting(true);
     try {
@@ -439,11 +415,11 @@ export function useRoomSessionActions({
     opts?: { partial?: boolean; stewardMemberId?: string; prompt?: string },
   ): Promise<boolean> {
     if (!room || room.roomId !== roomId || room.archived || judgingRound || sendingRef.current) return false;
-    if (room.stewardEnabled !== true) {
-      toast.warning("请先打开「AI 大管家」开关再 @ 它");
+    if (!opts?.partial && submitting) return false;
+    if (activeStreams.some((s) => s.memberId === ROOM_STEWARD_MEMBER_ID && isRunningRoomStream(s))) {
+      toast.info("AI大管家正在总结中，请稍候");
       return false;
     }
-    if (!opts?.partial && !canStartRound) return false;
     const targetKey = `${nodeId}:${roomId}`;
     const stewardId = opts?.stewardMemberId ?? room.stewardMemberId ?? enabledSpeakers[0]?.memberId ?? activeMembers[0]?.memberId;
     const hostMember = (stewardId ? memberById.get(stewardId) : undefined) ?? enabledSpeakers[0] ?? activeMembers[0];
@@ -465,6 +441,7 @@ export function useRoomSessionActions({
         partial: opts?.partial ?? true,
         ...(stewardId ? { stewardMemberId: stewardId } : {}),
         ...(opts?.prompt ? { prompt: opts.prompt } : {}),
+        explicit: true,
         async: true,
       };
       const res = await summarizeRoomRound(nodeId, room.roomId, payload);
@@ -484,12 +461,13 @@ export function useRoomSessionActions({
       if (activeKeyRef.current === targetKey) toast.error(errorLabel(e));
       return false;
     } finally {
-      if (activeKeyRef.current === targetKey) { sendingRef.current = false; setJudgingRound(null); }
+      if (activeKeyRef.current === targetKey) sendingRef.current = false;
+      setJudgingRound(null);
     }
   }
 
   async function retrySeat(targetRoundId: string, memberId: string) {
-    if (!room || room.roomId !== roomId || room.archived || submitting || sendingRef.current || hasPendingDraft) return;
+    if (!room || room.roomId !== roomId || room.archived || submitting || sendingRef.current) return;
     if (
       activeStreams.some(
         (s) => s.roundId === targetRoundId && s.memberId === memberId && isRunningRoomStream(s),
@@ -521,7 +499,8 @@ export function useRoomSessionActions({
         toast.error(errorLabel(e));
       }
     } finally {
-      if (activeKeyRef.current === targetKey) { sendingRef.current = false; setSubmitting(false); }
+      if (activeKeyRef.current === targetKey) sendingRef.current = false;
+      setSubmitting(false);
     }
   }
 

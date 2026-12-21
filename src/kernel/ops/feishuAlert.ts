@@ -10,7 +10,7 @@ import { createModuleStorage } from "../../infra/gateway/moduleStorage";
 import { withModuleFileLock } from "../moduleHost";
 import { isReadOnlyMachine } from "../config";
 import { day, isMicrosoftSystemTaskPath, safePath } from "./io";
-import { redactSecrets } from "./networkGuard";
+import { redactSecrets } from "./opsSanitizeGuard";
 import { registerRedactionSecrets } from "../../shared/redaction";
 import { normalizeTaskExitStatus } from "../../shared/taskExitCode";
 import {

@@ -80,6 +80,7 @@ function GavelDetail({
   busy?: string;
   onHandled: InboxHandledHandler;
 }) {
+  const [executionTicket, setExecutionTicket] = useState(ticket.execution ? ticket : undefined);
   const seconds = Math.max(0, Math.ceil((ticket.expiresAt - now) / 1000));
   const danger = ticket.category === "destructive_delete";
   const consequenceText =
@@ -94,6 +95,19 @@ function GavelDetail({
             : ticket.category === "identity_or_rules"
               ? "会直接改写助理遵守的身份设定或红线规则，请确认变更符合你的意图。"
               : "这项操作影响较大且不可轻易撤销，请确认后再执行。";
+
+  if (executionTicket?.execution) {
+    const execution = executionTicket.execution;
+    const title = execution.status === "succeeded" ? "已自动执行成功"
+      : execution.status === "failed" ? "自动执行失败" : "旧版确认单已确认";
+    return <Card data-testid="gavel-execution-receipt" className="space-y-3.5 p-4 text-sm">
+      <h3 className={execution.status === "failed" ? "font-medium text-destructive" : "font-medium"}>{title}</h3>
+      {(execution.error || execution.summary) && <p className="break-words text-xs leading-5 text-muted-foreground">{execution.error ?? execution.summary}</p>}
+      {execution.durationMs !== undefined && <p className="text-xs text-muted-foreground">执行耗时：{execution.durationMs} ms</p>}
+      {execution.auditId && <p className="break-all text-xs text-muted-foreground">审计编号：{execution.auditId}</p>}
+      <div className="flex justify-end"><Btn variant="solid" onClick={() => onHandled(item, `已完成：${shortInboxTitle(gavelTitle(ticket))}`, { undoable: false })}>关闭</Btn></div>
+    </Card>;
+  }
 
   return (
     <Card
@@ -134,8 +148,17 @@ function GavelDetail({
             void run(
               "gavel-approve",
               async () => {
-                await wb.confirmGavelTicket(item.nodeId, ticket.id);
-                onHandled(item, `已批准执行：${shortInboxTitle(gavelTitle(ticket))}`, { undoable: false });
+                const maybeTicket = (await wb.confirmGavelTicket(item.nodeId, ticket.id)) as GavelTicket | undefined;
+                const confirmed =
+                  maybeTicket && typeof maybeTicket === "object" && "execution" in maybeTicket
+                    ? maybeTicket
+                    : wb.useWorkbench.getState().gavelReceipts?.[item.nodeId + ":" + ticket.id];
+                if (confirmed?.execution) {
+                  wb.focusGavel(item.nodeId, confirmed.id);
+                  setExecutionTicket(confirmed);
+                } else {
+                  onHandled(item, `已批准执行：${shortInboxTitle(gavelTitle(ticket))}`, { undoable: false });
+                }
               },
               { reload: false },
             )

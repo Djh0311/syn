@@ -5,10 +5,8 @@ import { getNodeApiClient } from "./apiClient";
 export const metaSchema = z.record(z.string(), z.object({
   pinned: z.boolean().optional(), unread: z.boolean().optional(),
   snoozeUntil: z.number().nullable().optional(), snoozeFiredAt: z.number().nullable().optional(),
-  kanbanColumn: z.enum(["todo", "doing", "review", "done"]).nullable().optional(),
 }));
 export type UiMeta = z.infer<typeof metaSchema>;
-export type KanbanColumn = NonNullable<UiMeta[string]["kanbanColumn"]>;
 let cache: Record<string, UiMeta> = {};
 const listeners = new Set<() => void>();
 const revisions = new Map<string, number>();

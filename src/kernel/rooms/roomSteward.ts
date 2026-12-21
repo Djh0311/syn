@@ -3,8 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { httpError } from "../db";
 import {
+  parseStewardMention,
   ROOM_BOT_MEMORY_BLOCK_MAX_BYTES,
   ROOM_IDLE_DISTILL_MS,
+  ROOM_MENTION_CONTEXT_BUDGET_CHARS,
   ROOM_STEWARD_DEFAULT_LABEL,
   ROOM_STEWARD_MEMBER_ID,
   StewardStructuredSummarySchema,
@@ -17,12 +19,60 @@ import {
   type StewardFollowUpChip,
   type StewardStructuredSummary,
 } from "../../shared/contracts/rooms";
-import { resolveRoundParticipantBotIds } from "./roomRoundHelpers";
+import { buildQuotedDiscussionPrompt } from "./roomQuoteBuilder";
+import { buildLightweightHistoryContext, resolveRoundParticipantBotIds } from "./roomRoundHelpers";
 import type { RoomBotMemoryWriter } from "./roomSubchannelTypes";
 import type { RoomService } from "./roomService";
 
 export const STEWARD_MEMBER_ID = ROOM_STEWARD_MEMBER_ID;
 export const STEWARD_LABEL = ROOM_STEWARD_DEFAULT_LABEL;
+
+export { parseStewardMention };
+const mentionBoundary = /[\s,，;；:：?!！？。、.()（）\[\]【】"'“”‘’「」『』《》]/;
+
+export function resolveMentionTargets(
+  members: readonly RoomMember[],
+  prompt: string,
+  explicitTargetIds?: readonly string[],
+): RoomMember[] {
+  const byId = new Map(members.map((member) => [member.memberId, member]));
+  if (explicitTargetIds?.length) {
+    const selectedIds = new Set<string>();
+    for (const id of explicitTargetIds) {
+      if (id === ROOM_STEWARD_MEMBER_ID) continue;
+      if (!byId.has(id)) throw httpError(400, "未找到指定成员：" + id);
+      selectedIds.add(id);
+    }
+    return members.filter((member) => selectedIds.has(member.memberId));
+  }
+  const selectedIds = new Set<string>();
+  if (/(?:^|[\s,，;；:：?!！？。、.()（）\[\]【】"'“”‘’「」『』《》])@(?:all|全体成员|全体)(?=$|[\s,，;；:：?!！？。、.()（）\[\]【】"'“”‘’「」『』《》])/i.test(prompt)) {
+    for (const member of members) if (member.enabled !== false) selectedIds.add(member.memberId);
+  }
+  const candidates = members
+    .flatMap((member) => [{ key: member.label.trim(), memberId: member.memberId }, { key: member.memberId.trim(), memberId: member.memberId }])
+    .filter((candidate) => candidate.key.length > 0)
+    .sort((a, b) => b.key.length - a.key.length);
+  for (let i = 0; i < prompt.length; i++) {
+    if (prompt[i] !== "@") continue;
+    if (i > 0 && !mentionBoundary.test(prompt[i - 1]!)) continue;
+    const after = prompt.slice(i + 1);
+    for (const candidate of candidates) {
+      if (!after.toLowerCase().startsWith(candidate.key.toLowerCase())) continue;
+      const next = after[candidate.key.length];
+      if (next === undefined || mentionBoundary.test(next)) {
+        selectedIds.add(candidate.memberId);
+        break;
+      }
+    }
+  }
+  const resolved = members.filter((member) => selectedIds.has(member.memberId));
+  if (resolved.length) return resolved;
+  if (parseStewardMention(prompt, members).mentionsSteward) return [];
+  const enabledFallback = members.filter((member) => member.enabled !== false);
+  if (!enabledFallback.length) throw httpError(400, "请至少开启 1 位发言成员");
+  return enabledFallback;
+}
 
 export function isStewardEnabled(room: Pick<DiscussionRoom, "stewardEnabled">): boolean {
   return room.stewardEnabled === true;
@@ -102,6 +152,50 @@ export function formatSeatTag(members: readonly RoomMember[], msg: RoomMessage):
   return `[${seatNo}${label}]`;
 }
 
+export function buildStewardReferencedContext(params: {
+  room: DiscussionRoom;
+  unrevealedRoundIds?: readonly string[];
+  stagedMessageIds?: ReadonlySet<string>;
+  roundId: string;
+  userQuestion: string;
+  quotedMessageIds?: readonly string[];
+  quotedRoundId?: string;
+}): string | undefined {
+  const unrevealedSet = new Set(params.unrevealedRoundIds ?? params.room.unrevealedRoundIds ?? []);
+  const eligibleMsgs = params.room.messages.filter((m) => {
+    if (m.roundId === params.roundId) return false;
+    if (unrevealedSet.has(m.roundId)) return false;
+    if (params.stagedMessageIds?.has(m.messageId)) return false;
+    return true;
+  });
+  const sections: string[] = [];
+  if (params.quotedMessageIds?.length || params.quotedRoundId) {
+    const quoted = buildQuotedDiscussionPrompt({
+      room: { ...params.room, messages: eligibleMsgs, unrevealedRoundIds: [...unrevealedSet] },
+      userPrompt: params.userQuestion,
+      quotedMessageIds: params.quotedMessageIds,
+      quotedRoundId: params.quotedRoundId,
+      blockedMessageIds: params.stagedMessageIds,
+    });
+    if (quoted.hasQuotes && quoted.quoteBlock.trim()) {
+      sections.push(`用户显式引用的过往讨论内容：\n${quoted.quoteBlock.trim()}`);
+    }
+  }
+  const historyMsgs = eligibleMsgs.filter(
+    (m) =>
+      m.kind === "user" ||
+      m.kind === "steward_summary" ||
+      m.kind === "judge_summary" ||
+      m.kind === "conclusion_approved" ||
+      ((m.kind === "blind_answer" || m.kind === "mention_reply") && m.status === "ok" && m.content.trim().length > 0),
+  );
+  const recentHistory = buildLightweightHistoryContext(historyMsgs, ROOM_MENTION_CONTEXT_BUDGET_CHARS);
+  if (recentHistory.trim()) {
+    sections.push(`近期已落盘公开讨论上下文（可供参考汇总）：\n${recentHistory.trim()}`);
+  }
+  return sections.length ? sections.join("\n\n") : undefined;
+}
+
 export function buildStewardSynthesisPrompt(params: {
   room: DiscussionRoom;
   roundId: string;
@@ -110,8 +204,9 @@ export function buildStewardSynthesisPrompt(params: {
   partial?: boolean;
   lateUpdatedFromSeats?: readonly string[];
   extraPrompt?: string;
+  referencedContext?: string;
 }): string {
-  const { room, userQuestion, answers, partial, lateUpdatedFromSeats, extraPrompt } = params;
+  const { room, userQuestion, answers, partial, lateUpdatedFromSeats, extraPrompt, referencedContext } = params;
   const blocks = answers.map((a) => {
     const seatTag = formatSeatTag(room.members, a);
     const meta = [a.entryId ?? "", a.modelId ?? ""].filter(Boolean).join(" / ");
@@ -122,8 +217,11 @@ export function buildStewardSynthesisPrompt(params: {
   const parts = [
     `你是多模型讨论组「${room.title}」的 AI 管家（顺从型幕僚，不越权拍板，不自动 @ 任何成员发言）。`,
     room.topic ? `讨论背景：${room.topic}` : "",
-    `本轮问题：\n${userQuestion}`,
-    `各席位有效回答（请在引用观点时严格标注席位编号，如 [#1 成员名]、[#2 成员名]）：\n\n${blocks.join("\n\n")}`,
+    "本轮问题：\n" + (userQuestion || "（用户尚未补充问题，请依据讨论主题直接作答）"),
+    answers.length
+      ? "各席位有效回答（请在引用观点时严格标注席位编号，如 [#1 成员名]、[#2 成员名]）：\n\n" + blocks.join("\n\n")
+      : "",
+    referencedContext?.trim() ? referencedContext.trim() : "",
     partial ? "注意：当前为「先按已答完的总结」部分汇总，仍有其他席位正在作答中。" : "",
     lateUpdatedFromSeats?.length
       ? `补充说明：以下席位刚刚晚到完成作答（${lateUpdatedFromSeats.join("、")}），请将其观点吸收进本次更新汇总。`

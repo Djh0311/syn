@@ -3,7 +3,7 @@ import path from "node:path";
 import { SingleflightSwrCache } from "../../infra/singleflight";
 import { redactSecrets } from "../../shared/redaction";
 import { loadRuntimeSettings } from "../config";
-import { assertSafeTarget } from "./networkGuard";
+import { assertSafeTarget } from "./opsSanitizeGuard";
 import type { OpsKomariNodeItem, OpsKomariResponse } from "./types";
 
 const KOMARI_CACHE_TTL_MS = 15_000;

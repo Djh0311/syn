@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { Ban, KeyRound, ShieldAlert } from "lucide-react";
 import { canCombine1mAndFast, type LennyModelMeta } from "../../../shared/contracts/lenny";
 import { evaluateProjectSensitivity, type ProjectSensitivityResult } from "../../../shared/projectSensitivity";
@@ -96,17 +97,53 @@ function selectActiveProjectTuple(state: WorkbenchState): {
   };
 }
 
+function selectProjectTuple(state: WorkbenchState, explicitProjectId?: string | null): {
+  projectName: string;
+  projectCwd: string;
+  kbDir: string;
+} {
+  const wanted = explicitProjectId?.trim();
+  if (!wanted) return selectActiveProjectTuple(state);
+  for (const node of Object.values(state.nodes)) {
+    const project = node.snapshot?.projects.find((item) => item.projectId === wanted);
+    if (project) {
+      return {
+        projectName: project.name ?? "",
+        projectCwd: project.cwd ?? "",
+        kbDir: node.snapshot?.settings?.kbDir ?? "",
+      };
+    }
+  }
+  return selectActiveProjectTuple(state);
+}
+
+export function isPureLaborModelBlocked(model: Pick<AcpModelDescriptor, "modelId" | "isApiKeyModel" | "apiKeyGroup"> | null | undefined, sensitive: boolean): boolean {
+  return sensitive && classifyLennyModel(model ?? { modelId: "" }) === "pure_labor";
+}
+
+export function useProjectSensitivity(projectId?: string | null): ProjectSensitivityResult {
+  const projectName = useWorkbench((state) => selectProjectTuple(state, projectId).projectName);
+  const projectCwd = useWorkbench((state) => selectProjectTuple(state, projectId).projectCwd);
+  const kbDir = useWorkbench((state) => selectProjectTuple(state, projectId).kbDir);
+  return useMemo(
+    () => evaluateProjectSensitivity({ projectName, projectCwd, kbDir }),
+    [projectName, projectCwd, kbDir],
+  );
+}
+
 export function useCurrentWorkbenchProjectSensitivity(
   explicitReason?: string | null,
 ): ProjectSensitivityResult {
-  const projectName = useWorkbench((s) => selectActiveProjectTuple(s).projectName);
-  const projectCwd = useWorkbench((s) => selectActiveProjectTuple(s).projectCwd);
-  const kbDir = useWorkbench((s) => selectActiveProjectTuple(s).kbDir);
-  if (explicitReason !== undefined) {
-    const trimmed = typeof explicitReason === "string" ? explicitReason.trim() : "";
-    return trimmed ? { sensitive: true, reason: trimmed } : { sensitive: false, reason: null };
-  }
-  return evaluateProjectSensitivity({ projectName, projectCwd, kbDir });
+  const projectName = useWorkbench((state) => selectActiveProjectTuple(state).projectName);
+  const projectCwd = useWorkbench((state) => selectActiveProjectTuple(state).projectCwd);
+  const kbDir = useWorkbench((state) => selectActiveProjectTuple(state).kbDir);
+  return useMemo(() => {
+    if (explicitReason !== undefined) {
+      const trimmed = typeof explicitReason === "string" ? explicitReason.trim() : "";
+      return trimmed ? { sensitive: true, reason: trimmed } : { sensitive: false, reason: null };
+    }
+    return evaluateProjectSensitivity({ projectName, projectCwd, kbDir });
+  }, [explicitReason, projectName, projectCwd, kbDir]);
 }
 
 export function splitLennySubscriptionAndApiKeyModels<

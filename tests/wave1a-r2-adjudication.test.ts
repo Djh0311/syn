@@ -164,12 +164,12 @@ describe("Wave 1A Round 2 Adjudication Regressions", () => {
     slowMention.resolve();
     for (let i = 0; i < 50; i++) {
       const st = service.getRoom(mentionRoom.roomId).messages.filter((m) => m.kind === "steward_summary");
-      if (st[0]?.content.includes("含慢席完整共识")) break;
+      if (st.at(-1)?.content.includes("含慢席完整共识")) break;
       await new Promise((r) => setTimeout(r, 15));
     }
     const finalStewards = service.getRoom(mentionRoom.roomId).messages.filter((m) => m.kind === "steward_summary");
-    expect(finalStewards).toHaveLength(1);
-    expect(finalStewards[0]?.content).toContain("含慢席完整共识");
+    expect(finalStewards).toHaveLength(2);
+    expect(finalStewards.at(-1)?.content).toContain("含慢席完整共识");
   });
 
   it("P1-03 & P1-08 & P1-R2-02 & P2-01 & P1-R2-03: quoted auto-approval isolation, seq-span history digest, queued account switch, server monotonic draft, and seq-ordered store merge", async () => {

@@ -296,7 +296,8 @@ test("account lifecycle through HTTP, audited inverses and caller-bound deletion
     token: (await client.issueToken({ caller: "bot", label: "fixture" })).token,
   });
   await expect(bot.confirmGavelTicket(blocked.ticket.id)).rejects.toMatchObject({ status: 403 });
-  await client.confirmGavelTicket(blocked.ticket.id);
+  // v0.3.13 explicit two-step mode for caller-bound withGavelTicket retry & replay-409 guard
+  await client.confirmGavelTicket(blocked.ticket.id, { autoExecute: false });
   await mcp.withGavelTicket(blocked.ticket.id).gatewayAccountDelete(ident);
   await expect(mcp.withGavelTicket(blocked.ticket.id).gatewayAccountDelete(ident)).rejects.toMatchObject({
     status: 409,
@@ -1309,7 +1310,7 @@ test("retains external successes when post-action refresh or local deletion clea
     warning: "仅在 Syn 展示与自动续跑生效",
   });
   const ticket = await client.gatewayAccountDelete(input).catch((e) => e.ticket);
-  await client.confirmGavelTicket(ticket.id);
+  await client.confirmGavelTicket(ticket.id, { autoExecute: false });
   expect(await client.withGavelTicket(ticket.id).gatewayAccountDelete(input)).toMatchObject({
     ok: true,
     warning: expect.any(String),

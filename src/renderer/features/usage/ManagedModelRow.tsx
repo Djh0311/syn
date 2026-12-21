@@ -2,6 +2,7 @@ import { useState } from "react";
 import { ChevronRight, Sparkles } from "lucide-react";
 import { Btn, Switch, Tag, cn } from "../../ui";
 import { ModelVendorIcon } from "../../widgets/BrandIcons";
+import { lookupModelRoleTag } from "../../../shared/modelRoleTags";
 import { withParts, type ManagedModel } from "./managedModels";
 
 export function ManagedModelRow({
@@ -24,6 +25,7 @@ export function ManagedModelRow({
     ? [...new Set(row.parts.map(p => p.label))].join("、")
     : row.providerId ? "此 API Key" : "该入口全部账号";
   const scope = [machine, row.sourceLabel, range].filter(Boolean).join(" · ");
+  const roleTag = compact ? undefined : lookupModelRoleTag(row.id);
   const blocked = disabled || !row.parts.length;
   return (
     <div
@@ -41,6 +43,7 @@ export function ManagedModelRow({
             {row.ctx && <span className="num text-[10px] text-muted-foreground">{row.ctx}</span>}
             {showSource && <span className="truncate rounded bg-secondary px-1.5 py-0.5 text-[11px]" data-testid="switchboard-source-tag">{row.sourceLabel}</span>}
           </div>
+          {roleTag && <p className="max-w-full truncate text-[10px] text-muted-foreground" title={roleTag.shortTag}>{roleTag.shortTag}</p>}
           {row.description && <p className="mt-0.5 line-clamp-2 text-[11px] text-muted-foreground" title={row.description}>{row.description}</p>}
           <div className="mt-0.5 break-words text-[11px] text-muted-foreground" title={scope}>
             {showSource ? [machine, range].filter(Boolean).join(" · ") : scope}

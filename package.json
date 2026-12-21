@@ -1,6 +1,6 @@
 {
   "name": "syn-v2",
-  "version": "0.3.12",
+  "version": "0.3.13",
   "private": true,
   "type": "module",
   "main": "dist/main/main.cjs",
@@ -31,6 +31,7 @@
     "@sentry/browser": "^11.20.0",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
+    "mermaid": "^13.0.0",
     "three": "^0.187.0",
     "ws": "^8.21.0",
     "zod": "^4.4.3"

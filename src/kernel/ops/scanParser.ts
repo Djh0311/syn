@@ -7,7 +7,7 @@ import {
   inventoryLines,
   isCredentialPath,
   redactSecrets,
-} from "./networkGuard";
+} from "./opsSanitizeGuard";
 import type {
   CronReadStatus,
   FleetDeviceDetail,

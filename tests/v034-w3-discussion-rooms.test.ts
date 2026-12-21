@@ -154,7 +154,6 @@ describe("RoomStore unbounded JSONL persistence & security", () => {
     }));
     const afterCount = store.appendMessages(room.roomId, batch620).room;
     expect(afterCount.messages).toHaveLength(620);
-    expect(afterCount.trimmedCount).toBe(0);
     expect(afterCount.messages[0].messageId).toBe("msg-0");
 
     const bigPayload = "A".repeat(90 * 1024);
@@ -166,7 +165,6 @@ describe("RoomStore unbounded JSONL persistence & security", () => {
     const afterBytes = store.appendMessages(room.roomId, bigBatch).room;
     const jsonlSize = fs.statSync(path.join(dir, "modules", "rooms", `room-${room.roomId}.jsonl`)).size;
     expect(jsonlSize).toBeGreaterThan(600 * 1024);
-    expect(afterBytes.trimmedCount).toBe(0);
     expect(afterBytes.messages).toHaveLength(628);
     expect(store.get(room.roomId).messages.at(-1)?.messageId).toBe("big-7");
 
@@ -179,7 +177,8 @@ describe("RoomStore unbounded JSONL persistence & security", () => {
     }), "utf8");
     const legacyRoom = store.get(legacyId);
     expect(legacyRoom.title).toBe("旧版只读组");
-    expect(legacyRoom.trimmedCount).toBe(2);
+    expect(legacyRoom).not.toHaveProperty("trimmedCount");
+    expect(legacyRoom.messages).toHaveLength(1);
     expect(fs.existsSync(path.join(dir, "modules", "rooms", `room-${legacyId}.meta.json`))).toBe(false);
     expect(fs.existsSync(legacyPath)).toBe(true);
   });
@@ -767,7 +766,6 @@ describe("Frontend CreateRoomModal, BotSidebarPane & DiscussionRoomView UI", () 
       mode: "blind",
       members: SAMPLE_MEMBERS.slice(0, 2),
       archived: false,
-      trimmedCount: 0,
       messages: [
         {
           messageId: "ma-1",
@@ -788,7 +786,6 @@ describe("Frontend CreateRoomModal, BotSidebarPane & DiscussionRoomView UI", () 
       mode: "blind",
       members: SAMPLE_MEMBERS.slice(0, 2),
       archived: false,
-      trimmedCount: 0,
       messages: [
         {
           messageId: "mb-1",

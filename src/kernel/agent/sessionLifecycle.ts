@@ -16,6 +16,7 @@ import {
   type ThreadRecord,
 } from "../../shared/protocol";
 import { redactSecrets } from "../../shared/redaction";
+import { isSameBaseModelId, normalizeBaseModelId } from "../../shared/modelIdentity";
 import type { LennyTurnGatewayReceipt } from "./routeAttribution";
 import { startLennySessionProxy, type ActiveTurnTrace, type LennySessionProxy } from "./lennySessionProxy";
 import { isPureLaborThreadModel, PureLaborSession } from "./pureLaborSession";
@@ -811,14 +812,14 @@ export async function ensureSessionConnected(
     const runtime = host.meta.runtime(id, { cliVersion: s.cliVersion });
     host.bus.emit({ type: "thread-runtime-updated", threadId: id, runtime });
   }
-  if (
-    !internal &&
-    (rebuiltLiveSession ||
-      restored ||
-      Boolean(thread.acpSessionId) ||
-      thread.usageUsed != null ||
-      thread.usageSize != null)
-  ) {
+  const modelChanged = Boolean(
+    normalizeBaseModelId(thread.modelId) &&
+      normalizeBaseModelId(s.model) &&
+      !isSameBaseModelId(thread.modelId, s.model),
+  );
+  const lostPersistedSession =
+    !restored && (Boolean(thread.acpSessionId) || thread.usageUsed != null || thread.usageSize != null);
+  if (!internal && (rebuiltLiveSession || modelChanged || lostPersistedSession)) {
     invalidateContextUsage(host, id, "reconnected", s.model ?? thread.modelId ?? null);
   }
   for (const m of s.earlyUpdates ?? []) host.receive(id, s, m);

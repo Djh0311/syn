@@ -295,14 +295,14 @@ describe("Astra R1 Follow-up Regressions · Discussion Rooms (3.1–3.7)", () =>
     const msgA = sumA.newMessages[0] as RoomMessage;
     const hashA = msgA.summaryHash ?? computeRoomSummaryHash(msgA);
 
-    // Late seat arrives and updates the EXACT SAME summary message in-place to B
+    // Late seat arrives and appends a new steward summary B (append-only, never overwrites A in-place)
     await service.appendMessages(room.roomId, [
       { messageId: "a2", kind: "mention_reply", roundId: "r1", mode: "mention", memberId: "m2", botId: "bot-b", content: "晚到重大反对", lateArrival: true, status: "ok", createdAt: STAMP },
     ]);
     summaryText = "## 共识\n- 方案B：彻底重构数据库\n## 待拍板\n- 是否停机迁移";
     const sumB = await runner.summarizeRound(room.roomId, { roundId: "r1" });
     const msgB = sumB.newMessages[0] as RoomMessage;
-    expect(msgB.messageId).toBe(msgA.messageId);
+    expect(msgB.messageId).not.toBe(msgA.messageId);
     expect(msgB.summaryHash ?? computeRoomSummaryHash(msgB)).not.toBe(hashA);
 
     // Path 1: Button approve with seen A summaryHash -> 409
@@ -941,7 +941,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
         }),
       },
     );
-    expect(verifiedRes.exportReceipt.dispatchStatus).toBe("accepted");
+    expect(verifiedRes.exportReceipt.dispatchStatus).toBe("completed");
     expect(verifiedRes.exportReceipt.dispatchId).toBe(dispatchId);
 
     const loggedDispatchRuns = fs

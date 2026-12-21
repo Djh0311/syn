@@ -1086,11 +1086,38 @@ describe("Wave 2A/2B · A1 混乱目录找对主计划四项盲区补洞（本�
       ),
     ).toBe(true);
 
-    // 实跑主仓 syn-v2 真实 docs/harness/，确认正常返回 status: "ok" 零误报
+    // 对照隔离夹具：plan.md 已带锚点指向最新总纲，且 next/ 中仅有更早的历史方案时返回 status: "ok" 零误报
+    const cleanDir = createTempDir("wave2b-plan-clean-anchored-");
+    const cleanPlan = writeFile(
+      cleanDir,
+      "docs/harness/plan.md",
+      ["# 计划", "", "接手只看 [当前总纲](next/v2-current.md#execution)。", ""].join("\n"),
+    );
+    const cleanOld = writeFile(
+      cleanDir,
+      "docs/harness/next/v1-legacy.md",
+      ["# 旧版方案", "", "## 阶段一", "历史内容。", ""].join("\n"),
+    );
+    const cleanCur = writeFile(
+      cleanDir,
+      "docs/harness/next/v2-current.md",
+      ["# 当前总纲", "", '<a id="execution"></a>', "## 当前执行", "现役范围。", ""].join("\n"),
+    );
+    fs.utimesSync(cleanOld, oldSec, oldSec);
+    fs.utimesSync(cleanPlan, newSec, newSec);
+    fs.utimesSync(cleanCur, newSec, newSec);
+    const cleanResolved = ProjectHarnessPlanResolutionSchema.parse(resolveProjectHarnessPlan(cleanDir));
+    expect(cleanResolved.status).toBe("ok");
+    expect(cleanResolved.conflicts).toEqual([]);
+    expect(cleanResolved.masterPlan?.relPath).toBe("docs/harness/next/v2-current.md");
+    expect(cleanResolved.masterPlan?.anchor).toBe("execution");
+
+    // 实跑主仓 syn-v2 真实 docs/harness/：校验命中当前现役总纲且盲区 ③（未挂入 next/ 方案）零误报
+    // （注：当前 plan.md 首段使用「本波执行方案正本」且未带 #anchor，正文中提及 `AGENTS.md`，
+    // 解析器按规则报 ambiguous_stage 提醒属预期，但不应误报 missing_target 或「未挂入 plan.md」）
     const selfResolved = ProjectHarnessPlanResolutionSchema.parse(resolveProjectHarnessPlan(process.cwd()));
-    expect(selfResolved.status).toBe("ok");
-    expect(selfResolved.conflicts).toEqual([]);
-    expect(selfResolved.masterPlan?.relPath).toBe("docs/harness/next/syn-wave3-review-2026-12-17/plan-review.md");
-    expect(selfResolved.masterPlan?.anchor).toBe("execution");
+    expect(selfResolved.masterPlan?.relPath).toBe("docs/harness/next/plan-v0313-bugfix-and-release-2026-12-22.md");
+    expect(selfResolved.conflicts.some((c) => c.message.includes("未挂入 plan.md"))).toBe(false);
+    expect(selfResolved.conflicts.some((c) => c.code !== "ambiguous_stage")).toBe(false);
   });
 });

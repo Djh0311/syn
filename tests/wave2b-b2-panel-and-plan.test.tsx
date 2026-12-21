@@ -1110,7 +1110,6 @@ describe("Wave 2B B2 · 讨论组导出与转待办真接缝、面板 UI、设�
       ],
       approvals: [],
       exports: [],
-      trimmedCount: 0,
       messages: [
         {
           messageId: "msg-u1",

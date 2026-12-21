@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import type {
   ActiveRoomMemberStream, DiscussionRoom, DiscussionRoomDetailResponse, DiscussionRoomSummary,
+  RoomApprovalRecord, RoomConclusionExportReceipt, RoomDispatchStatus,
   RoomMember, RoomMessage, RoomRoundResponse, RoomStreamWsEvent, RoomUpdatedWsEvent,
 } from "../../shared/contracts/rooms";
 import { registerRoomsWsHooks } from "./roomsWsBridge";
@@ -12,6 +13,17 @@ import { clearDiscussionRoom, getRoom, getSelectedRoomSnapshot, listRooms, updat
 export const ROOMS_STALE_MS = 30_000;
 export const ROOMS_REQUEST_TIMEOUT_MS = 4_000;
 export const MAX_ROOM_DETAIL_CACHE = 24;
+
+export interface RoomUiViewState {
+  scrollTop?: number;
+  expandedMemberId?: string | null;
+  highlightedRoundId?: string | null;
+  viewMode?: "blind" | "mention";
+  layoutMode?: "chat" | "grid";
+  submitting?: boolean;
+  judgingRound?: string | null;
+}
+const EMPTY_UI_VIEW_STATE: RoomUiViewState = Object.freeze({});
 
 export interface NodeRoomsSummarySlice { items: DiscussionRoomSummary[]; loadedAt: number; loading: boolean; error?: string }
 export interface RoomDetailCacheEntry {
@@ -26,6 +38,7 @@ export interface RoomDetailCacheEntry {
 const listeners = new Set<() => void>();
 let summariesByNode: Record<string, NodeRoomsSummarySlice> = {};
 const detailsByKey = new Map<string, RoomDetailCacheEntry>();
+const uiViewByKey = new Map<string, RoomUiViewState>();
 const inFlightSummaryByNode = new Map<string, Promise<void>>();
 interface InFlightSummaryOverlay {
   upserted: Map<string, DiscussionRoomSummary>;
@@ -71,6 +84,37 @@ function touchDetail(key: string, entry: RoomDetailCacheEntry): void {
   }
 }
 
+function touchUiView(key: string, state: RoomUiViewState): void {
+  uiViewByKey.delete(key);
+  uiViewByKey.set(key, state);
+  while (uiViewByKey.size > MAX_ROOM_DETAIL_CACHE) {
+    const oldest = uiViewByKey.keys().next().value;
+    if (oldest === undefined) break;
+    uiViewByKey.delete(oldest);
+  }
+}
+
+export function getRoomUiViewState(nodeId: string, roomId: string): RoomUiViewState {
+  const key = detailKey(nodeId, roomId);
+  return uiViewByKey.get(key) ?? EMPTY_UI_VIEW_STATE;
+}
+
+export function patchRoomUiViewState(nodeId: string, roomId: string, patch: Partial<RoomUiViewState>): void {
+  const key = detailKey(nodeId, roomId);
+  touchUiView(key, { ...(uiViewByKey.get(key) ?? EMPTY_UI_VIEW_STATE), ...patch });
+  emit();
+}
+
+export function setRoomScrollTop(nodeId: string, roomId: string, scrollTop: number): void {
+  const key = detailKey(nodeId, roomId);
+  touchUiView(key, { ...(uiViewByKey.get(key) ?? EMPTY_UI_VIEW_STATE), scrollTop });
+}
+
+export function useRoomUiViewState(nodeId: string, roomId: string): RoomUiViewState {
+  const key = detailKey(nodeId, roomId);
+  return useSyncExternalStore(subscribe, () => uiViewByKey.get(key) ?? EMPTY_UI_VIEW_STATE, () => EMPTY_UI_VIEW_STATE);
+}
+
 function toSummary(room: DiscussionRoom | DiscussionRoomSummary): DiscussionRoomSummary {
   if ("messageCount" in room) return room;
   return {
@@ -81,7 +125,7 @@ function toSummary(room: DiscussionRoom | DiscussionRoomSummary): DiscussionRoom
     ...(room.targetProjectId !== undefined ? { targetProjectId: room.targetProjectId } : {}),
     ...(room.lastSeq !== undefined ? { lastSeq: room.lastSeq } : {}),
     members: room.members,
-    archived: room.archived, messageCount: room.messages.length, trimmedCount: room.trimmedCount,
+    archived: room.archived, messageCount: room.messages.length,
     createdAt: room.createdAt, updatedAt: room.updatedAt,
   };
 }
@@ -103,6 +147,71 @@ function upsertMsg(messages: RoomMessage[], next: RoomMessage): RoomMessage[] {
   const copy = messages.slice();
   copy[idx] = next;
   return copy;
+}
+
+function dispatchStatusPriority(status?: RoomDispatchStatus): number {
+  switch (status) {
+    case "completed": return 5;
+    case "failed": return 5;
+    case "running": return 4;
+    case "accepted": return 3;
+    case "queued": return 2;
+    case "unverified": return 1;
+    case "not_dispatched": return 0;
+    default: return 0;
+  }
+}
+
+function receiptFreshnessTs(receipt: RoomConclusionExportReceipt): string {
+  let latest = receipt.exportedAt ?? "";
+  if (receipt.dispatchUpdatedAt && receipt.dispatchUpdatedAt > latest) latest = receipt.dispatchUpdatedAt;
+  if (receipt.dispatchCompletedAt && receipt.dispatchCompletedAt > latest) latest = receipt.dispatchCompletedAt;
+  return latest;
+}
+
+function pickNewerExportReceipt(
+  existing: RoomConclusionExportReceipt,
+  incoming: RoomConclusionExportReceipt,
+): RoomConclusionExportReceipt {
+  const existingTs = receiptFreshnessTs(existing);
+  const incomingTs = receiptFreshnessTs(incoming);
+  if (existing.dispatchId && incoming.dispatchId && existing.dispatchId !== incoming.dispatchId) {
+    return incomingTs >= existingTs ? incoming : existing;
+  }
+  const existingPrio = dispatchStatusPriority(existing.dispatchStatus);
+  const incomingPrio = dispatchStatusPriority(incoming.dispatchStatus);
+  if (incomingPrio !== existingPrio) {
+    return incomingPrio > existingPrio ? incoming : existing;
+  }
+  return incomingTs >= existingTs ? incoming : existing;
+}
+
+function mergeExportReceipts(
+  existing?: readonly RoomConclusionExportReceipt[],
+  incoming?: readonly RoomConclusionExportReceipt[],
+): RoomConclusionExportReceipt[] | undefined {
+  if (existing === undefined && incoming === undefined) return undefined;
+  const byId = new Map<string, RoomConclusionExportReceipt>();
+  for (const item of existing ?? []) byId.set(item.exportId, item);
+  for (const item of incoming ?? []) {
+    const prev = byId.get(item.exportId);
+    byId.set(item.exportId, prev ? pickNewerExportReceipt(prev, item) : item);
+  }
+  return [...byId.values()];
+}
+
+function mergeApprovals(
+  existing?: readonly RoomApprovalRecord[],
+  incoming?: readonly RoomApprovalRecord[],
+): RoomApprovalRecord[] | undefined {
+  if (existing === undefined && incoming === undefined) return undefined;
+  const byId = new Map<string, RoomApprovalRecord>();
+  for (const item of existing ?? []) byId.set(item.approvalId, item);
+  for (const item of incoming ?? []) {
+    const prev = byId.get(item.approvalId);
+    byId.set(item.approvalId, prev && prev.approvedAt > item.approvedAt ? prev : item);
+  }
+  return [...byId.values()];
 }
 
 export function useNodeRoomSummaries(): Record<string, NodeRoomsSummarySlice> {
@@ -155,6 +264,7 @@ async function saveRoomMembers(nodeId: string, roomId: string) {
 export interface ApplyRoomDetailOptions {
   preserveRoomMeta?: boolean;
   preserveLiveStreams?: boolean;
+  clearedStreamKeys?: ReadonlySet<string>;
 }
 
 export function applyRoomDetail(
@@ -251,6 +361,7 @@ export function applyRoomDetail(
   }
   if ((preserveLiveStreams || isStaleDetail) && cur) {
     for (const [sk, curStream] of Object.entries(cur.activeStreams)) {
+      if (opts?.clearedStreamKeys?.has(sk)) continue;
       if (activeStreams[sk] || isStreamSettled(curStream)) continue;
       if (isRunningStream(curStream) || (curStream.masked && curStream.kind === "blind_answer")) {
         activeStreams[sk] = curStream;
@@ -268,7 +379,6 @@ export function applyRoomDetail(
         ...(cur.room.roomMemoryUpdatedAt === undefined && incomingRoom.roomMemoryUpdatedAt !== undefined
           ? { roomMemoryUpdatedAt: incomingRoom.roomMemoryUpdatedAt }
           : {}),
-        trimmedCount: Math.max(cur.room.trimmedCount ?? 0, incomingRoom.trimmedCount ?? 0),
         ...(cur.room.lastSeq !== undefined || incomingRoom.lastSeq !== undefined
           ? { lastSeq: Math.max(cur.room.lastSeq ?? 0, incomingRoom.lastSeq ?? 0) }
           : {}),
@@ -277,8 +387,23 @@ export function applyRoomDetail(
       }
     : incomingRoom;
   const nextUnrevealed = baseRoom.unrevealedRoundIds?.filter((roundId) => !revealedRoundIds.has(roundId));
+  const mergedExports = mergeExportReceipts(cur?.room.exports, incomingRoom.exports);
+  const mergedApprovals = mergeApprovals(cur?.room.approvals, incomingRoom.approvals);
+  const preserveNonRegressive = Boolean(cur && (isStaleDetail || preserveLiveMutations));
+  const nextLastSeq =
+    preserveNonRegressive && cur && (cur.room.lastSeq !== undefined || incomingRoom.lastSeq !== undefined)
+      ? Math.max(cur.room.lastSeq ?? 0, incomingRoom.lastSeq ?? 0)
+      : baseRoom.lastSeq;
+  const nextUpdatedAt =
+    preserveNonRegressive && cur && cur.room.updatedAt >= baseRoom.updatedAt
+      ? cur.room.updatedAt
+      : baseRoom.updatedAt;
   const nextRoom: DiscussionRoom = {
     ...baseRoom,
+    ...(nextLastSeq !== undefined ? { lastSeq: nextLastSeq } : {}),
+    updatedAt: nextUpdatedAt,
+    ...(mergedExports !== undefined ? { exports: mergedExports } : {}),
+    ...(mergedApprovals !== undefined ? { approvals: mergedApprovals } : {}),
     ...(baseRoom.unrevealedRoundIds !== undefined ? { unrevealedRoundIds: nextUnrevealed } : {}),
     messages: mergedMessages,
   };
@@ -295,20 +420,110 @@ export function applyRoomDetail(
 }
 
 export function applyRoomSummaryUpsert(nodeId: string, room: DiscussionRoom | DiscussionRoomSummary): void {
-  const summary = toSummary(room);
+  const key = detailKey(nodeId, room.roomId);
+  const existing = detailsByKey.get(key);
+  let effectiveRoom: DiscussionRoom | undefined;
+  if (existing && !("messageCount" in room)) {
+    const isStaleBySeq = Boolean(
+      typeof existing.room.lastSeq === "number" &&
+        typeof room.lastSeq === "number" &&
+        room.lastSeq < existing.room.lastSeq,
+    );
+    const isStaleByTime = Boolean(
+      existing.room.updatedAt &&
+        room.updatedAt &&
+        room.updatedAt < existing.room.updatedAt &&
+        (typeof existing.room.lastSeq !== "number" ||
+          typeof room.lastSeq !== "number" ||
+          room.lastSeq <= existing.room.lastSeq),
+    );
+    const isStaleByMessages = Boolean(
+      room.messages.length < existing.room.messages.length &&
+        (typeof existing.room.lastSeq !== "number" ||
+          typeof room.lastSeq !== "number" ||
+          room.lastSeq <= existing.room.lastSeq),
+    );
+    const isStaleRoom = isStaleBySeq || isStaleByTime || isStaleByMessages;
+    const existingById = new Map(existing.room.messages.map((m) => [m.messageId, m]));
+    const mergedMessages = room.messages.map((m) => {
+      const prevMsg = existingById.get(m.messageId);
+      return prevMsg && !isNewerOrEqualMsg(m, prevMsg) ? prevMsg : m;
+    });
+    const seenMessageIds = new Set(mergedMessages.map((m) => m.messageId));
+    for (const m of existing.room.messages) {
+      if (seenMessageIds.has(m.messageId)) continue;
+      if (m.messageId.startsWith("msg_opt_")) {
+        const hasLiveOptStream = Object.values(existing.activeStreams).some(
+          (s) => s.roundId === m.roundId && isRunningStream(s),
+        );
+        if (!hasLiveOptStream) continue;
+      }
+      seenMessageIds.add(m.messageId);
+      mergedMessages.push(m);
+    }
+    const revealedRoundIds = new Set<string>();
+    for (const m of mergedMessages) {
+      if (m.kind === "blind_reveal") revealedRoundIds.add(m.roundId);
+    }
+    const mergedExports = mergeExportReceipts(existing.room.exports, room.exports);
+    const mergedApprovals = mergeApprovals(existing.room.approvals, room.approvals);
+    const baseRoom: DiscussionRoom = isStaleRoom
+      ? {
+          ...existing.room,
+          ...(existing.room.draft === undefined && room.draft !== undefined ? { draft: room.draft } : {}),
+          ...(existing.room.roomMemoryUpdatedAt === undefined && room.roomMemoryUpdatedAt !== undefined
+            ? { roomMemoryUpdatedAt: room.roomMemoryUpdatedAt }
+            : {}),
+        }
+      : room;
+    const nextUnrevealed = baseRoom.unrevealedRoundIds?.filter((roundId) => !revealedRoundIds.has(roundId));
+    effectiveRoom = {
+      ...baseRoom,
+      ...(existing.room.lastSeq !== undefined || room.lastSeq !== undefined
+        ? { lastSeq: Math.max(existing.room.lastSeq ?? 0, room.lastSeq ?? 0) }
+        : {}),
+      updatedAt: existing.room.updatedAt >= room.updatedAt ? existing.room.updatedAt : room.updatedAt,
+      ...(mergedExports !== undefined ? { exports: mergedExports } : {}),
+      ...(mergedApprovals !== undefined ? { approvals: mergedApprovals } : {}),
+      ...(baseRoom.unrevealedRoundIds !== undefined ? { unrevealedRoundIds: nextUnrevealed } : {}),
+      messages: mergedMessages,
+    };
+  }
+  const incomingSummary = toSummary(effectiveRoom ?? room);
+  const prev = summariesByNode[nodeId]?.items ?? [];
+  const prevSummary = prev.find((r) => r.roomId === incomingSummary.roomId);
+  const isStaleSummary = Boolean(
+    prevSummary &&
+      ((typeof prevSummary.lastSeq === "number" &&
+        typeof incomingSummary.lastSeq === "number" &&
+        incomingSummary.lastSeq < prevSummary.lastSeq) ||
+        (prevSummary.updatedAt &&
+          incomingSummary.updatedAt &&
+          incomingSummary.updatedAt < prevSummary.updatedAt &&
+          (typeof prevSummary.lastSeq !== "number" ||
+            typeof incomingSummary.lastSeq !== "number" ||
+            incomingSummary.lastSeq <= prevSummary.lastSeq))),
+  );
+  const summary: DiscussionRoomSummary = isStaleSummary && prevSummary
+    ? {
+        ...prevSummary,
+        messageCount: Math.max(prevSummary.messageCount, incomingSummary.messageCount),
+        ...(prevSummary.lastSeq !== undefined || incomingSummary.lastSeq !== undefined
+          ? { lastSeq: Math.max(prevSummary.lastSeq ?? 0, incomingSummary.lastSeq ?? 0) }
+          : {}),
+        updatedAt: prevSummary.updatedAt >= incomingSummary.updatedAt ? prevSummary.updatedAt : incomingSummary.updatedAt,
+      }
+    : incomingSummary;
   const overlay = inFlightSummaryOverlayByNode.get(nodeId);
   if (overlay) {
     overlay.removed.delete(summary.roomId);
     overlay.upserted.delete(summary.roomId);
     overlay.upserted.set(summary.roomId, summary);
   }
-  const prev = summariesByNode[nodeId]?.items ?? [];
   summariesByNode = { ...summariesByNode, [nodeId]: { items: [summary, ...prev.filter((r) => r.roomId !== summary.roomId)], loadedAt: Date.now(), loading: false } };
-  const key = detailKey(nodeId, summary.roomId);
-  const existing = detailsByKey.get(key);
-  if (existing && !("messageCount" in room)) {
+  if (existing && effectiveRoom) {
     bumpLiveMutation(key, "meta");
-    touchDetail(key, { ...existing, room, hydratedAt: Date.now(), loading: false });
+    touchDetail(key, { ...existing, room: effectiveRoom, hydratedAt: Date.now(), loading: false });
   }
   emit();
 }
@@ -365,16 +580,53 @@ export function patchRoomMetaOptimistic(
 }
 
 export function applyRoomRoundSync(nodeId: string, res: RoomRoundResponse): void {
-  applyRoomSummaryUpsert(nodeId, toSummary(res.room));
   const key = detailKey(nodeId, res.room.roomId);
   const cur = detailsByKey.get(key);
-  if (!cur) return;
+  if (!cur) {
+    applyRoomSummaryUpsert(nodeId, toSummary(res.room));
+    return;
+  }
+  const isStaleBySeq = Boolean(
+    typeof cur.room.lastSeq === "number" &&
+      typeof res.room.lastSeq === "number" &&
+      res.room.lastSeq < cur.room.lastSeq,
+  );
+  const isStaleByTime = Boolean(
+    cur.room.updatedAt &&
+      res.room.updatedAt &&
+      res.room.updatedAt < cur.room.updatedAt &&
+      (typeof cur.room.lastSeq !== "number" ||
+        typeof res.room.lastSeq !== "number" ||
+        res.room.lastSeq <= cur.room.lastSeq),
+  );
+  const isStaleByMessages = Boolean(
+    res.room.messages.length < cur.room.messages.length &&
+      (typeof cur.room.lastSeq !== "number" ||
+        typeof res.room.lastSeq !== "number" ||
+        res.room.lastSeq <= cur.room.lastSeq),
+  );
+  const isStaleRound = isStaleBySeq || isStaleByTime || isStaleByMessages;
   const curById = new Map(cur.room.messages.map((m) => [m.messageId, m]));
-  let merged = res.room.messages.map((m) => {
+  const merged: RoomMessage[] = res.room.messages.map((m) => {
     const existing = curById.get(m.messageId);
     return existing && !isNewerOrEqualMsg(m, existing) ? existing : m;
   });
-  for (const m of cur.room.messages) if (!merged.some((x) => x.messageId === m.messageId)) merged = [...merged, m];
+  const seenMessageIds = new Set(merged.map((m) => m.messageId));
+  for (const m of cur.room.messages) {
+    if (seenMessageIds.has(m.messageId)) continue;
+    if (m.messageId.startsWith("msg_opt_")) {
+      const hasLiveOptStream = Object.values(cur.activeStreams).some(
+        (s) => s.roundId === m.roundId && isRunningStream(s),
+      );
+      if (!hasLiveOptStream) continue;
+    }
+    seenMessageIds.add(m.messageId);
+    merged.push(m);
+  }
+  const revealedRoundIds = new Set<string>();
+  for (const m of merged) {
+    if (m.kind === "blind_reveal") revealedRoundIds.add(m.roundId);
+  }
   const activeStreams = { ...cur.activeStreams };
   for (const m of merged) {
     if (m.kind === "user" || !m.memberId) continue;
@@ -383,9 +635,37 @@ export function applyRoomRoundSync(nodeId: string, res: RoomRoundResponse): void
     // An async start returns the history, which may include a previous failed judge.
     if (stream?.kind === m.kind && (stream.attemptId ? m.messageId === stream.attemptId : !res.streaming)) delete activeStreams[sk];
   }
+  const mergedExports = mergeExportReceipts(cur.room.exports, res.room.exports);
+  const mergedApprovals = mergeApprovals(cur.room.approvals, res.room.approvals);
+  const baseRoom: DiscussionRoom = isStaleRound
+    ? {
+        ...cur.room,
+        ...(cur.room.draft === undefined && res.room.draft !== undefined ? { draft: res.room.draft } : {}),
+        ...(cur.room.roomMemoryUpdatedAt === undefined && res.room.roomMemoryUpdatedAt !== undefined
+          ? { roomMemoryUpdatedAt: res.room.roomMemoryUpdatedAt }
+          : {}),
+      }
+    : res.room;
+  const nextUnrevealed = baseRoom.unrevealedRoundIds?.filter((roundId) => !revealedRoundIds.has(roundId));
+  const nextRoom: DiscussionRoom = {
+    ...baseRoom,
+    ...(cur.room.lastSeq !== undefined || res.room.lastSeq !== undefined
+      ? { lastSeq: Math.max(cur.room.lastSeq ?? 0, res.room.lastSeq ?? 0) }
+      : {}),
+    updatedAt: cur.room.updatedAt >= res.room.updatedAt ? cur.room.updatedAt : res.room.updatedAt,
+    ...(mergedExports !== undefined ? { exports: mergedExports } : {}),
+    ...(mergedApprovals !== undefined ? { approvals: mergedApprovals } : {}),
+    ...(baseRoom.unrevealedRoundIds !== undefined ? { unrevealedRoundIds: nextUnrevealed } : {}),
+    messages: merged,
+  };
   bumpLiveMutation(key, "both");
-  touchDetail(key, { ...cur, room: { ...res.room, messages: merged }, activeStreams, hydratedAt: Date.now() });
-  emit();
+  touchDetail(key, {
+    ...cur,
+    room: nextRoom,
+    activeStreams,
+    hydratedAt: Date.now(),
+  });
+  applyRoomSummaryUpsert(nodeId, toSummary(nextRoom));
 }
 
 /** An acknowledgement can arrive after a delta, including while the room is off screen.
@@ -394,6 +674,7 @@ export function confirmRoomStart(nodeId: string, res: RoomRoundResponse, placeho
   const current = detailsByKey.get(detailKey(nodeId, res.room.roomId));
   if (!current) return;
   const streams = { ...current.activeStreams };
+  const clearedStreamKeys = new Set<string>();
   for (const stream of placeholders) {
     const key = streamKey(stream.roundId, stream.memberId);
     if (res.streaming) {
@@ -402,9 +683,10 @@ export function confirmRoomStart(nodeId: string, res: RoomRoundResponse, placeho
       )) streams[key] = stream;
     } else if (streams[key]?.kind === stream.kind && !streams[key].attemptId) {
       delete streams[key];
+      clearedStreamKeys.add(key);
     }
   }
-  applyRoomDetail(nodeId, { ...res.room, activeStreams: Object.values(streams) });
+  applyRoomDetail(nodeId, { ...res.room, activeStreams: Object.values(streams) }, { preserveLiveStreams: true, clearedStreamKeys });
 }
 
 export function applyRoomRemoved(nodeId: string, roomId: string): void {
@@ -527,7 +809,6 @@ export async function hydrateRoomDetail(
             ...(fresherSummary.targetProjectId !== undefined ? { targetProjectId: fresherSummary.targetProjectId } : {}),
             members: fresherSummary.members,
             archived: fresherSummary.archived,
-            trimmedCount: Math.max(fresherSummary.trimmedCount ?? 0, detail.trimmedCount ?? 0),
             ...(fresherSummary.lastSeq !== undefined || detail.lastSeq !== undefined
               ? { lastSeq: Math.max(fresherSummary.lastSeq ?? 0, detail.lastSeq ?? 0) }
               : {}),
@@ -668,7 +949,6 @@ function handleRoomUpdated(nodeId: string, event: RoomUpdatedWsEvent): void {
         ...(event.summary.lastSeq !== undefined ? { lastSeq: event.summary.lastSeq } : {}),
         members: event.summary.members,
         archived: event.summary.archived,
-        trimmedCount: event.summary.trimmedCount,
         updatedAt: event.summary.updatedAt,
       }
     : cur.room;
@@ -793,10 +1073,23 @@ export function applyWsEvent(nodeId: string, event: RoomUpdatedWsEvent | RoomStr
     return;
   }
   const nextMessages = event.message ? upsertMsg(cur.room.messages, event.message) : cur.room.messages;
+  const nextLastSeq =
+    typeof event.message?.seq === "number"
+      ? Math.max(cur.room.lastSeq ?? 0, event.message.seq)
+      : cur.room.lastSeq;
   const activeStreams = { ...cur.activeStreams };
   delete activeStreams[sk];
   bumpLiveMutation(key, "both");
-  touchDetail(key, { ...cur, room: { ...cur.room, messages: nextMessages }, activeStreams, lastSeqByStream: { ...cur.lastSeqByStream, [sk]: event.seq } });
+  touchDetail(key, {
+    ...cur,
+    room: {
+      ...cur.room,
+      ...(nextLastSeq !== undefined ? { lastSeq: nextLastSeq } : {}),
+      messages: nextMessages,
+    },
+    activeStreams,
+    lastSeqByStream: { ...cur.lastSeqByStream, [sk]: event.seq },
+  });
   emit();
   if (event.kind === "steward_summary" && event.phase === "error" && !event.message) {
     toast.error(
@@ -820,6 +1113,7 @@ export async function onNodeReconnected(nodeId: string): Promise<void> {
 export function resetRoomsStoreForTests(): void {
   summariesByNode = {};
   detailsByKey.clear();
+  uiViewByKey.clear();
   memberEdits.clear();
   inFlightSummaryByNode.clear();
   inFlightSummaryOverlayByNode.clear();

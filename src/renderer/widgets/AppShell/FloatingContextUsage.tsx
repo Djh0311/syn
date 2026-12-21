@@ -1,4 +1,5 @@
 import type { KernelSnapshot, ThreadPayload, ThreadRuntimeInfo } from "../../../shared/protocol";
+import { isSameBaseModelId, normalizeBaseModelId } from "../../../shared/modelIdentity";
 import { ContextUsage } from "../ChatCore/PlanPanel";
 
 type ContextThread = Partial<Pick<ThreadPayload, "entryId" | "modelId" | "contextUsage" | "usageUsed" | "usageSize" | "updatedAt">>;
@@ -47,22 +48,27 @@ export function deriveFloatingContextUsage(
   if (nodeStatus === "reconnecting" || (nodeLastReconnectedAt && timestamp(nodeLastReconnectedAt) > effectiveUpdatedAt)) {
     return { status: "awaiting_update", tooltip: "重连同步中，等待当前模型重新实报" };
   }
-  const baseModelId = (id?: string | null) => id?.replace(/\[[^\]]+\]$/, "").trim() || "";
-  if (usage?.modelId && thread?.modelId && baseModelId(usage.modelId) !== baseModelId(thread.modelId)) {
+  if (normalizeBaseModelId(usage?.modelId) && normalizeBaseModelId(thread?.modelId) && !isSameBaseModelId(usage?.modelId, thread?.modelId)) {
     return { status: "awaiting_update", tooltip: "已切换模型，等待当前模型实报" };
   }
   if (timestamp(runtime?.compactedAt) > updatedAt) {
     return { status: "awaiting_update", tooltip: "已压缩上下文，等待模型下次实报更新" };
   }
   const reportedSize = nonnegative(usage?.size);
-  if (usage?.status === "measured" && reportedSize && reportedSize > 0) {
-    return { status: "measured", used, size: reportedSize, tooltip: `当前模型实报 · ${used.toLocaleString("en-US")} / ${reportedSize.toLocaleString("en-US")} tokens` };
+  const modelIds = [usage?.modelId, thread?.modelId].map(normalizeBaseModelId).filter(Boolean);
+  const modelIdSet = new Set(modelIds);
+  const catalogSize = entries
+    .find((entry) => entry.id === thread?.entryId)
+    ?.models.find((model) => [model.modelId, model.familyId].some((id) => modelIdSet.has(normalizeBaseModelId(id))))
+    ?.contextWindow;
+  const resolvedMeasuredSize = reportedSize && reportedSize > 0 ? reportedSize : catalogSize;
+  if (usage?.status === "measured" && resolvedMeasuredSize && resolvedMeasuredSize > 0) {
+    return { status: "measured", used, size: resolvedMeasuredSize, tooltip: "当前模型实报 · " + used.toLocaleString("en-US") + " / " + resolvedMeasuredSize.toLocaleString("en-US") + " tokens" };
   }
   const legacySize = !usage ? nonnegative(thread?.usageSize) : undefined;
   if (!usage && legacySize && legacySize > 0) {
-    return { status: "measured", used, size: legacySize, tooltip: `当前模型实报 · ${used.toLocaleString("en-US")} / ${legacySize.toLocaleString("en-US")} tokens` };
+    return { status: "measured", used, size: legacySize, tooltip: "当前模型实报 · " + used.toLocaleString("en-US") + " / " + legacySize.toLocaleString("en-US") + " tokens" };
   }
-  const catalogSize = entries.find((entry) => entry.id === thread?.entryId)?.models.find((model) => model.modelId === thread?.modelId)?.contextWindow;
   const size = [reportedSize, catalogSize].find((value) => value != null && Number.isFinite(value) && value > 0) ?? undefined;
   return { status: "estimated", used, size, tooltip: `估算值，待模型下次实报更新 · ${used.toLocaleString("en-US")} / ${size?.toLocaleString("en-US") ?? "窗口未知"} tokens` };
 }

@@ -3,7 +3,7 @@ import path from "node:path";
 import { readProtectedFile, loadOrCreateProtectedKey } from "../../infra/secretStore";
 import { sealGcm, unsealGcm } from "../../infra/secretBox";
 import { safePath } from "../ops/io";
-import { assertSafeTarget,assertPublishable } from "../ops/networkGuard";
+import { assertSafeTarget,assertPublishable } from "../ops/opsSanitizeGuard";
 import {
   deleteUnifiedFeishuSecret,
   readUnifiedFeishuSecret,

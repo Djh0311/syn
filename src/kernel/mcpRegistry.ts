@@ -9,7 +9,7 @@ import { z } from "zod";
 import { createModuleStorage } from "../infra/gateway/moduleStorage";
 import { defaultGovernanceDataDir } from "./gavelGate";
 import { isMcpCredentialField, isMcpUrlLoginParameter, reviewMcpInstall } from "../shared/externalInstallReview";
-import { maskKnownSecrets } from "./ops/networkGuard";
+import { maskKnownSecrets } from "./ops/opsSanitizeGuard";
 
 const fields = z.record(z.string(), z.string());
 const transport = z.discriminatedUnion("type", [

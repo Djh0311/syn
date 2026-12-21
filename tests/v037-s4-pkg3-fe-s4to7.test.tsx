@@ -304,7 +304,6 @@ describe("v0.3.7 Stage 4 PKG-3: Frontend Stations 4~7 Regression Tests", () => {
       createdAt: at,
       updatedAt: at,
       archived: false,
-      trimmedCount: 0,
     };
     roomsStore.applyRoomDetail("node-a", { ...baseRoom, activeStreams: [] });
 
@@ -408,7 +407,7 @@ describe("v0.3.7 Stage 4 PKG-3: Frontend Stations 4~7 Regression Tests", () => {
 
     const bgBanner = host.querySelector('[data-testid="thread-background-waiting"]')!;
     expect(bgBanner).toBeTruthy();
-    expect(bgBanner.textContent).toContain("正在等后台任务返回结果");
+    expect(bgBanner.textContent).toContain("正在等待后台任务返回结果");
     const stop = bgBanner.querySelector<HTMLButtonElement>('button[title="停止本轮，保留未执行的排队消息"]')!;
     expect(stop.textContent).toBe("停止本轮");
     await act(async () => stop.click());

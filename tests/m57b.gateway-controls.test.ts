@@ -38,7 +38,8 @@ it("audits sync and uses a storage-bound gavel for single migrations and rollbac
     expect(ticket).toMatchObject({category:"architecture_or_service_switch",status:"pending"});
     expect(ticket.summary).toContain("storageId=");
     if (ticket.capabilityId === "gateway_accounts_migrate") expect(ticket.summary).toContain("需先停 Magpie 再迁移");
-    await client.confirmGavelTicket(ticket.id);
+    // v0.3.13 explicit two-step mode for withGavelTicket retry
+    await client.confirmGavelTicket(ticket.id, { autoExecute: false });
     return client.withGavelTicket(ticket.id);
   };
   await expect(client.gatewayAccountsMigrate({provider:"claude-team",accountId:"fixture",magpieStopped:true})).rejects.toMatchObject({status:403});
@@ -93,7 +94,7 @@ it.each(["codex", "antigravity"] as const)("uses storage-bound native %s cutover
   const ticket=async (action:()=>Promise<unknown>)=>await action().then(()=>{throw Error("gavel bypass")},e=>e.ticket as GavelTicket);
   const migration={...identity,magpieStopped:true,disableInMagpie:true};
   const migrate=await ticket(()=>client.gatewayAccountsMigrate(migration));
-  await client.confirmGavelTicket(migrate.id);
+  await client.confirmGavelTicket(migrate.id, { autoExecute: false });
   await expect(client.withGavelTicket(migrate.id).gatewayAccountsMigrate(migration)).resolves.toMatchObject({magpieDisabled:true});
   await expect(client.gatewayAccountsMigrateVerify(identity)).resolves.toMatchObject({ok:true});
   expect((await client.gatewayAccounts()).accounts).toEqual(expect.arrayContaining([expect.objectContaining({agent:provider,email:accountId,cutoverPhase:"migrated"})]));
@@ -103,12 +104,12 @@ it.each(["codex", "antigravity"] as const)("uses storage-bound native %s cutover
   expect(vendor).toHaveBeenCalledOnce();
   const noStop=await ticket(()=>client.gatewayAccountsMigrateRollback(identity));
   expect(noStop.summary).toContain("原生账号回滚前须先停 Magpie");
-  await client.confirmGavelTicket(noStop.id);
+  await client.confirmGavelTicket(noStop.id, { autoExecute: false });
   await expect(client.withGavelTicket(noStop.id).gatewayAccountsMigrateRollback(identity)).rejects.toMatchObject({status:409});
   const rollback={...identity,magpieStopped:true};
   const confirm=await ticket(()=>client.gatewayAccountsMigrateRollback(rollback));
   expect(confirm.argsDigest).not.toBe(noStop.argsDigest);
-  await client.confirmGavelTicket(confirm.id);
+  await client.confirmGavelTicket(confirm.id, { autoExecute: false });
   await expect(client.withGavelTicket(confirm.id).gatewayAccountsMigrateRollback(rollback)).resolves.toMatchObject({ok:true,renewalOwner:"magpie"});
   expect(execFileImpl).not.toHaveBeenCalled();
 });

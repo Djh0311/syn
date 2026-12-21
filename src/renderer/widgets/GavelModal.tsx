@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import type { GavelTicket } from "../../shared/protocol";
-import { reconcileGavel, awaitingGavel, focusGavel, confirmGavelTicket, errorLabel, rejectGavelTicket, useWorkbench } from "../store/workbenchStore";
+import { reconcileGavel, awaitingGavel, focusGavel, confirmGavelTicketWithReceipt, errorLabel, rejectGavelTicket, useWorkbench } from "../store/workbenchStore";
 import { Btn, Card, Modal, Tag } from "../ui";
 
 const categories: Record<string, string> = {
@@ -65,7 +65,14 @@ export function GavelCard({nodeId, label, ticket, now}: {
   const danger = ticket.category === "destructive_delete";
   async function decide(confirm: boolean) {
     setBusy(confirm ? "confirm" : "reject");
-    try { await (confirm ? confirmGavelTicket : rejectGavelTicket)(nodeId, ticket.id); }
+    try {
+      if (confirm) {
+        const confirmed = await confirmGavelTicketWithReceipt(nodeId, ticket.id);
+        if (confirmed?.execution) focusGavel(nodeId, confirmed.id);
+      } else {
+        await rejectGavelTicket(nodeId, ticket.id);
+      }
+    }
     catch (error) { toast.error(errorLabel(error)); }
     finally { setBusy(undefined); }
   }
@@ -96,6 +103,20 @@ export function GavelCard({nodeId, label, ticket, now}: {
   </Card>;
 }
 
+function GavelReceiptCard({ ticket, onClose }: { ticket: GavelTicket; onClose: () => void }) {
+  const execution = ticket.execution;
+  if (!execution) return null;
+  const title = execution.status === "succeeded" ? "已自动执行成功"
+    : execution.status === "failed" ? "自动执行失败" : "旧版确认单已确认";
+  return <Card data-testid="gavel-execution-receipt" className="space-y-3 p-4 text-sm">
+    <h3 className={execution.status === "failed" ? "font-medium text-destructive" : "font-medium"}>{title}</h3>
+    {(execution.summary || execution.error) && <p className="break-words text-xs leading-5 text-muted-foreground">{execution.error ?? execution.summary}</p>}
+    {execution.durationMs !== undefined && <p className="text-xs text-muted-foreground">执行耗时：{execution.durationMs} ms</p>}
+    {execution.auditId && <p className="break-all text-xs text-muted-foreground">审计编号：{execution.auditId}</p>}
+    <div className="flex justify-end"><Btn variant="solid" onClick={onClose}>关闭</Btn></div>
+  </Card>;
+}
+
 export function GavelModal() {
   const heading = useRef<HTMLDivElement>(null);
   const focus = useWorkbench(s => s.focusedGavel);
@@ -111,24 +132,30 @@ export function GavelModal() {
   );
   const close = () => useWorkbench.setState({focusedGavel: undefined});
   const outcome = useWorkbench(s => focus && s.gavelOutcomes[focus.nodeId + ":" + focus.ticketId]);
+  const receipt = useWorkbench(s => focus && s.gavelReceipts[focus.nodeId + ":" + focus.ticketId]);
   const online = focus && nodes[focus.nodeId]?.status === "online";
   const missing = !current;
   function verify() {
     if (focus) void reconcileGavel(focus.nodeId, focus.ticketId).catch(e => toast.error(errorLabel(e)));
   }
   useEffect(() => {
-    if (expiredFocused) {
+    if (receipt?.execution) {
+      return;
+    } else if (expiredFocused) {
       close();
     } else if (outcome && missing) {
       toast({confirmed:"已确认执行", rejected:"已拒绝，不会执行", consumed:"这项操作已经执行过了", expired:"确认已超时，操作没有执行"}[outcome]);
       close();
     } else if (online && missing) verify();
-  }, [focus, outcome, online, missing, expiredFocused]);
+  }, [focus, outcome, online, missing, expiredFocused, receipt]);
   useEffect(() => { if (focus) heading.current?.focus(); }, [focus, current?.ticket.id]);
   if (!focus) {
     const next = queue.find(({node, ticket}) => awaitingGavel(node.config.nodeId, ticket.id)) ?? queue.at(0);
     return next ? <div className="fixed bottom-4 right-4 z-[60]"><Btn variant="solid" title="有操作在等你点头，点开查看并决定" onClick={() => focusGavel(next.node.config.nodeId,next.ticket.id)}>{queue.length} 项待你确认</Btn></div> : null;
   }
+  if (receipt?.execution) return <Modal open title="操作执行回执" onClose={close}>
+    <GavelReceiptCard ticket={receipt} onClose={close} />
+  </Modal>;
   if (expiredFocused) return null;
   if (!current) return <Modal open title="正在核对" onClose={close}>
     <p className="text-sm text-muted-foreground">{online ? "正在向机器核对这项操作的最新状态…" : "机器暂时断开，重新连上后会自动核对。"}</p>

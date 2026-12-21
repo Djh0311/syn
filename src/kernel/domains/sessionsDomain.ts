@@ -18,6 +18,7 @@ import type { MarkdownStore } from "../memory";
 import type { ModuleHost } from "../moduleHost";
 import { TerminalManager } from "../terminalManager";
 import { TranscriptStore } from "../transcriptStore";
+import { isSameBaseModelId } from "../../shared/modelIdentity";
 
 export function collectDescendantSubagents(
   db: IndexDb,
@@ -524,7 +525,7 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
     }
     applyThreadMetaPatch(id, { permissionMode, parentThreadId, effort, pinned, favorited });
     const modelOrEntryChanged =
-      (patch.modelId !== undefined && (patch.modelId ?? undefined) !== (existing.modelId ?? undefined)) ||
+      (patch.modelId !== undefined && !isSameBaseModelId(existing.modelId, patch.modelId)) ||
       (patch.entryId !== undefined && patch.entryId !== existing.entryId);
     if (!wasArchived && patch.archived === true) {
       let rootRow!: P.ThreadRecord;
@@ -608,7 +609,7 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
       validateParentThreadLink(rootId, existing.projectId, existing.originKind, existing.botId, parentThreadId, permissionMode);
     }
     const modelOrEntryChanged =
-      (fields.modelId !== undefined && (fields.modelId ?? undefined) !== (existing.modelId ?? undefined)) ||
+      (fields.modelId !== undefined && !isSameBaseModelId(existing.modelId, fields.modelId)) ||
       (fields.entryId !== undefined && fields.entryId !== existing.entryId);
     let rootRow!: P.ThreadRecord;
     const childRows: P.ThreadRecord[] = [];

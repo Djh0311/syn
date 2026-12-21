@@ -35,7 +35,6 @@ function makeSummary(roomId: string, title = `讨论组 ${roomId}`): DiscussionR
     ],
     archived: false,
     messageCount: 0,
-    trimmedCount: 0,
     createdAt: now,
     updatedAt: now,
   };
@@ -51,7 +50,6 @@ function makeDetail(roomId: string, overrides?: Partial<DiscussionRoomDetailResp
       { memberId: "m2", label: "Codex", entryId: "codex", enabled: true },
     ],
     archived: false,
-    trimmedCount: 0,
     messages: [],
     createdAt: now,
     updatedAt: now,

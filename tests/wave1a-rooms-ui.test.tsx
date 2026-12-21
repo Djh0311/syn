@@ -102,7 +102,6 @@ function makeRoom(overrides?: Partial<DiscussionRoom>): DiscussionRoom {
       { memberId: "m3", label: "安全审计", entryId: "claude", modelId: "claude-sonnet", effort: "high", enabled: true },
     ],
     archived: false,
-    trimmedCount: 0,
     messages: [],
     createdAt: NOW,
     updatedAt: NOW,
@@ -735,7 +734,9 @@ describe("Wave 1A Rooms Frontend UI", () => {
       memberLabel: "AI 大管家",
       kind: "steward_summary",
     });
-    expect(host.querySelector('[data-testid="judge-card-streaming-r1"]')?.textContent).toContain("大管家总结 · AI 大管家");
+    const streamingStewardHeader = host.querySelector('[data-testid="judge-card-streaming-r1"]')?.textContent ?? "";
+    expect(streamingStewardHeader).toContain("AI 大管家");
+    expect(streamingStewardHeader).not.toContain("大管家总结 · ");
     expect(host.querySelector('[data-testid="stop-seat-btn-r1-m1"]')).toBeTruthy();
     expect(host.querySelector('[data-testid="stop-seat-btn-r1-m2"]')).toBeTruthy();
 
@@ -870,7 +871,7 @@ describe("Wave 1A Rooms Frontend UI", () => {
     expect(api.draft.prompt).toBe("");
   });
 
-  it("wires AI Steward frontend seam: default-off create, off-state hides steward dock/@/summon while preserving historical summary approval, on-state supports dock @insert, steward-only summarize, combo mention+includeSteward, and quick summon button", async () => {
+  it("wires AI Steward frontend seam: default-off create, off-state hides dock/@ but keeps explicit summon, on-state supports dock @insert and quick summon", async () => {
     ensureTestStorage();
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     localStorage.clear();
@@ -970,13 +971,13 @@ describe("Wave 1A Rooms Frontend UI", () => {
     await act(async () => submitBtn2.click());
     expect(createBodies[1]?.stewardEnabled).toBe(true);
 
-    // 2. Steward OFF: no dock-member-steward, no @AI大管家 candidate, no summon button, but historical summary & approveConclusion still work
+    // 2. Steward OFF: no dock-member-steward; v0.3.13 still shows explicit @AI大管家 mention candidate ("手动 @ 才上场"), one-shot summon and historical approval
     applyRoomDetail("n1", currentRoom);
     await act(async () => root.render(h(DiscussionRoomView, { nodeId: "n1", roomId: "room-steward-ui" })));
     expect(host.querySelector('[data-testid="dock-member-steward"]')).toBeNull();
-    expect(host.querySelector('[data-testid="room-summon-steward-btn"]')).toBeNull();
+    expect(host.querySelector('[data-testid="room-summon-steward-btn"]')).toBeTruthy();
 
-    // Switch to mention mode and type "@" -> candidates exclude AI大管家
+    // Switch to mention mode and type "@" -> v0.3.13 intentionally shows explicit @AI大管家 candidate ("手动 @ 才上场") even when auto-steward is off
     const mentionTab = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes("@追问"))!;
     await act(async () => mentionTab.click());
     const textarea = host.querySelector("textarea")!;
@@ -987,7 +988,8 @@ describe("Wave 1A Rooms Frontend UI", () => {
     });
     const offMentionText = host.querySelector('[data-testid="room-mention-autocomplete"]')?.textContent ?? "";
     expect(offMentionText).toContain("总控助理");
-    expect(offMentionText).not.toContain("AI大管家");
+    expect(offMentionText).toContain("AI大管家");
+    expect(offMentionText).toContain("手动 @ 才上场");
 
     // Historical steward_summary card & approve button still work when steward is off
     expect(host.querySelector('[data-testid="steward-card-r1"]')?.textContent).toContain("历史共识保留展示");
@@ -1008,18 +1010,18 @@ describe("Wave 1A Rooms Frontend UI", () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="dock-member-steward-mention"]')!.click());
     expect(textareaOn.value).toBe("@AI大管家 ");
 
-    // 3a) Steward-only "@AI大管家 请收口" -> POST /summarize with prompt & omitted roundId (backend auto-selects latest valid round)
+    // 3a) v0.3.13: Steward-only "@AI大管家 请收口" routes through POST /mention targeting "__steward__" with includeSteward: true (so user turn persists in chat)
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textareaOn, "@AI大管家 请收口");
       textareaOn.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="room-send-btn"]')!.click());
-    const stewardOnlyCall = postCalls.find((c) => c.path.endsWith("/summarize"))!;
+    const stewardOnlyCall = postCalls.filter((c) => c.path.endsWith("/mention")).at(-1)!;
     expect(stewardOnlyCall).toBeTruthy();
-    expect(stewardOnlyCall.body.prompt).toBe("请收口");
-    expect(stewardOnlyCall.body.partial).toBe(false);
-    expect(stewardOnlyCall.body.roundId).toBeUndefined();
-    expect(postCalls.some((c) => c.path.endsWith("/mention"))).toBe(false);
+    expect(stewardOnlyCall.body.prompt).toBe("@AI大管家 请收口");
+    expect(stewardOnlyCall.body.targetMemberIds).toEqual(["__steward__"]);
+    expect(stewardOnlyCall.body.includeSteward).toBe(true);
+    expect(postCalls.some((c) => c.path.endsWith("/summarize"))).toBe(false);
 
     // 3b) Quick summon button at composer footer triggers POST /summarize with latest summarizable roundId
     const summonCallsBefore = postCalls.filter((c) => c.path.endsWith("/summarize")).length;
@@ -1034,12 +1036,12 @@ describe("Wave 1A Rooms Frontend UI", () => {
       textareaOn.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="room-send-btn"]')!.click());
-    const comboCall = postCalls.find((c) => c.path.endsWith("/mention"))!;
+    const comboCall = postCalls.filter((c) => c.path.endsWith("/mention")).at(-1)!;
     expect(comboCall).toBeTruthy();
     expect(comboCall.body.includeSteward).toBe(true);
     expect(comboCall.body.targetMemberIds).toEqual(["m1"]);
 
-    // 3d) B2: fullwidth punctuation & multiline "@AI大管家！请收口\n第二行" hits steward /summarize preserving newline (no fallback to normal broadcast)
+    // 3d) B2 (v0.3.13): fullwidth punctuation & multiline "@AI大管家！请收口\n第二行" hits steward-only POST /mention preserving newline (no fallback to normal broadcast)
     const mentionCountBeforeB2 = postCalls.filter((c) => c.path.endsWith("/mention")).length;
     const sumCountBeforeB2 = postCalls.filter((c) => c.path.endsWith("/summarize")).length;
     await act(async () => {
@@ -1047,10 +1049,12 @@ describe("Wave 1A Rooms Frontend UI", () => {
       textareaOn.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="room-send-btn"]')!.click());
-    const sumCallsAfterB2 = postCalls.filter((c) => c.path.endsWith("/summarize"));
-    expect(sumCallsAfterB2).toHaveLength(sumCountBeforeB2 + 1);
-    expect(sumCallsAfterB2.at(-1)?.body.prompt).toBe("请收口\n第二行");
-    expect(postCalls.filter((c) => c.path.endsWith("/mention"))).toHaveLength(mentionCountBeforeB2);
+    const mentionCallsAfterB2 = postCalls.filter((c) => c.path.endsWith("/mention"));
+    expect(mentionCallsAfterB2).toHaveLength(mentionCountBeforeB2 + 1);
+    expect(mentionCallsAfterB2.at(-1)?.body.prompt).toBe("@AI大管家！请收口\n第二行");
+    expect(mentionCallsAfterB2.at(-1)?.body.targetMemberIds).toEqual(["__steward__"]);
+    expect(mentionCallsAfterB2.at(-1)?.body.includeSteward).toBe(true);
+    expect(postCalls.filter((c) => c.path.endsWith("/summarize"))).toHaveLength(sumCountBeforeB2);
 
     // 3e) P3: when a real normal member is literally named "大管家", "@大管家 方案" routes to that normal member instead of virtual steward
     currentRoom = {

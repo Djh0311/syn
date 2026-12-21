@@ -258,7 +258,8 @@ it("R01 confirmed MCP ticket permits one POST and rejects reuse", async () => {
   expect(required.body.ticket.category).toBe("spend_or_billing");
   expect(f.counts().posts).toBe(0);
   const ticket = required.body.ticket.id;
-  const confirmed = await f.send("desktop", "/api/gavel/" + ticket + "/confirm", {});
+  // v0.3.13 explicit two-step mode to test confirmed -> single MCP retry -> replay rejection
+  const confirmed = await f.send("desktop", "/api/gavel/" + ticket + "/confirm", { autoExecute: false });
   expect(confirmed.status).toBe(200);
   expect(confirmed.body.status).toBe("confirmed");
   expect((await f.invoke("mcp", ticket)).status).toBe(200);

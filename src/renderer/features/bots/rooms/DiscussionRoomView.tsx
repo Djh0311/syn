@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { Archive, ArchiveRestore, AtSign, EyeOff, FolderOutput, LayoutGrid, MessageSquare, RefreshCw, Send, Sparkles, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
@@ -21,7 +21,7 @@ import {
   type RoomLayoutMode,
 } from "../../../store/roomsClient";
 import { useRoomDraft } from "../../../store/roomDraft";
-import { useRoomDetail } from "../../../store/roomsStore";
+import { getRoomUiViewState, patchRoomUiViewState, setRoomScrollTop, useRoomDetail, useRoomUiViewState } from "../../../store/roomsStore";
 import { selectThread, useWorkbench } from "../../../store/workbenchStore";
 import { Btn, EmptyState, PageHeader, RightPanelContext, Seg, Switch, Tag, cn, isWindowsDesktop, useConfirm, useLeftTitlebarInset, useTitlebarInset } from "../../../ui";
 import { chatComposerWidthClass, chatTranscriptWidthClass, chatWidthModeAttr } from "../../../widgets/ChatCore/chatLayoutWidth";
@@ -30,7 +30,7 @@ import { RoomGroupAvatar, detectMentionQuery, groupMessagesByRound, resolveEntry
 import { RoomMemberDock } from "./RoomMemberDock";
 import { RoomQuoteComposerBar } from "./RoomQuoteComposerBar";
 import { RoomTopicCard, resolveExportDispatchDisplay } from "./RoomTopicCard";
-import { useRoomSessionActions } from "./useRoomSessionActions";
+import { parseStewardMention, useRoomSessionActions } from "./useRoomSessionActions";
 
 export const ROOMS_DOCK_OPEN_KEY = "syn-ui:rooms-dock-open";
 const MAX_QUOTED_MESSAGES = 8;
@@ -53,15 +53,28 @@ function RoomSession({
   onOpenThread?: (nodeId: string, threadId: string) => void;
 }) {
   const detail = useRoomDetail(nodeId, roomId);
+  const cachedView = useRoomUiViewState(nodeId, roomId);
   const node = useWorkbench((s) => s.nodes[nodeId]);
   const entries = node?.snapshot?.entries ?? [];
   const entriesById = useMemo(() => new Map(entries.map((e) => [e.id, e])), [entries]);
   const nodeLabel = node?.config.label || node?.snapshot?.machine?.displayName || nodeId;
 
-  const [layoutMode, setLayoutMode] = usePersistedRoomLayoutMode("chat");
-  const [viewMode, setViewMode] = usePersistedRoomViewMode(nodeId, roomId, detail?.room?.mode);
+  const hydratedRoomMode = detail?.room?.roomId === roomId ? detail.room.mode : undefined;
+  const [persistedLayoutMode, setPersistedLayoutMode] = usePersistedRoomLayoutMode("chat");
+  const [persistedViewMode, setPersistedViewMode] = usePersistedRoomViewMode(nodeId, roomId, hydratedRoomMode);
+  const layoutMode = cachedView.layoutMode ?? persistedLayoutMode;
+  const viewMode = cachedView.viewMode ?? persistedViewMode;
+  const setLayoutMode = (next: RoomLayoutMode) => {
+    setPersistedLayoutMode(next);
+    patchRoomUiViewState(nodeId, roomId, { layoutMode: next });
+  };
+  const setViewMode = (next: RoomMode) => {
+    setPersistedViewMode(next);
+    patchRoomUiViewState(nodeId, roomId, { viewMode: next });
+  };
   const [dockOpen, setDockOpen] = usePersistedState<boolean>(ROOMS_DOCK_OPEN_KEY, true);
-  const [expandedMemberId, setExpandedMemberId] = useState<string | null>(null);
+  const expandedMemberId = cachedView.expandedMemberId ?? null;
+  const setExpandedMemberId = (next: string | null) => patchRoomUiViewState(nodeId, roomId, { expandedMemberId: next });
   const [exportState, setExportState] = useState<{
     open: boolean;
     roundId?: string;
@@ -70,7 +83,18 @@ function RoomSession({
     summaryMessageId?: string;
     summaryHash?: string;
   }>({ open: false });
-  const [highlightedRoundId, setHighlightedRoundId] = useState<string | null>(null);
+  const highlightedRoundId = cachedView.highlightedRoundId ?? null;
+  const setHighlightedRoundId = (next: string | null) => patchRoomUiViewState(nodeId, roomId, { highlightedRoundId: next });
+
+  const persistViewModeRef = useRef(setPersistedViewMode);
+  persistViewModeRef.current = setPersistedViewMode;
+  useEffect(() => {
+    setPersistedLayoutMode(layoutMode);
+  }, [layoutMode, setPersistedLayoutMode]);
+  useEffect(() => {
+    if (!hydratedRoomMode) return;
+    persistViewModeRef.current(viewMode);
+  }, [hydratedRoomMode, viewMode, nodeId, roomId]);
 
   const rightPanel = useContext(RightPanelContext);
   const titlebarInset = useTitlebarInset();
@@ -104,6 +128,24 @@ function RoomSession({
   const scrollRef = useRef<HTMLDivElement>(null);
   const [confirmUi, confirm] = useConfirm();
   const focusTarget = useRoomFocusTarget();
+
+  const restoredScrollKeyRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!detail?.room || detail.room.roomId !== roomId) return;
+    const key = nodeId + "::" + roomId;
+    if (restoredScrollKeyRef.current === key) return;
+    const top = getRoomUiViewState(nodeId, roomId).scrollTop;
+    if (top === undefined) {
+      restoredScrollKeyRef.current = key;
+      return;
+    }
+    const frame = requestAnimationFrame(() => {
+      if (!scrollRef.current) return;
+      scrollRef.current.scrollTop = top;
+      restoredScrollKeyRef.current = key;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [nodeId, roomId, detail?.hydratedAt, detail?.room]);
 
   const {
     room, activeMembers, activeStreams, hasActiveStreams, canStartRound, memberById, enabledSpeakers,
@@ -187,6 +229,11 @@ function RoomSession({
   );
 
   const stewardEnabled = room?.stewardEnabled === true;
+  const promptMentionsSteward = useMemo(
+    () => parseStewardMention(prompt, activeMembers).mentionsSteward,
+    [prompt, activeMembers],
+  );
+  const canSendCurrentPrompt = !submitting && !judgingRound && (canStartRound || promptMentionsSteward);
 
   const stewardHostMember = useMemo(() => {
     if (!room) return undefined;
@@ -210,7 +257,6 @@ function RoomSession({
   }, [rounds, unrevealedSet]);
 
   const composerMembers = useMemo<RoomMember[]>(() => {
-    if (!stewardEnabled) return activeMembers;
     return [
       ...activeMembers,
       {
@@ -221,10 +267,10 @@ function RoomSession({
         enabled: true,
       },
     ];
-  }, [activeMembers, stewardEnabled, stewardHostMember]);
+  }, [activeMembers, stewardHostMember]);
 
   const mentionMatch = useMemo(() => {
-    if (!room || (viewMode !== "mention" && !stewardEnabled)) return null;
+    if (!room) return null;
     const found = detectMentionQuery(prompt, cursorPos);
     return !found || mentionDismissedAt === found.start ? null : found;
   }, [viewMode, stewardEnabled, room, prompt, cursorPos, mentionDismissedAt]);
@@ -232,8 +278,7 @@ function RoomSession({
   const mentionCandidates = useMemo<RoomMentionCandidate[]>(() => {
     if (!room || !mentionMatch) return [];
     const q = mentionMatch.query.trim().toLowerCase();
-    const stewardCandidate: RoomMentionCandidate[] = stewardEnabled
-      ? [
+    const stewardCandidate: RoomMentionCandidate[] = [
           {
             id: "__steward__",
             label: "AI大管家",
@@ -245,8 +290,7 @@ function RoomSession({
               ? { entryId: stewardHostMember.entryId, modelId: stewardHostMember.modelId }
               : {}),
           },
-        ]
-      : [];
+      ];
     const items: RoomMentionCandidate[] =
       viewMode === "mention"
         ? [
@@ -277,7 +321,7 @@ function RoomSession({
           }
           return false;
         });
-  }, [room, mentionMatch, viewMode, stewardEnabled, stewardHostMember, activeMembers, entriesById]);
+  }, [room, mentionMatch, viewMode, stewardHostMember, activeMembers, entriesById]);
 
   useEffect(() => { setMentionIdx(0); }, [mentionMatch?.query, mentionMatch?.start]);
 
@@ -338,6 +382,18 @@ function RoomSession({
       } else {
         toast.success(`已落盘 ${rec.fileRelPath} 并已派发给项目主管开干`);
       }
+    } else if (disp.status === "running") {
+      if (syncFailed) {
+        toast.warning(`已拍板派发，下游项目助手正在执行（${rec.fileRelPath}），但同步项目面板失败：${rec.harnessSync?.skippedReason ?? "请在弹窗重试"}`);
+      } else {
+        toast.success(`已拍板派发，下游项目助手正在执行（${rec.fileRelPath}）`);
+      }
+    } else if (disp.status === "completed") {
+      if (syncFailed) {
+        toast.warning(`下游项目助手已执行完成（${rec.fileRelPath}），但同步项目面板失败：${rec.harnessSync?.skippedReason ?? "请在弹窗重试"}`);
+      } else {
+        toast.success(`下游项目助手已执行完成（${rec.fileRelPath}）`);
+      }
     } else if (disp.status === "queued") {
       toast.info(`已落盘 ${rec.fileRelPath}，派发已排队待主管受理`);
     } else if (disp.status === "failed") {
@@ -363,10 +419,16 @@ function RoomSession({
     }
     const disp = resolveExportDispatchDisplay(rec);
     const isVerifyOnly = disp.status === "unverified" || disp.status === "queued";
+    const dispatchId =
+      disp.status === "failed"
+        ? (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `retry_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`)
+        : rec.dispatchId;
     const res = await exportConclusion({
       targetProjectId: rec.targetProjectId,
       ...(rec.roundId ? { roundId: rec.roundId } : {}),
-      ...(rec.dispatchId ? { dispatchId: rec.dispatchId } : {}),
+      ...(dispatchId ? { dispatchId } : {}),
       ...(rec.summaryMessageId ? { summaryMessageId: rec.summaryMessageId } : {}),
       mode: "dispatch_supervisor",
       verifyOnly: isVerifyOnly,
@@ -404,7 +466,7 @@ function RoomSession({
   }
 
   function handleMentionSteward() {
-    if (!stewardEnabled || room?.archived) return;
+    if (room?.archived) return;
     setViewMode("mention");
     insertMentionChip("@AI大管家");
   }
@@ -463,12 +525,13 @@ function RoomSession({
       evalMode={Boolean(room.evalMode)}
       stewardEnabled={stewardEnabled}
       stewardMemberId={room.stewardMemberId ?? null}
+      targetProjectId={room.targetProjectId ?? null}
       expandedMemberId={expandedMemberId}
       hasActiveStreams={hasActiveStreams}
       hasPendingDraft={hasPendingDraft}
       archived={room.archived}
       onClose={() => setDockOpen(false)}
-      onToggleExpand={(id) => setExpandedMemberId((prev) => (prev === id ? null : id))}
+      onToggleExpand={(id) => setExpandedMemberId(expandedMemberId === id ? null : id)}
       onUpdateMembers={applyMemberUpdate}
       onSwitchMemberAccount={(id, acc) => void switchMemberAccount(id, acc)}
       onToggleEvalMode={(next) => void toggleEvalMode(next)}
@@ -555,13 +618,8 @@ function RoomSession({
           </div>
         </header>
 
-        <section ref={scrollRef} data-testid="room-scroll-area" className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-5 py-4">
+        <section ref={scrollRef} onScroll={(e) => setRoomScrollTop(nodeId, roomId, e.currentTarget.scrollTop)} data-testid="room-scroll-area" className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-5 py-4">
           <div className={cn("mx-auto min-w-0 w-full max-w-full space-y-4", layoutMode === "grid" ? (winWide ? "max-w-[1200px]" : "max-w-[960px]") : chatTranscriptWidthClass(winWide))}>
-            {room.trimmedCount > 0 && (
-              <div className="rounded-lg bg-secondary/70 px-3 py-1.5 text-[11px] text-muted-foreground">
-                已按单组上限自动滚存裁切早期 {room.trimmedCount} 条消息，当前保留最近 {room.messages.length} 条。
-              </div>
-            )}
             {roomLevelExports.length > 0 && (
               <div className="flex flex-wrap items-center gap-2">
                 {roomLevelExports.map((rec) => {
@@ -572,7 +630,7 @@ function RoomSession({
                       <span className="font-medium text-foreground">{rec.targetProjectName ?? rec.targetProjectId}</span>
                       <code className="font-mono text-[10.5px] text-muted-foreground">{rec.fileRelPath}</code>
                       <Tag className={cn("text-[10px]", disp.toneClass)}>{disp.label}</Tag>
-                      {rec.dispatchedThreadId && (disp.status === "accepted" || disp.status === "queued") && (
+                      {rec.dispatchedThreadId && (disp.status === "queued" || disp.status === "accepted" || disp.status === "running" || disp.status === "completed" || disp.status === "failed") && (
                         <button type="button" onClick={() => handleOpenDispatchedThread(rec.dispatchedThreadId!)} className="font-medium text-primary hover:underline">
                           查看主管执行
                         </button>
@@ -688,7 +746,7 @@ function RoomSession({
                 placeholder={room.archived ? "讨论组已归档，点击右上角「恢复」后可继续对话" : viewMode === "blind" ? "输入问题回车发起新话题（发送瞬间上屏，右侧开启的成员各自独立流式吐字）" : "输入 @ 成员名 或 @all 发起定向追问… Enter 发送，Shift+Enter 换行"}
                 className="min-h-[40px] max-h-32 flex-1 resize-none bg-transparent text-[13px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-50"
               />
-              {stewardEnabled && !room.archived && latestSummarizableRoundId && (
+              {!room.archived && latestSummarizableRoundId && (
                 <Btn
                   size="sm"
                   variant="outline"
@@ -701,7 +759,7 @@ function RoomSession({
                   <Sparkles size={12} />喊大管家总结
                 </Btn>
               )}
-              <Btn size="sm" variant="solid" loading={submitting} disabled={room.archived || !prompt.trim() || !canStartRound} data-testid="room-send-btn" onClick={triggerSend} className="h-8 shrink-0 px-3">
+              <Btn size="sm" variant="solid" loading={submitting} disabled={room.archived || !prompt.trim() || !canSendCurrentPrompt} data-testid="room-send-btn" onClick={triggerSend} className="h-8 shrink-0 px-3">
                 {!submitting && <Send size={12} />}发送
               </Btn>
             </div>

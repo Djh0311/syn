@@ -82,7 +82,7 @@ export interface RoomConclusionExporterDeps {
     botId: string,
     prompt: string,
     dispatchId: string,
-  ) => Promise<{ threadId?: string | null; queued?: boolean; deduplicated?: boolean }>;
+  ) => Promise<{ threadId?: string | null; queued?: boolean; active?: boolean; deduplicated?: boolean }>;
   createThreadAndSend: (input: {
     projectId: string;
     title: string;
@@ -90,7 +90,7 @@ export interface RoomConclusionExporterDeps {
     dispatchId: string;
     entryId?: string;
     modelId?: string;
-  }) => Promise<{ threadId: string; queued?: boolean; deduplicated?: boolean }>;
+  }) => Promise<{ threadId: string; queued?: boolean; active?: boolean; deduplicated?: boolean }>;
   lookupBotDispatchReceipt?: (
     botId: string,
     dispatchId: string,
@@ -295,6 +295,8 @@ function buildConclusionMarkdown(params: {
 
 function formatIndexStatusLabel(mode: ExportRoomConclusionRequest["mode"], status: RoomDispatchStatus): string {
   if (mode === "save_followup" || status === "not_dispatched") return "已保存（未派发）";
+  if (status === "running") return "执行中";
+  if (status === "completed") return "已完成";
   if (status === "accepted") return "已派发主管";
   if (status === "queued") return "排队待受理";
   if (status === "failed") return "派发失败";
@@ -452,13 +454,77 @@ export async function exportRoomConclusion(
     req.roundId,
   );
   const fileName = path.basename(targetFile);
+  const refreshReceiptHarnessSync = async (
+    targetRoomId: string,
+    receipt: RoomConclusionExportReceipt,
+    fallbackApproved: readonly string[],
+    demoteUnapproved = false,
+  ): Promise<ExportRoomConclusionResponse> => {
+    const approvedList = receipt.approvedSnapshot ?? [...fallbackApproved];
+    const approvedSet = new Set(approvedList);
+    const demoted = demoteUnapproved
+      ? req.sections.approved.filter((item) => !req.sections.pending.includes(item))
+      : [];
+    const retrySections: RoomConclusionSections = {
+      approved: approvedList,
+      pending:
+        req.sections.pending.length > 0 || demoted.length > 0
+          ? [...demoted, ...req.sections.pending.filter((item) => !approvedSet.has(item))]
+          : (receipt.pendingSnapshot ?? []).filter((item) => !approvedSet.has(item)),
+      suggestions:
+        req.sections.suggestions.length > 0
+          ? [...req.sections.suggestions]
+          : [...(receipt.suggestionsSnapshot ?? [])],
+    };
+    const harnessSync = await safeSyncConclusionsToHarness(
+      realProjectCwd,
+      receipt.fileRelPath,
+      receipt.exportedAt,
+      retrySections,
+    );
+    const updatedReceipt: RoomConclusionExportReceipt = {
+      dispatchUpdatedAt: new Date().toISOString(),
+      ...receipt,
+      harnessSync,
+    };
+    await deps.service.recordConclusionExport(targetRoomId, updatedReceipt);
+    return { ok: true, exportReceipt: updatedReceipt, room: deps.service.getRoom(targetRoomId) };
+  };
+
+  if (req.syncHarnessOnly) {
+    const normalizedRoundKey = req.roundId ?? "latest";
+    return await withRoomDispatchLock(roomId, async () => {
+      const freshRoom = deps.service.getRoom(roomId);
+      const freshMeta = deps.service.getRoomMeta(roomId);
+      const freshApproval = findServerApprovalRecord(freshMeta.approvals ?? [], req.roundId);
+      const matchingExports = (freshMeta.exports ?? []).filter(
+        (e) =>
+          e.targetProjectId === project.projectId &&
+          (e.roundId ?? "latest") === normalizedRoundKey &&
+          e.mode === req.mode,
+      );
+      const existingReceipt =
+        (req.dispatchId ? matchingExports.findLast((e) => e.dispatchId === req.dispatchId) : undefined) ??
+        matchingExports[matchingExports.length - 1] ??
+        (freshMeta.exports ?? []).findLast(
+          (e) => e.targetProjectId === project.projectId && (e.roundId ?? "latest") === normalizedRoundKey,
+        );
+      if (!existingReceipt) throw httpError(404, "未找到可重试同步的导出记录");
+      return refreshReceiptHarnessSync(
+        freshRoom.roomId,
+        existingReceipt,
+        freshApproval ? freshApproval.approvedItems : [],
+        existingReceipt.mode === "save_followup" && !freshApproval,
+      );
+    });
+  }
 
   if (req.mode === "save_followup") {
     const normalizedRoundKey = req.roundId ?? "latest";
     const existingAcceptedDispatch = (meta.exports ?? []).findLast(
       (e) =>
         e.mode === "dispatch_supervisor" &&
-        e.dispatchStatus === "accepted" &&
+        (e.dispatchStatus === "accepted" || e.dispatchStatus === "running" || e.dispatchStatus === "completed") &&
         e.targetProjectId === project.projectId &&
         (e.roundId ?? "latest") === normalizedRoundKey &&
         (!approval?.approvalId || e.approvalId === approval.approvalId),
@@ -469,31 +535,7 @@ export async function exportRoomConclusion(
         const freshAccepted =
           (freshMeta.exports ?? []).findLast((e) => e.exportId === existingAcceptedDispatch.exportId) ??
           existingAcceptedDispatch;
-        const approvedList = freshAccepted.approvedSnapshot ?? (approval ? [...approval.approvedItems] : []);
-        const approvedSet = new Set(approvedList);
-        const retrySections: RoomConclusionSections = {
-          approved: approvedList,
-          pending:
-            req.sections.pending.length > 0
-              ? req.sections.pending.filter((item) => !approvedSet.has(item))
-              : (freshAccepted.pendingSnapshot ?? []).filter((item) => !approvedSet.has(item)),
-          suggestions:
-            req.sections.suggestions.length > 0
-              ? [...req.sections.suggestions]
-              : [...(freshAccepted.suggestionsSnapshot ?? [])],
-        };
-        const harnessSync = await safeSyncConclusionsToHarness(
-          realProjectCwd,
-          freshAccepted.fileRelPath,
-          freshAccepted.exportedAt,
-          retrySections,
-        );
-        const updatedReceipt: RoomConclusionExportReceipt = {
-          ...freshAccepted,
-          harnessSync,
-        };
-        await deps.service.recordConclusionExport(room.roomId, updatedReceipt);
-        return { ok: true, exportReceipt: updatedReceipt, room: deps.service.getRoom(room.roomId) };
+        return refreshReceiptHarnessSync(room.roomId, freshAccepted, approval ? approval.approvedItems : []);
       });
     }
 
@@ -525,7 +567,7 @@ export async function exportRoomConclusion(
       room,
       backlink,
       mode: preserveDispatched ? "dispatch_supervisor" : "save_followup",
-      dispatchStatus: preserveDispatched ? "accepted" : "not_dispatched",
+      dispatchStatus: preserveDispatched ? (existingAcceptedDispatch?.dispatchStatus ?? "accepted") : "not_dispatched",
       exportedAt,
     });
     const harnessSync = req.verifyOnly
@@ -533,6 +575,7 @@ export async function exportRoomConclusion(
       : await safeSyncConclusionsToHarness(realProjectCwd, fileRelPath, exportedAt, effectiveSections);
     if (existingAcceptedDispatch) {
       const updatedReceipt: RoomConclusionExportReceipt = {
+        dispatchUpdatedAt: new Date().toISOString(),
         ...existingAcceptedDispatch,
         pendingSnapshot: effectiveSections.pending,
         suggestionsSnapshot: effectiveSections.suggestions,
@@ -543,6 +586,7 @@ export async function exportRoomConclusion(
       return { ok: true, exportReceipt: updatedReceipt, room: deps.service.getRoom(room.roomId) };
     }
     const receipt: RoomConclusionExportReceipt = {
+      dispatchUpdatedAt: new Date().toISOString(),
       exportId: randomUUID(),
       roomId: room.roomId,
       ...(req.roundId ? { roundId: req.roundId } : {}),
@@ -687,48 +731,45 @@ export async function exportRoomConclusion(
         ? eligibleProjectAssistants.find((b) => b.botId === project.assistantBotId)
         : undefined) ?? eligibleProjectAssistants[0];
 
-    const priorForApproval = (freshMeta.exports ?? []).filter(
+    const priorForApprovalAndProject = (freshMeta.exports ?? []).filter(
       (e) =>
         e.mode === "dispatch_supervisor" &&
         e.targetProjectId === project.projectId &&
-        (e.roundId ?? "latest") === normalizedRoundKey &&
         e.approvalId === freshApproval.approvalId,
+    );
+    const activeReceiptForApproval = priorForApprovalAndProject.findLast((e) =>
+      ["queued", "accepted", "running", "completed"].includes(e.dispatchStatus ?? ""),
+    );
+    if (activeReceiptForApproval && (!req.verifyOnly || activeReceiptForApproval.dispatchStatus !== "queued")) {
+      let treatAsActive = true;
+      if (activeReceiptForApproval.dispatchStatus === "queued" && activeReceiptForApproval.dispatchId) {
+        const queuedProbe = probeReceipt(
+          activeReceiptForApproval.dispatchId,
+          activeReceiptForApproval.dispatchedBotId,
+          supervisorBot?.botId,
+          activeReceiptForApproval.dispatchedThreadId,
+        );
+        if (!queuedProbe.found && queuedProbe.droppedFromQueue) {
+          treatAsActive = false;
+        }
+      }
+      if (treatAsActive) {
+        if (!req.verifyOnly && activeReceiptForApproval.harnessSync?.synced !== true) {
+          return {
+            kind: "done",
+            response: await refreshReceiptHarnessSync(freshRoom.roomId, activeReceiptForApproval, approvedSnapshot),
+          };
+        }
+        return { kind: "done", response: { ok: true, exportReceipt: activeReceiptForApproval, room: freshRoom } };
+      }
+    }
+
+    const priorForApproval = priorForApprovalAndProject.filter(
+      (e) => (e.roundId ?? "latest") === normalizedRoundKey,
     );
     const priorDispatch =
       (req.dispatchId ? priorForApproval.findLast((e) => e.dispatchId === req.dispatchId) : undefined) ??
       priorForApproval[priorForApproval.length - 1];
-
-    if (priorDispatch && priorDispatch.dispatchStatus === "accepted") {
-      if (!req.verifyOnly && priorDispatch.harnessSync?.synced !== true) {
-        const retrySections: RoomConclusionSections = {
-          approved: priorDispatch.approvedSnapshot ?? approvedSnapshot,
-          pending:
-            req.sections.pending.length > 0
-              ? req.sections.pending.filter((item) => !approvedSet.has(item))
-              : (priorDispatch.pendingSnapshot ?? []).filter((item) => !approvedSet.has(item)),
-          suggestions:
-            req.sections.suggestions.length > 0
-              ? [...req.sections.suggestions]
-              : [...(priorDispatch.suggestionsSnapshot ?? [])],
-        };
-        const harnessSync = await safeSyncConclusionsToHarness(
-          realProjectCwd,
-          priorDispatch.fileRelPath,
-          priorDispatch.exportedAt,
-          retrySections,
-        );
-        const updatedReceipt: RoomConclusionExportReceipt = {
-          ...priorDispatch,
-          harnessSync,
-        };
-        await deps.service.recordConclusionExport(freshRoom.roomId, updatedReceipt);
-        return {
-          kind: "done",
-          response: { ok: true, exportReceipt: updatedReceipt, room: deps.service.getRoom(freshRoom.roomId) },
-        };
-      }
-      return { kind: "done", response: { ok: true, exportReceipt: priorDispatch, room: freshRoom } };
-    }
 
     const reusablePrior =
       priorDispatch &&
@@ -739,9 +780,31 @@ export async function exportRoomConclusion(
         ? priorDispatch
         : undefined;
 
-    const dispatchId = req.dispatchId ?? reusablePrior?.dispatchId ?? randomUUID();
+    const isFailedPrior = reusablePrior?.dispatchStatus === "failed";
+    if (isFailedPrior && req.verifyOnly) {
+      return { kind: "done", response: { ok: true, exportReceipt: reusablePrior, room: freshRoom } };
+    }
+
+    const candidateDispatchId = isFailedPrior
+      ? (req.dispatchId ?? randomUUID())
+      : (req.dispatchId ?? reusablePrior?.dispatchId ?? randomUUID());
     const exportId = reusablePrior?.exportId ?? randomUUID();
-    const shouldProbePrior = Boolean(reusablePrior || req.dispatchId);
+
+    let dispatchId = candidateDispatchId;
+    if (isFailedPrior) {
+      const priorAttemptExists =
+        reusablePrior.dispatchOutcome !== undefined ||
+        probeReceipt(
+          candidateDispatchId,
+          reusablePrior.dispatchedBotId,
+          supervisorBot?.botId,
+          reusablePrior.dispatchedThreadId,
+        ).found;
+      if (priorAttemptExists && candidateDispatchId === reusablePrior.dispatchId) {
+        dispatchId = randomUUID();
+      }
+    }
+    const shouldProbePrior = !isFailedPrior && Boolean(reusablePrior || req.dispatchId);
 
     const hasExplicitEdits =
       req.sections.pending.length > 0 ||
@@ -799,6 +862,7 @@ export async function exportRoomConclusion(
             ? reusablePrior.harnessSync
             : await safeSyncConclusionsToHarness(realProjectCwd, fileRelPath, exportedAt, effectiveSections);
         const verifiedReceipt: RoomConclusionExportReceipt = {
+          dispatchUpdatedAt: new Date().toISOString(),
           exportId,
           roomId: freshRoom.roomId,
           ...(req.roundId ? { roundId: req.roundId } : {}),
@@ -834,6 +898,7 @@ export async function exportRoomConclusion(
 
       if (reusablePrior && reusablePrior.dispatchStatus === "queued" && req.verifyOnly) {
         const droppedReceipt: RoomConclusionExportReceipt = {
+          dispatchUpdatedAt: new Date().toISOString(),
           ...reusablePrior,
           dispatchStatus: "failed",
           dispatchError: "排队任务已被取消或因前序异常移出队列，请点击重试派发",
@@ -863,6 +928,7 @@ export async function exportRoomConclusion(
         return { kind: "done", response: { ok: true, exportReceipt: reusablePrior, room: freshRoom } };
       }
       const unverifiedOnly: RoomConclusionExportReceipt = {
+        dispatchUpdatedAt: new Date().toISOString(),
         exportId,
         roomId: freshRoom.roomId,
         ...(req.roundId ? { roundId: req.roundId } : {}),
@@ -918,6 +984,7 @@ export async function exportRoomConclusion(
     const harnessSync = await safeSyncConclusionsToHarness(realProjectCwd, fileRelPath, exportedAt, effectiveSections);
 
     const intentReceipt: RoomConclusionExportReceipt = {
+      dispatchUpdatedAt: new Date().toISOString(),
       exportId,
       roomId: freshRoom.roomId,
       ...(req.roundId ? { roundId: req.roundId } : {}),
@@ -937,7 +1004,7 @@ export async function exportRoomConclusion(
       suggestionsSnapshot: effectiveSuggestions,
       ...(effectiveBossNote ? { bossNote: effectiveBossNote } : {}),
       queued: true,
-      dispatchedThreadId: reusablePrior?.dispatchedThreadId ?? null,
+      dispatchedThreadId: isFailedPrior ? null : (reusablePrior?.dispatchedThreadId ?? null),
       dispatchedBotId: supervisorBot?.botId ?? null,
       memoryWritebackCount: 0,
       ...(freshRoom.evalMode === true ? { memoryWritebackSkippedEval: true } : {}),
@@ -1006,6 +1073,7 @@ export async function exportRoomConclusion(
     let dispatchedThreadId: string | null = null;
     let dispatchedBotId: string | null = supervisorBot?.botId ?? null;
     let queued = false;
+    let dispatchedActive = false;
     let dispatchStatus: RoomDispatchStatus = "unverified";
     let dispatchError: string | null = null;
 
@@ -1015,6 +1083,7 @@ export async function exportRoomConclusion(
         dispatchedBotId = supervisorBot.botId;
         dispatchedThreadId = sent.threadId ?? null;
         queued = Boolean(sent.queued);
+        dispatchedActive = Boolean(sent.active);
       } else {
         const created = await deps.createThreadAndSend({
           projectId: project.projectId,
@@ -1026,8 +1095,9 @@ export async function exportRoomConclusion(
         });
         dispatchedThreadId = created.threadId || null;
         queued = Boolean(created.queued);
+        dispatchedActive = Boolean(created.active);
       }
-      dispatchStatus = queued ? "queued" : dispatchedThreadId ? "accepted" : "unverified";
+      dispatchStatus = queued ? "queued" : dispatchedThreadId ? (dispatchedActive ? "running" : "accepted") : "unverified";
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       const afterErrProbe = probeReceipt(
@@ -1050,6 +1120,7 @@ export async function exportRoomConclusion(
     }
 
     const finalReceipt: RoomConclusionExportReceipt = {
+      dispatchUpdatedAt: new Date().toISOString(),
       ...intentReceipt,
       dispatchStatus,
       dispatchError,
@@ -1081,6 +1152,7 @@ export async function exportRoomConclusion(
       const persistMsg = persistErr instanceof Error ? persistErr.message : String(persistErr);
       console.warn("[RoomConclusionExporter] post-send meta persistence failed, marking unverified:", persistErr);
       const unverifiedReceipt: RoomConclusionExportReceipt = {
+        dispatchUpdatedAt: new Date().toISOString(),
         ...finalReceipt,
         dispatchStatus: "unverified",
         dispatchError: `派发已提交，但回执状态落盘失败：${persistMsg}`,

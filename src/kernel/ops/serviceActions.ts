@@ -28,7 +28,7 @@ import {
   type OpsMachineId,
   type Runner,
 } from "./io";
-import { assertSafeTarget, inventoryLines, isCredentialPath, maskKnownSecrets } from "./networkGuard";
+import { assertSafeTarget, inventoryLines, isCredentialPath, maskKnownSecrets } from "./opsSanitizeGuard";
 import { loadRuntimeSettings } from "../config";
 
 export const DEFAULT_G4_HEALTH_URL = process.env.SYN_G4_GATEWAY_URL?.trim() || "";

@@ -532,7 +532,6 @@ describe("Phase 1 · Astra Adjudicated Batch 2 & KB Mount Fixes", () => {
           { memberId: "m2", label: "Neon", entryId: "agy" },
         ],
         archived: false,
-        trimmedCount: 0,
         messages: [
           {
             messageId: "msg-r1",
@@ -556,7 +555,6 @@ describe("Phase 1 · Astra Adjudicated Batch 2 & KB Mount Fixes", () => {
           { memberId: "m2", label: "Neon", entryId: "agy" },
         ],
         archived: false,
-        trimmedCount: 0,
         messages: [
           {
             messageId: "msg-r2",
@@ -626,7 +624,6 @@ describe("Phase 1 · Astra Adjudicated Batch 2 & KB Mount Fixes", () => {
           members: r.members,
           archived: r.archived,
           messageCount: r.messages.length,
-          trimmedCount: r.trimmedCount,
           createdAt: r.createdAt,
           updatedAt: r.updatedAt,
         })),

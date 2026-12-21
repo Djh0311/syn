@@ -1,11 +1,15 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
+import { MessageContext } from "./markdownContext";
+import { MermaidDiagram } from "./MermaidDiagram";
 
 export function stabilizeStreamingMarkdown(text: string, isStreaming = false) {
   if (!isStreaming) return text;
   // During token streaming a closing fence often arrives one backtick at a time on its own line.
   // Only strip partial backticks at line start (never strip the closing backtick of inline code!).
-  let stable = text.replace(/(?:^|\n)`{1,2}$/, (match) => (match.startsWith("\n") ? "\n" : ""));
+  let stable = text
+    .replace(/\r\n?/g, "\n")
+    .replace(/(?:^|\n)`{1,2}$/, (match) => (match.startsWith("\n") ? "\n" : ""));
   const fences = stable.match(/^```[^\n]*$/gm) ?? [];
   if (fences.length % 2 === 1) stable += "\n```";
   return stable;
@@ -17,6 +21,7 @@ const languageNames: Record<string, string> = {
   js: "javascript", jsx: "javascript", javascript: "javascript", mjs: "javascript", cjs: "javascript",
   py: "python", python: "python", bash: "bash", sh: "bash", shell: "bash", zsh: "bash",
   json: "json", jsonc: "json", sql: "sql", css: "css", html: "html", xml: "xml",
+  mermaid: "mermaid",
 };
 
 export function canonicalLanguage(raw?: string) {
@@ -115,7 +120,7 @@ function textContentOf(node: ReactNode): string {
   return "";
 }
 
-function CopyCodeButton({ raw }: { raw: string }) {
+export function CopyCodeButton({ raw, label = "复制", ariaLabel = "复制代码" }: { raw: string; label?: string; ariaLabel?: string }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => {
@@ -125,7 +130,7 @@ function CopyCodeButton({ raw }: { raw: string }) {
     <button
       className="markdown-code-copy"
       type="button"
-      aria-label="复制代码"
+      aria-label={ariaLabel}
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(raw);
@@ -137,12 +142,36 @@ function CopyCodeButton({ raw }: { raw: string }) {
         }
       }}
     >
-      {copied ? "✓ 已复制" : "复制"}
+      {copied ? "✓ 已复制" : label}
     </button>
   );
 }
 
-export function CodeBlockView({ raw, language }: { raw: string; language: string }) {
+function normalizeMermaidComparison(source: string): string {
+  return source
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .join("\n")
+    .trim();
+}
+
+export function CodeBlockView({ raw, language, streamingMermaidSource }: { raw: string; language: string; streamingMermaidSource?: string }) {
+  const { streamingMermaidSource: contextStreamingMermaidSource } = useContext(MessageContext);
+  const activeStreamingMermaidSource = streamingMermaidSource ?? contextStreamingMermaidSource;
+  if (language === "mermaid") {
+    const normalizedRaw = normalizeMermaidComparison(raw);
+    return (
+      <MermaidDiagram
+        raw={raw}
+        streamingPending={
+          activeStreamingMermaidSource !== undefined &&
+          normalizedRaw === normalizeMermaidComparison(activeStreamingMermaidSource)
+        }
+        copyButton={<CopyCodeButton raw={raw} label="复制源码" ariaLabel="复制源码" />}
+      />
+    );
+  }
   const display = raw.replace(/\n$/, "");
   const highlighted = highlightCode(display, language);
   return (
@@ -158,10 +187,10 @@ export function CodeBlockView({ raw, language }: { raw: string; language: string
   );
 }
 
-export function CopyCode({ children }: { children?: ReactNode }) {
+export function CopyCode({ children, streamingMermaidSource }: { children?: ReactNode; streamingMermaidSource?: string }) {
   const child = Array.isArray(children) ? children[0] : children;
   const props = typeof child === "object" && child && "props" in child ? (child as { props: { className?: string; children?: ReactNode } }).props : undefined;
   const language = canonicalLanguage(props?.className?.split(/\s+/).find((part) => part.startsWith("language-")));
   const raw = textContentOf(props?.children ?? children);
-  return <CodeBlockView raw={raw} language={language} />;
+  return <CodeBlockView raw={raw} language={language} streamingMermaidSource={streamingMermaidSource} />;
 }

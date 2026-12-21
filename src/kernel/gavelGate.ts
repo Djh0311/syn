@@ -43,6 +43,16 @@ export function authorizeAccountForget(id: string | undefined, input: unknown, p
 }
 
 export class GavelGate extends InfraGavelGate {
+  override claimPendingForExecution(id: string, actor?: string) {
+    const claim = super.claimPendingForExecution(id, actor);
+    if (claim.mode === "execute" && claim.ticket.capabilityId === "gateway_account_delete" && claim.ticket.category === "destructive_delete") {
+      for (const [key, grant] of accountDeletionGrants) {
+        if (grant.expiresAt <= Date.now()) accountDeletionGrants.delete(key);
+      }
+      accountDeletionGrants.set(claim.ticket.id, { argsDigest: claim.ticket.argsDigest, expiresAt: claim.ticket.expiresAt });
+    }
+    return claim;
+  }
   override consumeConfirmedTicket(
     id: string,
     binding: { capabilityId: string; argsDigest: string; caller?: string; category?: GavelCategory },

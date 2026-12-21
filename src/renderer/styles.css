@@ -273,9 +273,12 @@ button:disabled {opacity:.45}
 .markdown-code-header {display:flex;align-items:center;justify-content:space-between;gap:1em;min-height:32px;padding:0 .5em 0 .85em;border-bottom:1px solid var(--markdown-code-border);background:var(--markdown-code-header-bg);font-size:11px;color:var(--muted-foreground)}
 .markdown-code-language {font-family:var(--font-mono);letter-spacing:.02em}
 .markdown-code-copy {border-radius:5px;padding:.25em .55em;color:var(--muted-foreground)}
-.markdown-code-copy:hover {background:var(--accent);color:var(--foreground)}
+.markdown-code-copy:hover:not(:disabled) {background:var(--accent);color:var(--foreground)}
+.markdown-code-copy:disabled {opacity:.45;cursor:not-allowed}
 .markdown-code-block pre {margin:0;padding:.8em .95em;max-width:100%;overflow-x:hidden;font-family:var(--font-mono);font-size:.84em;line-height:1.62;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
 .markdown-code-block pre code {display:block;min-width:0;max-width:100%;white-space:inherit;overflow-wrap:inherit}
+.mermaid-diagram-svg {width:max-content;min-width:100%}
+.mermaid-diagram-svg svg {display:block;margin-inline:auto;max-width:none;height:auto}
 .markdown-table-wrap {max-width:100%;overflow-x:auto;margin:.95em 0;border:1px solid var(--markdown-row-border);border-radius:10px}
 .markdown table {width:max-content;min-width:100%;border-collapse:collapse;font-size:.9em}
 .markdown thead {background:color-mix(in oklab,var(--muted) 55%,transparent)}

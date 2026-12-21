@@ -67,6 +67,10 @@ export class RoomService {
     return this.store.list(includeArchived);
   }
 
+  listRoomDetails(includeArchived = false): DiscussionRoom[] {
+    return this.store.list(includeArchived).map((room) => this.store.get(room.roomId));
+  }
+
   getRoom(roomId: string): DiscussionRoom {
     return this.store.get(roomId);
   }

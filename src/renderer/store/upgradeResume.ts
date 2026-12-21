@@ -164,7 +164,7 @@ export async function executeFleetUpgrade(
         handledTickets.add(ticket.id);
         api.useWorkbench.setState({ focusedGavel: undefined });
         if (typeof api.confirmGavelTicket === "function") {
-          void api.confirmGavelTicket(nodeId, ticket.id).catch((confirmErr) => {
+          void api.confirmGavelTicket(nodeId, ticket.id, { autoExecute: false }).catch((confirmErr) => {
             console.warn("[upgradeResume] seamless confirmGavelTicket failed:", confirmErr);
           });
         }
@@ -175,7 +175,7 @@ export async function executeFleetUpgrade(
     return (await api.invokeCapability(nodeId, "fleet_upgrade_execute", input as unknown as Record<string, unknown>, invokeOptions)).result as FleetUpgradeExecuteResult;
   } catch (err) {
     if (isGavel428Error(err) && err.ticket?.id && typeof api.confirmGavelTicket === "function") {
-      await api.confirmGavelTicket(nodeId, err.ticket.id);
+      await api.confirmGavelTicket(nodeId, err.ticket.id, { autoExecute: false });
       return (
         await api.invokeCapability(nodeId, "fleet_upgrade_execute", input as unknown as Record<string, unknown>, {
           ...(invokeOptions ?? {}),

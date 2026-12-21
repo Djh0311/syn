@@ -611,7 +611,8 @@ describe("Syn v0.3.6 Wave 2 Entire + Cross-Model Adjudication BE Fixes", () => {
       expect(blocked.status).toBe(428);
       const blockedJson = (await blocked.json()) as { ticket?: { id?: string; category?: string } };
       expect(blockedJson.ticket?.category).toBe("identity_or_rules");
-      await f.client.confirmGavelTicket(blockedJson.ticket!.id!);
+      // v0.3.13 explicit two-step mode for X-Gavel-Ticket retry
+      await f.client.confirmGavelTicket(blockedJson.ticket!.id!, { autoExecute: false });
       return fetch(`${f.url}/api/kb/doc`, {
         method: "PUT",
         headers: {

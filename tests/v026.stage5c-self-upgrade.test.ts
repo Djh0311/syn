@@ -547,7 +547,8 @@ describe("Stage 5c — Desktop Paired Self-Upgrade (D2/D3), Safe Mode Recovery &
       expect(cliGavelReq.status).toBe(1);
       const cliErrPayload = JSON.parse(cliGavelReq.stderr.trim());
       expect(cliErrPayload).toMatchObject({ status: 428, code: "GAVEL_REQUIRED" });
-      await client.confirmGavelTicket(cliErrPayload.ticket.id);
+      // v0.3.13 explicit two-step mode for CLI --gavel-ticket & gavelTicketId retry
+      await client.confirmGavelTicket(cliErrPayload.ticket.id, { autoExecute: false });
 
       const cliApplied = await runSynCli([
         "--data-dir", dataDir, "--url", kernel.baseUrl, "--json",
@@ -572,7 +573,7 @@ describe("Stage 5c — Desktop Paired Self-Upgrade (D2/D3), Safe Mode Recovery &
       expect(cliRbReq.status).toBe(1);
       const cliRbErr = JSON.parse(cliRbReq.stderr.trim());
       expect(cliRbErr).toMatchObject({ status: 428, code: "GAVEL_REQUIRED" });
-      await client.confirmGavelTicket(cliRbErr.ticket.id);
+      await client.confirmGavelTicket(cliRbErr.ticket.id, { autoExecute: false });
 
       const cliRolled = await runSynCli([
         "--data-dir", dataDir, "--url", kernel.baseUrl, "--json",
@@ -603,7 +604,7 @@ describe("Stage 5c — Desktop Paired Self-Upgrade (D2/D3), Safe Mode Recovery &
         (t) => t.capabilityId === "desktop_upgrade_apply" && t.status === "pending",
       );
       expect(applyTicket?.category).toBe("architecture_or_service_switch");
-      await client.confirmGavelTicket(applyTicket!.id);
+      await client.confirmGavelTicket(applyTicket!.id, { autoExecute: false });
 
       const applied = await client.invokeCapability("desktop_upgrade_apply", applyInput, {
         gavelTicketId: applyTicket!.id,
@@ -623,7 +624,7 @@ describe("Stage 5c — Desktop Paired Self-Upgrade (D2/D3), Safe Mode Recovery &
         (t) => t.capabilityId === "desktop_upgrade_rollback" && t.status === "pending",
       );
       expect(rollbackTicket?.category).toBe("architecture_or_service_switch");
-      await client.confirmGavelTicket(rollbackTicket!.id);
+      await client.confirmGavelTicket(rollbackTicket!.id, { autoExecute: false });
 
       const rolled = await client.invokeCapability(
         "desktop_upgrade_rollback",

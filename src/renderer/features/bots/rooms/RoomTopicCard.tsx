@@ -94,6 +94,8 @@ export function resolveExportDispatchDisplay(rec: RoomConclusionExportReceipt): 
         ? "accepted"
         : "unverified"
       : "not_dispatched");
+  if (status === "running") return { status, label: "执行中", toneClass: "bg-primary/12 text-primary" };
+  if (status === "completed") return { status, label: "已完成", toneClass: "bg-ok/12 text-ok" };
   if (status === "accepted") return { status, label: "已派发主管", toneClass: "bg-ok/12 text-ok" };
   if (status === "queued") return { status, label: "排队待受理", toneClass: "bg-primary/12 text-primary" };
   if (status === "failed") return { status, label: "派发失败", toneClass: "bg-destructive/12 text-destructive" };
@@ -200,7 +202,7 @@ function StewardSectionBlock({ title, items, tone }: { title: string; items: rea
 
 export function RoomTopicCard({
   round, topicIndex, layoutMode, members, memberById, entriesById, activeStreamsForRound,
-  isUnrevealedBlind = false, stewardEnabled = false, highlighted = false, approvalForRound, exportsForRound = [],
+  isUnrevealedBlind = false, stewardEnabled: _stewardEnabled = false, highlighted = false, approvalForRound, exportsForRound = [],
   archived, submitting, canStartRound = true, judgingRound, quotedMessageIds, quotedRoundId,
   allMessagesById, allRoundIndexById,
   onFocusMemberConfig, onToggleQuoteMessage, onQuoteRound, onRunJudge, onControlRound,
@@ -229,6 +231,14 @@ export function RoomTopicCard({
     const member = m.memberId && memberById.get(m.memberId);
     return m.status === "error" && member && member.enabled !== false;
   });
+  const retryableSeatBusy = settledReplies.some(
+    (m) =>
+      m.status === "error" &&
+      Boolean(m.memberId) &&
+      activeStreamsForRound.some(
+        (s) => s.memberId === m.memberId && (s.phase === "started" || s.phase === "delta"),
+      ),
+  );
   const expected = Math.max(latest.size + streamingReplies.length, round.user?.targetMemberIds?.length ?? 0);
   const streamingSummary = activeStreamsForRound.find((s) => s.kind === "steward_summary" || s.kind === "judge_summary");
   const summaryMsgs = [...(round.stewards ?? []), ...round.judges];
@@ -476,7 +486,7 @@ export function RoomTopicCard({
               <ThreadBrandIcon entryId={summary.entryId ?? ""} modelId={summary.modelId} className="size-3.5 shrink-0" />
               {isSteward ? <Sparkles size={13} className="shrink-0 text-ok" /> : <Scale size={13} className={cn("shrink-0", summary.status === "ok" && "text-ok")} />}
               <span className="text-xs font-semibold text-foreground">
-                {isSteward ? `大管家总结 · ${label}` : `裁判综合 · ${label}`}
+                {isSteward ? label : `裁判综合 · ${label}`}
               </span>
               {summary.modelId && <Tag className="max-w-[150px] truncate text-[10px]">{shortModelLabel(entriesById.get(summary.entryId ?? ""), summary.modelId)}</Tag>}
               {summary.effort && <Tag className="text-[10px]">{formatEffortLabel(summary.effort)}</Tag>}
@@ -552,13 +562,19 @@ export function RoomTopicCard({
         );
       })}
 
-      {streamingSummary && !hasAnySummary && (
+      {streamingSummary && (
         <div data-testid={`judge-card-streaming-${round.roundId}`} className="mx-4 mb-3.5 rounded-xl border border-ok/35 bg-ok/8 px-3.5 py-2.5 text-[12.5px] leading-relaxed">
           <div className="mb-1.5 flex flex-wrap items-center gap-2">
             <ThreadBrandIcon entryId={streamingSummary.entryId} modelId={streamingSummary.modelId} className="size-3.5 shrink-0" />
-            <Scale size={13} className="shrink-0 text-ok" />
+            {streamingSummary.kind === "steward_summary" ? (
+              <Sparkles size={13} className="shrink-0 text-ok" />
+            ) : (
+              <Scale size={13} className="shrink-0 text-ok" />
+            )}
             <span className="text-xs font-semibold text-foreground">
-              {streamingSummary.kind === "steward_summary" ? "大管家总结" : "裁判综合"} · {resolveLiveMemberLabel(streamingSummary.memberId, streamingSummary.memberLabel)}
+              {streamingSummary.kind === "steward_summary"
+                ? resolveLiveMemberLabel(streamingSummary.memberId, streamingSummary.memberLabel)
+                : `裁判综合 · ${resolveLiveMemberLabel(streamingSummary.memberId, streamingSummary.memberLabel)}`}
             </span>
             <span className="ml-auto inline-flex items-center gap-1.5 text-[10.5px] text-ok"><span className="size-1.5 animate-pulse rounded-full bg-ok" />实时输出中…</span>
           </div>
@@ -581,18 +597,29 @@ export function RoomTopicCard({
         <div className="mx-4 mb-3 flex flex-wrap items-center gap-2">
           {exportsForRound.map((rec) => {
             const disp = resolveExportDispatchDisplay(rec);
+            const dispatchTs = rec.dispatchCompletedAt || rec.dispatchUpdatedAt;
             return (
               <div key={rec.exportId} data-testid={`export-receipt-chip-${rec.exportId}`} className="inline-flex flex-wrap items-center gap-2 rounded-xl border border-border bg-secondary/70 px-3 py-1.5 text-[11px]">
                 <FolderOutput size={12} className="shrink-0 text-primary" />
                 <span className="font-medium text-foreground">{rec.targetProjectName ?? rec.targetProjectId}</span>
                 <code className="font-mono text-[10.5px] text-muted-foreground">{rec.fileRelPath}</code>
                 <Tag className={cn("text-[10px]", disp.toneClass)}>{disp.label}</Tag>
+                {dispatchTs && (
+                  <span title={formatTime(dispatchTs)} className="text-[10.5px] text-muted-foreground">
+                    {formatRelativeTime(dispatchTs)}
+                  </span>
+                )}
+                {disp.status === "completed" && rec.dispatchSummary && (
+                  <span title={rec.dispatchSummary} className="max-w-[240px] truncate text-[10.5px] text-muted-foreground">
+                    {rec.dispatchSummary}
+                  </span>
+                )}
                 {rec.dispatchError && (disp.status === "failed" || disp.status === "unverified") && (
                   <span title={rec.dispatchError} className="max-w-[200px] truncate text-[10.5px] text-destructive">
                     {rec.dispatchError}
                   </span>
                 )}
-                {rec.dispatchedThreadId && (disp.status === "accepted" || disp.status === "queued") && onOpenDispatchedThread && (
+                {rec.dispatchedThreadId && (disp.status === "queued" || disp.status === "accepted" || disp.status === "running" || disp.status === "completed" || disp.status === "failed") && onOpenDispatchedThread && (
                   <button
                     type="button"
                     data-testid={`open-dispatched-thread-${rec.exportId}`}
@@ -627,7 +654,7 @@ export function RoomTopicCard({
               : `${answeredCount}/${expected} 人有效作答${failed ? ` · ${failed} 人失败` : ""}${cancelled ? ` · ${cancelled} 人已取消` : ""}${stopped ? ` · ${stopped} 人已停掉` : ""}`}
         </span>
         <div className="flex flex-wrap items-center gap-2">
-          {stewardEnabled && !archived && runningSeatsCount > 0 && answeredCount > 0 && !streamingSummary && onSummarizeReady && (
+          {!archived && runningSeatsCount > 0 && answeredCount > 0 && !streamingSummary && onSummarizeReady && (
             <button
               type="button"
               data-testid={`summarize-ready-btn-${round.roundId}`}
@@ -637,7 +664,7 @@ export function RoomTopicCard({
               先按已答完的总结
             </button>
           )}
-          {stewardEnabled && allDone && !archived && successful > 0 && !isUnrevealedBlind && !streamingSummary && onSummarizeReady && (!hasAnySummary || Boolean(latestSteward?.steward?.isPartial)) && (
+          {allDone && !archived && successful > 0 && !isUnrevealedBlind && !streamingSummary && onSummarizeReady && (!hasAnySummary || Boolean(latestSteward?.steward?.isPartial)) && (
             <button
               type="button"
               disabled={submitting || judgingRound !== null || !canStartRound}
@@ -650,7 +677,7 @@ export function RoomTopicCard({
             </button>
           )}
           {!archived && allDone && canRetry && (
-            <button type="button" disabled={submitting || judgingRound !== null || !canStartRound} onClick={() => onControlRound(round.roundId, "retry")} className="text-primary">
+            <button type="button" disabled={submitting || judgingRound !== null || retryableSeatBusy} onClick={() => onControlRound(round.roundId, "retry")} className="text-primary">
               {cancelled || stopped ? (failed || successful ? "重试未完成成员" : "重新发起") : "重试失败成员"}
             </button>
           )}

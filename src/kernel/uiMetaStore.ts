@@ -8,8 +8,7 @@ export const uiMetaEntry = z.object({
   pinned: z.boolean().optional(), unread: z.boolean().optional(),
   snoozeUntil: z.number().finite().nonnegative().nullable().optional(),
   snoozeFiredAt: z.number().finite().nonnegative().nullable().optional(),
-  kanbanColumn: z.enum(["todo", "doing", "review", "done"]).nullable().optional(),
-}).strict();
+});
 export const uiMetaSchema = z.record(z.string(), uiMetaEntry);
 export type UiMetaEntry = z.infer<typeof uiMetaEntry>;
 export const uiMetaPatch = z.object({

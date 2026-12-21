@@ -3,7 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { inventoryLines, isCredentialPath, maskKnownSecrets } from "./networkGuard";
+import { inventoryLines, isCredentialPath, maskKnownSecrets } from "./opsSanitizeGuard";
 import { resolveExecutableAsync } from "../eventLoopYield";
 export type Runner = (file: string, args: string[], cwd?: string) => Promise<string>;
 export interface RunDetailedResult {

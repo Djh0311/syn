@@ -13,6 +13,7 @@ import {
   ROOM_CANCELLED_MESSAGE,
   ROOM_MENTION_CONTEXT_BUDGET_CHARS,
   ROOM_SEAT_STOPPED_MESSAGE,
+  ROOM_STEWARD_MEMBER_ID,
   StopRoomSeatRequestSchema,
   SummarizeRoomRoundRequestSchema,
   SwitchRoomMemberAccountRequestSchema,
@@ -59,6 +60,7 @@ import {
 } from "./roomRoundStateMachine";
 import { createRoomService, type RoomService } from "./roomService";
 import {
+  buildStewardReferencedContext,
   buildStewardSynthesisPrompt,
   classifyRoomError,
   computeRoomSummaryHash,
@@ -68,6 +70,8 @@ import {
   isStewardEnabled,
   parseStewardStructuredSummary,
   resolveStewardHostMember,
+  parseStewardMention,
+  resolveMentionTargets,
   STEWARD_MEMBER_ID,
   sweepIdleRoomMemories,
 } from "./roomSteward";
@@ -133,52 +137,7 @@ interface RoundDispatchTracker {
   partialStewardDone: boolean;
 }
 
-export function resolveMentionTargets(
-  members: readonly RoomMember[],
-  prompt: string,
-  explicitTargetIds?: readonly string[],
-): RoomMember[] {
-  const byId = new Map(members.map((m) => [m.memberId, m]));
-  if (explicitTargetIds?.length) {
-    const selectedIds = new Set<string>();
-    for (const id of explicitTargetIds) {
-      if (!byId.has(id)) throw httpError(400, `未找到指定成员：${id}`);
-      selectedIds.add(id);
-    }
-    return members.filter((m) => selectedIds.has(m.memberId));
-  }
-
-  const selectedIds = new Set<string>();
-  if (/(?:^|[\s,，;；:：(（\[【"'])@(?:all|全体成员|全体)(?=$|[\s,，;；:：?!。、)）\]】"'])/i.test(prompt)) {
-    for (const m of members) if (m.enabled !== false) selectedIds.add(m.memberId);
-  }
-
-  const candidates = members
-    .flatMap((m) => [{ key: m.label.trim(), memberId: m.memberId }, { key: m.memberId.trim(), memberId: m.memberId }])
-    .filter((c) => c.key.length > 0)
-    .sort((a, b) => b.key.length - a.key.length);
-
-  for (let i = 0; i < prompt.length; i++) {
-    if (prompt[i] !== "@") continue;
-    if (i > 0 && !/[\s,，;；:：(（\[【"']/.test(prompt[i - 1])) continue;
-    const after = prompt.slice(i + 1);
-    const afterLower = after.toLowerCase();
-    for (const cand of candidates) {
-      if (!afterLower.startsWith(cand.key.toLowerCase())) continue;
-      const nextCh = after[cand.key.length];
-      if (nextCh === undefined || /[\s,，;；:：?!。、)）\]】"']/.test(nextCh)) {
-        selectedIds.add(cand.memberId);
-        break;
-      }
-    }
-  }
-
-  const resolved = members.filter((m) => selectedIds.has(m.memberId));
-  if (resolved.length) return resolved;
-  const enabledFallback = members.filter((m) => m.enabled !== false);
-  if (!enabledFallback.length) throw httpError(400, "请至少开启 1 位发言成员");
-  return enabledFallback;
-}
+export { resolveMentionTargets } from "./roomSteward";
 
 export class RoomRunner {
   private readonly roomService: RoomService;
@@ -756,6 +715,9 @@ export class RoomRunner {
     quotedMessageIds?: string[]; quotedRoundId?: string; seenSummaryMessageId?: string; seenSummaryHash?: string;
     asyncMode?: boolean; fallbackError: string;
     resolveParticipants: (room: DiscussionRoom) => RoomMember[];
+    targetMemberIds?: string[];
+    allowEmptySteward?: boolean;
+    stewardPrompt?: string;
   }): Promise<RoomRoundResponse> {
     const roundId = randomUUID();
     const room = this.roomService.getRoom(p.roomId);
@@ -763,6 +725,7 @@ export class RoomRunner {
       throw httpError(409, p.mode === "blind" ? "讨论组已归档，请先恢复后再发起会诊" : "讨论组已归档，请先恢复后再发起追问");
     }
     const participants = p.resolveParticipants(room);
+    if (!participants.length && !p.includeSteward) throw httpError(400, "请至少开启 1 位发言成员");
     const meta = this.roomService.getRoomMeta(p.roomId);
     const stagedBlockedIds = this.collectStagedMessageIds(meta);
     if (p.quotedRoundId && meta.unrevealedRoundIds.includes(p.quotedRoundId)) throw httpError(403, "盲评尚未开牌，不能引用未开牌的轮次");
@@ -775,7 +738,10 @@ export class RoomRunner {
 
     const userMsg: RoomMessage = {
       messageId: randomUUID(), kind: "user", roundId, mode: p.mode, content: p.promptText,
-      targetMemberIds: participants.map((m) => m.memberId),
+      targetMemberIds: p.targetMemberIds ?? [
+        ...participants.map((m) => m.memberId),
+        ...(p.includeSteward ? [ROOM_STEWARD_MEMBER_ID] : []),
+      ],
       ...(p.quotedMessageIds?.length ? { quotedMessageIds: p.quotedMessageIds } : {}),
       ...(p.quotedRoundId ? { quotedRoundId: p.quotedRoundId } : {}),
       status: "ok", createdAt: new Date().toISOString(),
@@ -813,9 +779,15 @@ export class RoomRunner {
         );
         const okReplies = replyMsgs.filter((m) => m.status === "ok");
         outcome = okReplies.length === replyMsgs.length ? "ok" : okReplies.length > 0 ? "partial" : "error";
-        if (p.includeSteward === true && isStewardEnabled(this.roomService.getRoom(p.roomId)) && okReplies.length > 0 && !tracker.stewardTriggered) {
+        if (p.includeSteward === true && (okReplies.length > 0 || p.allowEmptySteward === true) && !tracker.stewardTriggered) {
           tracker.stewardTriggered = true;
-          await this.executeStewardSynthesis(p.roomId, { roundId }).catch((err) => console.warn("[RoomRunner] explicit steward failed:", err));
+          await this.executeStewardSynthesis(p.roomId, {
+            roundId,
+            allowEmpty: p.allowEmptySteward,
+            extraPrompt: p.stewardPrompt,
+            quotedMessageIds: p.quotedMessageIds,
+            quotedRoundId: p.quotedRoundId,
+          }).catch((err) => console.warn("[RoomRunner] explicit steward failed:", err));
         }
         const finalRoom = this.roomService.getRoom(p.roomId);
         const stillUnrevealed = this.roomService.getRoomMeta(p.roomId).unrevealedRoundIds.includes(roundId);
@@ -866,16 +838,18 @@ export class RoomRunner {
   async runMentionRound(roomId: string, rawInput: MentionRoundRequest): Promise<RoomRoundResponse> {
     const input = MentionRoundRequestSchema.parse(rawInput);
     const rawExplicitIds = input.memberIds?.length ? input.memberIds : input.targetMemberIds;
-    const explicitIds = input.includeSteward === true
-      ? rawExplicitIds?.filter((id) => id !== STEWARD_MEMBER_ID)
-      : rawExplicitIds;
+    const parsedSteward = parseStewardMention(input.prompt, this.roomService.getRoom(roomId).members);
+    const stewardMentioned = input.includeSteward === true || parsedSteward.mentionsSteward
+      || Boolean(rawExplicitIds?.includes(ROOM_STEWARD_MEMBER_ID));
     return this.launchConversationalRound({
       roomId, mode: "mention", kind: "mention_reply", promptText: input.prompt,
-      includeSteward: input.includeSteward === true,
+      includeSteward: stewardMentioned,
+      allowEmptySteward: stewardMentioned,
+      stewardPrompt: parsedSteward.promptWithoutSteward,
       quotedMessageIds: input.quotedMessageIds, quotedRoundId: input.quotedRoundId,
       seenSummaryMessageId: input.seenSummaryMessageId, seenSummaryHash: input.seenSummaryHash,
       asyncMode: input.async, fallbackError: "成员追问回复失败",
-      resolveParticipants: (room) => resolveMentionTargets(room.members, input.prompt, explicitIds?.length ? explicitIds : undefined),
+      resolveParticipants: (room) => resolveMentionTargets(room.members, input.prompt, rawExplicitIds),
     });
   }
 
@@ -1010,13 +984,26 @@ export class RoomRunner {
     await this.reconcileUnrevealedBlindRounds(roomId);
     const room = this.roomService.getRoom(roomId);
     if (room.archived) throw httpError(409, "讨论组已归档，无法汇总");
-    if (!isStewardEnabled(room)) throw httpError(409, "当前讨论组未启用 AI 大管家，请先打开「AI 大管家」开关");
+    const allowEmpty = input.explicit === true || Boolean(input.prompt?.trim());
+    if (!isStewardEnabled(room) && !allowEmpty) throw httpError(409, "当前讨论组未启用 AI 大管家，请先打开「AI 大管家」开关");
     const meta = this.roomService.getRoomMeta(roomId);
-    const targetRoundId = input.roundId ?? findLatestSummarizableRoundId(room, { partial: input.partial, unrevealedRoundIds: meta.unrevealedRoundIds, stagedBlindAnswers: meta.stagedBlindAnswers });
+    const targetRoundId = input.roundId ?? findLatestSummarizableRoundId(room, { partial: input.partial, unrevealedRoundIds: meta.unrevealedRoundIds, stagedBlindAnswers: meta.stagedBlindAnswers }) ?? (allowEmpty ? randomUUID() : undefined);
     if (!targetRoundId) throw httpError(400, "还没有可汇总的成员发言，请先让群成员回复后再喊 AI 大管家");
+    const targetMessages = room.messages.filter((m) => m.roundId === targetRoundId);
+    const hasAnyAnswer = targetMessages.some(
+      (m) => (m.kind === "blind_answer" || m.kind === "mention_reply") && m.status === "ok" && m.content.trim(),
+    ) || Boolean(meta.stagedBlindAnswers[targetRoundId]?.some((m) => m.status === "ok" && m.content.trim()));
+    if (!targetMessages.some((m) => m.kind === "user") && input.prompt?.trim()) {
+      await this.roomService.appendMessages(roomId, [{
+        messageId: randomUUID(), kind: "user", roundId: targetRoundId, mode: room.mode,
+        content: input.prompt.trim(), targetMemberIds: [ROOM_STEWARD_MEMBER_ID], status: "ok", createdAt: new Date().toISOString(),
+      }]);
+    }
     const tracker = this.roundTrackers.get(this.trackerKey(roomId, targetRoundId));
 
-    if (input.partial) {
+    if (!hasAnyAnswer && allowEmpty) {
+      if (tracker) tracker.stewardTriggered = true;
+    } else if (input.partial) {
       await this.withRoundCompletionLock(roomId, targetRoundId, async () => {
         const freshMeta = this.roomService.getRoomMeta(roomId);
         if (freshMeta.unrevealedRoundIds.includes(targetRoundId)) {
@@ -1051,35 +1038,47 @@ export class RoomRunner {
       if (tracker) tracker.stewardTriggered = true;
     }
     return this.executeStewardSynthesis(roomId, {
-      roundId: targetRoundId, partial: input.partial, stewardMemberId: input.stewardMemberId, extraPrompt: input.prompt, asyncMode: input.async,
+      roundId: targetRoundId, partial: input.partial, stewardMemberId: input.stewardMemberId, extraPrompt: input.prompt, asyncMode: input.async, allowEmpty: !hasAnyAnswer && allowEmpty,
     });
   }
 
   private async executeStewardSynthesis(roomId: string, opts: {
     roundId: string; partial?: boolean; stewardMemberId?: string; extraPrompt?: string;
-    lateUpdatedFromSeats?: readonly string[]; asyncMode?: boolean;
+    lateUpdatedFromSeats?: readonly string[]; asyncMode?: boolean; allowEmpty?: boolean;
+    quotedMessageIds?: readonly string[]; quotedRoundId?: string;
   }): Promise<RoomRoundResponse> {
     const initialRoom = this.roomService.getRoom(roomId);
     const initialAnswers = initialRoom.messages.filter(
       (m) => m.roundId === opts.roundId && (m.kind === "blind_answer" || m.kind === "mention_reply") && m.status === "ok" && m.content.trim(),
     );
-    if (!initialAnswers.length) throw httpError(404, "该轮没有可汇总的有效回答");
+    if (!initialAnswers.length && !opts.allowEmpty) throw httpError(404, "该轮没有可汇总的有效回答");
     const initialHost = resolveStewardHostMember(initialRoom, opts.stewardMemberId);
 
     const runPromise = this.enqueueStewardSynthesis(roomId, opts.roundId, async (): Promise<RoomRoundResponse> => {
       const room = this.roomService.getRoom(roomId);
       const roundMsgs = room.messages.filter((m) => m.roundId === opts.roundId);
       const answers = roundMsgs.filter((m) => (m.kind === "blind_answer" || m.kind === "mention_reply") && m.status === "ok" && m.content.trim());
-      if (!answers.length) throw httpError(404, "该轮没有可汇总的有效回答");
+      if (!answers.length && !opts.allowEmpty) throw httpError(404, "该轮没有可汇总的有效回答");
 
-      const userQuestion = roundMsgs.find((m) => m.kind === "user")?.content ?? "";
-      const mode: RoomMode = roundMsgs.find((m) => m.kind === "user")?.mode ?? "blind";
+      const roundUserMsg = roundMsgs.find((m) => m.kind === "user");
+      const userQuestion = opts.extraPrompt?.trim() || (roundUserMsg?.content ?? "");
+      const mode: RoomMode = roundUserMsg?.mode ?? "blind";
       const existingSteward = roundMsgs.findLast((m) => m.kind === "steward_summary");
       const mergedLateSeats = [...new Set([...(existingSteward?.steward?.lateUpdatedFromSeats ?? []), ...(opts.lateUpdatedFromSeats ?? [])])];
       const host = resolveStewardHostMember(room, opts.stewardMemberId);
+      const meta = this.roomService.getRoomMeta(roomId);
+      const referencedContext =
+        answers.length === 0
+          ? buildStewardReferencedContext({
+              room, unrevealedRoundIds: meta.unrevealedRoundIds, stagedMessageIds: this.collectStagedMessageIds(meta),
+              roundId: opts.roundId, userQuestion,
+              quotedMessageIds: opts.quotedMessageIds ?? roundUserMsg?.quotedMessageIds,
+              quotedRoundId: opts.quotedRoundId ?? roundUserMsg?.quotedRoundId,
+            })
+          : undefined;
       const stewardPrompt = buildStewardSynthesisPrompt({
         room, roundId: opts.roundId, userQuestion, answers, partial: opts.partial,
-        lateUpdatedFromSeats: opts.lateUpdatedFromSeats, extraPrompt: opts.extraPrompt,
+        lateUpdatedFromSeats: opts.lateUpdatedFromSeats, extraPrompt: opts.extraPrompt, referencedContext,
       });
       const streams = this.registerRoundStreams(roomId, opts.roundId, "steward_summary", [host], false);
       this.emitRoundStarted(room, opts.roundId, streams);
@@ -1088,7 +1087,7 @@ export class RoomRunner {
       try {
         const rawMsg = await this.runSeatSubchannelTurn({
           roomId, roundId: opts.roundId, mode, kind: "steward_summary", member: host, stream, fallbackError: "AI 管家汇总失败",
-          messageId: existingSteward?.messageId ?? stream.attemptId, retryRelation: existingSteward ? "late_update" : "initial",
+          messageId: stream.attemptId, retryRelation: "initial",
           fixedPrompt: stewardPrompt, userPrompt: userQuestion,
         });
         if (rawMsg.status !== "ok" && existingSteward?.status === "ok") {
@@ -1102,7 +1101,6 @@ export class RoomRunner {
           : undefined;
         const baseDraft: RoomMessage = {
           ...rawMsg,
-          ...(existingSteward ? { messageId: existingSteward.messageId } : {}),
           kind: "steward_summary",
           ...(parsed ? { content: parsed.displayContent, steward: parsed.summary } : {}),
         };
@@ -1110,10 +1108,8 @@ export class RoomRunner {
           baseDraft.status === "ok"
             ? { ...baseDraft, summaryHash: computeRoomSummaryHash(baseDraft) }
             : baseDraft;
-        const res = existingSteward
-          ? await this.roomService.updateMessage(roomId, finalDraft)
-          : await this.roomService.appendMessages(roomId, [finalDraft]);
-        const finalMsg = "message" in res ? res.message : (res.appended[0] ?? finalDraft);
+        const res = await this.roomService.appendMessages(roomId, [finalDraft]);
+        const finalMsg = res.appended[0] ?? finalDraft;
 
         this.removeStreamState(stream);
         stream.seq += 1;

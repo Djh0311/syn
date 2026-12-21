@@ -19,7 +19,7 @@ import {
   type Runner,
 } from "./io";
 export { isMicrosoftSystemTaskPath };
-import { inventoryLines, isCredentialPath } from "./networkGuard";
+import { inventoryLines, isCredentialPath } from "./opsSanitizeGuard";
 import type { FleetDeviceDetail, UnifiedScheduleEntry } from "./types";
 
 const SCHEDULE_CACHE_TTL_MS = 30_000;

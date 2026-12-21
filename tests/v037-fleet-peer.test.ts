@@ -70,7 +70,8 @@ it("two kernels use the same upgrade receipt over HTTP for a busy, failed and su
       expect(err).toMatchObject({ status: 428, code: "GAVEL_REQUIRED" });
       ticketId = (err as { ticket: { id: string } }).ticket.id;
     }
-    await client.confirmGavelTicket(ticketId);
+    // v0.3.13 explicit two-step mode for withGavelTicket retry
+    await client.confirmGavelTicket(ticketId, { autoExecute: false });
     const reply = await client.withGavelTicket(ticketId).invokeCapability("fleet_upgrade_execute", command);
     const result = reply.result as FleetUpgradeExecuteResult;
     expect(result.job.jobId).toBe("fleet-" + command.handoffId);

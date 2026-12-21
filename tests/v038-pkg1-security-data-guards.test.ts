@@ -1596,7 +1596,6 @@ describe("v0.3.8 pkg1: data security, origin-bound keys, SSE pre-write redaction
         { memberId: "m2", label: "席位2", entryId: "lenny" },
       ],
       archived: false,
-      trimmedCount: 0,
       messageCount: 1,
       lastSeq: 2,
       lastSettledSeq: 2,
