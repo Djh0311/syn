@@ -5,7 +5,7 @@ import {
   type ResolveFilesResponse,
 } from "../../shared/fileLinkProtocol";
 import { RemoteHttpError } from "../../shared/remoteClient";
-import { openFilePreview, resolveProjectFiles, type NodeView } from "./workbenchStore";
+import { client, openFilePreview, resolveProjectFiles, type NodeView } from "./workbenchStore";
 
 export type MessageShellKind = "main" | "bot_shortcut" | "spotlight";
 export const MessageShellContext = createContext<MessageShellKind>("main");
@@ -66,8 +66,8 @@ export function classifyMessageFileError(
   error: unknown,
   opts?: { nodeStatus?: string; isBareFilename?: boolean; status?: string; incomplete?: boolean },
 ): { kind: MessageFileErrorKind; label: string; detail?: string } {
-  const errObj = error && typeof error === "object" ? (error as { code?: unknown; status?: unknown; statusCode?: unknown; detail?: unknown; reason?: unknown; message?: unknown }) : undefined;
-  const code = typeof errObj?.code === "string" ? errObj.code : undefined;
+  const errObj = error && typeof error === "object" ? (error as { code?: unknown; errorCode?: string; errorKind?: string; errorDetail?: string; status?: unknown; statusCode?: unknown; detail?: unknown; reason?: unknown; message?: unknown }) : undefined;
+  const code = typeof errObj?.code === "string" ? errObj.code : errObj?.errorCode;
   const httpStatus = error instanceof RemoteHttpError
     ? error.status
     : typeof errObj?.status === "number"
@@ -79,11 +79,19 @@ export function classifyMessageFileError(
     error instanceof Error ? error.message : typeof error === "string" ? error : "",
     typeof errObj?.detail === "string" ? errObj.detail : "",
     typeof errObj?.reason === "string" ? errObj.reason : "",
+    errObj?.errorDetail ?? "",
   ]
     .filter(Boolean)
     .join(" ");
 
+  if (errObj?.errorKind === "node_offline" || isNodeExplicitlyOffline(opts?.nodeStatus) || httpStatus === 401 ||
+      [502, 503, 504].includes(httpStatus ?? 0) || /offline|unreachable|econnrefused|fetch|network|timeout|超时|离线|无法连接/i.test(msg)) {
+    return { kind: "node_offline", label: "来源设备离线", detail: httpStatus === 401
+      ? "来源设备连接凭证已失效，请在「设置 → 机器」里重新连接"
+      : "文件原件位于来源节点；跨节点读取需要该设备在线，请连接来源设备后重试" };
+  }
   if (
+    errObj?.errorKind === "preview_forbidden" || code === FILE_ERROR_CODES.SENSITIVE_PATH ||
     opts?.status === "outside" ||
     code === FILE_ERROR_CODES.OUTSIDE_SCOPE ||
     (httpStatus === 403 && !/unauthorized|revoked|凭证/i.test(msg))
@@ -91,16 +99,18 @@ export function classifyMessageFileError(
     return {
       kind: "preview_forbidden",
       label: "当前无权预览",
-      detail: "文件在当前项目与知识库授权目录之外",
+      detail: code === FILE_ERROR_CODES.SENSITIVE_PATH
+        ? "密钥、凭据、内核数据等敏感目录禁止预览或下载，跨节点访问同样受限"
+        : "只能读取来源节点的项目、知识库及用户受控只读目录；跨节点文件需由所属节点授权读取",
     };
   }
-  if (opts?.status === "ambiguous" || (opts?.status === "missing" && opts?.isBareFilename)) {
+  if (errObj?.errorKind === "ambiguous_location" || opts?.status === "ambiguous" || (opts?.status === "missing" && opts?.isBareFilename)) {
     return {
       kind: "ambiguous_location",
       label: "位置不明确",
       detail: opts?.incomplete
         ? "目录较大未扫描完，请提供包含目录的完整路径"
-        : "仅给出了文件名或存在多个同名文件，请提供所在目录",
+        : "当前或其他节点存在同名文件，请选择所属节点与目录，或提供完整路径",
     };
   }
   if (
@@ -119,7 +129,7 @@ export function classifyMessageFileError(
     return {
       kind: "missing_original",
       label: "原件已移走",
-      detail: worktreeDetail ?? "原文件可能已被移动、重命名或删除",
+      detail: worktreeDetail ?? "来源节点上的原文件可能已被移动、重命名或删除，请提供该节点上的新路径",
     };
   }
   if (
@@ -145,7 +155,10 @@ export function classifyMessageFileError(
 
 export interface OpenMessageFileTargetInput {
   nodeId: string;
-  projectId: string;
+  targetNodeId?: string;
+  projectId?: string;
+  nodeScope?: "kb" | "user_root";
+  nodePath?: string;
   relPath: string;
   threadId?: string | null;
   line?: number;
@@ -161,12 +174,16 @@ function detectWindowShell(): MessageShellKind {
 
 export async function openMessageFileTarget(target: OpenMessageFileTargetInput): Promise<void> {
   const shell = target.shell ?? detectWindowShell();
+  const nodeId = target.targetNodeId ?? target.nodeId;
+  const nodeFields = { nodeScope: target.nodeScope, nodePath: target.nodePath };
   if (shell === "spotlight") {
     const desktop = typeof window !== "undefined" ? window.synDesktop : undefined;
     if (desktop?.spotlightOpenFile) {
       await desktop.spotlightOpenFile({
-        nodeId: target.nodeId,
-        projectId: target.projectId,
+        nodeId,
+        // The existing desktop IPC requires an owner key, even for a node-only drawer.
+        projectId: target.projectId || nodeId,
+        ...nodeFields,
         relPath: target.relPath,
         ...(target.threadId !== undefined ? { threadId: target.threadId } : {}),
         ...(target.line !== undefined ? { line: target.line } : {}),
@@ -176,8 +193,9 @@ export async function openMessageFileTarget(target: OpenMessageFileTargetInput):
     }
   }
   openFilePreview({
-    nodeId: target.nodeId,
-    projectId: target.projectId,
+    nodeId,
+    projectId: target.projectId ?? "",
+    ...nodeFields,
     relPath: target.relPath,
     threadId: target.threadId,
     line: target.line,
@@ -189,7 +207,7 @@ export async function openMessageFileTarget(target: OpenMessageFileTargetInput):
 export function subscribeSpotlightOpenFile(): (() => void) | undefined {
   const desktop = typeof window !== "undefined" ? window.synDesktop : undefined;
   return desktop?.onSpotlightOpenFile?.((target) => {
-    if (!target?.nodeId || !target?.projectId || !target?.relPath) return;
+    if (!target?.nodeId || (!target?.projectId && !target.nodeScope) || !target?.relPath) return;
     openFilePreview({
       nodeId: target.nodeId,
       projectId: target.projectId,
@@ -197,6 +215,8 @@ export function subscribeSpotlightOpenFile(): (() => void) | undefined {
       threadId: target.threadId,
       line: target.line,
       kbRelPath: target.kbRelPath,
+      nodeScope: target.nodeScope,
+      nodePath: target.nodePath,
       preserveMainSelection: true,
     });
   });
@@ -204,7 +224,7 @@ export function subscribeSpotlightOpenFile(): (() => void) | undefined {
 
 const requests = new Map<string, Promise<ResolveFilesResponse>>();
 const resolvedCache = new Map<string, ResolveFilesResponse>();
-type MessageKey = [nodeId: string, projectId: string, threadId: string | undefined, messageId: string, candidates: string[]];
+type MessageKey = [nodeId: string, projectId: string | undefined, threadId: string | undefined, messageId: string, candidates: string[]];
 
 export function invalidateMessageFiles(...parts: MessageKey) {
   const key = JSON.stringify(parts);
@@ -230,7 +250,9 @@ export function resolveMessageFiles(...parts: MessageKey) {
     return response;
   }
   const batch = Promise.resolve()
-    .then(() => resolveProjectFiles(nodeId, projectId, { candidates, threadId }))
+    .then(() => projectId
+      ? resolveProjectFiles(nodeId, projectId, { candidates, threadId })
+      : client(nodeId).resolveNodeFiles({ candidates, threadId, allowCrossNode: true }))
     .then(remember)
     .finally(() => { if (requests.get(key) === batch) requests.delete(key); });
   requests.set(key, batch);

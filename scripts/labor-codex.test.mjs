@@ -8,14 +8,14 @@ const makeProvider = (providerId, count=1) => ({
   models:[{id:"gpt-6-astra",enabled:false},{id:"gpt-6.1-sol",enabled:true}],
 });
 
-test("storage order and a newly enabled Astra model cannot displace the two Sol choices",()=>{
+test("shared model order always takes precedence over provider rank across pure-labor providers",()=>{
   const first = makeProvider("openminds");
   first.models[0].enabled = true;
   const pool=[makeProvider("other"),makeProvider("omniai"),first];
   for (const providers of [pool,pool.slice().reverse()]) {
     const result=planWorkers(providers);
     assert.deepEqual(result.candidates.map(c=>c.label),[
-      "openminds:key-1/gpt-6.1-sol","omniai:key-1/gpt-6.1-sol","openminds:key-1/gpt-6-astra","other:key-1/gpt-6.1-sol",
+      "openminds:key-1/gpt-6.1-sol","omniai:key-1/gpt-6.1-sol","other:key-1/gpt-6.1-sol","openminds:key-1/gpt-6-astra",
     ]);
   }
 });

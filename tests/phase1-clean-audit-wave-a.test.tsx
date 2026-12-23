@@ -328,11 +328,12 @@ describe("Wave A Clean Audit Regressions (P1-05, P1-06, P2-01..P2-05)", () => {
     const part1 = new Uint8Array(1024 * 1024).fill(0x41);
     const part2 = new Uint8Array(1024 * 1024).fill(0x42);
     const part3 = new Uint8Array(512).fill(0x43);
+    const sha = (buf: Uint8Array) => createHash("sha256").update(buf).digest("hex");
     const getFileChunk = vi.fn(async (_pid: string, _rel: string, _ver: string, offset: number) => {
-      if (offset === 0) return { data: part1.buffer, sha256: "a".repeat(64) };
-      if (offset === 1024 * 1024) return { data: part2.buffer, sha256: "b".repeat(64) };
-      if (offset === 2 * 1024 * 1024) return { data: part3.buffer, sha256: "c".repeat(64) };
-      return { data: new ArrayBuffer(0), sha256: "d".repeat(64) };
+      if (offset === 0) return { data: part1.buffer, sha256: sha(part1) };
+      if (offset === 1024 * 1024) return { data: part2.buffer, sha256: sha(part2) };
+      if (offset === 2 * 1024 * 1024) return { data: part3.buffer, sha256: sha(part3) };
+      return { data: new ArrayBuffer(0), sha256: sha(new Uint8Array(0)) };
     });
     store.connections.set("n-remote", { client: { getFileChunk } as never, socket: {} as never });
 

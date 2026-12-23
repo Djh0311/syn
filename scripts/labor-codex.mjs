@@ -6,13 +6,23 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 
 const root = path.resolve(import.meta.dirname, "..");
-const modelOrder = ["gpt-6.1-sol", "gpt-6-astra", "gpt-6.2-sol"];
-function rank({provider: {providerId}, model}) {
-  if (model === "gpt-6.1-sol" && providerId === "openminds") return 0;
-  if (model === "gpt-6.1-sol" && providerId === "omniai") return 1;
+const { runnerImport } = await import("vite");
+const { module: { DEFAULT_PURE_LABOR_MODEL_ORDER } } = await runnerImport(
+  path.join(root, "src/shared/contracts/apiKeyProviders.ts"), { configFile: false, root },
+);
+const modelOrder = DEFAULT_PURE_LABOR_MODEL_ORDER.map(({ modelId }) => modelId);
+function providerRank(providerId, primaryModel) {
+  if (primaryModel && providerId === "openminds") return 0;
+  if (primaryModel && providerId === "omniai") return 1;
   if (providerId === "openminds") return 2;
   if (providerId === "jarvis") return 3;
   return providerId === "nofx" ? 5 : 4;
+}
+
+function compareWorkers(a, b) {
+  const ma = modelOrder.indexOf(a.model), mb = modelOrder.indexOf(b.model);
+  if (ma !== mb) return ma - mb;
+  return providerRank(a.provider.providerId, ma === 0) - providerRank(b.provider.providerId, mb === 0);
 }
 
 export function planWorkers(providers) {
@@ -31,7 +41,7 @@ export function planWorkers(providers) {
       }
     }
   }
-  candidates.sort((a,b) => rank(a) - rank(b));
+  candidates.sort(compareWorkers);
   return {candidates, unavailable};
 }
 
@@ -56,10 +66,12 @@ function runAttempt(c, key, options, prompt, home) {
     'env_key = "PURE_LABOR_DIRECT_KEY"',
     'wire_api = "responses"',
     'supports_websockets = false',
+    'http_headers = { originator = "codex_cli_rs", "User-Agent" = "codex_cli_rs/0.177.4 (Syn-Gateway)" }',
   ];
   fs.writeFileSync(path.join(home,"config.toml"),config.join("\n"),{mode:0o600});
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(SYN_|MAGPIE_|OPENAI_|CODEX_)/.test(k)));
   env.CODEX_HOME = home;
+  env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE = "codex_cli_rs";
   env.PURE_LABOR_DIRECT_KEY = key;
   const result = path.join(home,"result.md");
   console.log("START", c.label, options.sandbox);
@@ -86,7 +98,6 @@ async function main() {
   }});
   if (!o.list && !o.check && (!o.prompt || !o.report || fs.existsSync(o.report) || !["workspace-write","read-only"].includes(o.sandbox)))
     throw new Error("Use --list, --check or --prompt FILE --report NEW_FILE [--sandbox workspace-write]");
-  const {runnerImport} = await import("vite");
   const {module:api} = await runnerImport(path.join(root,"src/account-gateway/apiKeyProviders.ts"),{configFile:false, root});
   const data = path.join(os.homedir(),".syn-v2");
   const {candidates, unavailable} = planWorkers(api.listApiKeyProviders(data));

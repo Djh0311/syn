@@ -1,3 +1,4 @@
+import { DEFAULT_PURE_LABOR_PRIMARY_MODEL } from "../../shared/contracts/apiKeyProviders";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -26,7 +27,7 @@ export function pureLaborContainerArgs(input: {
   model?: string;
   effort?: string;
 }): string[] {
-  const { name, workspaceDir, image, readOnly, model = "gpt-6.1-sol", effort = "xhigh" } = input;
+  const { name, workspaceDir, image, readOnly, model = DEFAULT_PURE_LABOR_PRIMARY_MODEL.modelId, effort = DEFAULT_PURE_LABOR_PRIMARY_MODEL.effort } = input;
   if (!path.isAbsolute(workspaceDir) || /[,"\r\n]/.test(workspaceDir) || !/^[a-z0-9][a-z0-9._/-]*(?::[a-zA-Z0-9._-]+|@sha256:[0-9a-f]{64})?$/.test(image)) {
     throw httpError(409, "苦力 Codex 的沙箱路径或本地镜像配置无效");
   }
@@ -59,6 +60,40 @@ function dockerRuntime() {
   const host = dockerHostArgs();
   const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: os.homedir(), USERPROFILE: process.env.USERPROFILE };
   return { command, host, env };
+}
+
+export async function probePureLaborSandbox(): Promise<{
+  ok: boolean; image: string; summary: string; suggestion?: string;
+}> {
+  const image = process.env.SYN_PURE_LABOR_IMAGE?.trim() || "syn-pure-labor:local";
+  const deadline = Date.now() + 2500;
+  let runtime: ReturnType<typeof dockerRuntime>;
+  try {
+    runtime = dockerRuntime();
+  } catch {
+    return { ok: false, image, summary: "未安装 Docker，苦力隔离沙箱不可用", suggestion: "安装 Docker 并启动本机 Docker daemon，再构建苦力镜像" };
+  }
+  const { command, host, env } = runtime;
+  const inspect = async (args: string[]) => {
+    const timeout = deadline - Date.now();
+    if (timeout <= 0) throw new Error("Docker 探测超时");
+    await exec(command, [...host, ...args], { timeout, windowsHide: true, env, maxBuffer: 64 * 1024 });
+  };
+  try {
+    await inspect(["info", "--format", "{{.ID}}"]);
+  } catch {
+    return { ok: false, image, summary: "本机 Docker daemon 未启动、无权限或连接超时", suggestion: "启动 Docker，确认当前用户可运行 docker info 后重新自检" };
+  }
+  if (!/^[a-z0-9][a-z0-9._/-]*(?::[a-zA-Z0-9._-]+|@sha256:[0-9a-f]{64})?$/.test(image)) {
+    return { ok: false, image, summary: "苦力镜像名称无效", suggestion: "将 SYN_PURE_LABOR_IMAGE 设为有效本地镜像标签后重新自检" };
+  }
+  try {
+    await inspect(["image", "inspect", image]);
+    return { ok: true, image, summary: "Docker 在线且苦力本地镜像已就绪：" + image };
+  } catch {
+    return { ok: false, image, summary: "Docker 在线，但苦力镜像缺失或检查超时：" + image,
+      suggestion: "预装 node:22-bookworm-slim 后运行 node scripts/build-pure-labor-image.mjs --image " + image + " 离线构建镜像" };
+  }
 }
 
 async function dockerEngineId({ command, host, env }: ReturnType<typeof dockerRuntime>): Promise<string> {

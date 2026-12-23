@@ -3,6 +3,8 @@ import https from "node:https";
 import { buildLennyTurnGatewayReceipt, type LennyTurnGatewayReceipt } from "./routeAttribution";
 import { generateSafeCorrelationId, sanitizeErrorText, sanitizePublicErrorEnvelope, type ErrorEnvelope } from "../../shared/protocol";
 import { guardPureLaborProxyRequest, type PureLaborProxyPolicy } from "./pureLaborProxyPolicy";
+import { sanitizeTraceId } from "../../shared/contracts/trace";
+import { redactSecrets } from "../../shared/redaction";
 
 export interface ActiveTurnTrace {
   turnId?: string;
@@ -135,6 +137,14 @@ export async function startLennySessionProxy(
       { method: req.method, headers },
       (upstreamRes) => {
         upstreamResRef = upstreamRes;
+        for (const name of ["x-syn-call-id", "x-syn-request-id"]) {
+          const raw = upstreamRes.headers[name];
+          const id = sanitizeTraceId(Array.isArray(raw) ? raw[0] : raw);
+          if (id && redactSecrets(id) === id) {
+            trace?.recordCallId?.(id);
+            if (name === "x-syn-call-id") effectiveCallId = id;
+          }
+        }
         if (!res.headersSent) {
           const responseHeaders = opts.pureLabor
             ? Object.fromEntries(Object.entries(upstreamRes.headers).filter(([name]) => ["content-type", "content-encoding", "content-length"].includes(name)))

@@ -15,11 +15,8 @@ import { RemoteHttpError } from "../../shared/remoteClient";
 import {
   errorLabel,
   loadFileDiff,
-  loadFilePreview,
   readKbDoc,
   resolveNodeMediaUrl,
-  loadFileRawBlob,
-  loadFileRawBlobUrl,
   loadProjectFiles,
   loadProjectGitStatus,
   searchProjectFiles,
@@ -41,6 +38,10 @@ import {
   RichText,
 } from "./FileDrawerContextMenu";
 import {
+  loadDrawerFilePreview as loadFilePreview,
+  loadDrawerFileRawBlob as loadFileRawBlob,
+  loadDrawerFileRawBlobUrl as loadFileRawBlobUrl,
+  type NodeFileTarget,
   confirmPermanentTrash,
   entryMatchesFilter,
   executeFileContextAction,
@@ -113,6 +114,7 @@ export function FileDrawer({
   const [selected, setSelected] = useState("");
   const [selectedDeleted, setSelectedDeleted] = useState(false);
   const [selectedKbRelPath, setSelectedKbRelPath] = useState<string>();
+  const [nodeFile, setNodeFile] = useState<NodeFileTarget>();
   const [readNumber, setReadNumber] = useState(0);
   const [targetLine, setTargetLine] = useState<number>();
   const [targetAnchor, setTargetAnchor] = useState<string | null>(null);
@@ -311,7 +313,7 @@ export function FileDrawer({
   useEffect(() => {
     if (!pending || pending.nodeId !== nodeId) return;
     const projectThreads = node?.snapshot?.threads?.filter((t) => t.projectId === pending.projectId) ?? [];
-    const expectsPreviewInstance = Boolean(pending.preserveMainSelection) || projectThreads.length === 0;
+    const expectsPreviewInstance = Boolean(pending.nodeScope || pending.preserveMainSelection) || projectThreads.length === 0;
     if (expectsPreviewInstance) {
       if (previewProjectId === undefined) return;
     } else {
@@ -323,12 +325,12 @@ export function FileDrawer({
         projectThreads[0];
       if (thread && targetThread && targetThread.threadId !== thread.threadId) return;
     }
-    if (pending.projectId === projectId || (pending.kbRelPath && !pending.projectId)) {
+    if ((pending.nodeScope && previewProjectId !== undefined) || pending.projectId === projectId || (pending.kbRelPath && !pending.projectId)) {
       show(
         pending.relPath,
         pending.threadId !== undefined || pending.terminalSource ? { threadId: pending.threadId ?? undefined } : undefined,
         "raw",
-        { kbRelPath: pending.kbRelPath, line: pending.line, anchor: pending.anchor ?? null },
+        { kbRelPath: pending.nodeScope ? undefined : pending.kbRelPath, line: pending.line, anchor: pending.anchor ?? null, nodeScope: pending.nodeScope, nodePath: pending.nodePath },
       );
       if (useWorkbench.getState().pendingFilePreview === pending) useWorkbench.setState({ pendingFilePreview: undefined });
     }
@@ -386,9 +388,9 @@ export function FileDrawer({
     setUrl("");
     setError("");
     setErrorInfo(null);
-    if (selected && nodeId && !selectedDeleted && previewMode === "raw" && (selectedKbRelPath || projectId)) {
+    if (selected && nodeId && !selectedDeleted && previewMode === "raw" && (selectedKbRelPath || projectId || nodeFile?.nodeScope)) {
       void (async () => {
-        if (selectedKbRelPath) {
+        if (selectedKbRelPath && !nodeFile?.nodeScope) {
           const doc = await readKbDoc(nodeId, selectedKbRelPath, controller.signal);
           if (controller.signal.aborted) return;
           setPreview({
@@ -403,7 +405,7 @@ export function FileDrawer({
           });
           return;
         }
-        const data = await loadFilePreview(nodeId, projectId!, selected, controller.signal, threadId);
+        const data = await loadFilePreview(nodeId, projectId, selected, controller.signal, threadId, nodeFile);
         if (controller.signal.aborted) return;
         setPreview({ ...data, nodeId });
         const audio = data.mimeType?.startsWith("audio/");
@@ -411,7 +413,7 @@ export function FileDrawer({
           if (data.mediaStreamUrl) setUrl(resolveNodeMediaUrl(nodeId, data.mediaStreamUrl));
           else setError("媒体文件超过 32 MiB，当前节点未提供播放地址");
         } else if (audio || ["image", "pdf", "video"].includes(data.kind)) {
-          objectUrl = await loadFileRawBlobUrl(nodeId, projectId!, selected, controller.signal, threadId);
+          objectUrl = await loadFileRawBlobUrl(nodeId, projectId, selected, controller.signal, threadId, nodeFile);
           if (controller.signal.aborted) {
             releaseFileObjectUrl(objectUrl);
             return;
@@ -430,7 +432,7 @@ export function FileDrawer({
       controller.abort();
       if (objectUrl) releaseFileObjectUrl(objectUrl);
     };
-  }, [nodeId, projectId, selected, selectedDeleted, selectedKbRelPath, previewMode, updated, readNumber, threadId, detached]);
+  }, [nodeId, projectId, selected, selectedDeleted, selectedKbRelPath, nodeFile, previewMode, updated, readNumber, threadId, detached]);
 
   useEffect(() => {
     if (!selected || !projectId || !nodeId || previewMode !== "diff") return;
@@ -454,7 +456,7 @@ export function FileDrawer({
     value: string,
     scope?: { threadId?: string },
     initialMode?: "raw" | "diff",
-    opts?: { deleted?: boolean; kbRelPath?: string; line?: number; anchor?: string | null },
+    opts?: { deleted?: boolean; kbRelPath?: string; line?: number; anchor?: string | null } & NodeFileTarget,
   ) {
     const clean = value.trim();
     if (!clean) return;
@@ -467,7 +469,8 @@ export function FileDrawer({
     if (cleanAnchor) setAnchorSeq((n) => n + 1);
     setSelectedDeleted(isDeleted);
     setSelectedKbRelPath(opts?.kbRelPath);
-    setPreviewMode(isDeleted ? "diff" : (opts?.kbRelPath ? "raw" : (initialMode ?? "raw")));
+    setNodeFile(opts?.nodeScope ? { nodeScope: opts.nodeScope, nodePath: opts.nodePath ?? clean } : undefined);
+    setPreviewMode(isDeleted ? "diff" : (opts?.kbRelPath || opts?.nodeScope ? "raw" : (initialMode ?? "raw")));
     setReadNumber((n) => n + 1);
     setSelected(clean);
   }
@@ -522,6 +525,7 @@ export function FileDrawer({
   async function handleContextAction(actionId: FileContextMenuActionId) {
     if (!contextMenu) return;
     await executeFileContextAction(actionId, contextMenu.target, {
+      ...(contextMenu.target.kind === "file" && contextMenu.target.relPath === selected ? nodeFile : {}),
       node,
       nodeId,
       projectId,
@@ -794,13 +798,14 @@ export function FileDrawer({
             absPath: activePreview?.absPath,
             localRevealPath: desktopAbsPath ?? undefined,
             sourceMachineLabel: formatNodeSourceLabel(node),
-            readOriginal: nodeId && projectId ? () => loadFileRawBlob(nodeId, projectId, selected, undefined, threadId) : undefined,
+            readOriginal: nodeId && (projectId || nodeFile?.nodeScope) ? () => loadFileRawBlob(nodeId, projectId, selected, undefined, threadId, nodeFile) : undefined,
           }]}
           close={() => setLightbox(false)}
         />
       )}
       <FileDrawerContextMenu
         menu={contextMenu}
+        readOnly={Boolean(nodeFile?.nodeScope && contextMenu?.target.kind === "file" && contextMenu.target.relPath === selected)}
         isLocalDesktop={isLocalDesktop}
         isWindows={isWindows}
         nodeLabel={nodeLabel}
@@ -1006,8 +1011,8 @@ export function FileDrawer({
                 )}
                 <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground" title={selected}>{selected}</span>
                 {selectedDeleted && <Tag className="shrink-0 bg-destructive/15 text-destructive">已删除</Tag>}
-                {selectedKbRelPath && <Tag className="shrink-0 bg-muted text-muted-foreground">知识库只读</Tag>}
-                {!selectedKbRelPath && (!preview || preview.kind === "text" || preview.kind === "markdown") && (
+                {(selectedKbRelPath || nodeFile?.nodeScope) && <Tag className="shrink-0 bg-muted text-muted-foreground">{nodeFile?.nodeScope === "user_root" ? "用户目录只读" : "知识库只读"}</Tag>}
+                {!selectedKbRelPath && !nodeFile?.nodeScope && (!preview || preview.kind === "text" || preview.kind === "markdown") && (
                   <div className="inline-flex shrink-0 items-center rounded-md border bg-background/60 p-0.5 text-[11px]">
                     <button
                       type="button"
@@ -1085,6 +1090,7 @@ export function FileDrawer({
               </div>
               <div
                 ref={previewScrollRef}
+                onContextMenu={(e) => { if (nodeFile?.nodeScope) openContextMenu({ kind: "file", relPath: selected, name: selected.split("/").at(-1)!, source: "tree" }, e); }}
                 data-testid="file-preview-scroll"
                 onScroll={() => {
                   if (previewScrollRef.current) {
@@ -1143,6 +1149,7 @@ export function FileDrawer({
                         desktopAbsPath={desktopAbsPath}
                         nodeLabel={nodeLabel}
                         selectedKbRelPath={selectedKbRelPath}
+                        nodeScope={nodeFile?.nodeScope} nodePath={nodeFile?.nodePath}
                         targetLine={targetLine}
                         focusLine={focusLine}
                         readNumber={readNumber}

@@ -10,6 +10,8 @@ import type {
   PermissionMode,
   ResolveApprovalRequest,
   RetryLineage,
+  SendBotMessageRequest,
+  SendBotMessageResponse,
   SendMessageRequest,
   TranscriptItem,
   WsEventPayload,
@@ -72,7 +74,7 @@ const botSubmissions = new Map<
   {
     signature: string;
     requestId: string;
-    pending?: Promise<Awaited<ReturnType<RemoteKernelClient["sendBotMessage"]>>>;
+    pending?: Promise<SendBotMessageResponse>;
   }
 >();
 
@@ -263,13 +265,10 @@ function submitMessage(
 export async function submitBotMessage(
   nodeId: string,
   botId: string,
-  text: string,
-  attachments?: SendMessageRequest["attachments"],
-  effort?: string | null,
-  permissionMode?: PermissionMode,
-) {
+  input: Omit<SendBotMessageRequest, "requestId" | "creationSource">,
+): Promise<SendBotMessageResponse> {
   const key = JSON.stringify([nodeId, botId]);
-  const signature = JSON.stringify({ text, attachments, effort, permissionMode });
+  const signature = JSON.stringify(input);
   let submission = botSubmissions.get(key);
   if (submission?.pending) {
     if (submission.signature === signature) return submission.pending;
@@ -280,35 +279,72 @@ export async function submitBotMessage(
     botSubmissions.set(key, submission);
   }
   const current = submission;
+  const snapshot = getState().nodes[nodeId]?.snapshot;
+  const bot = snapshot?.bots.find((candidate) => candidate.botId === botId);
+  const targetThread = bot?.mode === "persistent" && bot.activeThreadId
+    ? snapshot?.threads.find((candidate) => candidate.threadId === bot.activeThreadId)
+    : undefined;
+  const targetBusy = Boolean(targetThread && (targetThread.status === "running" || targetThread.status === "waiting_approval"));
+  const wouldQueue = input.delivery === "queue" || ((input.delivery === undefined || input.delivery === "auto") && targetBusy);
+  const optimisticThreadId = targetThread && !targetThread.archived && targetThread.status !== "load_error" && !wouldQueue
+    ? targetThread.threadId
+    : undefined;
+  if (optimisticThreadId) {
+    insertOptimisticUserItem(nodeId, optimisticThreadId, {
+      itemId: current.requestId,
+      threadId: optimisticThreadId,
+      type: "user",
+      createdAt: new Date().toISOString(),
+      text: input.text,
+      ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+      ...(input.retryOf ? { retryOf: input.retryOf } : {}),
+      creationSource: "user",
+      ...(input.createdBy ? { createdBy: input.createdBy } : {}),
+    });
+    setThreadSending(nodeId, optimisticThreadId, true);
+  }
   current.pending = (async () => {
-    if (attachments?.length) {
-      let version = getState().nodes[nodeId]?.health?.version;
-      if (!version) {
-        const remote = connections.get(nodeId)?.client;
-        const probed = await client(nodeId).health().catch(() => undefined);
-        if (probed?.version) {
-          version = probed.version;
-          if (connections.get(nodeId)?.client === remote) patchNodeView(nodeId, { health: probed });
+    try {
+      if (input.attachments?.length) {
+        let version = getState().nodes[nodeId]?.health?.version;
+        if (!version) {
+          const remote = connections.get(nodeId)?.client;
+          const probed = await client(nodeId).health().catch(() => undefined);
+          if (probed?.version) {
+            version = probed.version;
+            if (connections.get(nodeId)?.client === remote) patchNodeView(nodeId, { health: probed });
+          }
+        }
+        const isLocalNode = getState().nodes[nodeId]?.config.isLocal === true;
+        if (!isLocalNode && isConfirmedPreBotAttachmentNodeVersion(version)) {
+          throw new WorkbenchInputError("当前节点版本不支持助手附件，请升级节点，或移除附件后只发送文字");
         }
       }
-      const isLocalNode = getState().nodes[nodeId]?.config.isLocal === true;
-      if (!isLocalNode && isConfirmedPreBotAttachmentNodeVersion(version)) {
-        throw new WorkbenchInputError("当前节点版本不支持助手附件，请升级节点，或移除附件后只发送文字");
-      }
-    }
-    return client(nodeId).sendBotMessage(botId, {
-      requestId: current.requestId,
-      creationSource: "user",
-      text,
-      attachments,
-      ...(permissionMode ? { permissionMode } : {}),
-      ...(effort !== undefined ? { effort } : {}),
-    });
-  })()
-    .then((res) => {
+      const res = await client(nodeId).sendBotMessage(botId, {
+        requestId: current.requestId,
+        creationSource: "user",
+        ...input,
+      });
       botSubmissions.delete(key);
+      const activeThreadId =
+        "activeThreadId" in res
+          ? (res.activeThreadId ?? null)
+          : (res.bot.activeThreadId ?? res.thread.threadId);
+      if (optimisticThreadId && (res.queued || activeThreadId !== optimisticThreadId)) {
+        removeOptimisticUserItem(nodeId, optimisticThreadId, current.requestId);
+      }
+      if (!res.deduplicated) {
+        emitActionEvent(nodeId, { type: "bot-updated", bot: res.bot });
+        emitActionEvent(nodeId, { type: "thread-updated", thread: res.thread });
+      }
       return res;
-    })
+    } catch (error) {
+      if (optimisticThreadId) removeOptimisticUserItem(nodeId, optimisticThreadId, current.requestId);
+      throw error;
+    } finally {
+      if (optimisticThreadId) setThreadSending(nodeId, optimisticThreadId, false);
+    }
+  })()
     .finally(() => {
       current.pending = undefined;
     });

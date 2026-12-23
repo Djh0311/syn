@@ -254,6 +254,32 @@ export async function ensureThreadItemLoaded(targetItemId: string): Promise<bool
       if (after.items.some((i) => i.itemId === targetItemId)) return true;
       if (after.oldestPageCursor === prevCursor) break;
     }
+    if (seq !== ensureLoadedSeq) return false;
+    const beforeAnchor = getState();
+    if (beforeAnchor.selected?.nodeId !== startSel.nodeId || beforeAnchor.selected?.threadId !== startSel.threadId) return false;
+    if (beforeAnchor.items.some((i) => i.itemId === targetItemId)) return true;
+    try {
+      const anchored = await client(startSel.nodeId).getThreadDetail(startSel.threadId, undefined, { tail: 50, anchorItemId: targetItemId });
+      if (seq !== ensureLoadedSeq) return false;
+      const cur = getState();
+      if (cur.selected?.nodeId !== startSel.nodeId || cur.selected?.threadId !== startSel.threadId) return false;
+      if (anchored.items.some((i) => i.itemId === targetItemId)) {
+        const seenIds = new Set<string>();
+        const merged: TranscriptItem[] = [];
+        for (const item of [...anchored.items, ...cur.items]) {
+          if (seenIds.has(item.itemId)) continue;
+          seenIds.add(item.itemId);
+          merged.push(item);
+        }
+        setState({
+          items: merged,
+          oldestPageCursor: anchored.hasMoreBefore ? (anchored.oldestItemId ?? anchored.items[0]?.itemId) : undefined,
+        });
+        return true;
+      }
+    } catch (err) {
+      console.warn("[transcriptHistoryStore] anchorItemId fallback failed:", err);
+    }
     return seq === ensureLoadedSeq && getState().items.some((i) => i.itemId === targetItemId);
   };
   const flight = run().finally(() => {

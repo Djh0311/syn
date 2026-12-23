@@ -11,6 +11,7 @@ import {
   type SkillSummary,
 } from "../../shared/protocol";
 import { redactSecrets } from "../../shared/redaction";
+import { resolveSkillDisplay } from "../../shared/skillDisplayCatalog";
 import { httpError } from "../db";
 
 const MAX_DIR_DEPTH = 6;
@@ -538,10 +539,13 @@ function scanAllSkills(options: SkillCatalogOptions): {
         ...(s.projectName ? { projectName: redactSkillText(s.projectName) } : {}),
       }));
 
+    const display = resolveSkillDisplay({ name, description, path: entry.realSkillMd });
     const summary: SkillSummary = {
       id: stableSkillId(entry.realSkillMd),
       name: redactSkillText(name),
       description: redactSkillText(description),
+      displayName: redactSkillText(display.displayName),
+      summaryZh: redactSkillText(display.summaryZh),
       primarySource: primary.kind,
       primarySourceLabel: redactSkillText(primary.label),
       sources: sortedSources,

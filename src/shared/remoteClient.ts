@@ -24,6 +24,7 @@ export class RemoteKernelClient extends RemoteKernelKnowledgeClient {
   withTrace(ctx?: Partial<TraceContext> | null) {
     const nextTrace = ctx ? { ...this.trace, ...extractTraceHeaders(buildTraceHeaders(ctx)) } : this.trace;
     return new RemoteKernelClient(this.origin, {
+      alternateUrls: this.alternateBaseUrls,
       token: this.token,
       WebSocket: this.Socket,
       fetch: this.fetcher,
@@ -34,6 +35,7 @@ export class RemoteKernelClient extends RemoteKernelKnowledgeClient {
 
   withGavelTicket(ticketId: string) {
     return new RemoteKernelClient(this.origin, {
+      alternateUrls: this.alternateBaseUrls,
       token: this.token,
       WebSocket: this.Socket,
       trace: this.trace,

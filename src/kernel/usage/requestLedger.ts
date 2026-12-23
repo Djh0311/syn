@@ -4,7 +4,7 @@ import { publicField } from "../../infra/gateway/publicField";
 import type { ThreadRecord } from "../../shared/protocol";
 import { loadRates } from "./pricing";
 import {
-  callIdOf, gatewayRow, hashSession, readCachedDirectRows, readTurnLedgerFiles, sessionKeyOf,
+  callIdOf, commonReceiptIds, gatewayRow, hashSession, readCachedDirectRows, readTurnLedgerFiles, sessionKeyOf,
   type LedgerRow,
 } from "./turnLedger";
 
@@ -58,17 +58,19 @@ function fillUniqueReceipt(request: LedgerRow, turn: LedgerRow) {
   return true;
 }
 
-function outstandingTurn(turn: LedgerRow, requests: LedgerRow[]) {
+function outstandingTurn(turn: LedgerRow, requests: LedgerRow[], unobservedCallIds: ReadonlySet<string>) {
   if (requests.length === 0) return { ...turn };
   if (turnCoverage(turn) === "missing") return;
-  const declared = new Set([turn.callId, ...(turn.callIds ?? [])].filter(Boolean));
-  const missingReceipt = [...declared].some(callId => !requests.some(request => request.callId === callId));
+  const declared = new Set(commonReceiptIds(turn).filter(id => !unobservedCallIds.has(id)));
+  const missingReceipt = [...declared].some(id => !requests.some(request =>
+    request.id === id || commonReceiptIds(request).includes(id)));
   const first = requests[0]!;
   if (requests.length === 1 && !missingReceipt && (first.upstreamAttempt ?? 1) === 1 && fillUniqueReceipt(first, turn)) return;
   const amounts = requests.map(turnTokenCount);
   const measured = amounts.reduce<number>((sum, n) => sum + (n ?? 0), 0);
   const incomplete = missingReceipt || amounts.some(n => n === null) || requests.some(request =>
-    (request.upstreamAttempt ?? 1) > requests.filter(other => other.callId === request.callId).length);
+    (request.upstreamAttempt ?? 1) > requests.filter(other =>
+      commonReceiptIds(request).some(id => commonReceiptIds(other).includes(id))).length);
   const total = turnTokenCount(turn);
   if (incomplete || total === null || total > measured) return { ...turn, reconciliation: "turn-coverage" as const };
 }
@@ -89,15 +91,22 @@ export function readRequestLedger(dir: string, now = Date.now(), lookback = 31, 
     const thread = threadIndex.get(row.threadId) ?? { threadId: row.threadId, projectId: row.projectId, entryId: row.entryId };
     threadIndex.set(row.threadId, thread);
     add(sessions, sessionKey, thread);
-    for (const id of [row.callId, ...row.callIds ?? []]) add(byCall, id, turn);
+    for (const id of commonReceiptIds(row)) add(byCall, id, turn);
     add(byRun, row.id, turn);
     add(byTurn, row.turnId, turn);
   }
 
   let corruptLines = turnCorruptLines;
   const receipts = new Map<string, Candidate[]>();
+  const unobservedCallIds = new Set<string>();
   function addReceipt(id: string, candidate: Candidate) {
-    if (!inRange(candidate.time) || candidate.raw.requestObserved === false) return;
+    if (!inRange(candidate.time)) return;
+    if (candidate.raw.requestObserved === false) {
+      unobservedCallIds.add(id);
+      if (candidate.callId) unobservedCallIds.add(candidate.callId);
+      if (candidate.raw.requestId) unobservedCallIds.add(candidate.raw.requestId);
+      return;
+    }
     const copies = receipts.get(id);
     if (copies) copies.push(candidate);
     else receipts.set(id, [candidate]);
@@ -111,15 +120,35 @@ export function readRequestLedger(dir: string, now = Date.now(), lookback = 31, 
       if (Array.isArray(candidate.raw.upstreamAttempts)) {
         for (const [index, attempt] of candidate.raw.upstreamAttempts.entries()) {
           if (!attempt || typeof attempt !== "object" || !Number.isFinite(Date.parse(attempt.t))) continue;
-          const { t, provider, account, accountKey, upstreamModel, status, billingMode, usage, chargedUsd, effort } = attempt;
+          const { t, provider, account, accountKey, upstreamModel, status, billingMode, usage, chargedUsd, effort,
+            upstreamReceiptId, upstreamReceiptIds } = attempt;
           addReceipt(`${id}:attempt:${index + 1}`, { ...candidate, time: Date.parse(t), raw: {
             ...candidate.raw, provider, account, accountKey, upstreamModel, status, billingMode, usage, effort,
-            chargedUsd, complete: false, unitPrice: undefined, upstreamReceiptId: undefined, nestedAttempt: true,
+            chargedUsd, complete: false, unitPrice: undefined, upstreamReceiptId, upstreamReceiptIds, nestedAttempt: true,
             upstreamAttempt: index + 1, attempts: index + 1,
           } });
         }
       }
     }
+  }
+
+  // Copies and retry attempts share attribution, while each billed attempt keeps its own row.
+  // Only explicit common IDs connect families; a shared session is never a request identity.
+  const families = new Map<string, Set<Candidate>>();
+  const familyById = new Map<string, Set<Candidate>>();
+  for (const [id, copies] of receipts) {
+    const ids = [...new Set(copies.flatMap(copy => commonReceiptIds(copy.raw)))];
+    const connected = new Set(ids.flatMap(key => familyById.get(key) ? [familyById.get(key)!] : []));
+    const family = connected.values().next().value ?? new Set<Candidate>();
+    for (const other of connected) {
+      if (other === family) continue;
+      for (const copy of other) family.add(copy);
+      for (const [key, value] of familyById) if (value === other) familyById.set(key, family);
+      for (const [key, value] of families) if (value === other) families.set(key, family);
+    }
+    for (const copy of copies) family.add(copy);
+    for (const key of ids) familyById.set(key, family);
+    families.set(id, family);
   }
 
   let rates: ReturnType<typeof loadRates> | undefined;
@@ -135,27 +164,30 @@ export function readRequestLedger(dir: string, now = Date.now(), lookback = 31, 
     const addOwner = (thread: UsageThread) => { owners.set(thread.threadId, thread); projects.add(thread.projectId); };
     const exactTurns = new Set<Turn>();
     const possibleTurns = new Set<Turn>();
-    const fields = (copy: Candidate) => [
-      byCall.get(copy.callId), byRun.get(callIdOf(copy.raw.runId) ?? copy.callId),
-      copy.turnId && !callIdOf(copy.raw.runId) ? byTurn.get(copy.turnId) : undefined,
-    ];
+    const family = families.get(id) ?? new Set(copies);
+    const strongMatches = [...family].flatMap(copy => [
+      ...commonReceiptIds(copy.raw).map(key => byCall.get(key)),
+      byRun.get(callIdOf(copy.raw.runId) ?? copy.callId),
+    ]).filter((matches): matches is Set<Turn> => !!matches?.size);
+    const matches = strongMatches.length ? strongMatches : [...family].flatMap(copy =>
+      copy.turnId && !callIdOf(copy.raw.runId) ? [byTurn.get(copy.turnId)] : []);
+    for (const matched of matches) {
+      for (const turn of matched ?? []) {
+        possibleTurns.add(turn);
+        addOwner({ ...threadIndex.get(turn.row.threadId), threadId: turn.row.threadId, projectId: turn.row.projectId });
+        if (matched?.size === 1) exactTurns.add(turn);
+      }
+    }
+    for (const copy of family) {
+      const knownThread = threadIndex.get(callIdOf(copy.raw.threadId) ?? "");
+      if (knownThread) addOwner(knownThread);
+    }
     let best: LedgerRow | undefined;
     let bestScore = -1;
     const charges = new Set<number>();
     for (const copy of copies) {
       const charge = chargedUsdOf(copy.raw.chargedUsd);
       if (charge !== null) charges.add(charge);
-      const knownThread = threadIndex.get(callIdOf(copy.raw.threadId) ?? "");
-      const boundThreads = new Set<string>();
-      for (const matches of fields(copy)) {
-        for (const turn of matches ?? []) {
-          possibleTurns.add(turn);
-          boundThreads.add(turn.row.threadId);
-          addOwner({ ...threadIndex.get(turn.row.threadId), threadId: turn.row.threadId, projectId: turn.row.projectId });
-          if (matches?.size === 1) exactTurns.add(turn);
-        }
-      }
-      if (knownThread && !boundThreads.has(knownThread.threadId)) addOwner(knownThread);
       const row = gatewayRow(copy.raw, copy.time, id, price);
       if (!row) continue;
       const score = Number(row.totalTokens !== null) * 8 + [row.inputTokens, row.outputTokens,
@@ -166,6 +198,7 @@ export function readRequestLedger(dir: string, now = Date.now(), lookback = 31, 
         best = { ...row, callId: copy.callId, billingMode: knownBillingMode(copy.raw.billingMode),
           ...(accountKey ? { account: accountKey, accountAlias: publicField(copy.raw.account) } : {}),
           upstreamReceiptId: callIdOf(copy.raw.upstreamReceiptId),
+          synCallId: callIdOf(copy.raw.synCallId) ?? copy.callId,
           upstreamAttempt: Number.isSafeInteger(attempt) && attempt > 0 ? attempt : undefined,
           nestedAttempt: copy.raw.nestedAttempt === true,
           status: copy.raw.complete === false ? "error" : row.status,
@@ -175,7 +208,7 @@ export function readRequestLedger(dir: string, now = Date.now(), lookback = 31, 
     }
     if (!best) continue;
     if (owners.size === 0) {
-      for (const { raw } of copies) {
+      for (const { raw } of family) {
         for (const thread of sessions.get(sessionKeyOf(raw) ?? "") ?? []) addOwner(thread);
       }
     }
@@ -195,7 +228,7 @@ export function readRequestLedger(dir: string, now = Date.now(), lookback = 31, 
       chargedUsd: charges.size > 1 ? null : charges.values().next().value ?? null,
       ...(ambiguousCoverage ? { reconciliation: ownershipConflict ? "ownership-conflict" : "turn-coverage" } : {}),
     };
-    const sessionKeys = [...new Set(copies.flatMap(({ raw }) => sessionKeyOf(raw) ?? []))];
+    const sessionKeys = [...new Set([...family].flatMap(({ raw }) => sessionKeyOf(raw) ?? []))];
     if (sessionKeys.length) receiptSessions.set(request, sessionKeys);
     if (turn) {
       const requests = requestsByTurn.get(turn) ?? [];
@@ -207,7 +240,7 @@ export function readRequestLedger(dir: string, now = Date.now(), lookback = 31, 
 
   for (const turn of turns) {
     if (!inRange(turn.time)) continue;
-    const outstanding = outstandingTurn(turn.row, requestsByTurn.get(turn) ?? []);
+    const outstanding = outstandingTurn(turn.row, requestsByTurn.get(turn) ?? [], unobservedCallIds);
     if (outstanding) {
       rows.push({ ...outstanding, requestSource: "turn", linkedThread: true,
         billingMode: outstanding.billingMode ?? "unknown", chargedUsd: outstanding.chargedUsd ?? null });

@@ -297,6 +297,7 @@ export const CreateBotRequest = botSettings.partial().required({ name: true, mod
   .extend({ recipeContent: z.string().optional() });
 export const BotRecord = botRecordSettings.extend({
   supportsMessagePermission: z.boolean().optional(),
+  supportsMessageSteer: z.boolean().optional(),
   isProjectAssistant: z.boolean().optional(),
   botId: id, recipeFile: id, activeThreadId: id.nullish(), previousThreadId: id.nullish(),
   nativeCompactCount: count, lastRatio: z.number().min(0).max(2).nullish(),
@@ -304,6 +305,7 @@ export const BotRecord = botRecordSettings.extend({
   lastError: z.string().nullish(), createdAt: timestamp, updatedAt: timestamp,
 });
 export const BotRecipeResponse = z.object({ bot: BotRecord, content: z.string(), handoffContent: z.string().nullish() });
+export const BotMessageDeliveryMode = z.enum(["auto", "queue", "steer"]);
 export const SendBotMessageRequest = z.object({
   permissionMode: PermissionMode.optional(),
   requestId: z.uuid(),
@@ -316,9 +318,20 @@ export const SendBotMessageRequest = z.object({
   openingDocs: OpeningDocsSelection.optional(),
   referencedThreadIds: z.array(z.string()).optional(),
   docRef: z.object({ relPath: id, title: z.string().optional(), nodeId: id.optional() }).optional(),
+  delivery: BotMessageDeliveryMode.optional(),
+  retryOf: RetryLineage.optional(),
+  entryId: id.optional(),
+  modelId: id.nullable().optional(),
+  requireFreshSession: z.boolean().optional(),
 }).refine(req => !!req.text.length || !!req.attachments?.length, "消息需要正文或附件");
 export const SendBotMessageResponse = z.object({
-  bot: BotRecord, thread: ThreadRecord, runId: id, queued: z.boolean(), deduplicated: z.boolean(),
+  bot: BotRecord,
+  thread: ThreadRecord,
+  runId: id,
+  queued: z.boolean(),
+  steered: z.boolean().optional(),
+  deduplicated: z.boolean(),
+  activeThreadId: id.nullish(),
 });
 
 const notificationLevel = z.enum(["info", "warn", "error"]);
@@ -616,15 +629,18 @@ export const HttpProxyResponse = z.object({
   bodyBase64: z.string().optional(),
 });
 
+const validKernelHttpUrl = id.refine(value => {
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
+  } catch { return false; }
+}, "Invalid kernel URL");
+
 export const MachineNodeConfig = z.object({
   nodeId: id,
   label: id,
-  baseUrl: id.refine(value => {
-    try {
-      const url = new URL(value);
-      return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
-    } catch { return false; }
-  }, "Invalid kernel URL"),
+  baseUrl: validKernelHttpUrl,
+  alternateUrls: z.array(validKernelHttpUrl).max(6).optional(),
   token: z.string(),
   isLocal: z.boolean(),
 });

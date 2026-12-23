@@ -55,6 +55,8 @@ declare global {
         threadId?: string | null;
         line?: number;
         kbRelPath?: string;
+        nodeScope?: "kb" | "user_root";
+        nodePath?: string;
       }) => Promise<void>;
       onSpotlightOpenFile?: (
         callback: (target: {
@@ -64,6 +66,8 @@ declare global {
           threadId?: string | null;
           line?: number;
           kbRelPath?: string;
+          nodeScope?: "kb" | "user_root";
+          nodePath?: string;
         }) => void,
       ) => () => void;
     };
@@ -250,6 +254,8 @@ export interface WorkbenchState {
   botItemsByThread: Record<string, TranscriptItem[]>;
   pendingTerminalId?: { nodeId: string; terminalId: string; projectId: string; seq: number };
   pendingFilePreview?: {
+    nodeScope?: "kb" | "user_root";
+    nodePath?: string;
     line?: number;
     anchor?: string | null;
     terminalSource?: boolean;
@@ -369,7 +375,7 @@ export function registerConnectionCallbacks(callbacks: Partial<ConnectionCallbac
 class WorkbenchClient extends RemoteKernelClient {
   private readonly automaticRetries = new Set<string>();
   constructor(private config: MachineNodeConfig) {
-    super(config.baseUrl, { token: config.token, fetch: desktopFetch });
+    super(config.baseUrl, { alternateUrls: config.alternateUrls, token: config.token, fetch: desktopFetch });
   }
   override async request<T>(path: string, schema: ZodType<T>, init: RequestInit = {}): Promise<T> {
     const wasOnline = getState().nodes[this.config.nodeId]?.status === "online";

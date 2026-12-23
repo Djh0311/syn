@@ -67,6 +67,8 @@ export function saveSpotlightBounds(dir: string, bounds: Bounds) {
   finally { rmSync(temp, { force: true }); }
 }
 export type SpotlightOpenFileTarget = {
+  nodeScope?: "kb" | "user_root";
+  nodePath?: string;
   nodeId: string;
   projectId: string;
   relPath: string;

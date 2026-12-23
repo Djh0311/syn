@@ -3,6 +3,7 @@ import { reviewSkillInstall } from "../../../shared/externalInstallReview";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { BookOpen, FolderCode, MessageSquarePlus, RefreshCw, Server, Sparkles } from "lucide-react";
 import type { SkillDetail, SkillSourceKind, SkillSummary } from "../../../shared/protocol";
+import { resolveSkillDisplay } from "../../../shared/skillDisplayCatalog";
 import * as wb from "../../store/workbenchStore";
 import MarkdownBody from "../../widgets/ChatCore/MarkdownBody";
 import { AlertBanner, Btn, Card, EmptyState, Modal, SearchInput, Tag, cn } from "../../ui";
@@ -158,7 +159,11 @@ export function SkillsResourceView({
         if (!hasSource) return false;
       }
       if (!q) return true;
+      const display = resolveSkillDisplay(item);
       return [
+        item.displayName ?? display.displayName,
+        item.summaryZh ?? display.summaryZh,
+        ...display.keywords,
         item.name,
         item.description,
         item.path,
@@ -172,6 +177,7 @@ export function SkillsResourceView({
 
   const viewingSummary = viewingId ? items.find((item) => item.id === viewingId) ?? null : null;
   const modalSkill = detailState?.id === viewingId && detailState.data ? detailState.data : viewingSummary;
+  const modalDisplay = modalSkill ? resolveSkillDisplay(modalSkill) : null;
   const review = detailState?.id === viewingId && detailState.data ? reviewSkill(detailState.data) : null;
 
   if (!nodeId) {
@@ -248,14 +254,14 @@ export function SkillsResourceView({
           })}
         </div>
 
-        <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2">
           <SearchInput
             value={query}
             onChange={setQuery}
             placeholder="搜索 Skill 名称、用途或路径…"
             aria-label="搜索 Skill"
             data-testid="skills-search-input"
-            className="w-48 sm:w-56"
+            className="min-w-0 max-w-full w-48 sm:w-56"
           />
           <Btn
             size="sm"
@@ -302,6 +308,8 @@ export function SkillsResourceView({
           className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2"
         >
           {filtered.map((skill) => {
+            const display = resolveSkillDisplay(skill);
+            const displayName = skill.displayName || display.displayName;
             const uniqueSourceTags = Array.from(
               new Map(skill.sources.map((s) => [`${s.kind}:${s.projectId ?? ""}`, s])).values(),
             );
@@ -318,16 +326,19 @@ export function SkillsResourceView({
                     <div className="min-w-0 flex-1">
                       <button
                         type="button"
-                        aria-label={`查看 Skill ${skill.name}`}
-                        title={skill.name}
+                        aria-label={`查看 Skill ${displayName}`}
+                        title={displayName}
                         onClick={(e) => {
                           e.stopPropagation();
                           setViewingId(skill.id);
                         }}
                         className="block max-w-full truncate text-left text-[13.5px] font-semibold leading-snug text-foreground"
                       >
-                        {skill.name}
+                        {displayName}
                       </button>
+                      {displayName !== skill.name && (
+                        <p className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground" title={skill.name}>{skill.name}</p>
+                      )}
                       <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
                         <Server size={10} aria-hidden className="shrink-0 opacity-75" />
                         <span className="truncate">{skill.machineName}</span>
@@ -351,7 +362,7 @@ export function SkillsResourceView({
                 </div>
 
                 <p className="mt-2.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-                  {skill.description}
+                  {skill.summaryZh || display.summaryZh}
                 </p>
 
                 <div
@@ -396,7 +407,7 @@ export function SkillsResourceView({
           open
           wide
           onClose={() => setViewingId(null)}
-          title={modalSkill.name}
+          title={modalSkill.displayName || modalDisplay?.displayName || modalSkill.name}
           footer={
             <>
               <span className="mr-auto truncate text-xs text-muted-foreground">
@@ -421,6 +432,10 @@ export function SkillsResourceView({
           }
         >
           <div className="mb-3 space-y-2 border-b border-border/60 pb-3">
+            {(modalSkill.displayName || modalDisplay?.displayName) !== modalSkill.name && (
+              <p className="break-all font-mono text-xs text-muted-foreground">{modalSkill.name}</p>
+            )}
+            <p className="line-clamp-2 break-words text-xs text-muted-foreground">{modalSkill.summaryZh || modalDisplay?.summaryZh}</p>
             <div className="flex flex-wrap items-center gap-1.5">
               <Tag className="bg-secondary/75 text-muted-foreground">只读</Tag>
               {modalSkill.sources.map((src) => (

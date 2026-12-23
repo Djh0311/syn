@@ -1,14 +1,17 @@
+import { createFileObjectUrl } from "../store/fileObjectUrl";
+import { readFileBytesParallel, type NodeFileScope } from "../store/fileTransfer";
+import { RemoteHttpError } from "../../shared/remoteClient";
 import { toast } from "sonner";
 import type { GitChangedFileEntry, GitChangedFileStatus } from "../../shared/contracts/projectFiles";
 import { formatFileLineReference } from "../../shared/fileDiff";
 import type { KernelSnapshot, ProjectFileEntry } from "../../shared/protocol";
-import { RemoteHttpError } from "../../shared/remoteClient";
 import {
   WorkbenchInputError,
   client,
   errorLabel,
   loadFilePreview,
   loadFileRawBlob,
+  loadFileRawBlobUrl,
   mutateProjectFile,
   setThreadDraft,
   updateDraftChat,
@@ -18,44 +21,53 @@ import {
 
 const MAX_REMOTE_COPY_BYTES = 512 * 1024 * 1024;
 
-async function readRemoteFileBytes(
-  nodeId: string,
-  projectId: string,
-  relPath: string,
-  threadId?: string,
-): Promise<Uint8Array> {
-  try {
-    const blob = await loadFileRawBlob(nodeId, projectId, relPath, undefined, threadId);
-    return new Uint8Array(await blob.arrayBuffer());
-  } catch (err) {
-    const status = err instanceof RemoteHttpError ? err.status : (err as { status?: number })?.status;
-    if (status !== 413) throw err;
+export type NodeFileTarget = { nodeScope?: NodeFileScope; nodePath?: string };
+
+export function loadDrawerFilePreview(nodeId: string, projectId: string | undefined, relPath: string,
+  signal?: AbortSignal, threadId?: string, target: NodeFileTarget = {}) {
+  if (target.nodeScope) return client(nodeId).getNodeFilePreview(target.nodeScope, target.nodePath ?? relPath, signal);
+  if (!projectId) throw new WorkbenchInputError("缺少文件所属项目");
+  return loadFilePreview(nodeId, projectId, relPath, signal, threadId);
+}
+
+export async function loadDrawerFileRawBlob(nodeId: string, projectId: string | undefined, relPath: string,
+  signal?: AbortSignal, threadId?: string, target: NodeFileTarget = {}) {
+  if (target.nodeScope) {
+    const file = await client(nodeId).getNodeFileRaw(target.nodeScope, target.nodePath ?? relPath, signal);
+    return new Blob([file.data], { type: file.contentType });
   }
-  const preview = await loadFilePreview(nodeId, projectId, relPath, undefined, threadId);
-  const { sizeBytes, fileVersion } = preview;
-  if (sizeBytes > MAX_REMOTE_COPY_BYTES) {
+  if (!projectId) throw new WorkbenchInputError("缺少文件所属项目");
+  return loadFileRawBlob(nodeId, projectId, relPath, signal, threadId);
+}
+
+export async function loadDrawerFileRawBlobUrl(
+  nodeId: string,
+  projectId: string | undefined,
+  relPath: string,
+  signal?: AbortSignal,
+  threadId?: string,
+  target: NodeFileTarget = {},
+) {
+  if (!target.nodeScope) {
+    if (!projectId) throw new WorkbenchInputError("缺少文件所属项目");
+    return loadFileRawBlobUrl(nodeId, projectId, relPath, signal, threadId);
+  }
+  return createFileObjectUrl(await loadDrawerFileRawBlob(nodeId, projectId, relPath, signal, threadId, target));
+}
+
+export async function readRemoteFileBytes(nodeId: string, projectId: string | undefined, relPath: string,
+  threadId?: string, target: NodeFileTarget = {}, signal?: AbortSignal): Promise<Uint8Array> {
+  try {
+    const blob = await loadDrawerFileRawBlob(nodeId, projectId, relPath, signal, threadId, target);
+    return new Uint8Array(await blob.arrayBuffer());
+  } catch (error) {
+    if (!(error instanceof RemoteHttpError && error.status === 413)) throw error;
+  }
+  const preview = await loadDrawerFilePreview(nodeId, projectId, relPath, signal, threadId, target);
+  if (preview.sizeBytes > MAX_REMOTE_COPY_BYTES) {
     throw new WorkbenchInputError("文件超过 512 MiB 跨机副本上限，请改用「保存到本机」");
   }
-  if (!fileVersion) {
-    throw new WorkbenchInputError("复制超过 32 MiB 的文件需要先升级来源机器");
-  }
-  const remote = client(nodeId);
-  const out = new Uint8Array(sizeBytes);
-  let offset = 0;
-  while (offset < sizeBytes) {
-    const { data } = await remote.getFileChunk(projectId, relPath, fileVersion, offset, undefined, threadId);
-    if (!data.byteLength) {
-      throw new WorkbenchInputError("文件传输不完整，请重新复制");
-    }
-    const chunk = new Uint8Array(data);
-    if (offset + chunk.byteLength > sizeBytes) {
-      throw new WorkbenchInputError("来源文件长度已变化，请重新打开后复制");
-    }
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  await remote.getFileChunk(projectId, relPath, fileVersion, sizeBytes, undefined, threadId);
-  return out;
+  return readFileBytesParallel(client(nodeId), { projectId, threadId, preview, signal, ...target });
 }
 import { resolveDesktopLocalPath } from "./fileLinks";
 
@@ -239,6 +251,8 @@ export async function renewVideoPlayback(
   ctx: {
     nodeId?: string;
     projectId?: string;
+    nodeScope?: NodeFileScope;
+    nodePath?: string;
     selected: string;
     threadId?: string;
     url: string;
@@ -247,7 +261,7 @@ export async function renewVideoPlayback(
     resolveMediaUrl: (nodeId: string, streamPath: string) => string;
   },
 ) {
-  if (!session || session.signal.aborted || session.refreshing || !ctx.projectId || !ctx.nodeId) return;
+  if (!session || session.signal.aborted || session.refreshing || (!ctx.projectId && !ctx.nodeScope) || !ctx.nodeId) return;
   const expired = video.tagName === "VIDEO" ? "视频播放地址已失效，请重新打开" : "音频播放地址已失效，请重新打开";
   if (session.retries >= 2) {
     ctx.setError(expired);
@@ -259,7 +273,7 @@ export async function renewVideoPlayback(
     while (session.retries < 2 && !session.signal.aborted) {
       session.retries++;
       try {
-        const data = await loadFilePreview(ctx.nodeId, ctx.projectId, ctx.selected, session.signal, ctx.threadId);
+        const data = await loadDrawerFilePreview(ctx.nodeId, ctx.projectId, ctx.selected, session.signal, ctx.threadId, ctx);
         if (session.signal.aborted) return;
         if (!data.mediaStreamUrl) break;
         const next = ctx.resolveMediaUrl(ctx.nodeId, data.mediaStreamUrl);
@@ -287,7 +301,7 @@ export function restoreVideoPlayback(video: HTMLMediaElement, session: FilePlayb
 /** Builds the exact flat menu items (6 file / 5 folder / 5 blank) in strict specification order. */
 export function buildFileContextMenuItems(
   target: FileContextTarget,
-  opts: { isLocalDesktop: boolean; isWindows: boolean; nodeLabel: string },
+  opts: { isLocalDesktop: boolean; isWindows: boolean; nodeLabel: string; readOnly?: boolean },
 ): FileContextMenuItem[] {
   const { isLocalDesktop, isWindows, nodeLabel } = opts;
   const explorerName = isWindows ? "资源管理器" : "访达";
@@ -302,8 +316,8 @@ export function buildFileContextMenuItems(
       },
       { id: "copy-item", label: "复制文件", badge: !isLocalDesktop ? "副本" : undefined },
       { id: "copy-path", label: "复制路径" },
-      { id: "rename", label: "重命名" },
-      { id: "trash", label: "移入回收站", danger: true },
+      { id: "rename", label: "重命名", disabled: opts.readOnly, title: opts.readOnly ? "节点级文件仅支持只读操作" : undefined },
+      { id: "trash", label: "移入回收站", danger: true, disabled: opts.readOnly },
     ];
   }
   if (target.kind === "dir") {
@@ -321,8 +335,8 @@ export function buildFileContextMenuItems(
         title: !isLocalDesktop ? "跨机不支持直接复制整个文件夹到剪贴板" : undefined,
       },
       { id: "copy-path", label: "复制路径" },
-      { id: "rename", label: "重命名" },
-      { id: "trash", label: "移入回收站", danger: true },
+      { id: "rename", label: "重命名", disabled: opts.readOnly, title: opts.readOnly ? "节点级文件仅支持只读操作" : undefined },
+      { id: "trash", label: "移入回收站", danger: true, disabled: opts.readOnly },
     ];
   }
   const scopeBadge = target.dirRelPath ? target.dirRelPath : "根目录";
@@ -348,7 +362,7 @@ export function buildFileContextMenuItems(
   ];
 }
 
-export interface FileContextActionEnv {
+export interface FileContextActionEnv extends NodeFileTarget {
   node?: NodeView;
   nodeId?: string;
   projectId?: string;
@@ -371,8 +385,14 @@ export async function executeFileContextAction(
   const desktop = window.synDesktop;
   const explorerName = env.isWindows ? "资源管理器" : "访达";
   const relPath = target.kind === "blank" ? target.dirRelPath : target.relPath;
-  const remoteAbsPath = env.rootAbsPath ? joinNodeAbsPath(env.rootAbsPath, relPath) : relPath;
-  const localPath = resolveLocalDesktopTarget(env.node, relPath, env.rootAbsPath, desktop?.platform);
+  if (env.nodeScope && ["rename", "trash", "create-file", "create-dir", "paste"].includes(actionId)) {
+    toast.info("节点级文件仅支持预览、下载与复制，不能修改来源文件");
+    return;
+  }
+  const remoteAbsPath = env.nodePath ?? (env.rootAbsPath ? joinNodeAbsPath(env.rootAbsPath, relPath) : relPath);
+  const localPath = env.nodeScope && env.nodePath
+    ? (env.isLocalDesktop ? resolveDesktopLocalPath(env.nodePath, env.node, desktop?.platform) : null)
+    : resolveLocalDesktopTarget(env.node, relPath, env.rootAbsPath, desktop?.platform);
 
   if (actionId === "refresh") {
     await env.onRefresh(target.kind === "blank" ? target.dirRelPath : undefined);
@@ -444,7 +464,7 @@ export async function executeFileContextAction(
         await desktop.openFilePath(localPath);
         return;
       }
-      if (!env.nodeId || !env.projectId || env.node?.status !== "online") {
+      if (!env.nodeId || (!env.projectId && !env.nodeScope) || env.node?.status !== "online") {
         toast.error("来源机器离线");
         return;
       }
@@ -452,7 +472,7 @@ export async function executeFileContextAction(
         toast.error("当前桌面端不支持打开远端文件副本");
         return;
       }
-      const bytes = await readRemoteFileBytes(env.nodeId, env.projectId, target.relPath, env.threadId);
+      const bytes = await readRemoteFileBytes(env.nodeId, env.projectId, target.relPath, env.threadId, env);
       await desktop.stageTempFileCopy({
         suggestedName: target.name,
         bytes,
@@ -487,7 +507,7 @@ export async function executeFileContextAction(
           toast.success("已复制文件到剪贴板");
           return;
         }
-        if (!env.nodeId || !env.projectId || env.node?.status !== "online") {
+        if (!env.nodeId || (!env.projectId && !env.nodeScope) || env.node?.status !== "online") {
           toast.error("来源机器离线");
           return;
         }
@@ -495,7 +515,7 @@ export async function executeFileContextAction(
           toast.error("当前桌面端不支持复制远端文件副本");
           return;
         }
-        const bytes = await readRemoteFileBytes(env.nodeId, env.projectId, target.relPath, env.threadId);
+        const bytes = await readRemoteFileBytes(env.nodeId, env.projectId, target.relPath, env.threadId, env);
         await desktop.stageTempFileCopy({
           suggestedName: target.name,
           bytes,

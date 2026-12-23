@@ -24,6 +24,8 @@ export const CORE_MCP_TOOL_NAMES = [
   "list_projects",
   "list_threads",
   "read_thread",
+  "spawn_subagent",
+  "wait_threads",
   "list_tools",
   "run_tool",
   "gateway_realtime_state",
@@ -32,8 +34,33 @@ export const CORE_MCP_TOOL_NAMES = [
 
 const CORE_MCP_TOOL_SET = new Set<string>(CORE_MCP_TOOL_NAMES);
 
+const STRIPPED_SCHEMA_KEYS = new Set([
+  "$schema",
+  "additionalProperties",
+  "minLength",
+  "maxLength",
+  "pattern",
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "minItems",
+]);
+
+function slimSchemaNode(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(slimSchemaNode);
+  if (!value || typeof value !== "object") return value;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (STRIPPED_SCHEMA_KEYS.has(k)) continue;
+    out[k] = slimSchemaNode(v);
+  }
+  return out;
+}
+
 function compactSchema(schema: Record<string, unknown>, extraProps?: Record<string, unknown>): Record<string, unknown> {
-  const { $schema: _ignored, properties, ...rest } = schema;
+  const cleaned = slimSchemaNode(schema) as Record<string, unknown>;
+  const { properties, ...rest } = cleaned;
   const mergedProps = {
     ...((properties as Record<string, unknown> | undefined) ?? {}),
     ...(extraProps ?? {}),

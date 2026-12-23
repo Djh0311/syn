@@ -56,7 +56,11 @@ export function ledgerRowsToExtraUsageRecords(rows: ReturnType<typeof ledgerRows
       sessionId: sessions.get(r.threadId) || r.threadId,
       sessionLinked: !!sessions.get(r.threadId),
       meterIdentity: r.meterIdentity,
-      receiptIds: [...new Set((gateway ? [r.upstreamReceiptId, r.nestedAttempt ? undefined : r.callId] : [r.id, r.turnId, r.callId, ...(r.callIds ?? [])]).filter((v): v is string => !!v))],
+      receiptIds: [...new Set([
+        r.upstreamReceiptId, ...(r.upstreamReceiptIds ?? []),
+        ...(!r.nestedAttempt ? [r.synCallId, r.callId, r.requestId, ...(r.requestIds ?? []),
+          ...(!gateway ? [r.id, r.turnId, ...(r.callIds ?? [])] : [])] : []),
+      ].filter((v): v is string => !!v))],
       explicitFree: !r.requestSource && r.estimatedUsd === 0 && r.usageStatus !== "unknown" && turnCoverage(r) === "complete",
       ...(r.requestSource ? { ledgerRow: r, reconciliation: r.reconciliation, sessionKeys: requestSessionKeys(r),
         ...(gateway && entry !== "unknown" ? { scanProvider: entry } : {}) } : {}),

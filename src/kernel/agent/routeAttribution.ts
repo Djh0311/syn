@@ -7,6 +7,7 @@ import { liveFeed, publicField, routingAlias } from "../../adapters/legacy-magpi
 import { configHome } from "../../adapters/legacy-magpie/paths";
 import { readFileTail } from "../../infra/fileProjectionCache";
 import { isRow, type Row } from "../../infra/gateway/storage";
+import { sanitizeTraceId } from "../../shared/contracts/trace";
 import {
   RouteAttribution,
   RoutedAccount,
@@ -23,6 +24,9 @@ import { isStickyAgyEntry, safePublicText, type EngineHost, type InternalResult,
 export interface LennyTurnGatewayReceipt {
   turnId: string;
   callId?: string;
+  synCallId?: string;
+  requestId?: string;
+  upstreamReceiptId?: string;
   status: number;
   complete: boolean;
   provider?: string;
@@ -51,6 +55,11 @@ function decodeGatewayHeaderValue(raw: string | string[] | undefined): string | 
   }
 }
 
+function receiptId(raw: unknown): string | undefined {
+  const id = sanitizeTraceId(raw);
+  return id && publicField(id) === id ? id : undefined;
+}
+
 export function buildLennyTurnGatewayReceipt(
   turnId: string,
   effectiveCallId: string | undefined,
@@ -61,9 +70,13 @@ export function buildLennyTurnGatewayReceipt(
   const resolvedModel = publicField(decodeGatewayHeaderValue(headers["x-syn-model"])) ?? undefined;
   const cascadedFrom = publicField(decodeGatewayHeaderValue(headers["x-syn-cascade-from"])) ?? undefined;
   const cascadeReason = publicField(decodeGatewayHeaderValue(headers["x-syn-cascade-reason"])) ?? undefined;
+  const callId = receiptId(decodeGatewayHeaderValue(headers["x-syn-call-id"])) ?? receiptId(effectiveCallId);
   return {
     turnId,
-    callId: decodeGatewayHeaderValue(headers["x-syn-call-id"]) ?? effectiveCallId,
+    callId, synCallId: callId,
+    requestId: receiptId(decodeGatewayHeaderValue(headers["x-syn-request-id"])),
+    upstreamReceiptId: ["x-syn-upstream-receipt-id", "x-request-id", "request-id", "openai-request-id", "anthropic-request-id"]
+      .map(name => receiptId(decodeGatewayHeaderValue(headers[name]))).find(Boolean),
     status,
     complete: status >= 200 && status < 300,
     provider: publicField(decodeGatewayHeaderValue(headers["x-syn-source"])) ?? undefined,
@@ -131,7 +144,10 @@ function parseReceiptRow(row: Row, turnId: string): GatewayTurnReceipt {
   const cascadeReason = publicField(row.cascadeReason) ?? undefined;
   return {
     turnId,
-    callId: typeof row.callId === "string" && row.callId.trim() ? row.callId.trim() : undefined,
+    callId: receiptId(row.callId),
+    synCallId: receiptId(row.synCallId ?? row.callId),
+    requestId: receiptId(row.requestId),
+    upstreamReceiptId: receiptId(row.upstreamReceiptId),
     status,
     complete,
     provider: publicField(rawProv) ?? undefined,
@@ -174,7 +190,7 @@ export function readGatewayTurnReceipts(stateDir: string, turnId: string, nowMs 
       let parsed: unknown;
       try { parsed = JSON.parse(line); } catch { continue; }
       if (!isRow(parsed) || parsed.turnId !== turnId) continue;
-      const key = `${parsed.callId ?? ""}|${parsed.t ?? ""}|${parsed.status ?? ""}`;
+      const key = `${parsed.requestId ?? parsed.synCallId ?? parsed.callId ?? ""}|${parsed.t ?? ""}|${parsed.status ?? ""}`;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(parseReceiptRow(parsed, turnId));
@@ -214,16 +230,23 @@ function collectTurnGatewayReceipts(host: EngineHost, s: Session, turnId?: strin
   if (!disk.length) return inBand;
   const byCallId = new Map<string, GatewayTurnReceipt>();
   const merged: GatewayTurnReceipt[] = [];
+  const keyOf = (r: GatewayTurnReceipt) => r.requestId ?? r.synCallId ?? r.callId;
   for (const r of inBand) {
-    if (r.callId) byCallId.set(r.callId, { ...r });
+    const key = keyOf(r);
+    if (key) byCallId.set(key, { ...r });
     else merged.push(r);
   }
   for (const d of disk) {
-    if (d.callId && byCallId.has(d.callId)) {
-      const prev = byCallId.get(d.callId)!;
-      byCallId.set(d.callId, {
+    const key = keyOf(d);
+    if (key && byCallId.has(key)) {
+      const prev = byCallId.get(key)!;
+      byCallId.set(key, {
         ...prev,
         ...d,
+        callId: d.callId ?? prev.callId,
+        synCallId: d.synCallId ?? prev.synCallId,
+        requestId: d.requestId ?? prev.requestId,
+        upstreamReceiptId: d.upstreamReceiptId ?? prev.upstreamReceiptId,
         provider: d.provider ?? prev.provider,
         account: d.account ?? prev.account,
         why: d.why ?? prev.why,
@@ -233,8 +256,8 @@ function collectTurnGatewayReceipts(host: EngineHost, s: Session, turnId?: strin
         errorEnvelope: d.errorEnvelope ?? prev.errorEnvelope,
         decision: d.decision ?? prev.decision,
       });
-    } else if (d.callId) {
-      byCallId.set(d.callId, d);
+    } else if (key) {
+      byCallId.set(key, d);
     } else {
       merged.push(d);
     }
@@ -337,7 +360,7 @@ export function resolveTurnRouteAttribution(
   model: string | null,
   opts: LaunchOptions,
   internal?: InternalResult,
-): { route?: z.infer<typeof RouteAttribution>; event?: RpcData } {
+): { route?: z.infer<typeof RouteAttribution>; event?: RpcData; receiptCallIds?: string[]; receiptRequestIds?: string[] } {
   const gatewayEntry = ["agy", "codex", "lenny"].includes(entry.id);
   const config = host.getRoutePaths()?.config ?? process.env.MAGPIE_CONFIG_DIR ?? configHome;
   const immutableAgy = isStickyAgyEntry(entry.id) && !internal ? host.routeBinding.resolveImmutableAccount(id, s.sid ?? thread.acpSessionId, config) : null;
@@ -359,14 +382,23 @@ export function resolveTurnRouteAttribution(
         ...(turnSummary.bestAttributed.decision ? { decision: turnSummary.bestAttributed.decision } : {}),
       }
     : undefined;
+  const liveEvents = gatewayEntry && !receiptEvent
+    ? liveFeed(config, host.getRoutePaths()?.stateDir ?? path.join(host.dir, "account-gateway"), Date.now(), {
+        entryId: entry.id, threadId: id, sessionId: s.sid, start: turn.start, turnId: turn.turnId,
+        concurrent: turn.concurrentRouting, changedAccount: opts.resume?.failoverFrom, sinceSwitch: opts.resume?.sinceSwitch, model,
+      }).events
+    : [];
   const event =
     receiptEvent ??
-    (gatewayEntry
-      ? liveFeed(config, host.getRoutePaths()?.stateDir ?? path.join(host.dir, "account-gateway"), Date.now(), {
-          entryId: entry.id, threadId: id, sessionId: s.sid, start: turn.start,
-          concurrent: turn.concurrentRouting, changedAccount: opts.resume?.failoverFrom, sinceSwitch: opts.resume?.sinceSwitch, model,
-        }).events[0]
-      : undefined);
+    liveEvents[0];
+  const ids = (raw: unknown[]) => [...new Set(raw.flatMap(value => receiptId(value) ?? []))];
+  const receiptCallIds = ids([
+    ...turnReceipts.flatMap(r => [r.synCallId, r.callId]),
+    ...liveEvents.flatMap(r => [r.synCallId, r.callId, ...(r.callIds ?? [])]),
+  ]);
+  const receiptRequestIds = ids([
+    ...turnReceipts.map(r => r.requestId), ...liveEvents.flatMap(r => [r.requestId, ...(r.requestIds ?? [])]),
+  ]);
   const override = gatewayEntry && !opts.resume ? host.meta.getAccountOverride(id) : undefined;
   const source = event?.provider ?? (override && !event?.account ? override.provider : entry.id);
   const eventAccount = event?.account ?? null;
@@ -414,5 +446,5 @@ export function resolveTurnRouteAttribution(
                 why: "原生 ACP 直连", cliVersion, accessMode: "official-cli",
               }
             : undefined;
-  return { route, event };
+  return { route, event, receiptCallIds, receiptRequestIds };
 }

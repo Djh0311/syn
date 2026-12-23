@@ -197,6 +197,8 @@ describe("Wave 1B: syn-local stateless capability bridge, P0-2 high-risk annotat
       cap("browser_inspect", "governance", "浏览器快照", "采集浏览器快照"),
       cap("browser_act", "governance", "浏览器操作", "执行浏览器步骤", { mutating: true }),
       cap("steer_thread", "conversations", "会话纠偏", "向运行中会话注入消息", { mutating: true }),
+      // v0.3.14：旧 syn-local 排除表 → 新增派生苦力入口，仍禁止桥接会话写操作。
+      cap("spawn_subagent", "conversations", "派生苦力", "创建隔离子会话", { mutating: true }),
       cap("desktop_upgrade_apply", "governance", "桌面端升级替换", "应用桌面安装包升级", { permission: "gavel", mutating: true }),
     ];
 
@@ -276,6 +278,7 @@ describe("Wave 1B: syn-local stateless capability bridge, P0-2 high-risk annotat
         "syn-local__browser_inspect",
         "syn-local__browser_act",
         "syn-local__steer_thread",
+        "syn-local__spawn_subagent",
         "syn-local__desktop_upgrade_apply",
       ]) {
         expect(localNames).not.toContain(excluded);
@@ -320,7 +323,10 @@ describe("Wave 1B: syn-local stateless capability bridge, P0-2 high-risk annotat
       });
       expect(blockedLocalWrite.ok).toBe(false);
 
-      expect(CORE_MCP_TOOL_NAMES).toHaveLength(14);
+      // v0.3.14：旧 14 项 → 新 16 项，增加苦力派生与线程等待。
+      expect(CORE_MCP_TOOL_NAMES).toHaveLength(16);
+      expect(CORE_MCP_TOOL_NAMES).toContain("spawn_subagent");
+      expect(CORE_MCP_TOOL_NAMES).toContain("wait_threads");
       expect(CORE_MCP_TOOL_NAMES).toContain("invoke_capability");
       expect(CORE_MCP_TOOL_NAMES).toContain("browser_inspect");
       expect(CORE_MCP_TOOL_NAMES).toContain("browser_act");

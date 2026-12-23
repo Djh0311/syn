@@ -36,6 +36,7 @@ export const EXCLUDED_SYN_LOCAL_CAPABILITIES: ReadonlySet<string> = new Set([
   "send_message",
   "queue_message",
   "create_thread",
+  "spawn_subagent",
   "cancel_thread",
   "update_thread",
   "fork_thread",

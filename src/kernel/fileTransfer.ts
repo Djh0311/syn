@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { FILE_CHUNK_BYTES } from "../shared/fileLinkProtocol";
 import { httpError } from "./db";
 import { fileVersion, openProjectFile } from "./filePreview";
+// Node chunks use the same verified descriptor reader, including the raw-byte SHA-256.
+export { readNodeFileChunk } from "./nodeFileLocator";
 
 export function readFileChunk(root: string, rel: string, offset: number, version: string | null) {
   if (!version || !Number.isSafeInteger(offset) || offset < 0) throw httpError(400, "无效的复制位置");
@@ -17,6 +19,6 @@ export function readFileChunk(root: string, rel: string, offset: number, version
       n += read;
     }
     if (fileVersion(fs.fstatSync(fd)) !== version || fileVersion(fs.statSync(absPath)) !== version) throw changed();
-    return { bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
+    return { bytes, sha256: createHash("sha256").update(bytes).digest("hex"), transferCap: version };
   } finally { fs.closeSync(fd); }
 }

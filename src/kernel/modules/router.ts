@@ -1,6 +1,7 @@
 import { guardThreadWorktree } from "../gitWorktree";
 import { collectDescendantSubagents } from "../domains/sessionsDomain";
 import { serveProjectMedia } from "./conversations";
+import { isNodeFilesMediaPath, isReadOnlyFileResolvePath, serveNodeMedia } from "./projectFilesRoutes";
 import { kernelSnapshot } from "./core";
 import { replayQuery } from "./notifications";
 import type { KernelContext, DomainRequest } from "./context";
@@ -271,7 +272,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
   function readOnlyFileResolve(url: URL, method: string) {
     return (
       method === "POST" &&
-      (/^\/api\/projects\/[^/]+\/files\/resolve$/.test(url.pathname) ||
+      (isReadOnlyFileResolvePath(url.pathname) ||
         /^\/api\/projects\/[^/]+\/harness-template\/preview$/.test(url.pathname))
     );
   }
@@ -302,6 +303,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
       url.pathname = `/api/projects/${alignDocsRoute[1]}/harness-plan/align-docs`;
     }
     const media = method === "GET" && /^\/api\/projects\/([^/]+)\/files\/media$/.exec(url.pathname);
+    if (method === "GET" && isNodeFilesMediaPath(url.pathname)) { if (ctx.closing) throw httpError(503, "Kernel shutting down"); await host.runGuarded("conversations", () => {}); return serveNodeMedia(ctx, url, req.headers.range, res); }
     if (media) {
       if (ctx.closing) throw httpError(503, "Kernel shutting down");
       await host.runGuarded("conversations", () => {});

@@ -44,7 +44,6 @@ function humanizeModelLabel(modelId: string, displayNameById: ReadonlyMap<string
   const lower = modelId.toLowerCase();
   if (lower === "gpt-6-astra") return "GPT-6 Astra";
   if (lower === "gpt-6.1-sol") return "GPT-6.1 Sol";
-  if (lower === "gpt-6.2-sol") return "GPT-6.2 Sol";
   return modelId;
 }
 
@@ -296,7 +295,7 @@ export function PureLaborModelOrderBar({
           苦力用完交回主管改派 · 固定在后：
         </span>
         {FIXED_OWN_SUBSCRIPTION_FALLBACKS.map((fb, idx) => (
-          <span key={fb.modelId} className="inline-flex items-center gap-1">
+          <span key={fb.entryId} className="inline-flex items-center gap-1">
             {idx > 0 && <span aria-hidden>→</span>}
             <Tag className="border border-dashed border-border/80 bg-background/60 text-muted-foreground">
               {fb.label} · {formatEffortLabel(fb.effort)}

@@ -9,11 +9,13 @@ import {
   parseFileReference, MAX_RAW_PREVIEW_BYTES, MAX_FILE_RESOLVE_MATCHES, MAX_FILE_RESOLVE_SCAN_DEPTH,
   MAX_FILE_RESOLVE_SCAN_ENTRIES, MAX_FILE_RESOLVE_SCAN_MS, MEDIA_TOKEN_MAX_TTL_MS,
   ResolveFilesRequest, isMediaStreamPath, isSystemOpenSafePath, type ResolvedCandidateResult,
-  type ResolvedFileMatch, type ExtendedFilePreviewResponse,
+  type ResolvedFileMatch, type ExtendedFilePreviewResponse, type FileAccessScope,
 } from "../shared/fileLinkProtocol";
 import path from "node:path";
 import { isManagedAttachmentPath } from "./attachmentPaths";
+import { defaultDataDir } from "./config";
 import { httpError } from "./db";
+import { isSensitivePath } from "./nodeFileLocator";
 import { readDeletedFileDiff, readGitFileDiff } from "./projectFileSearch";
 import { attachmentDisplayName, type AssistantImageRef, type AttachmentLike, type FilePreviewResponse } from "../shared/protocol";
 export { isManagedAttachmentPath };
@@ -57,6 +59,7 @@ export function openProjectFile(cwd: string, rel: string) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") throw fileHttpError(404, "Project directory missing", FILE_ERROR_CODES.NOT_FOUND);
     throw err;
   }
+  const dataCtx = { dir: defaultDataDir() };
   if (
     !rel ||
     rel.includes("\0") ||
@@ -66,6 +69,7 @@ export function openProjectFile(cwd: string, rel: string) {
   )
     throw fileHttpError(403, "Outside project", FILE_ERROR_CODES.OUTSIDE_SCOPE);
   const file = path.join(root, rel);
+  if (isSensitivePath(dataCtx, file, root, { projectScoped: true })) throw fileHttpError(403, "不能访问密钥、凭据或内核数据目录", FILE_ERROR_CODES.SENSITIVE_PATH);
   let target: string;
   try {
     if (!inside(root, fs.realpathSync(path.dirname(file)))) throw fileHttpError(403, "Outside project", FILE_ERROR_CODES.OUTSIDE_SCOPE);
@@ -91,6 +95,7 @@ export function openProjectFile(cwd: string, rel: string) {
     throw err;
   }
   if (!inside(root, target)) throw fileHttpError(403, "Outside project", FILE_ERROR_CODES.OUTSIDE_SCOPE);
+  if (isSensitivePath(dataCtx, target, root, { projectScoped: true })) throw fileHttpError(403, "不能访问密钥或凭据文件", FILE_ERROR_CODES.SENSITIVE_PATH);
   const fd = fs.openSync(
     target,
     fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
@@ -98,6 +103,7 @@ export function openProjectFile(cwd: string, rel: string) {
   try {
     const st = fs.fstatSync(fd);
     const checked = fs.realpathSync(file);
+    if (isSensitivePath(dataCtx, checked, root, { projectScoped: true })) throw fileHttpError(403, "不能访问密钥或凭据文件", FILE_ERROR_CODES.SENSITIVE_PATH);
     if (!inside(root, checked)) throw fileHttpError(403, "Outside project", FILE_ERROR_CODES.OUTSIDE_SCOPE);
     const same = fs.statSync(checked);
     if (same.ino !== st.ino || same.dev !== st.dev) throw httpError(403, "File changed");
@@ -1041,9 +1047,10 @@ export function resolveProjectFileCandidates(cwd: string, candidates: string[], 
   return { results };
 }
 
-type MediaBinding = { root: string; projectId: string; relPath: string; threadId?: string };
+type MediaBinding = { root: string; projectId: string; relPath: string; threadId?: string; scope?: FileAccessScope };
 function mediaMac(secret: string, binding: MediaBinding, exp: number) {
   const fields = [binding.projectId, binding.relPath, binding.threadId ?? "", binding.root, String(exp)];
+  if (binding.scope !== undefined) fields.push(binding.scope);
   return createHmac("sha256", secret).update(fields.map(encodeURIComponent).join("|")).digest();
 }
 export function signMediaToken(secret: string, binding: MediaBinding & {expMs?: number}) {

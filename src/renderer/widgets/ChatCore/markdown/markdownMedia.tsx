@@ -14,8 +14,8 @@ import { Copy, ExternalLink, FolderOpen } from "lucide-react";
 import { toast } from "sonner";
 import { parseFileReference, type ResolvedCandidateResult, type ResolvedFileMatch } from "../../../../shared/fileLinkProtocol";
 import type { MessageSourceOrigin } from "../../../../shared/protocol";
-import { fileBlobForUrl, releaseFileObjectUrl } from "../../../store/fileObjectUrl";
-import { loadFilePreview, loadFileRawBlob, loadFileRawBlobUrl, useWorkbench } from "../../../store/workbenchStore";
+import { createFileObjectUrl, fileBlobForUrl, releaseFileObjectUrl } from "../../../store/fileObjectUrl";
+import { client, loadFilePreview, loadFileRawBlob, loadFileRawBlobUrl, useWorkbench } from "../../../store/workbenchStore";
 import { AnchoredPopover } from "../../../ui";
 import { ImageLightbox, galleryImageForElement, imageReferences, safeImageSource, type GalleryImage } from "../../ImageLightbox";
 import {
@@ -49,14 +49,14 @@ import {
 export function FileBatch({ paths, children }: { paths: string; children?: ReactNode }) {
   const msgCtx = useContext(MessageContext);
   const originCtx = useContext(MessageOriginContext);
-  const nodeId = msgCtx.nodeId ?? originCtx?.nodeId;
-  const projectId = msgCtx.projectId ?? originCtx?.projectId;
-  const threadId = msgCtx.threadId ?? originCtx?.threadId;
+  const nodeId = originCtx?.nodeId ?? msgCtx.nodeId;
+  const projectId = originCtx?.projectId ?? msgCtx.projectId;
+  const threadId = originCtx?.threadId ?? msgCtx.threadId;
   const { messageId, isStreaming } = msgCtx;
   const [nonce, setNonce] = useState(0);
   const isEmpty = paths === "[]";
   const initialCached =
-    !isEmpty && nodeId && projectId && messageId && !isStreaming && !originCtx?.offline
+    !isEmpty && nodeId && messageId && !isStreaming && !originCtx?.offline
       ? peekMessageFiles(nodeId, projectId, threadId, messageId, JSON.parse(paths))
       : undefined;
   const [results, setResults] = useState<ResolvedCandidateResult[]>(() => initialCached?.results ?? []);
@@ -75,7 +75,7 @@ export function FileBatch({ paths, children }: { paths: string; children?: React
 
   const refresh = useCallback(() => {
     const candidates: string[] = JSON.parse(paths);
-    if (!nodeId || !projectId || !messageId || !candidates.length) {
+    if (!nodeId || !messageId || !candidates.length) {
       setNonce((n) => n + 1);
       return;
     }
@@ -109,7 +109,7 @@ export function FileBatch({ paths, children }: { paths: string; children?: React
       setLoaded(true);
       return;
     }
-    if (!nodeId || !projectId) {
+    if (!nodeId) {
       setResults((prev) => (prev.length ? [] : prev));
       setError(false);
       setLoaded(false);
@@ -365,9 +365,9 @@ export function ResolvedImageSlot({ candidate, children, fallbackAlt }: { candid
   const { results, loaded, error, reason, refresh } = useContext(MatchesContext);
   const msgCtx = useContext(MessageContext);
   const originCtx = useContext(MessageOriginContext);
-  const nodeId = msgCtx.nodeId ?? originCtx?.nodeId;
-  const projectId = msgCtx.projectId ?? originCtx?.projectId;
-  const threadId = msgCtx.threadId ?? originCtx?.threadId;
+  const nodeId = originCtx?.nodeId ?? msgCtx.nodeId;
+  const projectId = originCtx?.projectId ?? msgCtx.projectId;
+  const threadId = originCtx?.threadId ?? msgCtx.threadId;
   const { isStreaming } = msgCtx;
   const nodeStatus = useWorkbench((s) => (nodeId ? s.nodes[nodeId]?.status : undefined));
   const [chosenMatch, setChosenMatch] = useState<ResolvedFileMatch>();
@@ -413,6 +413,19 @@ export function ResolvedImageSlot({ candidate, children, fallbackAlt }: { candid
   if (!result) {
     return <code>{children ?? labelText}</code>;
   }
+  if (result.errorKind === "node_offline") {
+    return (
+      <span
+        data-image-rejected="offline"
+        data-file-error-kind="node_offline"
+        className="inline-flex flex-wrap items-center gap-2 rounded bg-warn/10 px-2 py-0.5 text-xs text-warn"
+      >
+        <span>来源设备离线：{children ?? labelText}</span>
+        <button type="button" className="underline" onClick={refresh}>重试</button>
+        <button type="button" className="underline" onClick={() => void copyOutsidePath(candidate)}>复制源路径</button>
+      </span>
+    );
+  }
   if (result.status === "outside" || result.errorKind === "preview_forbidden") {
     return <OutsideImageNotice label={children ?? labelText} candidate={candidate} />;
   }
@@ -438,14 +451,17 @@ export function ResolvedImageSlot({ candidate, children, fallbackAlt }: { candid
   }
   if (result.status === "ambiguous") {
     if (chosenMatch) {
+      const chosenNodeScope = chosenMatch.scope === "kb" || chosenMatch.scope === "user_root" ? chosenMatch.scope : undefined;
       return (
         <ProjectImage
           src={chosenMatch.relPath}
           alt={chosenMatch.relPath}
           verifiedAbsPath={chosenMatch.absPath}
-          contextNodeId={nodeId}
+          contextNodeId={chosenMatch.targetNodeId ?? nodeId}
           contextProjectId={chosenMatch.targetProjectId ?? projectId}
           contextThreadId={chosenMatch.targetProjectId ? chosenMatch.targetThreadId : threadId}
+          nodeScope={chosenNodeScope}
+          nodePath={chosenMatch.nodePath ?? chosenMatch.absPath}
         />
       );
     }
@@ -473,14 +489,17 @@ export function ResolvedImageSlot({ candidate, children, fallbackAlt }: { candid
   }
   const matched = result.matches[0];
   if (!matched) return <code>{children ?? labelText}</code>;
+  const matchedNodeScope = matched.scope === "kb" || matched.scope === "user_root" ? matched.scope : undefined;
   return (
     <ProjectImage
       src={matched.relPath}
       alt={fallbackAlt || matched.relPath}
       verifiedAbsPath={matched.absPath}
-      contextNodeId={nodeId}
+      contextNodeId={matched.targetNodeId ?? nodeId}
       contextProjectId={matched.targetProjectId ?? projectId}
       contextThreadId={matched.targetProjectId ? matched.targetThreadId : threadId}
+      nodeScope={matchedNodeScope}
+      nodePath={matched.nodePath ?? matched.absPath}
     />
   );
 }
@@ -490,9 +509,9 @@ export function FileLink({ path, children, choice }: { path: string; children?: 
   const msgCtx = useContext(MessageContext);
   const originCtx = useContext(MessageOriginContext);
   const shell = useContext(MessageShellContext);
-  const nodeId = msgCtx.nodeId ?? originCtx?.nodeId;
-  const projectId = msgCtx.projectId ?? originCtx?.projectId;
-  const threadId = msgCtx.threadId ?? originCtx?.threadId;
+  const nodeId = originCtx?.nodeId ?? msgCtx.nodeId;
+  const projectId = originCtx?.projectId ?? msgCtx.projectId;
+  const threadId = originCtx?.threadId ?? msgCtx.threadId;
   const { kbDocPath, kbPaths, onOpenKbDoc } = msgCtx;
   const node = useWorkbench((s) => (nodeId ? s.nodes[nodeId] : undefined));
   const isLocal = Boolean(node?.config.isLocal);
@@ -546,6 +565,18 @@ export function FileLink({ path, children, choice }: { path: string; children?: 
         </button>
       );
     }
+    if (result?.errorKind === "node_offline") {
+      return (
+        <span data-file-error-kind="node_offline" className="inline-flex flex-wrap items-center gap-1.5">
+          <code>{children}</code>
+          <span className="text-xs text-muted-foreground">
+            来源设备离线{" "}
+            <button type="button" className="underline" onClick={refresh}>重试</button>{" "}
+            <button type="button" className="underline" onClick={() => void copyOutsidePath(path)}>复制源路径</button>
+          </span>
+        </span>
+      );
+    }
     const codeNode = (
       <code
         title={result?.status === "outside" ? "项目外文件，不提供预览" : undefined}
@@ -569,10 +600,10 @@ export function FileLink({ path, children, choice }: { path: string; children?: 
       }
       return codeNode;
     }
-    if (nodeId && projectId && loaded && (error || result?.status === "missing")) {
+    if (nodeId && loaded && (error || result?.status === "missing")) {
       const info = error
         ? classifyMessageFileError(reason || undefined, { nodeStatus: node?.status })
-        : classifyMessageFileError(undefined, {
+        : classifyMessageFileError(result, {
             status: "missing",
             isBareFilename: isBareFileCandidate(path),
             incomplete: result?.incomplete,
@@ -598,7 +629,14 @@ export function FileLink({ path, children, choice }: { path: string; children?: 
   }
   const open = (match: ResolvedFileMatch) => {
     setExpanded(false);
-    if (tryOpenResolvedHtmlMatch({ nodeId, projectId, threadId, match, onOpenKbDoc })) return;
+    const targetNodeId = match.targetNodeId ?? nodeId;
+    const nodeScope = match.scope === "kb" || match.scope === "user_root" ? match.scope : undefined;
+    if (nodeScope) {
+      void openMessageFileTarget({ nodeId: targetNodeId, nodeScope, nodePath: match.nodePath ?? match.absPath,
+        relPath: match.relPath, line: result.line, shell });
+      return;
+    }
+    if (tryOpenResolvedHtmlMatch({ nodeId: targetNodeId, projectId, threadId, match, onOpenKbDoc })) return;
     if (match.kbRelPath) {
       if (onOpenKbDoc) onOpenKbDoc(match.kbRelPath);
       else if (projectId) {
@@ -609,7 +647,7 @@ export function FileLink({ path, children, choice }: { path: string; children?: 
     const targetProject = match.targetProjectId ?? projectId;
     if (!targetProject) return;
     void openMessageFileTarget({
-      nodeId,
+      nodeId: targetNodeId,
       projectId: targetProject,
       threadId: (match.targetProjectId ? match.targetThreadId : threadId) ?? null,
       relPath: match.relPath,
@@ -644,7 +682,7 @@ export function FileLink({ path, children, choice }: { path: string; children?: 
         {result.incomplete && <span className="p-2 text-muted-foreground">仅列出已查到的文件</span>}
         {result.matches.slice(0, 5).map((m) => (
           <button
-            key={JSON.stringify([m.absPath, m.targetProjectId, m.targetThreadId])}
+            key={JSON.stringify([m.targetNodeId, m.scope, m.absPath, m.targetProjectId, m.targetThreadId])}
             type="button"
             role="menuitem"
             title={m.absPath}
@@ -703,6 +741,8 @@ export function ProjectImage({
   contextProjectId,
   contextThreadId,
   verifiedAbsPath,
+  nodeScope,
+  nodePath,
   sourceOrigin,
 }: {
   src: string;
@@ -712,14 +752,16 @@ export function ProjectImage({
   contextProjectId?: string;
   contextThreadId?: string;
   verifiedAbsPath?: string;
+  nodeScope?: "kb" | "user_root";
+  nodePath?: string;
   sourceOrigin?: MessageSourceOrigin;
 }) {
   const msgCtx = useContext(MessageContext);
   const originCtx = useContext(MessageOriginContext);
   const nodes = useWorkbench((s) => s.nodes);
   const originResolution = useMemo(() => {
-    const explicitMachineId = sourceOrigin?.machineId ?? originCtx?.machineId;
-    const explicitNodeId = contextNodeId ?? msgCtx.nodeId ?? originCtx?.nodeId;
+    const explicitMachineId = contextNodeId ? undefined : (sourceOrigin?.machineId ?? originCtx?.machineId);
+    const explicitNodeId = contextNodeId ?? originCtx?.nodeId ?? msgCtx.nodeId;
     if (!explicitMachineId && !explicitNodeId) return { nodeId: null, offline: false };
     const nodeList = resolveNodeListForOrigin(nodes);
     if (!explicitMachineId && explicitNodeId && nodeList.length === 0) {
@@ -729,11 +771,11 @@ export function ProjectImage({
   }, [sourceOrigin?.machineId, originCtx?.machineId, contextNodeId, msgCtx.nodeId, originCtx?.nodeId, nodes]);
   const resolvedNodeId = originResolution.nodeId ?? undefined;
   const node = resolvedNodeId ? nodes[resolvedNodeId] : undefined;
-  const ownProjectId = sourceOrigin?.projectId ?? msgCtx.projectId ?? originCtx?.projectId;
+  const ownProjectId = sourceOrigin?.projectId ?? originCtx?.projectId ?? msgCtx.projectId;
   const isCrossProject = Boolean(contextProjectId && ownProjectId && contextProjectId !== ownProjectId);
   const candidateThreadId = isCrossProject
     ? contextThreadId
-    : (contextThreadId ?? sourceOrigin?.threadId ?? msgCtx.threadId ?? originCtx?.threadId);
+    : (contextThreadId ?? sourceOrigin?.threadId ?? originCtx?.threadId ?? msgCtx.threadId);
   const candidateThread = candidateThreadId
     ? node?.snapshot?.threads.find((t) => t.threadId === candidateThreadId)
     : undefined;
@@ -744,11 +786,11 @@ export function ProjectImage({
       : candidateThreadId;
   const isOriginOffline = Boolean(originResolution.offline || originCtx?.offline || isNodeExplicitlyOffline(node?.status));
 
-  const safePath = Boolean(src) && !/^(?:[a-z]+:|[\\/])|(?:^|\/)\.\.(?:\/|$)/i.test(src);
+  const safePath = nodeScope ? Boolean(nodePath || src) : Boolean(src) && !/^(?:[a-z]+:|[\\/])|(?:^|\/)\.\.(?:\/|$)/i.test(src);
   const hasPreviewableImageType =
     /\.(png|jpe?g|webp|gif|svg)$/i.test(src) ||
     Boolean(mimeType && /^image\/(?:png|jpe?g|webp|gif|svg\+xml)$/i.test(mimeType));
-  const canPreview = Boolean(resolvedNodeId && resolvedProjectId && safePath && hasPreviewableImageType && !isOriginOffline);
+  const canPreview = Boolean(resolvedNodeId && (resolvedProjectId || nodeScope) && safePath && hasPreviewableImageType && !isOriginOffline);
 
   const variant = useContext(MediaVariantContext);
   const label = displayImageLabel(alt, src);
@@ -790,10 +832,15 @@ export function ProjectImage({
     setLoadFailed(false);
     setLoadError(null);
     setGallery(undefined);
-    if (!canPreview || !nearViewport || !resolvedNodeId || !resolvedProjectId) return;
+    if (!canPreview || !nearViewport || !resolvedNodeId || (!resolvedProjectId && !nodeScope)) return;
     const controller = new AbortController();
     let objectUrl = "";
-    void loadFileRawBlobUrl(resolvedNodeId, resolvedProjectId, src, controller.signal, effectiveThreadId, mimeType)
+    const fetchUrl = nodeScope
+      ? Promise.resolve()
+          .then(() => client(resolvedNodeId).getNodeFileRaw(nodeScope, nodePath ?? src, controller.signal))
+          .then((raw) => createFileObjectUrl(new Blob([raw.data], { type: raw.contentType || mimeType || "application/octet-stream" })))
+      : loadFileRawBlobUrl(resolvedNodeId, resolvedProjectId!, src, controller.signal, effectiveThreadId, mimeType);
+    void fetchUrl
       .then((value) => {
         if (controller.signal.aborted) releaseFileObjectUrl(value);
         else {
@@ -813,7 +860,7 @@ export function ProjectImage({
       controller.abort();
       if (objectUrl) releaseFileObjectUrl(objectUrl);
     };
-  }, [canPreview, nearViewport, resolvedNodeId, resolvedProjectId, effectiveThreadId, src, mimeType, retryCount]);
+  }, [canPreview, nearViewport, resolvedNodeId, resolvedProjectId, nodeScope, nodePath, effectiveThreadId, src, mimeType, retryCount]);
 
   if (isOriginOffline && safePath && hasPreviewableImageType) {
     const info = classifyMessageFileError(undefined, { nodeStatus: "offline" });
@@ -881,8 +928,14 @@ export function ProjectImage({
             }
           }
         : undefined,
-    readOriginal: resolvedNodeId && resolvedProjectId
-      ? () => loadFileRawBlob(resolvedNodeId, resolvedProjectId, src, undefined, effectiveThreadId, mimeType) : undefined,
+    readOriginal: resolvedNodeId && nodeScope
+      ? async () => {
+          const raw = await client(resolvedNodeId).getNodeFileRaw(nodeScope, nodePath ?? src);
+          return new Blob([raw.data], { type: raw.contentType || mimeType || "application/octet-stream" });
+        }
+      : resolvedNodeId && resolvedProjectId
+        ? () => loadFileRawBlob(resolvedNodeId, resolvedProjectId, src, undefined, effectiveThreadId, mimeType)
+        : undefined,
   };
   const rememberImage = (el: HTMLImageElement | null) => { if (el) imageReferences.set(el, item); };
   const openLightbox = (event: MouseEvent<HTMLButtonElement>) => {

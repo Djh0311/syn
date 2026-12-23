@@ -80,7 +80,8 @@ describe("v0.2.0 review fixes (R-01, R-02, R-03, R-05, R-06)", () => {
     });
     expect([...host.querySelectorAll("button")].some((b) => b.textContent?.includes("打码发送"))).toBe(false);
     expect(submitSpy).toHaveBeenCalledTimes(1);
-    expect(submitSpy.mock.calls[0][2]).toBe(rawSecret);
+    const firstArg = submitSpy.mock.calls[0][2] as unknown;
+    expect(typeof firstArg === "string" ? firstArg : (firstArg as { text?: string })?.text).toBe(rawSecret);
 
     // 2) Long-paste fragment alone submits on first click
     submitSpy.mockClear();
@@ -92,7 +93,8 @@ describe("v0.2.0 review fixes (R-01, R-02, R-03, R-05, R-06)", () => {
       textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
     });
     expect(submitSpy).toHaveBeenCalledTimes(1);
-    expect(submitSpy.mock.calls[0][2]).toContain("line-15");
+    const secondArg = submitSpy.mock.calls[0][2] as unknown;
+    expect(typeof secondArg === "string" ? secondArg : (secondArg as { text?: string })?.text).toContain("line-15");
     setComposerFragments("bot:n1:b1", []);
   });
 
@@ -204,7 +206,7 @@ describe("v0.2.0 review fixes (R-01, R-02, R-03, R-05, R-06)", () => {
     });
     const send1 = [...host1.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "发送" || b.textContent?.includes("发送"));
     await act(async () => { send1!.click(); });
-    expect(submitBotSpy).toHaveBeenCalledWith("local", "b-mascot", "hello");
+    expect(submitBotSpy).toHaveBeenCalledWith("local", "b-mascot", expect.objectContaining({ text: "hello" }));
     expect(createSpy).not.toHaveBeenCalled();
 
     // Case 2: only system project and no persistent bot -> refuses send and never creates a thread on isSystem

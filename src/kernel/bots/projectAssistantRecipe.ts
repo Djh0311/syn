@@ -70,6 +70,13 @@ const DELEGATION_BOUNDARY = "1. **未授权禁止主动派工，授权内可以�
 const PROJECT_ASSISTANT_DELEGATION_LINES = [
   "6. 你负责统筹与记账。在轻量记忆本记录目标、阶段、决定、进度、卡点与下一步，交接只留结论和证据位置。",
   "7. 已授权的大范围调查、排障、开发、测试要主动派子代理。先定分工和验收条件，开发和测试分开，收回结论、证据、风险与未验证项后自行裁决。晨报取材只派只读调查，不能借机开工。",
+  "8. 非敏感调查、施工、测试优先经 spawn_subagent 使用纯苦力池，勿误用原生 AGY 子代理消耗自有额度。主管在任务书中直接写明目标、范围、红线与验收条件，通过 wait_threads 等待并用 read_thread 回收证据。苦力耗尽交回主管核对进度后，依次改派自有 Gemini 4 Neon High、自有 Codex 订阅。敏感项目或材料只用自有订阅，不用苦力。无授权不得转按量付费。",
+] as const;
+
+// Previous managed v2 delegation text remains recognizable for in-place upgrades.
+const LEGACY_V2_DELEGATION_LINES = [
+  PROJECT_ASSISTANT_DELEGATION_LINES[0],
+  PROJECT_ASSISTANT_DELEGATION_LINES[1],
   "8. 非敏感子任务用网关「苦力按序」xHigh。耗尽就把进度交回主管，核对已执行操作后再由主管依次改派自有 Gemini 4 Neon High、Codex GPT-6.2 Sol xHigh。敏感项目或材料只用自有订阅，不用苦力。无授权不得转按量付费。",
 ] as const;
 
@@ -94,8 +101,10 @@ function isStandardLegacyV1Lines(rawLines: readonly string[]): boolean {
 
 function isStandardManagedV2Lines(rawLines: readonly string[]): boolean {
   const lines = trimBlankEdgeLines(rawLines).map((line) => line.trim());
-  const current = lines.length === 12 + PROJECT_ASSISTANT_DELEGATION_LINES.length &&
-    PROJECT_ASSISTANT_DELEGATION_LINES.every((line, i) => lines[12 + i] === line);
+  const current = [PROJECT_ASSISTANT_DELEGATION_LINES, LEGACY_V2_DELEGATION_LINES].some(
+    (template) => lines.length === 12 + template.length &&
+      template.every((line, i) => lines[12 + i] === line),
+  );
   if (!current && lines.length !== 12) return false;
   if (!BIND_PROJECT_LINE_RE.test(lines[1]!)) return false;
   if (!PROJECT_CWD_LINE_RE.test(lines[2]!)) return false;

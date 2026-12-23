@@ -41,6 +41,7 @@ import type { AccountsEngine } from "./accountsEngine";
 import { resolveOffersForChatRequest } from "./capabilityCatalog";
 import { PluginHost, PluginTimeoutError } from "./pluginHost";
 import { candidateSlotKey, type Candidate } from "./router";
+import { publicReceiptId, upstreamHeaderReceiptIds, usageReceiptFields } from "./usageReceipts";
 
 export const PROVIDER_USAGE_CAPABILITIES: Readonly<Partial<Record<string, boolean>>> = { cursor: false, factory: true, devin: false, warp: false };
 const callIdPattern = /^[a-z0-9][a-z0-9._:-]{0,127}$/i;
@@ -350,7 +351,7 @@ function extractJsonRetryMs(obj: Record<string, any> | undefined): number | unde
   return undefined;
 }
 
-async function readUpstreamFailureCause(upstream: Response, httpStatus: number, reportUsage: (usage: ObservedUsage | "contradicted" | null) => void): Promise<ErrorCause> {
+async function readUpstreamFailureCause(upstream: Response, httpStatus: number, reportUsage: (usage: ObservedUsage | "contradicted" | null, receiptId?: string) => void): Promise<ErrorCause> {
   const HEAD_CAP = 12 * 1024, TAIL_CAP = 2 * 1024, STREAM_SCAN_CAP = 256 * 1024;
   const headerRetryAfterMs = parseRetryAfterHeaderMs(upstream.headers.get("retry-after"));
   let jsonRetryAfterMs: number | undefined, detail = "", upstreamCode: unknown, totalBytes = 0, rawLen = 0;
@@ -383,7 +384,7 @@ async function readUpstreamFailureCause(upstream: Response, httpStatus: number, 
   if (raw.trim()) {
     try {
       const parsed = JSON.parse(raw) as Record<string, any>;
-      reportUsage(readUsage(parsed));
+      reportUsage(readUsage(parsed), publicReceiptId(parsed.response?.id ?? parsed.message?.id ?? parsed.responseId ?? parsed.id));
       const errObj = parsed?.error && typeof parsed.error === "object" ? parsed.error : parsed;
       const rawCode = errObj?.code ?? errObj?.type;
       if (typeof rawCode === "string" || typeof rawCode === "number") upstreamCode = rawCode;
@@ -460,11 +461,19 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
       : undefined;
     const runId = incomingTrace.runId ?? sanitizeTraceId(body.runId);
     const threadId = incomingTrace.threadId ?? sanitizeTraceId(body.threadId);
-    const requestId = randomUUID();
-    const traceSessionKey = incomingTrace.sessionId ? createHash("sha256").update(incomingTrace.sessionId).digest("hex") : undefined;
-    const logUsage = (record: Row) => deps.logUsage({ ...record, requestId, runId, turnId, threadId: incomingTrace.threadId,
-      sessionKey: record.sessionKey ?? traceSessionKey });
+    const reqHeader = req.headers["x-syn-request-id"];
+    const requestId =
+      (typeof reqHeader === "string" && callIdPattern.test(reqHeader) && publicField(reqHeader) === reqHeader
+        ? sanitizeOptionalCorrelationId(reqHeader, maskAccountSecrets)
+        : undefined) ?? randomUUID();
+    const session = incomingTrace.sessionId ?? req.headers["x-lenny-session"] ?? body.sessionId;
+    const sessionId = typeof session === "string" && sessionIdPattern.test(session) ? session : undefined;
+    const sessionKey = typeof session === "string" && session.length > 0 && session.length <= 512
+      ? createHash("sha256").update(session).digest("hex") : undefined;
+    const correlation = { synCallId: callId, callId, requestId, runId, turnId, threadId, sessionId, sessionKey };
+    const logUsage = (record: Row) => deps.logUsage({ ...record, ...correlation });
     res.setHeader("X-Syn-Call-Id", callId);
+    res.setHeader("X-Syn-Request-Id", requestId);
     if (turnId) res.setHeader("X-Syn-Turn-Id", turnId);
     if (runId) res.setHeader("X-Syn-Run-Id", runId);
     let threadAccountSpec: { raw: string; provider?: string; accountId: string } | undefined;
@@ -503,7 +512,7 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
     }
     const requestedRawModel = protoMeta.requestedModel;
     if (!requestedRawModel) { sendGatewayPreflightError(404, "model_not_found", "Unknown model"); return; }
-    if (await forwardApiKeyChatCompletion({ dataDir: engine.dataDir, requestedModel: requestedRawModel, body, req, res, sendJson, callId, turnId, nativeProto, fetchImpl: deps.fetchImpl, firstChunkMs: deps.firstChunkMs, streamIdleMs: deps.streamIdleMs, logUsage })) return;
+    if (await forwardApiKeyChatCompletion({ dataDir: engine.dataDir, requestedModel: requestedRawModel, body, req, res, sendJson, callId, requestId, turnId, nativeProto, fetchImpl: deps.fetchImpl, firstChunkMs: deps.firstChunkMs, streamIdleMs: deps.streamIdleMs, logUsage })) return;
 
     if (req.headers["x-syn-pure-labor-only"] === "1") {
       sendGatewayPreflightError(403, "pure_labor_route_required", "苦力 Codex 只允许使用纯苦力网关路由");
@@ -794,7 +803,7 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
     }
 
     const ctx = {
-      session: incomingTrace.sessionId ?? (req.headers["x-lenny-session"] as string) ?? body.sessionId,
+      session,
       turn: turnId ?? (req.headers["x-lenny-turn"] as string) ?? body.turnId,
     };
     const affinity = ((engine.state.affinityConfigured ?? !!engine.state.affinity) ? engine.state.affinity : (route?.group.affinity ?? (route ? "" : routing.lenny.affinity))) as AffinityId;
@@ -900,6 +909,7 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
         const cancelReader = () => { rejectRequest(signal.reason); void reader?.cancel().catch(() => {}); };
         signal.addEventListener("abort", cancelReader, { once: true });
         let usageAttempt: Row | undefined;
+        let attemptObserved: ReturnType<typeof usageObserver> | undefined;
         try {
           signal.throwIfAborted();
           if (targetAccountId) {
@@ -958,7 +968,7 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
               threadId,
             }),
           };
-          usageAttempt = { provider, account: targetAccountId, upstreamModel, effort: extractBodyExplicitEffort(translatedBody),
+          usageAttempt = { ...correlation, provider, account: targetAccountId, upstreamModel, effort: extractBodyExplicitEffort(translatedBody),
             status: 502, t: new Date().toISOString() };
           upstreamAttempts.push(usageAttempt);
           const upstream = await Promise.race([
@@ -973,9 +983,11 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
           res.setHeader("X-Syn-Snapshot-Version", snap.capabilitySnapshot.snapshotVersion);
           status = upstream.status;
           Object.assign(usageAttempt, { account, status });
+          Object.assign(usageAttempt, usageReceiptFields(undefined, upstreamHeaderReceiptIds(upstream.headers)));
           if (!upstream.ok) {
-            const cause = await readUpstreamFailureCause(upstream, status, meters => {
+            const cause = await readUpstreamFailureCause(upstream, status, (meters, receiptId) => {
               if (usageAttempt && meters && meters !== "contradicted") usageAttempt.usage = meters;
+              if (usageAttempt) Object.assign(usageAttempt, usageReceiptFields(receiptId, usageAttempt.upstreamReceiptIds));
             });
             if (isPureClientBadRequest(status, cause)) {
               failedAttempts.push(makeAttemptEntry(provider, account, targetAccountId, cause));
@@ -1016,6 +1028,8 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
           const upstreamCt = upstream.headers.get("content-type") ?? "";
           const type = /^text\/event-stream(?:\s*;|$)/i.test(upstreamCt) || (!upstreamCt && (body.stream || protoMeta.stream)) ? "text/event-stream" : "application/json";
           observed = usageObserver(type === "text/event-stream", nativeProto.protocol, upstreamCt);
+          attemptObserved = observed;
+          if (usageAttempt.upstreamReceiptId) res.setHeader("X-Syn-Upstream-Receipt-Id", usageAttempt.upstreamReceiptId);
           res.writeHead(status, { "content-type": type, "cache-control": "no-store" });
           let chunk = first;
           for (;;) {
@@ -1099,6 +1113,8 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
           engine.invalidate();
           failedAttempts.push(makeAttemptEntry(provider, account, undefined, cause, false));
         } finally {
+          if (usageAttempt && attemptObserved) Object.assign(usageAttempt,
+            usageReceiptFields(attemptObserved.receiptId, usageAttempt.upstreamReceiptIds));
           clearTimeout(timer);
           signal.removeEventListener("abort", cancelReader);
           void reader?.cancel().catch(() => {});
@@ -1130,7 +1146,8 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
       logUsage({
         t: new Date().toISOString(), callId, ...(turnId ? { turnId } : {}), ...(runId ? { runId } : {}), model: publicField(displayModelId), upstreamModel, provider, status,
         requestObserved: !!finalAttempt, complete, usage: usage === "contradicted" ? null : usage ?? finalAttempt?.usage ?? null,
-        upstreamReceiptId: observed?.receiptId, upstreamAttempt: upstreamAttempts.length,
+        ...usageReceiptFields(observed?.receiptId ?? finalAttempt?.upstreamReceiptId, finalAttempt?.upstreamReceiptIds),
+        upstreamAttempt: upstreamAttempts.length,
         effort: finalAttempt?.effort,
         ...(upstreamAttempts.length > 1 ? { upstreamAttempts: upstreamAttempts.slice(0, -1) } : {}),
         ...(finalAttempt ? { provider: finalAttempt.provider, upstreamModel: finalAttempt.upstreamModel, billingMode: finalAttempt.billingMode } : {}),

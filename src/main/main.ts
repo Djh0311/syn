@@ -307,7 +307,12 @@ async function proxy(input: unknown): Promise<HttpProxyResponse> {
       } finally { reader.releaseLock(); }
     }
     const bytes = Buffer.concat(chunks, length);
-    return { status: res.status, headers: Object.fromEntries(res.headers),
+    const headers = Object.fromEntries(res.headers);
+    if (res.headers.has("content-encoding")) {
+      delete headers["content-encoding"];
+      delete headers["content-length"];
+    }
+    return { status: res.status, headers,
       ...(req.binary ? { bodyBase64: bytes.toString("base64") } : { bodyText: bytes.toString("utf8") }) };
   } catch (error) {
     const formatted = formatProxyTransportError(error, controller.signal.aborted);

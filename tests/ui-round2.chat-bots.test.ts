@@ -117,7 +117,7 @@ it("the assistant panel uses the main chat's transcript and composer, hides thin
   await press(field, { isComposing: true });
   expect(submit).not.toHaveBeenCalled();
   await press(field, {});
-  expect(submit).toHaveBeenCalledWith("n", "b1", "第一行");
+  expect(submit).toHaveBeenCalledWith("n", "b1", expect.objectContaining({ text: "第一行" }));
 });
 
 it("the main chat renders through the same composer with the same keys", async () => {

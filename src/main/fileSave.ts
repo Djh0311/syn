@@ -28,6 +28,7 @@ interface PartialFile {
   original?: string;
   size: number;
   written: number;
+  ranges: Array<{ start: number; end: number }>;
   busy: boolean;
   cancelled: boolean;
 }
@@ -48,7 +49,7 @@ export class FileSaves {
     const part = join(dirname(target), ".syn-" + id + ".part");
     const original = await identity(target);
     const file = await open(part, "wx", 0o600);
-    this.active.set(id, { owner, file, part, target, original, size, written: 0, busy: false, cancelled: false });
+    this.active.set(id, { owner, file, part, target, original, size, written: 0, ranges: [], busy: false, cancelled: false });
     return id;
   }
 
@@ -63,12 +64,18 @@ export class FileSaves {
     const s = this.get(owner, id);
     try {
       if (!(chunk instanceof Uint8Array) || chunk.byteLength > FILE_CHUNK_BYTES ||
-          offset !== s.written || offset + chunk.byteLength > s.size) throw new Error("文件长度不一致");
+          !Number.isSafeInteger(offset) || offset < 0 || offset + chunk.byteLength > s.size ||
+          (!chunk.byteLength && s.size !== 0) ||
+          s.ranges.some((range) => offset < range.end && offset + chunk.byteLength > range.start)) throw new Error("文件长度不一致或分片重复覆盖");
       if (sha256 !== undefined && createHash("sha256").update(chunk).digest("hex") !== sha256)
         throw new Error("文件校验失败，请重新复制");
-      const { bytesWritten } = await s.file.write(chunk);
+      const { bytesWritten } = await s.file.write(chunk, 0, chunk.byteLength, offset);
       if (bytesWritten !== chunk.byteLength) throw new Error("文件写入不完整，请检查磁盘空间");
       s.written += bytesWritten;
+      if (bytesWritten) s.ranges.push({ start: offset, end: offset + bytesWritten });
+    } catch (error) {
+      s.cancelled = true;
+      throw error;
     } finally {
       s.busy = false;
       if (s.cancelled) await this.cancel(owner, id);
@@ -78,7 +85,12 @@ export class FileSaves {
   async finish(owner: number, id: string) {
     const s = this.get(owner, id);
     try {
-      if (s.written !== s.size || (await s.file.stat()).size !== s.size) throw new Error("文件未传完整");
+      let covered = 0;
+      for (const range of s.ranges.sort((a, b) => a.start - b.start)) {
+        if (range.start !== covered) throw new Error("文件未传完整，存在分片空洞");
+        covered = range.end;
+      }
+      if (covered !== s.size || s.written !== s.size || (await s.file.stat()).size !== s.size) throw new Error("文件未传完整");
       await s.file.sync();
       await s.file.close();
       if (await identity(s.target) !== s.original) throw new Error("目标文件已变化，请重新选择位置");

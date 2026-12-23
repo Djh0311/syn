@@ -459,9 +459,9 @@ function UserInlinePathToken({ path, text }: { path: string; text: string }) {
   const msgCtx = useContext(MessageContext);
   const originCtx = useContext(MessageOriginContext);
   const shell = useContext(MessageShellContext);
-  const nodeId = msgCtx.nodeId ?? originCtx?.nodeId;
-  const projectId = msgCtx.projectId ?? originCtx?.projectId;
-  const threadId = msgCtx.threadId ?? originCtx?.threadId;
+  const nodeId = originCtx?.nodeId ?? msgCtx.nodeId;
+  const projectId = originCtx?.projectId ?? msgCtx.projectId;
+  const threadId = originCtx?.threadId ?? msgCtx.threadId;
   const [expanded, setExpanded] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const result = results.find((r) => r.candidate === path);
@@ -479,9 +479,12 @@ function UserInlinePathToken({ path, text }: { path: string; text: string }) {
   const open = (match: ResolvedFileMatch) => {
     setExpanded(false);
     const targetProject = match.targetProjectId ?? projectId;
-    if (!targetProject) return;
+    const nodeScope = match.scope === "kb" || match.scope === "user_root" ? match.scope : undefined;
+    if (!targetProject && !nodeScope) return;
     void openMessageFileTarget({
-      nodeId,
+      nodeId: match.targetNodeId ?? nodeId,
+      nodeScope,
+      nodePath: nodeScope ? match.nodePath ?? match.absPath : undefined,
       projectId: targetProject,
       threadId: (match.targetProjectId ? match.targetThreadId : threadId) ?? null,
       relPath: match.relPath,
@@ -517,7 +520,7 @@ function UserInlinePathToken({ path, text }: { path: string; text: string }) {
         >
           {result.matches.slice(0, 5).map((m) => (
             <button
-              key={JSON.stringify([m.absPath, m.targetProjectId, m.targetThreadId])}
+              key={JSON.stringify([m.targetNodeId, m.scope, m.absPath, m.targetProjectId, m.targetThreadId])}
               type="button"
               role="menuitem"
               title={m.absPath}

@@ -33,7 +33,7 @@ export type AsyncRouteResolver = (
   s: Session,
   turn: Turn,
   model: string | null,
-) => { route?: z.infer<typeof RouteAttribution> };
+) => { route?: z.infer<typeof RouteAttribution>; receiptCallIds?: string[]; receiptRequestIds?: string[] };
 
 type AsyncContinuationTurn = Turn & { asyncContinuation?: boolean; roomLedger?: RoomLedgerTag };
 
@@ -264,7 +264,7 @@ export function finalizeAsyncContinuation(
     if (thread && (hasAssistant || turn.usage)) {
       const elapsed = Date.now() - turn.start;
       const model = turn.actualModel ?? s.model ?? thread.modelId ?? null;
-      const route = state.resolveRoute?.(host, id, thread, state.entry, s, turn, model).route;
+      const { route, receiptCallIds = [], receiptRequestIds = [] } = state.resolveRoute?.(host, id, thread, state.entry, s, turn, model) ?? {};
       try {
         if (route && hasAssistant) {
           const config = host.getRoutePaths()?.config ?? process.env.MAGPIE_CONFIG_DIR ?? configHome;
@@ -282,7 +282,8 @@ export function finalizeAsyncContinuation(
           {
             id: turn.runId,
             turnId: turn.turnId,
-            callIds: [...turn.callIds],
+            callIds: [...new Set([...turn.callIds, ...receiptCallIds])],
+            synCallId: receiptCallIds[0], requestIds: receiptRequestIds,
             threadId: id,
             projectId: thread.projectId,
             entryId: state.entry.id,

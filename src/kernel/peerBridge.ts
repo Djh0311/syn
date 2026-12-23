@@ -1,6 +1,7 @@
 import path from "node:path";
 import { redactSecrets } from "../shared/redaction";
 import { doctorOrigin, RemoteKernelClient } from "../shared/remoteClient";
+import { EndpointSelector } from "../shared/remoteClient/endpointSelector";
 
 export const DEFAULT_PEER_BACKOFF_SCHEDULE_MS = [30_000, 60_000, 120_000, 300_000] as const;
 export const SUPPRESSION_PEER_BACKOFF_SCHEDULE_MS = [120_000, 240_000, 300_000] as const;
@@ -9,6 +10,8 @@ export const DEFAULT_PEER_TIMEOUT_MS = 5_000;
 export interface PeerNodeTarget {
   nodeId: string;
   baseUrl: string;
+  alternateUrls?: string[];
+  alternateBaseUrls?: string[];
   token?: string;
   isLocal?: boolean;
 }
@@ -76,6 +79,7 @@ export function isPeerTransportFailure(error: unknown): boolean {
 }
 
 export class PeerBridge {
+  private readonly endpoints = new EndpointSelector();
   private readonly backoff = new Map<string, PeerBackoffState>();
   private readonly onlineListeners = new Set<PeerOnlineListener>();
   private readonly scheduleMs: readonly number[];
@@ -182,13 +186,34 @@ export class PeerBridge {
       opts.signal && deadlineSignal ? AbortSignal.any([opts.signal, deadlineSignal]) : (opts.signal ?? deadlineSignal);
     const fetchFn = opts.fetchImpl ?? this.defaultFetch;
     try {
-      const res = await fetchFn(url.href, {
+      const alternates = peer.alternateUrls ?? peer.alternateBaseUrls;
+      const selected = alternates?.length
+        ? await this.endpoints.select(origin, alternates, { signal, fetchImpl: fetchFn, headers })
+        : origin;
+      signal?.throwIfAborted();
+      const init: RequestInit = {
         method: opts.method ?? "GET",
         headers,
         ...(opts.body !== undefined ? { body: opts.body } : {}),
         redirect: "error",
         ...(signal ? { signal } : {}),
-      });
+      };
+      const canFallback = selected !== origin && /^(GET|HEAD)$/i.test(opts.method ?? "GET");
+      let res: Response;
+      try {
+        res = await fetchFn(new URL(apiPath, selected).href, init);
+      } catch (error) {
+        this.endpoints.fallback(origin, alternates);
+        if (!canFallback || signal?.aborted || !isPeerTransportFailure(error)) throw error;
+        res = await fetchFn(url.href, init);
+      }
+      if ([502, 503, 504].includes(res.status)) {
+        this.endpoints.fallback(origin, alternates);
+        if (canFallback) {
+          await res.body?.cancel();
+          res = await fetchFn(url.href, init);
+        }
+      }
       if (trackBackoff) {
         if (res.status === 502 || res.status === 503 || res.status === 504) {
           this.recordFailure(peer.nodeId, `HTTP ${res.status}`, this.now(), {

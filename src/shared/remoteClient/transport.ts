@@ -6,6 +6,7 @@ import { KernelSnapshot, WsServerMessage, type WsEventPayload } from "../protoco
 import { redactSecrets } from "../redaction";
 import { doctorOrigin, readJson, readStreamBytes, recoverPartialThreadRuntimeInfo } from "../remoteClientHelpers";
 import { DEFAULT_REQUEST_TIMEOUT_MS, resolveRequestTimeoutMs } from "../remoteClientTimeout";
+import { EndpointSelector } from "./endpointSelector";
 import {
   LONG_TIMEOUT_TRANSPORT_THRESHOLD_MS,
   isNodeHttpRuntime,
@@ -43,6 +44,8 @@ export class RemoteHttpError extends Error {
 }
 
 export interface RemoteKernelTransport {
+  alternateUrls?: string[];
+  alternateBaseUrls?: string[];
   fetch?: typeof fetch;
   WebSocket?: typeof WebSocket;
   token?: string;
@@ -68,6 +71,9 @@ export class RemoteKernelTransportBase {
   protected readonly token?: string;
   protected readonly trace?: TraceContext;
   protected readonly defaultTimeoutMs: number;
+  protected readonly alternateBaseUrls: string[];
+  private readonly endpoints = new EndpointSelector();
+  private activeOrigin: string;
 
   constructor(baseUrl: string, transport: RemoteKernelTransport = {}) {
     const url = new URL(baseUrl);
@@ -75,6 +81,9 @@ export class RemoteKernelTransportBase {
       throw new Error("Kernel URL requires HTTP or HTTPS");
     }
     this.origin = url.origin;
+    this.activeOrigin = this.origin;
+    const rawAlternates = transport.alternateUrls ?? transport.alternateBaseUrls ?? [];
+    this.alternateBaseUrls = rawAlternates.map((base) => doctorOrigin(base));
     this.hasCustomFetch = transport.fetch !== undefined;
     this.fetcher = transport.fetch ?? globalThis.fetch;
     this.Socket = transport.WebSocket ?? globalThis.WebSocket;
@@ -114,9 +123,34 @@ export class RemoteKernelTransportBase {
       !this.hasCustomFetch &&
       timeoutMs > LONG_TIMEOUT_TRANSPORT_THRESHOLD_MS &&
       isNodeHttpRuntime();
-    const response = useNodeLongTransport
-      ? await nodeLongTimeoutFetch(url, reqInit, timeoutMs)
-      : await this.fetcher(url, reqInit);
+    const selected = this.alternateBaseUrls.length
+      ? await this.endpoints.select(this.origin, this.alternateBaseUrls, {
+          signal: signal ?? undefined, fetchImpl: this.fetcher, headers: this.buildHeaders(),
+        })
+      : this.origin;
+    signal?.throwIfAborted();
+    const send = (origin: string) => useNodeLongTransport
+      ? nodeLongTimeoutFetch(new URL(path, origin), reqInit, timeoutMs)
+      : this.fetcher(new URL(path, origin), reqInit);
+    const canFallback = selected !== this.origin && /^(GET|HEAD)$/i.test(init.method ?? "GET");
+    let response: Response;
+    this.activeOrigin = selected;
+    try {
+      response = await send(selected);
+    } catch (error) {
+      this.endpoints.fallback(this.origin, this.alternateBaseUrls);
+      if (!canFallback || signal?.aborted) throw error;
+      this.activeOrigin = this.origin;
+      response = await send(this.origin);
+    }
+    if ([502, 503, 504].includes(response.status)) {
+      this.endpoints.fallback(this.origin, this.alternateBaseUrls);
+      if (canFallback) {
+        await response.body?.cancel();
+        this.activeOrigin = this.origin;
+        response = await send(this.origin);
+      }
+    }
     if (!response.ok) {
       const raw = await readStreamBytes(response).then(b => new TextDecoder().decode(b)).catch(() => "");
       let payload: Record<string, unknown> | undefined;
@@ -209,7 +243,7 @@ export class RemoteKernelTransportBase {
 
   private createSocket(epoch: string, seq: number, ticket: string, signal: AbortSignal) {
     signal.throwIfAborted();
-    const url = new URL("/ws", this.origin);
+    const url = new URL("/ws", this.activeOrigin);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     url.search = new URLSearchParams({ ticket, epoch, lastSeenSeq: String(seq) }).toString();
     return new this.Socket(url);
@@ -244,6 +278,7 @@ export class RemoteKernelTransportBase {
       token: this.token,
       trace: this.trace,
       defaultTimeoutMs: this.defaultTimeoutMs,
+      alternateBaseUrls: this.alternateBaseUrls,
     });
     const started = performance.now();
     const steps: RemoteConnectionProbeResult["steps"] = [];

@@ -24,6 +24,8 @@ export const SkillSummary = z.object({
   id: id,
   name: z.string(),
   description: z.string(),
+  displayName: z.string().optional(),
+  summaryZh: z.string().optional(),
   primarySource: SkillSourceKind,
   primarySourceLabel: z.string(),
   sources: z.array(SkillSourceEntry),

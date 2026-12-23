@@ -308,7 +308,7 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
           return false;
         }
       },
-      startThreadTurn: async ({ thread, ...req }) => {
+      startThreadTurn: async ({ thread, trace, ...req }) => {
         if (thread.modelId) {
           assertEntryModelEnabled(
             entry(thread.entryId),
@@ -326,9 +326,9 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
           requestId: req.requestId ?? randomUUID(),
           creationSource: effectiveSource,
           ...(createdBy ? { createdBy } : {}),
-        });
+        }, false, undefined, trace);
       },
-      enqueueThreadTurn: async ({ threadId, ...req }) => {
+      enqueueThreadTurn: async ({ threadId, trace, ...req }) => {
         const target = db.thread(threadId);
         if (target.modelId) {
           assertEntryModelEnabled(
@@ -346,8 +346,10 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
           ...req,
           creationSource: effectiveSource,
           ...(createdBy ? { createdBy } : {}),
-        });
+        }, trace);
       },
+      steerThreadTurn: (threadId, req, trace) => deps.getEngine().steerMessage(threadId, req, trace),
+      hasPendingApprovals: (threadId) => deps.getEngine().pending(threadId).length > 0,
       runNativeCompact: (id) => deps.getEngine().runInternalCompact(id),
       summarizeHandoff: (id, prompt) => deps.getEngine().runInternalFlush(id, prompt),
       hasRuntimeCompactCommand: (threadId) =>

@@ -289,12 +289,11 @@ describe("Mascot persistent bot binding & unified bot chat controller", () => {
     });
 
     expect(createThreadSpy).not.toHaveBeenCalled();
+    // v0.3.14：旧位置参数 → 新唯一总口对象，引用内容和 effort 原样保留。
     expect(submitBotSpy).toHaveBeenCalledWith(
       "n1",
       "master-assistant",
-      "帮我整理一下\n\n引用 · 网页摘录\n重要数据 123",
-      undefined,
-      "high",
+      expect.objectContaining({ text: "帮我整理一下\n\n引用 · 网页摘录\n重要数据 123", effort: "high" }),
     );
 
     const transferBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("转入主窗口"))!;
@@ -395,9 +394,8 @@ describe("Mascot persistent bot binding & unified bot chat controller", () => {
     expect(submitBotSpy).toHaveBeenCalledWith(
       "nA",
       "bot-a",
-      "发给A的未发送草稿\n\n引用 · 敏感剪藏\n只能发给台式机A",
-      undefined,
-      "high",
+      // 旧位置参数 → 新对象；离线草稿与敏感引用仍只能发给确认绑定的 A。
+      expect.objectContaining({ text: "发给A的未发送草稿\n\n引用 · 敏感剪藏\n只能发给台式机A", effort: "high" }),
     );
   });
 
@@ -461,16 +459,7 @@ describe("Mascot persistent bot binding & unified bot chat controller", () => {
       queued: false,
       deduplicated: false,
     });
-    const sendBotWithExtras = vi.fn().mockResolvedValue({
-      bot: freshBot,
-      thread: makeThread({ threadId: "t-new-2", botId: "b-pet" }),
-      runId: "r-2",
-      queued: false,
-      deduplicated: false,
-    });
-    vi.spyOn(store, "governanceClient").mockReturnValue({
-      sendBotMessage: sendBotWithExtras,
-    } as never);
+    // v0.3.14：旧工作流绕过总口直发 → 新普通消息与工作流统一携带原子权限。
 
     // 1. SpotlightApp plain first message with ask permission (default is bypass)
     await act(async () => {
@@ -481,7 +470,7 @@ describe("Mascot persistent bot binding & unified bot chat controller", () => {
     await act(async () => {
       host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click();
     });
-    expect(submitBotSpy).toHaveBeenCalledWith("n1", "b-pet", "先问我再动文件", undefined, "high", "ask");
+    expect(submitBotSpy).toHaveBeenCalledWith("n1", "b-pet", expect.objectContaining({ text: "先问我再动文件", effort: "high", permissionMode: "ask" }));
     expect(updatePermSpy).not.toHaveBeenCalled();
 
     // 2. SpotlightApp first message with workflow ALSO includes permissionMode atomically
@@ -491,7 +480,8 @@ describe("Mascot persistent bot binding & unified bot chat controller", () => {
     await act(async () => {
       host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click();
     });
-    expect(sendBotWithExtras).toHaveBeenCalledWith(
+    expect(submitBotSpy).toHaveBeenCalledWith(
+      "n1",
       "b-pet",
       expect.objectContaining({ text: "带工作流首句", workflowIds: ["wf-review"], permissionMode: "ask" }),
     );
@@ -507,7 +497,7 @@ describe("Mascot persistent bot binding & unified bot chat controller", () => {
     await act(async () => {
       host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click();
     });
-    expect(submitBotSpy).toHaveBeenCalledWith("n1", "b-pet", "快捷面板首句", undefined, "high", "ask");
+    expect(submitBotSpy).toHaveBeenCalledWith("n1", "b-pet", expect.objectContaining({ text: "快捷面板首句", effort: "high", permissionMode: "ask" }));
     expect(updatePermSpy).not.toHaveBeenCalled();
 
     // 4. Preflight guard: old node without supportsMessagePermission blocks explicit first-turn permission instead of leaking bypass
@@ -876,7 +866,8 @@ describe("Mascot persistent bot binding & unified bot chat controller", () => {
       host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click();
     });
     expect(submitBotSpy).toHaveBeenCalledTimes(1);
-    expect(submitBotSpy).toHaveBeenCalledWith("nA", "bot-a", "只发给台式专属助手", undefined, "high");
+    // v0.3.14：旧位置参数 → 新对象；仍只发送到确认绑定的节点 A。
+    expect(submitBotSpy).toHaveBeenCalledWith("nA", "bot-a", expect.objectContaining({ text: "只发给台式专属助手", effort: "high" }));
 
     // Node A drops offline again -> user explicitly clicks "恢复自动选择" -> falls back to online 总控助理 on nB
     await act(async () => {
@@ -975,7 +966,8 @@ describe("Mascot persistent bot binding & unified bot chat controller", () => {
       host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click();
     });
     expect(submitBotSpy).toHaveBeenCalledTimes(1);
-    expect(submitBotSpy).toHaveBeenCalledWith("n1", "bot-2", "回滚后继续发给专属桌宠", undefined, "high");
+    // v0.3.14：旧位置参数 → 新对象；保存失败后仍发给已确认的回滚目标。
+    expect(submitBotSpy).toHaveBeenCalledWith("n1", "bot-2", expect.objectContaining({ text: "回滚后继续发给专属桌宠", effort: "high" }));
   });
 
   it("P1 #09: draft first-turn never converts to steer on cross-window start (preserves draft & permission, refreshes node), and waiting_approval never steers", async () => {
@@ -991,8 +983,7 @@ describe("Mascot persistent bot binding & unified bot chat controller", () => {
       draftBotChat: { nodeId: "n1", botId: "b-race", text: "" },
     });
 
-    const steerSpy = vi.spyOn(store, "steerMessageToNode").mockResolvedValue(undefined);
-    const queueSpy = vi.spyOn(store, "queueMessageToNode").mockResolvedValue(undefined);
+    // v0.3.14：旧分查 steer/queue 旁路 → 新禁止总口任何投递，审批与草稿保护不变。
     const submitBotSpy = vi.spyOn(store, "submitBotMessage").mockResolvedValue({
       bot,
       thread: makeThread({ threadId: "t-new", botId: "b-race" }),
@@ -1037,8 +1028,6 @@ describe("Mascot persistent bot binding & unified bot chat controller", () => {
     });
 
     // MUST NOT silently steer (dropping permissionMode), MUST refresh node & keep draft + permission intact
-    expect(steerSpy).not.toHaveBeenCalled();
-    expect(queueSpy).not.toHaveBeenCalled();
     expect(submitBotSpy).not.toHaveBeenCalled();
     expect(snapshotSpy).toHaveBeenCalled();
     expect(toastInfoSpy).toHaveBeenCalledWith(expect.stringContaining("其他窗口"));
@@ -1063,7 +1052,6 @@ describe("Mascot persistent bot binding & unified bot chat controller", () => {
     await act(async () => {
       host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click();
     });
-    expect(steerSpy).not.toHaveBeenCalled();
     expect(submitBotSpy).not.toHaveBeenCalled();
     expect(toastInfoSpy).toHaveBeenCalledWith(expect.stringContaining("审批"));
     expect(host.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("带ask权限的首句");
@@ -1093,8 +1081,6 @@ describe("Mascot persistent bot binding & unified bot chat controller", () => {
       waitResult = await capturedController.sendMessage({ text: "不该打断审批的插话" });
     });
     expect(waitResult).toMatchObject({ sent: false, blockedReason: "needs_approval" });
-    expect(steerSpy).not.toHaveBeenCalled();
-    expect(queueSpy).not.toHaveBeenCalled();
     expect(submitBotSpy).not.toHaveBeenCalled();
 
     // Even if thread.status is "running" while pendingApprovals has a record for the thread, steer MUST still be blocked
@@ -1115,8 +1101,6 @@ describe("Mascot persistent bot binding & unified bot chat controller", () => {
       waitResult = await capturedController.sendMessage({ text: "有pendingApproval也不能插话" });
     });
     expect(waitResult).toMatchObject({ sent: false, blockedReason: "needs_approval" });
-    expect(steerSpy).not.toHaveBeenCalled();
-    expect(queueSpy).not.toHaveBeenCalled();
     expect(submitBotSpy).not.toHaveBeenCalled();
 
     // Eager shell (BotShortcut/Spotlight) with pending uncommitted draft permission MUST NOT skip permission & steer on cross-window start
@@ -1139,8 +1123,6 @@ describe("Mascot persistent bot binding & unified bot chat controller", () => {
       waitResult = await capturedController.sendMessage({ text: "带未提交首句权限不能隐式插话" });
     });
     expect(waitResult).toMatchObject({ sent: false, blockedReason: "concurrent_active_session" });
-    expect(steerSpy).not.toHaveBeenCalled();
-    expect(queueSpy).not.toHaveBeenCalled();
     expect(submitBotSpy).not.toHaveBeenCalled();
   });
 });

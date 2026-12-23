@@ -49,8 +49,24 @@ export const sessionKeyOf = (row: Row) => typeof row.sessionKey === "string" && 
   ? row.sessionKey : hashSession(row.sessionId ?? row.session_id ?? row.session);
 const tokenCount = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
 const callIdsOf = (ids: unknown) => Array.isArray(ids) ? [...new Set(ids.flatMap(id => callIdOf(id) ?? []))] : [];
-type Correlation = { turnId?: string; callIds?: string[] };
-export type LedgerRow = TurnUsageRecord & Correlation & { source?: "account-gateway"; callId?: string; upstreamReceiptId?: string; ownershipConflict?: boolean; nestedAttempt?: boolean };
+type Correlation = { turnId?: string; callIds?: string[] } &
+  Pick<TurnUsageRecord, "synCallId" | "requestId" | "requestIds" | "upstreamReceiptId" | "upstreamReceiptIds">;
+export type LedgerRow = TurnUsageRecord & Correlation & { source?: "account-gateway"; callId?: string; ownershipConflict?: boolean; nestedAttempt?: boolean };
+
+export function commonReceiptIds(row: Row): string[] {
+  return callIdsOf([row.synCallId, row.callId, row.requestId, ...callIdsOf(row.callIds), ...callIdsOf(row.requestIds)]);
+}
+
+function publicReceiptFields(row: Row) {
+  const requestIds = callIdsOf(row.requestIds);
+  const upstreamReceiptIds = callIdsOf([row.upstreamReceiptId, ...callIdsOf(row.upstreamReceiptIds)]);
+  return {
+    synCallId: callIdOf(row.synCallId), requestId: callIdOf(row.requestId),
+    requestIds: requestIds.length ? requestIds : undefined,
+    upstreamReceiptId: callIdOf(row.upstreamReceiptId),
+    upstreamReceiptIds: upstreamReceiptIds.length ? upstreamReceiptIds : undefined,
+  };
+}
 
 function correlationOf(turnId: unknown, ids: unknown): Correlation {
   const publicTurnId = callIdOf(turnId);
@@ -148,6 +164,11 @@ export function recordTurn(
   const retryRelation = optField(turnCtx.retryRelation);
   const record = TurnUsageRecord.parse({
     ...turnCtx,
+    ...publicReceiptFields({ ...usage, ...turnCtx,
+      synCallId: ctx.synCallId ?? usage.synCallId, requestId: ctx.requestId ?? usage.requestId,
+      requestIds: [...(ctx.requestIds ?? []), ...callIdsOf(usage.requestIds)],
+      upstreamReceiptIds: [...(ctx.upstreamReceiptIds ?? []), ...callIdsOf(usage.upstreamReceiptIds)],
+    }),
     id: publicField(turnCtx.id),
     threadId: publicField(turnCtx.threadId),
     projectId: publicField(turnCtx.projectId),
@@ -262,7 +283,7 @@ function readCachedTurnRows(filePath: string): { rows: CachedTurnRow[]; corruptL
         const parsedBytes = parseJsonLinesFromBytes(bytes);
         let corruptLines = parsedBytes.corruptLines;
         for (const raw of parsedBytes.rows) {
-          const parsed = TurnUsageRecord.safeParse(raw);
+          const parsed = TurnUsageRecord.safeParse({ ...raw, ...publicReceiptFields(raw) });
           const time = parsed.success ? Date.parse(parsed.data.recordedAt) : NaN;
           if (parsed.success && Number.isFinite(time)) {
             out.push({
@@ -294,18 +315,18 @@ export function readCachedDirectRows(filePath: string): { rows: CachedDirectRow[
         const parsedBytes = parseJsonLinesFromBytes(bytes);
         let corruptLines = parsedBytes.corruptLines;
         for (const raw of parsedBytes.rows) {
-          const callId = callIdOf(raw.callId);
+          const callId = callIdOf(raw.callId) ?? callIdOf(raw.synCallId) ?? callIdOf(raw.requestId);
           const time = typeof raw.t === "string" ? Date.parse(raw.t) : NaN;
           if (callId && Number.isFinite(time)) {
-            const { t, requestId, runId, turnId, threadId, sessionKey, sessionId, session_id, session,
+            const { t, synCallId, requestId, requestIds, runId, turnId, threadId, sessionKey, sessionId, session_id, session,
               model, upstreamModel, provider, status, requestObserved, complete, usage, unitPrice, account, effort,
               accountKey, why, failoverFrom, durationMs, attempts, chargedUsd, billingMode, upstreamAttempt,
-              upstreamAttempts, upstreamReceiptId } = raw;
+              upstreamAttempts, upstreamReceiptId, upstreamReceiptIds } = raw;
             out.push({ callId, time, turnId: callIdOf(turnId), raw: {
-              t, requestId, runId, turnId, threadId, sessionKey, sessionId, session_id, session,
+              t, callId, synCallId, requestId, requestIds, runId, turnId, threadId, sessionKey, sessionId, session_id, session,
               model, upstreamModel, provider, status, requestObserved, complete, usage, unitPrice, account, effort,
               accountKey, why, failoverFrom, durationMs, attempts, chargedUsd, billingMode, upstreamAttempt,
-              upstreamAttempts, upstreamReceiptId,
+              upstreamAttempts, upstreamReceiptId, upstreamReceiptIds,
             } });
           } else {
             corruptLines++;
@@ -394,6 +415,7 @@ export function gatewayRow(raw: Row, time: number, callId: string, fallbackPrice
   const provider = publicField(raw.provider);
   const parsed = TurnUsageRecord.safeParse({
     id: callId,
+    ...publicReceiptFields(raw),
     threadId: publicField(raw.sessionId) ?? callId,
     projectId: "account-gateway",
     entryId: "account-gateway",
@@ -480,8 +502,8 @@ export function ledgerRows(dir: string, now = Date.now(), lookback = 31): Ledger
   const byCallId = new Map<string, typeof turns[number]>();
   const byTurnId = new Map<string, typeof turns[number]>();
   for (const turn of turns) {
-    const { id, callId, callIds, turnId } = turn.row;
-    for (const key of [id, callId, ...(callIds ?? [])]) if (key) byCallId.set(key, turn);
+    const { id, turnId } = turn.row;
+    for (const key of [id, ...commonReceiptIds(turn.row)]) byCallId.set(key, turn);
     if (turnId) byTurnId.set(turnId, turn);
   }
   let rates: ReturnType<typeof loadRates> | undefined;
@@ -509,7 +531,7 @@ export function ledgerRows(dir: string, now = Date.now(), lookback = 31): Ledger
   for (const candidate of unique.values()) {
     // One user turn may include billed retries. An explicit run takes priority over the shared turn.
     const runId = callIdOf(candidate.raw.runId);
-    const turn = byCallId.get(candidate.callId) ??
+    const turn = commonReceiptIds(candidate.raw).map(id => byCallId.get(id)).find(Boolean) ??
       (runId ? byCallId.get(runId) : candidate.turnId ? byTurnId.get(candidate.turnId) : undefined);
     if (turn) pair(turn, candidate);
   }
@@ -563,6 +585,8 @@ export function ledgerRows(dir: string, now = Date.now(), lookback = 31): Ledger
     return {
       ...row, inputScope: "uncached" as const, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens, totalTokens,
       callIds: [...new Set([...(row.callIds ?? []), ...receipts.map(r => r.id)])],
+      requestIds: callIdsOf([...(row.requestIds ?? []), ...receipts.flatMap(r => [r.requestId, ...(r.requestIds ?? [])])]),
+      upstreamReceiptIds: callIdsOf([...(row.upstreamReceiptIds ?? []), ...receipts.flatMap(r => [r.upstreamReceiptId, ...(r.upstreamReceiptIds ?? [])])]),
       model: receipts.length === 1 ? receipts[0].model ?? row.model : row.model,
       unitPrice: receipts.length === 1 ? receipts[0].unitPrice : null,
       estimatedUsd: priced ? receipts.reduce((sum, r) => sum + r.estimatedUsd!, 0) : null,

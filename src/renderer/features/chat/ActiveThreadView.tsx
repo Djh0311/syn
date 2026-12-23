@@ -239,7 +239,7 @@ export function ActiveThreadView({
   }, [effortChoice, syncedEffort]);
   const bot = thread.botId ? snap.bots.find((b) => b.botId === thread.botId) : undefined;
   const botAutoNew = Boolean(bot && (bot.mode === "oneshot" || thread.archived || thread.status === "load_error" || bot.activeThreadId !== threadId));
-  const destination = useBotDestination(draftKey, snap, botAutoNew ? bot : undefined);
+  const destination = useBotDestination(draftKey, snap, bot);
   const fast = !botAutoNew && hasActiveSessionForLiveModels && targetEntryId === thread.entryId
     && (!modelChoice || modelChoice === (liveModelOption?.currentValue ?? thread.modelId))
     && runtime?.configCatalogComplete !== false ? resolveFastMode(runtime?.configOptions) : undefined;
@@ -377,7 +377,7 @@ export function ActiveThreadView({
     const failedText = clear ? text : "";
     const hasQuoteOrDoc = sentQuotes.length > 0 || Boolean(submittedDocRef);
     const message = hasQuoteOrDoc ? composeDocMessage(composeQuoteMessage(text, sentQuotes), submittedDocRef?.relPath) : text;
-    if (bot && botAutoNew) {
+    if (bot) {
       if ((!message && !entries.length && (clear || !lastUser?.attachments?.length)) || thread.worktree?.status === "handed_off" || !online || isBusy || lock.current) return;
       const wfIds = clear ? selectedIds : lastUser?.workflows?.map((w) => w.id);
       const refIds = clear ? references : lastUser?.referencedThreads?.map((r) => r.threadId);
@@ -390,16 +390,20 @@ export function ActiveThreadView({
       void act(async () => {
         let uploaded: Files | undefined;
         try {
-          destination.check();
+          if (botAutoNew) destination.check();
           if (entries.length && !destination.projectId) throw new Error("找不到助手接收附件的项目，请刷新后重试");
           uploaded = entries.length
             ? await uploadAttachments(node.config.nodeId, destination.projectId!, destination.threadId, entries)
             : !clear ? lastUser?.attachments : undefined;
           const res = await destination.send(node.config.nodeId, bot.botId, {
             text: message, ...(uploaded?.length ? { attachments: uploaded } : {}), effort: botEffort,
-            workflowIds: wfIds, referencedThreadIds: refIds, docRef: activeDocRef,
+            workflowIds: wfIds, referencedThreadIds: refIds, docRef: activeDocRef, retryOf,
+            entryId: entryChoice || undefined, modelId: model || undefined,
+            permissionMode: botAutoNew ? destination.value : undefined,
+            delivery: running ? (queued ? "queue" : "steer") : undefined,
           });
-          if (generation === getNavigationGeneration() && res?.thread?.threadId && res.thread.threadId !== threadId) await selectThread(node.config.nodeId, res.thread.threadId);
+          const activeThreadId = res?.activeThreadId ?? res?.bot?.activeThreadId ?? res?.thread?.threadId;
+          if (generation === getNavigationGeneration() && activeThreadId && activeThreadId !== threadId) await selectThread(node.config.nodeId, activeThreadId);
         } catch (err) {
           if (clear) {
             restoreFailedThreadDraft({
@@ -441,7 +445,7 @@ export function ActiveThreadView({
             ? ""
             : rawChoiceForSend;
         const effectiveEffortForSend = effortChoice !== undefined ? effortChoice : (thread.effort ?? undefined);
-        const sendRes = (await submitChatMessage(
+        await submitChatMessage(
           running,
           threadId,
           message,
@@ -454,12 +458,7 @@ export function ActiveThreadView({
           retryOf,
           effectiveEffortForSend ?? undefined,
           node.config.nodeId,
-        )) as { thread?: { threadId?: string } } | void;
-        if (bot) {
-          const latestBot = useWorkbench.getState().nodes[node.config.nodeId]?.snapshot?.bots.find((b) => b.botId === bot.botId);
-          const redirectedId = sendRes?.thread?.threadId ?? (latestBot?.activeThreadId && latestBot.activeThreadId !== threadId && bot.activeThreadId === threadId ? latestBot.activeThreadId : undefined);
-          if (generation === getNavigationGeneration() && redirectedId && redirectedId !== threadId) await selectThread(node.config.nodeId, redirectedId);
-        }
+        );
       } catch (err) {
         if (clear) {
           restoreFailedThreadDraft({

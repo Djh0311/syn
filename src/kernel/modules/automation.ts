@@ -4,9 +4,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import * as P from "../../shared/protocol";
+import { extractTraceHeaders } from "../../shared/contracts/trace";
 import { isReadOnlyMachine } from "../config";
 import { httpError } from "../db";
-import { resolveTrustedInboundSource } from "../agent/userOriginPolicy";
+import { EXTERNAL_FORBIDDEN_CREATED_BY, resolveTrustedInboundSource } from "../agent/userOriginPolicy";
 export async function handle(ctx: KernelContext, req: DomainRequest): Promise<any> {
   const { recipePath, bots, scheduler, deleting } = ctx;
   const { section, id, action, sub, method, data, undoSpec } = req;
@@ -54,6 +55,9 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     }
     if (action === "messages" && method === "POST") {
       const parsed = P.SendBotMessageRequest.parse(data);
+      if (parsed.createdBy && EXTERNAL_FORBIDDEN_CREATED_BY.has(parsed.createdBy.trim())) {
+        throw httpError(400, "系统保留来源不可由外部消息入口指定");
+      }
       const trusted = resolveTrustedInboundSource({
         caller: req.auth?.caller,
         requestedSource: parsed.creationSource,
@@ -65,7 +69,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         ...parsed,
         creationSource: trusted.creationSource,
         createdBy: trusted.createdBy,
-      });
+      }, extractTraceHeaders(req.headers));
     }
     if (action === "reset" && method === "POST") {
       const body = z.object({ clearPrevious: z.boolean().optional() }).optional().parse(data);

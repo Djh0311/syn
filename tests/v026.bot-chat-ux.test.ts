@@ -195,27 +195,14 @@ const press = (el: Element, init: KeyboardEventInit = {}) =>
 
 describe("v0.2.6 P4: bot reuse, micro-UX & error recovery", () => {
   it("opens full ChatView capabilities to persistent Bot threads (header, toolbar, @/slash, steer, queue, rollover redirect, same-entry model sync)", async () => {
-    const steer = vi.spyOn(store, "steerMessageToNode").mockResolvedValue();
-    const queue = vi.spyOn(store, "queueMessageToNode").mockResolvedValue();
+    // v0.3.14：旧 steer/queue/普通发送旁路 → 新唯一总口对象，以 delivery 区分投递。
+    const submitBot = vi.spyOn(store, "submitBotMessage").mockResolvedValue({
+      bot: snapshot.bots[0], thread: snapshot.threads[1], runId: "r-bot", queued: false, deduplicated: false,
+    });
     const fork = vi.spyOn(store, "forkThread").mockResolvedValue();
     const updateThread = vi.spyOn(store, "updateThread").mockResolvedValue(snapshot.threads[1]);
     const select = vi.spyOn(store, "selectThread").mockResolvedValue();
-    const send = vi.spyOn(store, "sendMessageToNode").mockImplementation(async () => {
-      // Simulate backend rollover moving bot.activeThreadId to bt-next
-      const cur = store.useWorkbench.getState();
-      const curSnap = cur.nodes.n.snapshot!;
-      store.useWorkbench.setState({
-        nodes: {
-          n: {
-            ...cur.nodes.n,
-            snapshot: {
-              ...curSnap,
-              bots: curSnap.bots.map((b) => (b.botId === "b1" ? { ...b, activeThreadId: "bt-next" } : b)),
-            },
-          },
-        },
-      });
-    });
+    const send = vi.spyOn(store, "sendMessageToNode").mockResolvedValue();
 
     const runningBotThread = { ...snapshot.threads[1], status: "running" as const };
     await render(
@@ -265,13 +252,14 @@ describe("v0.2.6 P4: bot reuse, micro-UX & error recovery", () => {
     await type(textarea, "/");
     expect([...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.includes("/fork"))).toBe(true);
 
-    // Enter while running = direct steerMessage; Ctrl+Enter = queueMessage
+    // Enter while running = bot delivery steer; Ctrl+Enter = bot delivery queue.
     await type(textarea, "立即插话内容");
     await press(textarea, {});
-    expect(steer).toHaveBeenCalledWith("n", "bt", "立即插话内容", "claude", "claude-opus");
+    // 旧旁路显式传当前 entryId → 新总口省略未切换的入口，由绑定助手继承。
+    expect(submitBot).toHaveBeenCalledWith("n", "b1", expect.objectContaining({ text: "立即插话内容", delivery: "steer", entryId: undefined, modelId: "claude-opus" }));
     await type(textarea, "排队消息");
     await press(textarea, { ctrlKey: true });
-    expect(queue).toHaveBeenCalledWith("n", "bt", "排队消息", "claude", "claude-opus");
+    expect(submitBot).toHaveBeenCalledWith("n", "b1", expect.objectContaining({ text: "排队消息", delivery: "queue", entryId: undefined, modelId: "claude-opus" }));
 
     // Idle persistent bot: same-entry model select syncs thread + bot via updateThread; send follows rollover redirect
     const idleBotThread = { ...snapshot.threads[1], status: "idle" as const };
@@ -287,9 +275,15 @@ describe("v0.2.6 P4: bot reuse, micro-UX & error recovery", () => {
     expect(fork).toHaveBeenCalledWith("bt", expect.any(String));
 
     // Send on idle persistent bot follows rollover redirect to bt-next
+    submitBot.mockResolvedValueOnce({
+      bot: { ...snapshot.bots[0], activeThreadId: "bt-next" },
+      thread: { ...snapshot.threads[1], threadId: "bt-next" },
+      runId: "r-rollover", queued: false, deduplicated: false,
+    });
     await type(taIdle, "触发换窗");
     await press(taIdle, {});
-    expect(send).toHaveBeenCalled();
+    expect(submitBot).toHaveBeenCalledWith("n", "b1", expect.objectContaining({ text: "触发换窗", delivery: undefined }));
+    expect(send).not.toHaveBeenCalled();
     expect(select).toHaveBeenCalledWith("n", "bt-next");
   });
 
@@ -298,12 +292,8 @@ describe("v0.2.6 P4: bot reuse, micro-UX & error recovery", () => {
     await render(h(ChatView, { node, thread: waitingThread, drawer: false, toggleDrawer: vi.fn() }));
     expect(document.querySelector("textarea")?.getAttribute("placeholder")).toBe("当前正在等待上方确认卡批准；回车可补充插话");
 
-    const clientSendBot = vi.fn().mockResolvedValue({ bot: snapshot.bots[1], thread: { ...snapshot.threads[3], threadId: "bt-new" }, runId: "r", queued: false, deduplicated: false });
-    vi.spyOn(store, "governanceClient").mockReturnValue({
-      listMcpConnectionRecords: async () => [],
-      getQueuedMessages: async () => [],
-      sendBotMessage: clientSendBot,
-    } as never);
+    // v0.3.14：旧工作流经 governanceClient 直发 → 新总口对象同时提交工作流。
+    const submitBot = vi.spyOn(store, "submitBotMessage").mockResolvedValue({ bot: snapshot.bots[1], thread: { ...snapshot.threads[3], threadId: "bt-new" }, runId: "r", queued: false, deduplicated: false });
     const select = vi.spyOn(store, "selectThread").mockResolvedValue();
 
     // Oneshot bot with workflow selected forwards workflowIds
@@ -312,7 +302,8 @@ describe("v0.2.6 P4: bot reuse, micro-UX & error recovery", () => {
     const ta = document.querySelector<HTMLTextAreaElement>("[data-chat-composer] textarea")!;
     await type(ta, "执行单次任务");
     await press(ta, {});
-    expect(clientSendBot).toHaveBeenCalledWith(
+    expect(submitBot).toHaveBeenCalledWith(
+      "n",
       "b2",
       expect.objectContaining({ text: "执行单次任务", workflowIds: ["wf1"] }),
     );
@@ -723,25 +714,13 @@ describe("v0.2.6 P4: bot reuse, micro-UX & error recovery", () => {
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
-      if (url.pathname === "/api/threads/bt/steer" && method === "POST") {
-        return new Response(JSON.stringify({ thread: runningBotThread, runId: "r-steer", deduplicated: false }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      if (url.pathname === "/api/threads/bt/queue" && method === "POST") {
-        return new Response(
-          JSON.stringify({ thread: runningBotThread, runId: "r-queue", deduplicated: false, queued: true }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
-      }
       if (url.pathname === "/api/bots/b1/messages" && method === "POST") {
         return new Response(
           JSON.stringify({
             bot: snapshot.bots[0],
-            thread: snapshot.threads[1],
+            thread: currentThreads.find(t => t.threadId === "bt"),
             runId: "r-bot",
-            queued: false,
+            queued: body?.delivery === "queue",
             deduplicated: false,
           }),
           { status: 200, headers: { "content-type": "application/json" } },
@@ -772,15 +751,15 @@ describe("v0.2.6 P4: bot reuse, micro-UX & error recovery", () => {
         '[aria-label="机器人常驻面板"] textarea[aria-label="给机器人发消息"]',
       )!;
 
-      // Enter while running => real steerMessageToNode HTTP POST to thread "bt"
+      // v0.3.14：旧 /threads/bt/steer → 新 /bots/b1/messages + delivery: steer。
       await type(textarea, "右栏插话内容");
       await press(textarea, {});
-      expect(requests.some((r) => r.method === "POST" && r.path === "/api/threads/bt/steer" && r.body?.text === "右栏插话内容")).toBe(true);
+      expect(requests).toContainEqual(expect.objectContaining({ method: "POST", path: "/api/bots/b1/messages", body: expect.objectContaining({ text: "右栏插话内容", delivery: "steer", requestId: expect.any(String) }) }));
 
-      // Ctrl+Enter while running => real queueMessageToNode HTTP POST to thread "bt"
+      // 旧 /threads/bt/queue → 新同一总口 + delivery: queue。
       await type(textarea, "右栏排队内容");
       await press(textarea, { ctrlKey: true });
-      expect(requests.some((r) => r.method === "POST" && r.path === "/api/threads/bt/queue" && r.body?.text === "右栏排队内容")).toBe(true);
+      expect(requests).toContainEqual(expect.objectContaining({ method: "POST", path: "/api/bots/b1/messages", body: expect.objectContaining({ text: "右栏排队内容", delivery: "queue", requestId: expect.any(String) }) }));
 
       // When bot thread is idle => normal Enter routes via sendBotMessage
       currentThreads = snapshot.threads;
@@ -793,6 +772,9 @@ describe("v0.2.6 P4: bot reuse, micro-UX & error recovery", () => {
       await type(textarea, "右栏空闲发送");
       await press(textarea, {});
       expect(requests.some((r) => r.method === "POST" && r.path === "/api/bots/b1/messages" && r.body?.text === "右栏空闲发送")).toBe(true);
+      expect(requests.filter(r => r.method === "POST")).toHaveLength(3);
+      expect(requests.some(r => /\/api\/threads\/[^/]+\/(steer|queue)$/.test(r.path))).toBe(false);
+      expect(store.useWorkbench.getState().selected).toEqual({ nodeId: realNodeId, threadId: "t" });
       expect(toastError).not.toHaveBeenCalled();
     } finally {
       await store.removeNode(realNodeId).catch(() => {});
@@ -823,7 +805,8 @@ describe("v0.2.6 P4: bot reuse, micro-UX & error recovery", () => {
     await type(staleTextarea, "在旧线程继续问");
     await press(staleTextarea, {});
     expect(send).not.toHaveBeenCalled();
-    expect(submitBot).toHaveBeenCalledWith("n", "b1", "在旧线程继续问");
+    // v0.3.14：旧文本位置参数 → 新对象，仍重定向到助手真实活跃会话。
+    expect(submitBot).toHaveBeenCalledWith("n", "b1", expect.objectContaining({ text: "在旧线程继续问" }));
     expect(select).toHaveBeenCalledWith("n", "bt");
 
     // 2. ContextUsage quick menu (compact / handoff) preserves existing unsent composer draft, while typed /compact still clears it
@@ -879,18 +862,13 @@ describe("v0.2.6 P4: bot reuse, micro-UX & error recovery", () => {
     // 3. BotDraftChatView clears composerEnhancements draft (text, workflows, refs) after successful send
     const botDraftKey = "bot-draft:n:b1";
     clearComposerDraft(botDraftKey);
-    const clientSendBot = vi.fn().mockResolvedValue({
+    submitBot.mockResolvedValue({
       bot: snapshot.bots[0],
       thread: snapshot.threads[1],
       runId: "r-draft",
       queued: false,
       deduplicated: false,
     });
-    vi.spyOn(store, "governanceClient").mockReturnValue({
-      listMcpConnectionRecords: async () => [],
-      getQueuedMessages: async () => [],
-      sendBotMessage: clientSendBot,
-    } as never);
 
     function BotDraftHost() {
       const draft = store.useWorkbench((s) => s.draftBotChat);
@@ -904,7 +882,9 @@ describe("v0.2.6 P4: bot reuse, micro-UX & error recovery", () => {
     store.setThreadReferences(botDraftKey, ["t"]);
     await type(draftTa, "草稿首句");
     await press(draftTa, {});
-    expect(clientSendBot).toHaveBeenCalledWith(
+    // 旧工作流/引用直发旁路 → 新总口对象；成功后草稿缓存仍必须清空。
+    expect(submitBot).toHaveBeenCalledWith(
+      "n",
       "b1",
       expect.objectContaining({ text: "草稿首句", workflowIds: ["wf1"], referencedThreadIds: ["t"] }),
     );
@@ -936,8 +916,8 @@ describe("助手权限跟着收到下一句的会话", () => {
     const select = vi.spyOn(store, "selectThread").mockResolvedValue();
     const receipt = { bot: snap.bots[1], thread: { ...snap.threads[3], threadId: "bt-new" }, runId: "r", queued: false, deduplicated: false };
     const plain = vi.spyOn(store, "submitBotMessage").mockResolvedValue(receipt);
-    const extras = vi.mocked(store.governanceClient("n").sendBotMessage).mockResolvedValue(receipt);
-    return { view, update, select, plain, extras };
+    // v0.3.14：旧 plain / extras 双路 spy → 新全部通过强类型对象总口。
+    return { view, update, select, plain };
   }
   function BotHost() {
     const draft = store.useWorkbench(s => s.draftBotChat);
@@ -950,14 +930,14 @@ describe("助手权限跟着收到下一句的会话", () => {
     await click([...document.querySelectorAll('[role="option"]')].find(e => e.textContent?.includes(label)));
   }
   it("在单次助手点权限，旧会话不被改写，工作流和权限一起提交", async () => {
-    const { view, update, extras } = setupBot();
+    const { view, update, plain } = setupBot();
     store.setThreadWorkflows("n:bt-oneshot", ["wf1"]);
     await render(h(ChatView, { node: view, thread: view.snapshot.threads[3], drawer: false, toggleDrawer: vi.fn() }));
     await choose("完全访问");
     expect(update).not.toHaveBeenCalled();
     await type(input(), "巡检");
     await press(input());
-    expect(extras).toHaveBeenCalledWith("b2", expect.objectContaining({ text: "巡检", workflowIds: ["wf1"], permissionMode: "bypass" }));
+    expect(plain).toHaveBeenCalledWith("n", "b2", expect.objectContaining({ text: "巡检", workflowIds: ["wf1"], permissionMode: "bypass" }));
   });
   it("助手新草稿用业务项目的默认档，首句提交失败保留原文和选择，重试无需先启动后补权限", async () => {
     const { update, plain, select } = setupBot();
@@ -968,7 +948,7 @@ describe("助手权限跟着收到下一句的会话", () => {
     await type(input(), "只核对");
     plain.mockRejectedValueOnce(new Error("助手权限保存失败"));
     await press(input());
-    expect(plain).toHaveBeenCalledWith("n", "b2", "只核对", undefined, undefined, "ask");
+    expect(plain).toHaveBeenCalledWith("n", "b2", expect.objectContaining({ text: "只核对", permissionMode: "ask" }));
     expect(input().value).toBe("只核对");
     expect(picker()?.textContent).toContain("每步都问");
     expect(select).not.toHaveBeenCalled();
@@ -985,7 +965,7 @@ describe("助手权限跟着收到下一句的会话", () => {
     await choose("每步都问");
     await type(input(), "查历史");
     await press(input());
-    expect(plain).toHaveBeenCalledWith("n", "b1", "查历史", undefined, undefined, "ask");
+    expect(plain).toHaveBeenCalledWith("n", "b1", expect.objectContaining({ text: "查历史", permissionMode: "ask" }));
     expect(update).not.toHaveBeenCalled();
   });
   it("旧节点照常接收默认消息，显式指定首轮权限则留住草稿", async () => {
@@ -1001,6 +981,7 @@ describe("助手权限跟着收到下一句的会话", () => {
     await act(async () => store.useWorkbench.setState({ draftBotChat: { nodeId: "n", botId: "b1", text: "照常" } }));
     await press(input());
     expect(plain).toHaveBeenCalledTimes(1);
-    expect(plain.mock.calls[0].slice(0, 3)).toEqual(["n", "b1", "照常"]);
+    expect(plain).toHaveBeenCalledWith("n", "b1", expect.objectContaining({ text: "照常" }));
+    expect(plain.mock.calls[0][2].permissionMode).toBeUndefined();
   });
 });

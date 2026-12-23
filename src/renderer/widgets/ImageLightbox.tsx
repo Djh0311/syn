@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   FolderOpen,
+  MessageSquare,
   X,
   ZoomIn,
   ZoomOut,
@@ -17,6 +18,9 @@ import { cn, useLeftTitlebarInset, useTitlebarInset } from "../ui";
 
 export type GalleryImage = {
   src: string;
+  itemId?: string;
+  /** Optional lazy source; its owner keeps object URLs alive until the gallery closes. */
+  load?: () => Promise<GalleryImage>;
   name?: string;
   /** Backend-verified absolute path on the source machine. */
   absPath?: string;
@@ -82,15 +86,19 @@ async function toCopyableImageDataUrl(originalSrc: string, dataUrl: string): Pro
   return rasterizeToPngDataUrl(rasterSource);
 }
 
+export interface ImageLightboxProps {
+  images: GalleryImage[];
+  initialIndex?: number;
+  close(): void;
+  onJumpToMessage?: (item: GalleryImage) => void;
+}
+
 export function ImageLightbox({
   images,
   initialIndex = 0,
   close,
-}: {
-  images: GalleryImage[];
-  initialIndex?: number;
-  close(): void;
-}) {
+  onJumpToMessage,
+}: ImageLightboxProps) {
   const [index, setIndex] = useState(Math.min(initialIndex, images.length - 1));
   const [zoom, setZoom] = useState<"fit" | number>("fit");
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -142,7 +150,24 @@ export function ImageLightbox({
     };
   }, [images.length]);
 
-  const image = images[index];
+  const requestedImage = images[index];
+  const [loadedImages, setLoadedImages] = useState(() => new Map<GalleryImage, GalleryImage>());
+  const [loadError, setLoadError] = useState("");
+  const [retry, setRetry] = useState(0);
+  const image = loadedImages.get(requestedImage) ?? requestedImage;
+  const imageReady = Boolean(image && safeImageSource(image.src));
+  useEffect(() => {
+    setLoadError("");
+    if (!requestedImage?.load || loadedImages.has(requestedImage)) return;
+    let active = true;
+    void requestedImage.load().then(value => {
+      if (!safeImageSource(value.src)) throw Error("不安全的图片地址");
+      if (active) setLoadedImages(previous => new Map(previous).set(requestedImage, value));
+    }).catch(error => {
+      if (active) setLoadError(error instanceof Error ? error.message : "图片加载失败");
+    });
+    return () => { active = false; };
+  }, [requestedImage, loadedImages, retry]);
   const [resolvedPaths, setResolvedPaths] = useState<Record<number, { absPath?: string; localRevealPath?: string }>>({});
   useEffect(() => {
     const cur = images[index];
@@ -159,7 +184,7 @@ export function ImageLightbox({
     return () => { active = false; };
   }, [images, index, resolvedPaths]);
 
-  if (!image || !safeImageSource(image.src)) return null;
+  if (!image || (!imageReady && !requestedImage.load)) return null;
 
   const effectiveAbsPath = image.absPath ?? resolvedPaths[index]?.absPath;
   const effectiveLocalRevealPath = image.localRevealPath ?? resolvedPaths[index]?.localRevealPath;
@@ -324,7 +349,12 @@ export function ImageLightbox({
           }
         }}
       >
-        <img
+        {!imageReady ? (
+          <div className="min-w-0 max-w-full break-words text-center text-sm text-white/80" role="status">
+            {loadError || "正在加载图片…"}
+            {loadError && <button type="button" className="ml-2 underline" onClick={() => setRetry(n => n + 1)}>重试</button>}
+          </div>
+        ) : <img
           ref={imgRef}
           src={image.src}
           alt={image.name || "图片"}
@@ -370,7 +400,7 @@ export function ImageLightbox({
                   maxWidth: "none",
                 }
           }
-        />
+        />}
       </div>
 
       {/* Bottom floating pill toolbar */}
@@ -408,11 +438,11 @@ export function ImageLightbox({
             1:1
           </button>
           <span className="mx-0.5 h-4 w-px bg-white/15" aria-hidden />
-          <button type="button" onClick={() => void action("copy")} title="复制图片" className={toolBtn}>
+          <button type="button" disabled={!imageReady} onClick={() => void action("copy")} title="复制图片" className={toolBtn}>
             <Copy size={13} aria-hidden />
             <span className="sr-only">复制图片</span>
           </button>
-          <button type="button" onClick={() => void action("save")} title="保存图片" className={toolBtn}>
+          <button type="button" disabled={!imageReady} onClick={() => void action("save")} title="保存图片" className={toolBtn}>
             <Download size={13} aria-hidden />
             <span className="sr-only">保存图片</span>
           </button>
@@ -438,6 +468,12 @@ export function ImageLightbox({
             >
               <FolderOpen size={13} aria-hidden />
               <span className="sr-only">{revealLabel}</span>
+            </button>
+          )}
+          {onJumpToMessage && image.itemId && (
+            <button type="button" data-testid="lightbox-jump-to-message" className={toolBtn} onClick={() => onJumpToMessage(image)}>
+              <MessageSquare size={13} aria-hidden />
+              <span>定位原消息</span>
             </button>
           )}
           <span className="mx-0.5 h-4 w-px bg-white/15" aria-hidden />

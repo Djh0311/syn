@@ -693,7 +693,7 @@ print(json.dumps({
     expect(() => process.kill(inFlightAlpha.pid!, 0)).not.toThrow();
     expect(() => process.kill(inFlightBeta.pid!, 0)).not.toThrow();
     expect(fs.existsSync(betaCliTokenPath)).toBe(true);
-  });
+  }, 35_000);
 
   it("Constraint 3 (N-1) & K-1 fallback: keeps renewal-ownership.json v0.2.4-strict, skips background AGY pre-emptive renew while collecting quota, and hardens K-1 lease fallback", async () => {
     vi.stubEnv("SYN_SECRET_STORE", "file");

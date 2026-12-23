@@ -12,10 +12,14 @@ export const MEDIA_TOKEN_MAX_TTL_MS = 10 * 60 * 1000;
 
 export const MessageFileErrorKind = z.enum(["missing_original", "node_offline", "ambiguous_location", "preview_forbidden"]);
 export type MessageFileErrorKind = z.infer<typeof MessageFileErrorKind>;
+export const FileAccessScope = z.enum(["project", "worktree", "kb", "user_root"]);
+export type FileAccessScope = z.infer<typeof FileAccessScope>;
 export const FILE_ERROR_CODES = {
   OUTSIDE_SCOPE: "FILE_OUTSIDE_SCOPE",
+  SENSITIVE_PATH: "FILE_SENSITIVE_PATH",
   NOT_FOUND: "FILE_NOT_FOUND",
   WORKTREE_UNAVAILABLE: "WORKTREE_UNAVAILABLE",
+  CROSS_NODE_MISMATCH: "FILE_CROSS_NODE_MISMATCH",
 } as const;
 
 export const FILE_LINK_CANDIDATE_EXTENSIONS = new Set([
@@ -77,10 +81,40 @@ export const SYSTEM_OPEN_SAFE_EXTENSIONS = new Set([
   "pdf",
 ]);
 
+export function windowsPathToWsl(value: string): string {
+  const match = /^([a-z]):[\\/](.*)$/i.exec(value);
+  return match ? `/mnt/${match[1].toLowerCase()}/${match[2].replaceAll("\\", "/")}` : value.replaceAll("\\", "/");
+}
+
+export function wslPathToWindows(value: string): string {
+  const match = /^\/mnt\/([a-z])(?:\/(.*))?$/i.exec(value.replaceAll("\\", "/"));
+  return match ? `${match[1].toUpperCase()}:\\${(match[2] ?? "").replaceAll("/", "\\")}` : value;
+}
+
+export function normalizeFilePath(value: string, options: { platform?: string; home?: string } = {}): string | undefined {
+  let file = value.trim();
+  if (/^file:/i.test(file)) {
+    let tail = file.replace(/^file:/i, "").replaceAll("\\", "/");
+    if (tail.startsWith("//")) {
+      tail = tail.slice(2);
+      if (!tail.startsWith("/") && !/^localhost\//i.test(tail) && !/^[a-z]:\//i.test(tail)) return undefined;
+      if (/^localhost\//i.test(tail)) tail = tail.replace(/^localhost/i, "");
+    }
+    tail = tail.replace(/^\/+/, "/");
+    try { file = decodeURIComponent(tail); } catch { return undefined; }
+    file = file.replace(/^\/([a-z]:[\/])/i, "$1").replace(/\/{2,}/g, "/");
+  }
+  file = file.replaceAll("\\", "/");
+  if (file.startsWith("~/") && options.home) file = `${options.home.replaceAll("\\", "/").replace(/\/$/, "")}/${file.slice(2)}`;
+  if ((options.platform === "wsl" || options.platform === "linux") && /^([a-z]):\//i.test(file)) file = windowsPathToWsl(file);
+  if (options.platform === "win32") file = wslPathToWindows(file);
+  return file;
+}
+
 // Preserve the candidate as the lookup key while parsing its local path once.
 export function parseFileReference(value: string) {
   // Remove URI parameters before interpreting :line or #L, without decoding a literal path twice.
-  let file = value.replace(/\?[^#]*/, "");
+  let file = value.trim().replace(/\?[^#]*/, "");
   const suffix = /(?:#L(\d+)(?:-L?(\d+))?|:(\d+)(?::(\d+))?)$/.exec(file);
   if (suffix) {
     file = file.slice(0, suffix.index);
@@ -94,11 +128,9 @@ export function parseFileReference(value: string) {
       }
     }
   }
-  if (/^file:/i.test(file)) {
-    if (!/^file:\/\/\/(?!\/)/i.test(file) || /[?#\\]/.test(file)) return;
-    try { file = decodeURIComponent(file.slice(7)).replace(/^\/([a-z]:\/)/i, "$1"); } catch { return; }
-  }
-  file = file.replaceAll("\\", "/");
+  const normalized = normalizeFilePath(file);
+  if (!normalized) return;
+  file = normalized;
   if (!file || /[\x00-\x1f]/.test(file) || /^(?:[a-z]:)?\/\//i.test(file) || file === "~/" ||
       file.split("/").includes("..") || file.replace(/^[a-z]:\//i, "").includes(":")) return;
   const line = Number(suffix?.[1] ?? suffix?.[3]);
@@ -131,6 +163,8 @@ export function isSystemOpenSafePath(filePath: string): boolean {
 export const ResolveFilesRequest = z.object({
   candidates: z.array(z.string().min(1).max(1024)).max(MAX_FILE_RESOLVE_CANDIDATES),
   threadId: z.string().min(1).max(200).optional(),
+  sourceMachineId: z.string().min(1).max(128).optional(),
+  allowCrossNode: z.boolean().optional(),
 });
 export type ResolveFilesRequest = z.infer<typeof ResolveFilesRequest>;
 
@@ -142,6 +176,9 @@ export const ResolvedFileMatch = z.object({
   targetProjectId: z.string().min(1).optional(),
   targetThreadId: z.string().min(1).optional(),
   kbRelPath: z.string().min(1).optional(),
+  scope: FileAccessScope.optional(),
+  targetNodeId: z.string().min(1).optional(),
+  nodePath: z.string().min(1).optional(),
 });
 export type ResolvedFileMatch = z.infer<typeof ResolvedFileMatch>;
 
@@ -149,6 +186,8 @@ export const ResolvedCandidateResult = z.object({
   candidate: z.string(),
   status: z.enum(["resolved", "ambiguous", "outside", "missing"]),
   errorKind: MessageFileErrorKind.optional(),
+  errorCode: z.string().optional(),
+  errorDetail: z.string().optional(),
   incomplete: z.boolean().optional(),
   matches: z.array(ResolvedFileMatch).max(MAX_FILE_RESOLVE_MATCHES),
   line: z.number().int().positive().optional(),
@@ -165,5 +204,7 @@ export const ExtendedFilePreviewResponse = FilePreviewResponse.extend({
   fileVersion: z.string().optional(),
   mediaStreamUrl: z.string().optional(),
   absPath: z.string().optional(),
+  scope: FileAccessScope.optional(),
+  nodePath: z.string().optional(),
 });
 export type ExtendedFilePreviewResponse = z.infer<typeof ExtendedFilePreviewResponse>;

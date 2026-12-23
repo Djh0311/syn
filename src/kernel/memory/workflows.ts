@@ -8,7 +8,7 @@ import {
   type WorkflowItem,
   type WorkflowsPayload,
 } from "../../shared/protocol";
-import { checkSecrets, redactSecrets } from "../../shared/redaction";
+import { checkSecrets, redactDiagnosticText, redactSecrets } from "../../shared/redaction";
 import { MarkdownStore, hashContent } from "./markdownStore";
 import { isIgnoredKbSegment } from "./markdownStorePaths";
 
@@ -621,4 +621,19 @@ export class WorkflowStore {
 export function buildWorkflowPromptPrefix(items: WorkflowItem[]) {
   if (!items.length) return "";
   return "[本轮指定工作流]\n\n" + items.map((i) => "## " + i.title + "\n" + i.body).join("\n\n") + "\n\n---\n[用户消息]\n";
+}
+
+const PURE_LABOR_WORKFLOW_SENSITIVE_PATH_RE =
+  /(?:\/(?:home|Users|root)\/|[a-z]:[\\/]Users[\\/]|(?:^|[\\/])\.(?:ssh|aws|gnupg|codex|syn-v2)(?:[\\/]|$)|(?:^|[\\/])(?:credentials|auth)\.json)/i;
+
+export function buildSanitizedPureLaborWorkflowPrefix(items: WorkflowItem[]) {
+  const safe = items.filter((workflow) => {
+    const raw = JSON.stringify(workflow);
+    return checkSecrets(raw).ok && !PURE_LABOR_WORKFLOW_SENSITIVE_PATH_RE.test(raw) && redactDiagnosticText(raw) === raw;
+  }).map((workflow) => ({
+    ...workflow,
+    title: redactDiagnosticText(workflow.title),
+    body: redactDiagnosticText(workflow.body),
+  }));
+  return buildWorkflowPromptPrefix(safe);
 }

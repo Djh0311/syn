@@ -6,6 +6,7 @@ import { publicField } from "../../infra/gateway/publicField";
 import { isRow, lines, rowsOf, type Row } from "../../infra/gateway/storage";
 import { isDeprecatedLennySource } from "../../shared/gatewayVaultProtocol";
 import { RoutedAccount, type GatewayLiveEvent } from "../../shared/protocol";
+import { sanitizeTraceId } from "../../shared/contracts/trace";
 import { resolveMagpiePaths } from "./paths";
 import { metadata, resolveExactSessionAccount } from "./routerStateProjection";
 import { hasTombstone, readTombstones, resolveSelectorOverridesPath } from "./tombstones";
@@ -310,6 +311,7 @@ export function liveFeed(
   match?: {
     entryId: string;
     threadId: string;
+    turnId?: string;
     sessionId?: string;
     start: number;
     model?: string | null;
@@ -446,6 +448,12 @@ export function liveFeed(
       if (account && rawProvider && hasTombstone(tombstones, rawProvider, account)) continue;
       const parsedDecision = isRow(row.decision) ? RoutedAccount.safeParse(row.decision) : undefined;
       const failoverFrom = publicField(row.failoverFrom);
+      const receiptMatchesTurn = !match || (match.turnId && row.turnId === match.turnId) ||
+        (bound && time >= match.start && (!row.turnId || row.turnId === match.turnId));
+      const receiptId = (raw: unknown) => {
+        const id = sanitizeTraceId(raw);
+        return id && publicField(id) === id ? id : undefined;
+      };
       (bound ? bindings : events).push({
         at: new Date(time).toISOString(),
         entryId,
@@ -457,17 +465,26 @@ export function liveFeed(
         why: publicField(row.why ?? row.reason),
         ...(failoverFrom ? { failoverFrom } : {}),
         ...(parsedDecision?.success ? { decision: parsedDecision.data } : {}),
+        ...(receiptMatchesTurn ? {
+          callId: receiptId(row.callId), synCallId: receiptId(row.synCallId ?? row.callId),
+          requestId: receiptId(row.requestId), turnId: receiptId(row.turnId),
+          upstreamReceiptId: receiptId(row.upstreamReceiptId),
+        } : {}),
       });
     }
   }
-  if (bindings.length)
+  if (bindings.length) {
+    const callIds = [...new Set(bindings.flatMap(r => [r.synCallId, r.callId].filter((id): id is string => !!id)))];
+    const requestIds = [...new Set(bindings.flatMap(r => r.requestId ?? []))];
     return {
       events: bindings
         .reverse()
         .sort((a, b) => b.at.localeCompare(a.at))
-        .slice(0, 1),
+        .slice(0, 1)
+        .map(event => ({ ...event, ...(callIds.length ? { callIds } : {}), ...(requestIds.length ? { requestIds } : {}) })),
       corruptLines,
     };
+  }
   if (match && new Set(events.map((e) => JSON.stringify([e.provider, e.account]))).size !== 1) {
     const resolved = resolveSessionAccount(config, stateDir, match.entryId, match.sessionId, match.model, codexIdMap);
     const visible = resolved?.account && !hasTombstone(tombstones, resolved.source, resolved.account) ? resolved : undefined;

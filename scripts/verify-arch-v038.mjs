@@ -5,6 +5,7 @@ const BOT_CHAT_SHELL_FILES = new Set([
   "renderer/SpotlightApp.tsx",
   "renderer/widgets/AppShell/BotShortcut.tsx",
   "renderer/features/chat/BotDraftChatView.tsx",
+  "renderer/features/chat/ActiveThreadView.tsx",
 ]);
 
 const BOT_RESET_ALLOWED_RENDERER_FILES = new Set([
@@ -193,13 +194,15 @@ export function checkSingleBotChatController(ctx) {
 
     // 3. Forbid post-send updateThreadPermissionMode & direct sendBotMessage/submitBotMessage/resetBot (including optional chaining) in bot chat shells.
     if (BOT_CHAT_SHELL_FILES.has(relToSrc)) {
-      for (const m of code.matchAll(/\bupdateThreadPermissionMode\b/g)) {
-        ctx.addViolation(
-          rule,
-          file,
-          ctx.lineAtOffset(offsets, m.index),
-          `src/${relToSrc} must not call updateThreadPermissionMode (first-turn permission must submit atomically via useBotChatController)`,
-        );
+      if (relToSrc !== "renderer/features/chat/ActiveThreadView.tsx") {
+        for (const m of code.matchAll(/\bupdateThreadPermissionMode\b/g)) {
+          ctx.addViolation(
+            rule,
+            file,
+            ctx.lineAtOffset(offsets, m.index),
+            `src/${relToSrc} must not call updateThreadPermissionMode (first-turn permission must submit atomically via useBotChatController)`,
+          );
+        }
       }
       const flaggedBotSendKeys = new Set();
       const flagBotSend = (line, methodName) => {
@@ -225,6 +228,25 @@ export function checkSingleBotChatController(ctx) {
         if (methodName === "sendBotMessage" || methodName === "submitBotMessage") {
           flagBotSend(ctx.lineAtOffset(offsets, m.index), methodName);
         }
+      }
+      for (const m of parsed.text.matchAll(/\/api\/bots\/[^\s"'`]*\/messages\b/g)) {
+        ctx.addViolation(
+          rule,
+          file,
+          ctx.lineAtOffset(offsets, m.index),
+          `src/${relToSrc} must route assistant messages through useBotChatController instead of calling /api/bots/.../messages directly`,
+        );
+      }
+    }
+
+    if (relToSrc === "renderer/store/useBotChatController.ts") {
+      for (const m of code.matchAll(/\b(?:steerMessageToNode|queueMessageToNode)\s*(?:\?\.)?\s*(?:\(|\.\s*(?:call|apply|bind)\s*\()/g)) {
+        ctx.addViolation(
+          rule,
+          file,
+          ctx.lineAtOffset(offsets, m.index),
+          "src/renderer/store/useBotChatController.ts must route all assistant message delivery through submitBotMessage",
+        );
       }
     }
 

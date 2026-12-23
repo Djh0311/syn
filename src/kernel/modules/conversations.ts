@@ -34,7 +34,7 @@ import { readProjectFile } from "../filePreview";
 import { PROJECT_ASSISTANT_ENTRY_ID, PROJECT_ASSISTANT_MODEL_ID, buildProjectAssistantRecipe, findCachedProjectAssistantBot, invalidateProjectAssistantCache, syncProjectAssistantRecipeIfNeeded } from "../memory/projectAssistantFleet";
 import { EXTERNAL_FORBIDDEN_CREATED_BY, resolveTrustedInboundSource } from "../agent/userOriginPolicy";
 import { buildMessageSourceOrigin, installMessageOriginStamping, stampAttachmentsSourceOrigin } from "../fileLinkCrossResolve";
-import { handleProjectFilesRoute, serveProjectMedia, verifiedProjectMedia } from "./projectFilesRoutes";
+import { handleNodeFilesRoute, handleProjectFilesRoute, serveProjectMedia, verifiedProjectMedia } from "./projectFilesRoutes";
 import { handleHarnessSectionRoute, handleProjectHarnessRoute } from "./projectHarnessRoutes";
 import { prepareThreadArchiveScope } from "../domains/sessionsDomain";
 export { serveProjectMedia, verifiedProjectMedia };
@@ -445,6 +445,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     if (db.thread(id).originKind === "room") throw httpError(404, "Thread not found");
     return engine.cancelAutoResume(id);
   }
+  if (section === "fs" && id === "files") return handleNodeFilesRoute(ctx, req);
   if (section === "fs" && id === "dirs" && !action && method === "GET") {
     let realHome = os.homedir();
     try {

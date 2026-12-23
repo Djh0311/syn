@@ -1116,7 +1116,7 @@ describe("Wave 2A/2B · A1 混乱目录找对主计划四项盲区补洞（本�
     // （注：当前 plan.md 首段使用「本波执行方案正本」且未带 #anchor，正文中提及 `AGENTS.md`，
     // 解析器按规则报 ambiguous_stage 提醒属预期，但不应误报 missing_target 或「未挂入 plan.md」）
     const selfResolved = ProjectHarnessPlanResolutionSchema.parse(resolveProjectHarnessPlan(process.cwd()));
-    expect(selfResolved.masterPlan?.relPath).toBe("docs/harness/next/plan-v0313-bugfix-and-release-2026-12-22.md");
+    expect(selfResolved.masterPlan?.relPath).toBe("docs/harness/next/plan-v0314-core-upgrade-and-polish-2026-12-22.md");
     expect(selfResolved.conflicts.some((c) => c.message.includes("未挂入 plan.md"))).toBe(false);
     expect(selfResolved.conflicts.some((c) => c.code !== "ambiguous_stage")).toBe(false);
   });

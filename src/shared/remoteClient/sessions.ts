@@ -42,7 +42,7 @@ import {
 import { AnswerQuestionRequestSchema, AnswerQuestionResponseSchema, type AnswerQuestionRequest } from "../contracts/questionCard";
 import { SwitchThreadAccountRequest, SwitchThreadAccountResponse } from "../contracts/threadAccountSwitch";
 import { FileDiffResponseSchema } from "../fileDiff";
-import { ExtendedFilePreviewResponse, ResolveFilesRequest, ResolveFilesResponse } from "../fileLinkProtocol";
+import { ExtendedFilePreviewResponse, ResolveFilesRequest, ResolveFilesResponse, type FileAccessScope } from "../fileLinkProtocol";
 import * as M3 from "../protocol";
 import {
   BotRecipeResponse,
@@ -363,13 +363,13 @@ export class RemoteKernelSessionClient extends RemoteKernelGatewayOpsClient {
 
   async getFileChunk(projectId: string, relPath: string, version: string, offset: number, signal?: AbortSignal, threadId?: string) {
     const qs = new URLSearchParams({ path: relPath, offset: String(offset), version, ...(threadId ? { threadId } : {}) });
-    let sha256 = "";
+    let sha256 = "", transferCap = "";
     const { data } = await this.requestBinary(
       `/api/projects/${encodeURIComponent(projectId)}/files/raw?${qs}`,
-      signal, (headers) => { sha256 = headers.get("x-syn-sha256") ?? ""; },
+      signal, (headers) => { sha256 = headers.get("x-syn-sha256") ?? ""; transferCap = headers.get("x-syn-transfer-cap") ?? ""; },
     );
     if (!/^[a-f0-9]{64}$/.test(sha256)) throw new Error("来源机器未提供文件校验值，请重新打开");
-    return { data, sha256 };
+    return { data, sha256, transferCap };
   }
 
   getFileRaw(projectId: string, relPath: string, signal?: AbortSignal, threadId?: string) {
@@ -760,6 +760,32 @@ export class RemoteKernelSessionClient extends RemoteKernelGatewayOpsClient {
     return this.request(`/api/projects/${encodeURIComponent(projectId)}/files/resolve`, ResolveFilesResponse, {
       method: "POST", body: JSON.stringify(ResolveFilesRequest.parse(body)), signal,
     });
+  }
+
+  resolveNodeFiles(body: ResolveFilesRequest, signal?: AbortSignal) {
+    return this.request("/api/fs/files/resolve", ResolveFilesResponse, {
+      method: "POST", body: JSON.stringify(ResolveFilesRequest.parse(body)), signal,
+    });
+  }
+
+  getNodeFilePreview(scope: Extract<FileAccessScope, "kb" | "user_root">, nodePath: string, signal?: AbortSignal) {
+    const qs = new URLSearchParams({ scope, path: nodePath });
+    return this.request("/api/fs/files/preview?" + qs, ExtendedFilePreviewResponse, { signal });
+  }
+
+  getNodeFileRaw(scope: Extract<FileAccessScope, "kb" | "user_root">, nodePath: string, signal?: AbortSignal) {
+    return this.requestBinary("/api/fs/files/raw?" + new URLSearchParams({ scope, path: nodePath }), signal);
+  }
+
+  async getNodeFileChunk(scope: Extract<FileAccessScope, "kb" | "user_root">, nodePath: string, version: string, offset: number, signal?: AbortSignal) {
+    const qs = new URLSearchParams({ scope, path: nodePath, offset: String(offset), version });
+    let sha256 = "", transferCap = "";
+    const { data } = await this.requestBinary("/api/fs/files/raw?" + qs, signal, (headers) => {
+      sha256 = headers.get("x-syn-sha256") ?? "";
+      transferCap = headers.get("x-syn-transfer-cap") ?? "";
+    });
+    if (!/^[a-f0-9]{64}$/.test(sha256)) throw new Error("来源机器未提供文件校验值，请重新打开");
+    return { data, sha256, transferCap };
   }
 
   getFilePreviewWithMedia(projectId: string, relPath: string, signal?: AbortSignal, threadId?: string) {

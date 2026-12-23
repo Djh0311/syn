@@ -12,6 +12,7 @@ import type {
   ProjectRecord,
   SendBotMessageRequest,
   SendBotMessageResponse,
+  TraceContext,
   ThreadRecord,
   WorktreeMeta,
 } from "../shared/protocol";
@@ -62,6 +63,10 @@ export interface BotManagerDeps {
   isThreadBusy(threadId: string): boolean;
   isRequestInQueue?(threadId: string, requestId: string): boolean;
   hasDispatchedItem?(threadId: string, requestId: string): boolean;
+  hasPendingApprovals?(threadId: string): boolean;
+  steerThreadTurn?(threadId: string, req: Pick<SendBotMessageRequest,
+    "requestId" | "text" | "attachments" | "effort" | "creationSource" | "createdBy" |
+    "workflowIds" | "referencedThreadIds" | "retryOf" | "entryId" | "modelId">, trace?: TraceContext): Promise<{ runId: string }>;
   startThreadTurn(opts: {
     thread: ThreadRecord;
     text: string;
@@ -69,8 +74,13 @@ export interface BotManagerDeps {
     attachments?: SendBotMessageRequest["attachments"];
     effort?: SendBotMessageRequest["effort"];
     creationSource?: SendBotMessageRequest["creationSource"];
+    createdBy?: SendBotMessageRequest["createdBy"];
     workflowIds?: string[];
     referencedThreadIds?: string[];
+    retryOf?: SendBotMessageRequest["retryOf"];
+    entryId?: SendBotMessageRequest["entryId"];
+    modelId?: SendBotMessageRequest["modelId"];
+    trace?: TraceContext;
   }): Promise<{ runId: string }>;
   enqueueThreadTurn(opts: {
     threadId: string;
@@ -79,8 +89,13 @@ export interface BotManagerDeps {
     attachments?: SendBotMessageRequest["attachments"];
     effort?: SendBotMessageRequest["effort"];
     creationSource?: SendBotMessageRequest["creationSource"];
+    createdBy?: SendBotMessageRequest["createdBy"];
     workflowIds?: string[];
     referencedThreadIds?: string[];
+    retryOf?: SendBotMessageRequest["retryOf"];
+    entryId?: SendBotMessageRequest["entryId"];
+    modelId?: SendBotMessageRequest["modelId"];
+    trace?: TraceContext;
   }): Promise<{ runId: string }>;
   archiveThread(threadId: string): Promise<void>;
   updateThreadModel?(threadId: string, modelId: string | null, effort?: string | null): void;
@@ -146,6 +161,7 @@ export class BotManager {
   private readonly idleTokenThreshold: number;
   private readonly nowFn: () => number;
   private readonly subchannelService: BotSubchannelService;
+  private readonly inFlightSends = new Map<string, Promise<SendBotMessageResponse>>();
   readonly memoryStore: BotMemoryStore;
   readonly roomSubchannels: RoomSubchannelExecutor;
 
@@ -211,6 +227,7 @@ export class BotManager {
       ...bot,
       enabled: binding.enabled ?? true,
       supportsMessagePermission: Boolean(this.deps.setThreadPermission),
+      supportsMessageSteer: Boolean(this.deps.steerThreadTurn),
       ...(binding.projectId !== undefined ? { projectId: binding.projectId } : {}),
       ...(binding.useWorktree !== undefined ? { useWorktree: binding.useWorktree } : {}),
       ...(binding.worktreeBaseBranch !== undefined ? { worktreeBaseBranch: binding.worktreeBaseBranch } : {}),
@@ -644,7 +661,18 @@ export class BotManager {
     const row = this.db.sql
       .prepare("SELECT response_json FROM idempotency_requests WHERE thread_id=? AND request_id=?")
       .get("bot:" + id, requestId);
-    if (row) return { ...JSON.parse(String(row.response_json)), deduplicated: true };
+    if (row) {
+      const saved = JSON.parse(String(row.response_json)) as SendBotMessageResponse;
+      const liveBot = this.findBot(id);
+      const liveThread = this.findThread(saved.thread.threadId);
+      return {
+        ...saved,
+        bot: liveBot ?? saved.bot,
+        thread: liveThread ?? saved.thread,
+        deduplicated: true,
+        activeThreadId: liveBot ? (liveBot.activeThreadId ?? null) : (saved.activeThreadId ?? saved.thread.threadId),
+      };
+    }
   }
 
   lookupDispatchReceipt(
@@ -778,30 +806,54 @@ export class BotManager {
     if (bot.enabled === false) throw httpError(409, "助手已停用，无法开始新任务");
   }
 
-  async sendMessage(id: string, req: SendBotMessageRequest): Promise<SendBotMessageResponse> {
+  async sendMessage(id: string, req: SendBotMessageRequest, trace?: TraceContext): Promise<SendBotMessageResponse> {
+    const inFlightKey = `${id}\0${req.requestId}`;
+    const existing = this.inFlightSends.get(inFlightKey);
+    if (existing) {
+      const res = await existing;
+      return { ...res, deduplicated: true };
+    }
+    const task = this.sendMessageInner(id, req, trace).finally(() => {
+      if (this.inFlightSends.get(inFlightKey) === task) this.inFlightSends.delete(inFlightKey);
+    });
+    this.inFlightSends.set(inFlightKey, task);
+    return task;
+  }
+
+  private async sendMessageInner(id: string, req: SendBotMessageRequest, trace?: TraceContext): Promise<SendBotMessageResponse> {
     const configured = this.get(id);
     this.checkEntry(configured.entryId, configured.mode, id);
     const saved = this.recalled(id, req.requestId);
     if (saved) return saved;
     this.assertEnabled(id);
-    const queue = this.queues.get(id);
     if (req.permissionMode && !this.deps.setThreadPermission)
       throw httpError(409, "当前后台不支持在发送时设置助手权限");
-    if (queue && !req.permissionMode) {
+    if (this.isMaintaining(id)) {
+      if (req.permissionMode) throw httpError(409, "维护期间不能修改助手权限，请等本轮结束后再发送");
+      if (req.delivery === "steer") {
+        await this.waitMaintenance(id);
+      } else {
+        const queue = this.queues.get(id);
+        if (!queue) {
+          await this.waitMaintenance(id);
+          return this.sendMessageInner(id, req, trace);
+        }
       const deduplicated = queue.deliveries.has(req.requestId);
       if (!deduplicated) {
         const delivery = this.serialThread(queue.thread.threadId, () =>
-          this.deliverOnThread(id, queue.thread.threadId, req),
+          this.deliverOnThread(id, queue.thread.threadId, req, false, undefined, trace),
         ).then(() => {});
         queue.deliveries.set(req.requestId, delivery);
       }
-      return { bot: this.get(id), thread: queue.thread, runId: req.requestId, queued: true, deduplicated };
+        const bot = this.get(id);
+        return { bot, thread: queue.thread, runId: req.requestId, queued: true, steered: false, deduplicated, activeThreadId: bot.activeThreadId ?? queue.thread.threadId };
+      }
     }
     const target = await this.resolveOrCreatePrimaryThread(id, req);
     if ("early" in target) return target.early;
     const createdWorktree = (target.thread as ThreadRecord & { worktree?: WorktreeMeta }).worktree;
     return this.serialThread(target.thread.threadId, () =>
-      this.deliverOnThread(id, target.thread.threadId, req, target.appliedPermission, createdWorktree),
+      this.deliverOnThread(id, target.thread.threadId, req, target.appliedPermission, createdWorktree, trace),
     );
   }
 
@@ -816,7 +868,18 @@ export class BotManager {
       if (saved) return { early: saved };
       this.assertEnabled(id);
       const bot = this.get(id);
-      let thread = bot.mode === "persistent" ? this.findThread(bot.activeThreadId) : undefined;
+      let thread = this.findThread(bot.activeThreadId);
+      if (thread && bot.mode === "oneshot") {
+        const canSteerOneshot =
+          req.delivery === "steer" &&
+          !thread.archived &&
+          thread.status !== "load_error" &&
+          (this.deps.isThreadBusy(thread.threadId) ||
+            thread.status === "running" ||
+            thread.status === "waiting_approval" ||
+            Boolean(this.deps.hasPendingApprovals?.(thread.threadId)));
+        if (!canSteerOneshot) thread = undefined;
+      }
       if (!thread || thread.archived || thread.status === "load_error") {
         if (thread) this.archiveSupersededThread(thread.threadId);
         const empty =
@@ -829,6 +892,13 @@ export class BotManager {
         const previous = bot.mode === "persistent" ? predecessor ?? bot.previousThreadId ?? undefined : undefined;
         thread = await this.newThread(bot, previous, undefined, req.permissionMode, req.openingDocs);
         return { thread, appliedPermission: true };
+      }
+      if (req.requireFreshSession) {
+        const pendingApproval = thread.status === "waiting_approval" || Boolean(this.deps.hasPendingApprovals?.(thread.threadId));
+        const busy = thread.status === "running" || pendingApproval || this.deps.isThreadBusy(thread.threadId);
+        if (busy) {
+          throw httpError(409, pendingApproval ? "当前对话有待审批操作，请先处理待审批项后再发送" : "助手正在运行，不能复用为新会话");
+        }
       }
       return { thread, appliedPermission: false };
     });
@@ -859,6 +929,7 @@ export class BotManager {
     req: SendBotMessageRequest,
     appliedPermission = false,
     initialWorktree?: WorktreeMeta,
+    trace?: TraceContext,
   ): Promise<SendBotMessageResponse> {
     const configured = this.get(id);
     this.checkEntry(configured.entryId, configured.mode, id);
@@ -867,7 +938,7 @@ export class BotManager {
     this.assertEnabled(id);
     const bot = this.get(id);
     const thread = this.findThread(threadId);
-    if (!thread || thread.archived || thread.status === "load_error") return this.sendMessage(id, req);
+    if (!thread || thread.archived || thread.status === "load_error") return this.sendMessageInner(id, req, trace);
     if (
       !appliedPermission &&
       req.openingDocs &&
@@ -886,6 +957,9 @@ export class BotManager {
       appliedPermission,
       db: this.db,
       isThreadBusy: (tid) => this.deps.isThreadBusy(tid),
+      hasPendingApprovals: this.deps.hasPendingApprovals,
+      steerThreadTurn: this.deps.steerThreadTurn,
+      trace,
       setThreadPermission: this.deps.setThreadPermission,
       startThreadTurn: (args) => this.deps.startThreadTurn(args),
       enqueueThreadTurn: (args) => this.deps.enqueueThreadTurn(args),

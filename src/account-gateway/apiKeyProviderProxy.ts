@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { isCredentialLikeCustomHeader, maskApiKeyHint } from "../infra/gateway/apiKeyBundleHelpers";
+import { maskApiKeyHint } from "../infra/gateway/apiKeyBundleHelpers";
 import type { StoredApiKeySecretEntry } from "../infra/gateway/credentialBundleOwner";
 import { isRow, type Row } from "../infra/gateway/storage";
 import {
@@ -20,9 +20,10 @@ import {
   sanitizeErrorText,
   sanitizePublicErrorEnvelope,
 } from "../shared/errorEnvelope";
-import { redactSecrets } from "../shared/redaction";
 import { maskAccountSecrets } from "./accountVault";
-import { apiKeyUsageReceipt, startApiKeyUsageAttempt } from "./apiKeyUsageAttempts";
+import { apiKeyUsageCorrelation, apiKeyUsageReceipt, collectHeaderCredentialSecrets, maskProviderText, startApiKeyUsageAttempt } from "./apiKeyUsageAttempts";
+export { maskProviderText };
+import { publicReceiptId, upstreamHeaderReceiptIds, usageReceiptFields } from "./usageReceipts";
 import { createApiKeyStreamRedactionGate } from "./apiKeyStreamRedactionGate";
 import { extractBodyExplicitEffort, type NativeProtocolMatch } from "./lenny/nativeProtocol";
 import {
@@ -82,26 +83,6 @@ export function httpErr(
 }
 
 export const maskKeyHint = maskApiKeyHint;
-
-function collectHeaderCredentialSecrets(defaultHeaders?: Record<string, string>): string[] {
-  if (!defaultHeaders) return [];
-  const out: string[] = [];
-  for (const [k, v] of Object.entries(defaultHeaders)) {
-    const trimmed = v.trim();
-    if (trimmed.length >= 4 && isCredentialLikeCustomHeader(k, trimmed)) {
-      out.push(trimmed);
-    }
-  }
-  return out;
-}
-
-export function maskProviderText(text: string, apiKey?: string): string {
-  let out = redactSecrets(maskAccountSecrets(text));
-  if (apiKey && apiKey.trim().length >= 4) {
-    out = out.split(apiKey.trim()).join(maskKeyHint(apiKey));
-  }
-  return out.slice(0, 480);
-}
 
 export function normalizeAndValidateProviderBaseUrl(raw: string): string {
   const trimmed = raw.trim();
@@ -435,6 +416,7 @@ export async function forwardApiKeyChatCompletionWithStore(
     res: ServerResponse;
     sendJson: (res: ServerResponse, data: unknown, status?: number) => void;
     callId: string;
+    requestId?: string;
     turnId?: string;
     nativeProto?: NativeProtocolMatch;
     fetchImpl?: typeof fetch;
@@ -445,6 +427,11 @@ export async function forwardApiKeyChatCompletionWithStore(
   },
 ): Promise<boolean> {
   const { dataDir, parsedModel, body, req, res, sendJson, callId, turnId } = params;
+  const correlation = apiKeyUsageCorrelation(callId, turnId, params.requestId, req.headers, body.sessionId);
+  const { requestId } = correlation;
+  const logUsage = (record: Row) => params.logUsage?.({ ...record, ...correlation });
+  res.setHeader("X-Syn-Call-Id", callId);
+  res.setHeader("X-Syn-Request-Id", requestId);
   const protocol: LennyProtocolKind = params.nativeProto?.protocol ?? "openai-completions";
   const isResponsesWire = protocol === "openai-responses";
   const started = Date.now();
@@ -505,7 +492,7 @@ export async function forwardApiKeyChatCompletionWithStore(
   if (isPureLaborTarget && hasSensitiveProjectHeader(req)) {
     const msg = "敏感项目默认禁用外部高危「纯苦力」公益站模型，已拦截本次网关请求";
     sendError(403, "sensitive_project_blocked", msg, "gateway");
-    params.logUsage?.({
+    logUsage({
       t: new Date().toISOString(),
       callId,
       ...(turnId ? { turnId } : {}),
@@ -559,7 +546,7 @@ export async function forwardApiKeyChatCompletionWithStore(
         attempts: [],
       });
       sendError(503, exhausted.code, exhausted.message, "gateway");
-      params.logUsage?.({
+      logUsage({
         t: new Date().toISOString(),
         callId,
         ...(turnId ? { turnId } : {}),
@@ -706,7 +693,7 @@ export async function forwardApiKeyChatCompletionWithStore(
           : baseOutgoingBody;
         const endpointPath = isResponsesWire ? "/responses" : "/chat/completions";
 
-        usageAttempt = { ...startApiKeyUsageAttempt(candidate), effort: extractBodyExplicitEffort(outgoingBody) };
+        usageAttempt = { ...startApiKeyUsageAttempt(candidate, correlation), effort: extractBodyExplicitEffort(outgoingBody) };
         upstreamAttempts.push(usageAttempt);
         const upstream = await Promise.race([
           interrupted,
@@ -729,6 +716,8 @@ export async function forwardApiKeyChatCompletionWithStore(
 
         finalStatus = upstream.status;
         usageAttempt.status = upstream.status;
+        Object.assign(usageAttempt, usageReceiptFields(undefined, upstreamHeaderReceiptIds(upstream.headers,
+          text => maskProviderText(text, candidate.apiKey))));
         if (!upstream.ok) {
           const rawErr = await readResponseTextSafe(upstream);
           const maskedRaw = maskProviderText(rawErr || `HTTP ${upstream.status}`, candidate.apiKey);
@@ -739,6 +728,9 @@ export async function forwardApiKeyChatCompletionWithStore(
             const parsed = JSON.parse(rawErr) as unknown;
             if (isRow(parsed)) {
               usageAttempt.usage = extractUsageFromPayload(parsed);
+              Object.assign(usageAttempt, usageReceiptFields(
+                publicReceiptId(parsed.response?.id ?? parsed.message?.id ?? parsed.id, text => maskProviderText(text, candidate.apiKey)),
+                usageAttempt.upstreamReceiptIds));
               parsedJson = JSON.parse(maskProviderText(rawErr, candidate.apiKey)) as Row;
               const errObj = isRow(parsed.error) ? parsed.error : parsed;
               if (typeof errObj.code === "string" || typeof errObj.code === "number") {
@@ -852,6 +844,9 @@ export async function forwardApiKeyChatCompletionWithStore(
         const isSse = contentType === "text/event-stream";
 
         const commitResponseHeaders = () => {
+          res.setHeader("X-Syn-Call-Id", callId);
+          res.setHeader("X-Syn-Request-Id", requestId);
+          if (usageAttempt?.upstreamReceiptId) res.setHeader("X-Syn-Upstream-Receipt-Id", usageAttempt.upstreamReceiptId);
           committedCascade = computeCascadeAttribution({
             orderedModels: plan.orderedModels,
             attempts: attemptRecords,
@@ -879,22 +874,30 @@ export async function forwardApiKeyChatCompletionWithStore(
         };
 
         const headerSecrets = collectHeaderCredentialSecrets(candidate.provider.defaultHeaders);
-        if (!upstream.body) {
-          const text = await Promise.race([interrupted, upstream.text()]);
-          const rawBuf = Buffer.from(text, "utf8");
+        if (!upstream.body || !isSse) {
+          let rawBuf: Buffer;
+          if (upstream.body) {
+            reader = upstream.body.getReader();
+            const parts: Uint8Array[] = [];
+            for (;;) {
+              const next = await Promise.race([interrupted, reader.read()]);
+              if (next.done) break;
+              if (next.value?.length) { resetStreamIdleTimer(); parts.push(next.value); }
+            }
+            rawBuf = Buffer.concat(parts);
+          } else {
+            rawBuf = Buffer.from(await Promise.race([interrupted, upstream.text()]), "utf8");
+          }
           const observer = createApiKeyStreamObserver(isSse, protocol);
           observer.push(rawBuf);
           const endState = observer.finish();
-          const redactionGate = createApiKeyStreamRedactionGate({
-            isSse,
-            apiKey: candidate.apiKey,
-            extraSecrets: headerSecrets,
-          });
+          const redactionGate = createApiKeyStreamRedactionGate({ isSse, apiKey: candidate.apiKey, extraSecrets: headerSecrets });
           const safeOut = Buffer.concat([...redactionGate.push(rawBuf), ...redactionGate.finish()]);
+          finalUsage = endState.usage;
+          finalReceiptId = publicReceiptId(endState.receiptId, text => maskProviderText(text, candidate.apiKey));
+          Object.assign(usageAttempt, usageReceiptFields(finalReceiptId, usageAttempt.upstreamReceiptIds));
           commitResponseHeaders();
           res.end(safeOut);
-          finalUsage = endState.usage;
-          finalReceiptId = endState.receiptId && maskProviderText(endState.receiptId, candidate.apiKey);
           if (endState.streamError || !endState.sawTerminal) {
             finalStatus = 502;
             finalComplete = false;
@@ -932,28 +935,9 @@ export async function forwardApiKeyChatCompletionWithStore(
         if (first.done) {
           if (isSse && (hasRemainingCandidates || plan.isPureLaborTarget)) {
             usageAttempt.status = 502;
-            recordApiKeyCandidateFailure({
-              dataDir,
-              providerId: candidate.provider.providerId,
-              baseUrl: candidate.provider.baseUrl,
-              keyId: candidate.keyId,
-              protocol,
-              status: 502,
-              errorText: "Empty SSE upstream stream",
-            });
-            attemptRecords.push({
-              modelId: candidate.upstreamModelId,
-              providerId: candidate.provider.providerId,
-              providerName: candidate.provider.displayName,
-              status: 502,
-              code: "empty_upstream_stream",
-              detail: "Empty SSE upstream stream",
-            });
-            lastUpstreamFailure = {
-              status: 502,
-              code: "empty_upstream_stream",
-              detail: "Empty SSE upstream stream",
-            };
+            recordApiKeyCandidateFailure({ dataDir, providerId: candidate.provider.providerId, baseUrl: candidate.provider.baseUrl, keyId: candidate.keyId, protocol, status: 502, errorText: "Empty SSE upstream stream" });
+            attemptRecords.push({ modelId: candidate.upstreamModelId, providerId: candidate.provider.providerId, providerName: candidate.provider.displayName, status: 502, code: "empty_upstream_stream", detail: "Empty SSE upstream stream" });
+            lastUpstreamFailure = { status: 502, code: "empty_upstream_stream", detail: "Empty SSE upstream stream" };
             continue;
           }
           commitResponseHeaders();
@@ -1003,7 +987,8 @@ export async function forwardApiKeyChatCompletionWithStore(
 
         const endState = observer.finish();
         finalUsage = endState.usage;
-        finalReceiptId = endState.receiptId && maskProviderText(endState.receiptId, candidate.apiKey);
+        finalReceiptId = publicReceiptId(endState.receiptId, text => maskProviderText(text, candidate.apiKey));
+        Object.assign(usageAttempt, usageReceiptFields(finalReceiptId, usageAttempt.upstreamReceiptIds));
         await writeRedactedChunks(redactionGate.finish());
         res.end();
         if (!endState.streamError && endState.sawTerminal) {
@@ -1174,7 +1159,7 @@ export async function forwardApiKeyChatCompletionWithStore(
             : lastCandidate.isPoolFailover || attempts > 1
               ? "apikey-pool-failover"
               : "apikey-provider-direct";
-    params.logUsage?.({
+    logUsage({
       t: new Date().toISOString(),
       callId,
       ...(turnId ? { turnId } : {}),

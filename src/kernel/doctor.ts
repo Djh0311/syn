@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { probePureLaborSandbox } from "./agent/pureLaborIsolation";
 import { promisify } from "node:util";
 import { resolveExecutableAsync, yieldToEventLoop } from "./eventLoopYield";
 import { selectorDiagnostic } from "./gateway/selectorDiagnostic";
@@ -77,6 +78,13 @@ const installedEntriesCache = new SingleflightSwrCache<
   maxEntries: 16,
   onError: logDoctorCacheError("installedEntriesCache"),
 });
+const pureLaborSandboxCache = new SingleflightSwrCache<string, Awaited<ReturnType<typeof probePureLaborSandbox>>>({
+  ttlMs: DOCTOR_CACHE_TTL_MS,
+  staleTtlMs: DOCTOR_CACHE_STALE_TTL_MS,
+  swr: true,
+  maxEntries: 8,
+  onError: logDoctorCacheError("pureLaborSandboxCache"),
+});
 const dbSchemaOkCache = new Map<string, { stamp: string; ok: boolean }>();
 const doctorReportCache = new SingleflightSwrCache<string, P.DoctorReport>({
   ttlMs: 5000,
@@ -126,6 +134,7 @@ export function clearDoctorCaches(): void {
   bridgeInspectCache.clear();
   migrationDiagCache.clear();
   installedEntriesCache.clear();
+  pureLaborSandboxCache.clear();
   dbSchemaOkCache.clear();
   doctorReportCache.clear();
 }
@@ -349,6 +358,7 @@ export async function runDoctorChecks(d: DoctorDeps): Promise<P.DoctorReport> {
     const reportKey = [
       dataRoot,
       d.kernelUrl,
+      process.env.SYN_PURE_LABOR_IMAGE ?? "",
       d.gatewayUrl ?? "",
       d.mcpUrl ?? "",
       d.kbDir ?? "",
@@ -438,6 +448,11 @@ async function runDoctorChecksUncached(d: DoctorDeps): Promise<P.DoctorReport> {
   }
   const isForce = d.force === true;
   const isFast = d.fast !== undefined ? d.fast : !isForce;
+  const sandbox = await (isFast && !isForce
+    ? pureLaborSandboxCache.getOrLoad(process.env.SYN_PURE_LABOR_IMAGE?.trim() || "syn-pure-labor:local", probePureLaborSandbox)
+    : probePureLaborSandbox());
+  add("pure_labor_sandbox", "苦力 Docker 隔离沙箱", "readiness", sandbox.ok ? "ok" : "warn",
+    sandbox.summary, sandbox.suggestion);
   await yieldDoctorLoop();
   try {
     const dbFile = path.join(d.dataDir, "kernel.sqlite");

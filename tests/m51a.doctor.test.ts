@@ -125,9 +125,10 @@ it("authenticates the endpoint, serves CLI and MCP, and preserves local evidence
   fs.mkdirSync(path.join(f.dataDir,"logs"),{recursive:true});
   expect((await fetch(f.url+"/api/doctor")).status).toBe(401);
   const report = DoctorReport.parse(await f.client.doctor());
+  // v0.3.14：旧 15 项 → 新 16 项，纳入苦力 Docker 沙箱就绪检查。
   expect(report.checks.map(c => c.id).sort()).toEqual([
     "selector_strategy", "kernel_port", "gateway_service", "gateway_storage_identity", "gateway_vault", "database", "version_consistency", "wsl_windows_interop",
-    "bridge_e2e", "renewal_ownership", "external_tools_auth", "entry_integrity", "blackbox_logs", "kb_sync", "c4_migrations",
+    "bridge_e2e", "renewal_ownership", "external_tools_auth", "entry_integrity", "blackbox_logs", "kb_sync", "c4_migrations", "pure_labor_sandbox",
   ].sort());
   expect(find(report,"gateway_service")).toMatchObject({status:"ok",ready:true});
   expect(find(report,"gateway_vault")).toMatchObject({status:"ok"});

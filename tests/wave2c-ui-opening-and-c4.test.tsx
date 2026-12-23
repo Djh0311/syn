@@ -729,7 +729,8 @@ describe("Wave 2C UI — 开场白下拉双开关、Bot 三壳、C4 #3 报错卡
       ta.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await click(host.querySelector('button[aria-label="发送"]'));
-    expect(submitBotSpy).toHaveBeenCalledWith("n1", "b-proj-new", "首句启动项目助手", undefined);
+    // v0.3.14：旧位置参数 → 新唯一总口对象，首句仍启动该项目助手。
+    expect(submitBotSpy).toHaveBeenCalledWith("n1", "b-proj-new", expect.objectContaining({ text: "首句启动项目助手" }));
 
     // 真实线程落盘后：占位行消失、真实线程行出现，0 重复
     expect(host.querySelector('button[data-bot-id="b-proj-new"]')).toBeNull();

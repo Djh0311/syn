@@ -89,6 +89,8 @@ function wireRealKernelBridge(
     return entry.client;
   };
 
+  const clientSpy = vi.spyOn(store, "client").mockImplementation((nodeId) => clientFor(nodeId));
+
   const resolveSpy = vi.spyOn(store, "resolveProjectFiles").mockImplementation(async (nodeId, projectId, req) => {
     return clientFor(nodeId).resolveProjectFiles(projectId, req);
   });
@@ -188,7 +190,9 @@ describe("Item #6 E2E True-Seam Suite (#message-files)", () => {
     const outputDir = path.join(projectRoot, "output");
     const docsDir = path.join(projectRoot, "docs");
     const outsideDesktop = path.join(baseDir, "Desktop", "战斗爽预览图");
-    for (const d of [subdirV2, outputDir, docsDir, outsideDesktop]) fs.mkdirSync(d, { recursive: true });
+    const protectedDir = path.join(baseDir, ".ssh");
+    const protectedFile = path.join(protectedDir, "01-feed-battle.png");
+    for (const d of [subdirV2, outputDir, docsDir, outsideDesktop, protectedDir]) fs.mkdirSync(d, { recursive: true });
 
     const stems = ["011_福字饺子印章", "012_烫金立体春节红包"];
     const videos = stems.flatMap(stem => [stem + "_01原片.mp4", stem + "_02有字幕版.mp4"]);
@@ -204,7 +208,7 @@ describe("Item #6 E2E True-Seam Suite (#message-files)", () => {
     const parensPng = makeUniquePng("REAL-PARENS-SCREENSHOT-1");
     const aiGenPng = makeUniquePng("REAL-AI-GENERATED-NATIVE-PNG");
     const userUploadPng = makeUniquePng("REAL-USER-UPLOADED-ATTACHMENT-PNG");
-    const outsideRealPng = makeUniquePng("OUTSIDE-DESKTOP-FORBIDDEN-PNG");
+    const outsideRealPng = makeUniquePng("READONLY-USER-ROOT-DESKTOP-PNG");
     const spacedPdfContent = Buffer.from("%PDF-1.4\n% demo-spaced-report\n");
     const docMdContent = "# 方案设计\n正文内容\n";
 
@@ -216,6 +220,7 @@ describe("Item #6 E2E True-Seam Suite (#message-files)", () => {
     fs.writeFileSync(path.join(projectRoot, "报告 初稿.pdf"), spacedPdfContent);
     fs.writeFileSync(path.join(docsDir, "方案.md"), docMdContent);
     fs.writeFileSync(path.join(outsideDesktop, "01-feed-battle.png"), outsideRealPng);
+    fs.writeFileSync(protectedFile, makeUniquePng("PROTECTED-SSH-PNG"));
 
     const project = await kernel.client.createProject({ name: "sample-app", cwd: projectRoot });
     const normalThread = await kernel.client.createThread({ projectId: project.projectId, title: "普通对话", entryId: "mock" });
@@ -297,6 +302,9 @@ describe("Item #6 E2E True-Seam Suite (#message-files)", () => {
             `目录：\`${outsideDesktop}/\``,
             "1. 01-feed-battle.png",
             "",
+            `目录：\`${protectedDir}/\``,
+            "1. 01-feed-battle.png",
+            "",
             "未加引号路径：output/今天 第一版.png",
             `未加引号绝对路径：${path.join(projectRoot, "报告 初稿.pdf")}`,
             "![设计稿](output/今天 第一版.png)",
@@ -369,9 +377,20 @@ describe("Item #6 E2E True-Seam Suite (#message-files)", () => {
       expect(sha256(subdirBytes)).toBe(sha256(realSubdirPng1));
       expect(sha256(subdirBytes)).not.toBe(sha256(decoyRootPng));
 
-      // ③ Directory-above outside dir -> MUST stay outside / preview_forbidden, NEVER fall back to project decoy!
+      // v0.3.14：旧 Desktop(/tmp) 为 outside → 新 user_root；项目同名诱饵绝不能命中。
       const aiLinksRow = host.querySelector(`[data-item-id="a-links-${ctx.label}"]`)!;
-      expect(aiLinksRow.querySelector('[data-image-rejected="outside"]')).toBeTruthy();
+      const resolvedBatches = await Promise.all(bridge.resolveSpy.mock.results.map(result => result.value));
+      const desktopResult = resolvedBatches.flatMap(batch => batch.results).find(result => result.candidate === path.join(outsideDesktop, "01-feed-battle.png"));
+      expect(desktopResult).toMatchObject({
+        status: "resolved",
+        matches: [{ scope: "user_root", nodePath: path.join(outsideDesktop, "01-feed-battle.png") }],
+      });
+      expect(desktopResult!.matches).toHaveLength(1);
+      expect(desktopResult!.matches[0].targetProjectId).toBeUndefined();
+      expect(desktopResult!.matches[0].absPath).not.toBe(path.join(projectRoot, "01-feed-battle.png"));
+      // 保护不变：真实凭据目录图片必须渲染 outside，且不回退到同名诱饵。
+      await vi.waitFor(() => expect([...aiLinksRow.querySelectorAll('[data-image-rejected="outside"]')]
+        .some(element => element.getAttribute("title")?.includes(protectedFile))).toBe(true));
       expect(aiLinksRow.querySelector('button[data-inline-image="01-feed-battle.png"]')).toBeNull();
 
       // ③ Unquoted Chinese/space image & parenthesized inline image -> verify exact bytes

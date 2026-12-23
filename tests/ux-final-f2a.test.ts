@@ -215,7 +215,7 @@ it("renderer removes Readwise capsule without console errors; clipboard is click
   expect(host.querySelector('[data-testid="unified-model-picker-trigger"]')).toBeTruthy();
   expect([...host.querySelectorAll("button")].find(b=>b.textContent==="Readwise 最近高亮")).toBeUndefined();
   expect(host.textContent).not.toContain("Readwise 暂不可用");expect(clipboard).not.toHaveBeenCalled();
-  await click(host,"引用剪贴板");expect(host.textContent).toContain("clipboard quote");await click(host,"发送");expect(fx.sendBot).toHaveBeenCalledWith("local","bot-1",expect.stringContaining("clipboard quote"));
+  await click(host,"引用剪贴板");expect(host.textContent).toContain("clipboard quote");await click(host,"发送");expect(fx.sendBot).toHaveBeenCalledWith("local","bot-1",expect.objectContaining({text:expect.stringContaining("clipboard quote")}));
   expect(fx.create).not.toHaveBeenCalled();
   fx.state.nodes.local.snapshot.bots[0].activeThreadId = "t";
   fx.state.nodes.local.snapshot.threads = [{ threadId: "t", status: "idle" }];

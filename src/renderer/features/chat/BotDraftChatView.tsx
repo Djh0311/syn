@@ -493,7 +493,7 @@ export function BotDraftChatView({
         if (result.message) toast.info(result.message);
         return;
       }
-      const targetThreadId = result.mode === "bot_message" ? result.response.thread.threadId : result.threadId;
+      const targetThreadId = result.threadId;
       const current = useWorkbench.getState().draftBotChat;
       const here = current?.nodeId === draft.nodeId && current.botId === draft.botId;
       const content = here ? current.text : getComposerEntry(attachmentKey).draft?.text;

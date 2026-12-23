@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import { PURE_LABOR_AUTO_MODEL_ID } from "../../shared/contracts/apiKeyProviders";
+import { DEFAULT_PURE_LABOR_PRIMARY_MODEL, PURE_LABOR_AUTO_MODEL_ID } from "../../shared/contracts/apiKeyProviders";
 import { pureLaborRequestPolicy } from "./pureLaborProxyPolicy";
 import { evaluateProjectSensitivity } from "../../shared/projectSensitivity";
 import type { ThreadRecord } from "../../shared/protocol";
@@ -99,7 +99,7 @@ export class PureLaborSession {
         dataDir: host.dir,
         relayOrigin: this.relay.origin,
         token: this.token,
-        model: policy.cliModel === PURE_LABOR_AUTO_MODEL_ID ? "gpt-6.1-sol" : policy.cliModel,
+        model: policy.cliModel === PURE_LABOR_AUTO_MODEL_ID ? DEFAULT_PURE_LABOR_PRIMARY_MODEL.modelId : policy.cliModel,
         effort: policy.effort ?? "",
         readOnly,
         receive: message => {

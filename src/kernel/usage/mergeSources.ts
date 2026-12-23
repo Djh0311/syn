@@ -54,6 +54,28 @@ export function mergeUsageSources(native: UsageRecord[], ledger: readonly UsageR
       seen.add(r);
     }
   }
+  const candidateMatches = new Map<UsageRecord, Set<UsageRecord>>();
+  const receiptOwners = new Map<UsageRecord, Set<UsageRecord>>();
+  for (const r of candidates) {
+    if (r.reconciliation) continue;
+    const matches = new Set<UsageRecord>();
+    const keys = new Set(r.sessionKeys ?? []);
+    const sameSession = (id: string) => (r.sessionLinked && r.sessionId === id) || keys.has(sessionKey(id) ?? "");
+    for (const provider of new Set([r.provider, r.scanProvider ?? r.provider])) {
+      for (const id of [r.meterIdentity, ...(r.receiptIds ?? [])]) {
+        if (!id) continue;
+        for (const hit of matchedIds.get(key(provider, id)) ?? []) {
+          if ((!r.sessionLinked && keys.size === 0) || sameSession(hit.sessionId)) matches.add(hit);
+        }
+      }
+    }
+    candidateMatches.set(r, matches);
+    for (const hit of matches) {
+      let owners = receiptOwners.get(hit);
+      if (!owners) receiptOwners.set(hit, owners = new Set());
+      owners.add(r);
+    }
+  }
   let supplemented = 0;
   const pending = new Map<string, { provider: string; records: number; tokens: number }>();
   const pendingRecords: UsageRecord[] = [];
@@ -71,19 +93,10 @@ export function mergeUsageSources(native: UsageRecord[], ledger: readonly UsageR
       continue;
     }
     const providers = new Set([r.provider, r.scanProvider ?? r.provider]);
-    const ids = [r.meterIdentity, ...(r.receiptIds ?? [])];
-    const matches = new Set<UsageRecord>();
+    const matches = candidateMatches.get(r) ?? new Set<UsageRecord>();
     const keys = new Set(r.sessionKeys ?? []);
-    const sameSession = (id: string) => (r.sessionLinked && r.sessionId === id) || (keys.size > 0 && keys.has(sessionKey(id) ?? ""));
-    for (const p of providers) {
-      for (const id of ids) {
-        if (!id) continue;
-        for (const hit of matchedIds.get(key(p, id)) ?? []) {
-          if ((!r.sessionLinked && keys.size === 0) || sameSession(hit.sessionId)) matches.add(hit);
-        }
-      }
-    }
-    if (matches.size === 1) {
+    const unique = matches.size === 1 && receiptOwners.get(matches.values().next().value!)?.size === 1;
+    if (unique) {
       const hit = matches.values().next().value!;
       if (r.ledgerRow && !replaced.has(hit)) {
         replaced.add(hit);
@@ -101,6 +114,10 @@ export function mergeUsageSources(native: UsageRecord[], ledger: readonly UsageR
         // A second actual gateway request is still a retry even if its response reused an upstream ID.
         records.push(r);
       }
+      continue;
+    }
+    if (matches.size && !r.ledgerRow?.nestedAttempt) {
+      markPending(r, "native-overlap");
       continue;
     }
     const scanned = [...providers].some(provider => sessions.has(provider));

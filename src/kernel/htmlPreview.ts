@@ -4,13 +4,13 @@ import type http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { MAX_RAW_PREVIEW_BYTES } from "../shared/fileLinkProtocol";
-import { loadRuntimeSettings } from "./config";
+import { FILE_ERROR_CODES, MAX_RAW_PREVIEW_BYTES } from "../shared/fileLinkProtocol";
 import { httpError } from "./db";
 import { inside, streamOpenMedia } from "./filePreview";
 import { filesRoot } from "./projectFilesRoot";
 import { effectiveThreadCwd } from "./gitWorktree";
 import type { KernelContext } from "./modules/context";
+import { isIgnoredNodeFilePath, isSensitivePath, resolveNodeKbRoot as resolveKbRoot } from "./nodeFileLocator";
 
 export const HTML_PREVIEW_TOKEN_TTL_MS = 15 * 60 * 1000;
 export const MAX_HTML_PREVIEW_TOKENS = 500;
@@ -18,7 +18,6 @@ export const MAX_HTML_PREVIEW_TOKENS = 500;
 const MAX_MINT_BODY_BYTES = 64 * 1024;
 const HTML_EXT_RE = /\.html?$/i;
 const PREVIEW_PATH = /^\/api\/preview-html\/([0-9a-f]{48})(?:\/(.*))?$/;
-const KB_IGNORED_SEGMENTS = new Set([".git", ".syn-memory", ".vault-index", ".ds_store", "node_modules"]);
 
 const STATIC_ASSET_MIME_TYPES: Record<string, string> = {
   html: "text/html; charset=utf-8",
@@ -85,7 +84,7 @@ function assertSafeRelativePath(rel: string) {
 function hasIgnoredKbSegment(relPath: string): boolean {
   const parts = relPath.replace(/\\/g, "/").split("/");
   return parts.some(
-    (seg) => !seg || seg === "." || seg === ".." || KB_IGNORED_SEGMENTS.has(seg.toLowerCase()) || seg.startsWith("._"),
+    (seg) => !seg || seg === "." || seg === ".." || isIgnoredNodeFilePath(seg),
   );
 }
 
@@ -119,10 +118,16 @@ function assertNoEscapingSymlinkAncestor(rootReal: string, candidatePath: string
 function openVerifiedFile(
   rootReal: string,
   relPath: string,
-  opts: { requireHtml: boolean; extraRootReal?: string },
+  opts: { requireHtml: boolean; extraRootReal?: string; dataDir: string },
 ) {
   assertSafeRelativePath(relPath);
   const candidate = path.join(rootReal, relPath);
+  const guard = (file: string) => {
+    if (isSensitivePath({ dir: opts.dataDir }, file, rootReal) || isIgnoredNodeFilePath(path.relative(rootReal, file))) {
+      throw Object.assign(httpError(403, "不能访问密钥、凭据或受保护资源"), { code: FILE_ERROR_CODES.SENSITIVE_PATH });
+    }
+  };
+  guard(candidate);
   assertNoEscapingSymlinkAncestor(rootReal, candidate);
 
   let parentReal: string;
@@ -150,6 +155,7 @@ function openVerifiedFile(
   if (!inside(rootReal, targetReal)) {
     throw httpError(403, "Outside allowed directory");
   }
+  guard(targetReal);
   if (opts.extraRootReal && !inside(opts.extraRootReal, targetReal)) {
     throw httpError(403, "Outside allowed directory");
   }
@@ -179,6 +185,7 @@ function openVerifiedFile(
   try {
     const st = fs.fstatSync(fd);
     const checked = fs.realpathSync(candidate);
+    guard(checked);
     if (!inside(rootReal, checked) || (opts.extraRootReal && !inside(opts.extraRootReal, checked))) {
       throw httpError(403, "Outside allowed directory");
     }
@@ -206,18 +213,6 @@ function openVerifiedFile(
     return { bytes: buf.subarray(0, read), targetReal: checked, mimeType };
   } finally {
     if (!streaming) fs.closeSync(fd);
-  }
-}
-
-function resolveKbRoot(ctx: KernelContext): string | undefined {
-  const rawKbDir = ctx.memory?.kbDir || process.env.SYN_V2_KB_DIR || loadRuntimeSettings(ctx.dir).kbDir;
-  if (!rawKbDir) return undefined;
-  try {
-    if (fs.lstatSync(rawKbDir, { throwIfNoEntry: false })?.isSymbolicLink()) return undefined;
-    const realKb = fs.realpathSync(rawKbDir);
-    return fs.statSync(realKb).isDirectory() ? realKb : undefined;
-  } catch {
-    return undefined;
   }
 }
 
@@ -303,7 +298,7 @@ function resolveMintTarget(ctx: KernelContext, input: z.infer<typeof MintHtmlPre
     if (hasIgnoredKbSegment(input.kbRelPath)) {
       throw httpError(403, "Outside allowed directory");
     }
-    const { targetReal } = openVerifiedFile(kbRoot, input.kbRelPath, { requireHtml: true });
+    const { targetReal } = openVerifiedFile(kbRoot, input.kbRelPath, { requireHtml: true, dataDir: ctx.dir });
     return {
       rootReal: kbRoot,
       htmlDirReal: fs.realpathSync(path.dirname(targetReal)),
@@ -317,7 +312,7 @@ function resolveMintTarget(ctx: KernelContext, input: z.infer<typeof MintHtmlPre
       throw httpError(400, "projectId is required");
     }
     const rootReal = filesRoot(ctx, input.projectId, input.threadId ?? null, input.relPath);
-    const { targetReal } = openVerifiedFile(rootReal, input.relPath, { requireHtml: true });
+    const { targetReal } = openVerifiedFile(rootReal, input.relPath, { requireHtml: true, dataDir: ctx.dir });
     return {
       rootReal,
       htmlDirReal: fs.realpathSync(path.dirname(targetReal)),
@@ -332,6 +327,7 @@ function resolveMintTarget(ctx: KernelContext, input: z.infer<typeof MintHtmlPre
       throw httpError(403, "Outside allowed directory");
     }
     const expanded = raw.startsWith("~/") ? path.join(os.homedir(), raw.slice(2)) : raw;
+    if (isSensitivePath(ctx, expanded)) throw Object.assign(httpError(403, "不能访问密钥、凭据或内核数据目录"), { code: FILE_ERROR_CODES.SENSITIVE_PATH });
     if ((path.win32.isAbsolute(expanded) && !path.isAbsolute(expanded)) || !path.isAbsolute(expanded)) {
       throw httpError(403, "Outside allowed directory");
     }
@@ -356,7 +352,7 @@ function resolveMintTarget(ctx: KernelContext, input: z.infer<typeof MintHtmlPre
         missingInAllowedTree = true;
         continue;
       }
-      const { targetReal } = openVerifiedFile(rootReal, check.relPath, { requireHtml: true });
+      const { targetReal } = openVerifiedFile(rootReal, check.relPath, { requireHtml: true, dataDir: ctx.dir });
       return {
         rootReal,
         htmlDirReal: fs.realpathSync(path.dirname(targetReal)),
@@ -517,7 +513,7 @@ export function createHtmlPreviewHandler(ctx: KernelContext, options: HtmlPrevie
 
     let served: ReturnType<typeof openVerifiedFile>;
     if (!subpath) {
-      served = openVerifiedFile(grant.rootReal, grant.relPath, { requireHtml: true });
+      served = openVerifiedFile(grant.rootReal, grant.relPath, { requireHtml: true, dataDir: ctx.dir });
     } else {
       const relSubpath = decodeSubresourceRelPath(subpath);
       const htmlDirCurrent = fs.realpathSync(grant.htmlDirReal);
@@ -526,6 +522,7 @@ export function createHtmlPreviewHandler(ctx: KernelContext, options: HtmlPrevie
       }
       served = openVerifiedFile(htmlDirCurrent, relSubpath, {
         requireHtml: false,
+        dataDir: ctx.dir,
         extraRootReal: grant.rootReal,
       });
     }

@@ -277,8 +277,6 @@ export const getBotRecipe = (nodeId: string, ...args: Parameters<RemoteKernelCli
   client(nodeId).getBotRecipe(...args);
 export const saveBotRecipe = (nodeId: string, ...args: Parameters<RemoteKernelClient["saveBotRecipe"]>) =>
   client(nodeId).saveBotRecipe(...args);
-export const sendBotMessage = (nodeId: string, ...args: Parameters<RemoteKernelClient["sendBotMessage"]>) =>
-  client(nodeId).sendBotMessage(...args);
 export const resetBot = (nodeId: string, ...args: Parameters<RemoteKernelClient["resetBot"]>) =>
   client(nodeId).resetBot(...args);
 export const resolveNotification = (

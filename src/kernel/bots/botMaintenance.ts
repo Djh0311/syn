@@ -20,10 +20,9 @@ import { FILE_ERROR_CODES } from "../../shared/fileLinkProtocol";
 import { httpError, now, type IndexDb } from "../db";
 import { classifyUserTranscriptItem } from "../agent/userOriginPolicy";
 import type { EventBus } from "../eventBus";
-import { inside, isManagedAttachmentPath, readProjectFile, writeVerifiedAttachmentFile } from "../filePreview";
-import { effectiveThreadCwd } from "../gitWorktree";
 import type { TranscriptStore } from "../transcriptStore";
 import type { BotBindingMeta } from "./bindings";
+export { deliverBotMessageTurn } from "./botMessageDelivery";
 import {
   BOT_MEMORY_MAX_BYTES,
   HANDOFF_PROMPT,
@@ -42,74 +41,6 @@ export const DEFAULT_ROLLOVER_RATIO = 0.35;
 export const DEFAULT_IDLE_ROLLOVER_THRESHOLD_MS = 2 * 60 * 60 * 1000;
 export const DEFAULT_IDLE_TOKEN_THRESHOLD = 1;
 export const ESTIMATED_CONTEXT_WINDOW = 200000;
-
-function isNotFoundFileErr(err: unknown): boolean {
-  const e = err as { code?: string; status?: number };
-  return e?.status === 404 || e?.code === "ENOENT" || e?.code === FILE_ERROR_CODES.NOT_FOUND;
-}
-
-function syncMainAttachmentsToWorktree(
-  project: ProjectRecord,
-  wt: WorktreeMeta,
-  attachments: NonNullable<SendBotMessageRequest["attachments"]>,
-): void {
-  let mainCwd: string, wtCwd: string;
-  try {
-    mainCwd = fs.realpathSync(project.cwd);
-    wtCwd = fs.realpathSync(effectiveThreadCwd(project.cwd, wt));
-  } catch (err) {
-    throw Object.assign(httpError(409, `助手工作副本不可用，已中止发送：${err instanceof Error ? err.message : String(err)}`), { code: FILE_ERROR_CODES.WORKTREE_UNAVAILABLE });
-  }
-  if (wtCwd === mainCwd) return;
-  for (const att of attachments) {
-    if (!att.relPath.startsWith(".syn/attachments/")) continue;
-    if (!isManagedAttachmentPath(att.relPath)) {
-      throw Object.assign(httpError(403, `附件路径不合法，已中止发送：${att.relPath}`), { code: FILE_ERROR_CODES.OUTSIDE_SCOPE });
-    }
-    const savedName = att.relPath.slice(".syn/attachments/".length);
-    const synDir = path.join(wtCwd, ".syn");
-    const attDir = path.join(synDir, "attachments");
-    const literalTarget = path.join(attDir, savedName);
-    for (const dirPath of [synDir, attDir]) {
-      const dirSt = fs.lstatSync(dirPath, { throwIfNoEntry: false });
-      if (dirSt && (dirSt.isSymbolicLink() || !dirSt.isDirectory())) {
-        throw Object.assign(httpError(403, `工作副本附件目录不安全，已中止发送：${att.relPath}`), { code: FILE_ERROR_CODES.OUTSIDE_SCOPE });
-      }
-    }
-    const targetSt = fs.lstatSync(literalTarget, { throwIfNoEntry: false });
-    if (targetSt) {
-      let resolvedTarget = "";
-      try { resolvedTarget = fs.realpathSync(literalTarget); }
-      catch (err) { console.warn("[BotManager] attachment realpath check failed:", err); }
-      if (targetSt.isSymbolicLink() || !targetSt.isFile() || targetSt.nlink > 1 || resolvedTarget !== literalTarget || !inside(wtCwd, literalTarget)) {
-        throw Object.assign(httpError(403, `工作副本附件路径不安全，已中止发送：${att.relPath}`), { code: FILE_ERROR_CODES.OUTSIDE_SCOPE });
-      }
-    }
-    let mainBytes: Buffer | undefined;
-    try { mainBytes = readProjectFile(mainCwd, project.projectId, att.relPath, true).bytes; }
-    catch (err) { if (!isNotFoundFileErr(err)) throw err; }
-    let wtBytes: Buffer | undefined;
-    try { wtBytes = readProjectFile(wtCwd, project.projectId, att.relPath, true).bytes; }
-    catch (err) { if (!isNotFoundFileErr(err)) throw err; }
-    if (!mainBytes) {
-      if (wtBytes) continue;
-      throw Object.assign(httpError(404, `原附件缺失或无法读取，已中止发送首句：${att.name || att.relPath}`), { code: FILE_ERROR_CODES.NOT_FOUND });
-    }
-    if (!wtBytes) {
-      try { writeVerifiedAttachmentFile(wtCwd, savedName, mainBytes); }
-      catch (err) { throw Object.assign(httpError(500, `附件同步到工作副本失败，已中止发送：${att.name || att.relPath}`), { code: FILE_ERROR_CODES.WORKTREE_UNAVAILABLE, cause: err }); }
-      continue;
-    }
-    if (wtBytes.equals(mainBytes)) continue;
-    const staged = writeVerifiedAttachmentFile(wtCwd, `.sync-${randomUUID()}-${savedName}`, mainBytes);
-    try {
-      fs.renameSync(staged.absPath, literalTarget);
-    } catch (err) {
-      try { fs.unlinkSync(staged.absPath); } catch (cleanupErr) { console.warn("[BotManager] staged attachment cleanup failed:", cleanupErr); }
-      throw Object.assign(httpError(500, `附件覆盖同步到工作副本失败，已中止发送：${att.name || att.relPath}`), { code: FILE_ERROR_CODES.WORKTREE_UNAVAILABLE, cause: err });
-    }
-  }
-}
 
 export function automationAllowed(entry: AcpEntryDescriptor): boolean {
   if (entry.id === "devin" || entry.id === "devin-cli") return false;
@@ -693,7 +624,19 @@ export async function runIdleSweepCycle(opts: {
         queues.delete(bot.botId);
       }
     });
-    await Promise.allSettled(deliveries.values());
+    const settledDeliveries = await Promise.allSettled(deliveries.values());
+    const rejectedErrors = settledDeliveries
+      .filter((entry): entry is PromiseRejectedResult => entry.status === "rejected")
+      .map((entry) => String(entry.reason));
+    if (rejectedErrors.length) {
+      const summary = `维护期排队消息投递失败(${rejectedErrors.length}条): ${rejectedErrors[0]}`;
+      console.warn(`[BotManager] idle rollover queued delivery failed for bot=${candidate.botId}:`, rejectedErrors);
+      const latest = findBot(candidate.botId);
+      if (canWrite() && latest) {
+        const running = latest.status === "running" || Boolean(latest.activeThreadId && isThreadBusy(latest.activeThreadId));
+        patchBot(candidate.botId, { ...(running ? {} : { status: "error" }), lastError: summary });
+      }
+    }
   }
 }
 
@@ -794,8 +737,22 @@ export async function settleBotPrimaryThread(opts: {
       }
     }
   });
+  const deliveryErrors: unknown[] = [];
   for (const result of await Promise.allSettled(deliveries.values())) {
-    if (result.status === "rejected") errors.push(result.reason);
+    if (result.status === "rejected") {
+      errors.push(result.reason);
+      deliveryErrors.push(result.reason);
+    }
+  }
+  if (deliveryErrors.length) {
+    const latest = findBot(id);
+    if (latest) {
+      const running = latest.status === "running" || Boolean(latest.activeThreadId && isThreadBusy(latest.activeThreadId));
+      patchBot(id, {
+        ...(running ? {} : { status: "error" }),
+        lastError: `维护期排队消息投递失败(${deliveryErrors.length}条): ${String(deliveryErrors[0])}`,
+      });
+    }
   }
   if (errors.length) throw new AggregateError(errors, "机器人维护或消息投递失败");
 }
@@ -1065,112 +1022,6 @@ export function updateBotRecordInStore(opts: {
     }
   }
   return updated;
-}
-
-export async function deliverBotMessageTurn(opts: {
-  id: string;
-  bot: BotRecord;
-  thread: ThreadRecord;
-  req: SendBotMessageRequest;
-  appliedPermission: boolean;
-  db: IndexDb;
-  isThreadBusy: (threadId: string) => boolean;
-  setThreadPermission?: (threadId: string, mode: NonNullable<SendBotMessageRequest["permissionMode"]>) => void;
-  startThreadTurn: (args: {
-    thread: ThreadRecord;
-    text: string;
-    requestId?: string;
-    attachments?: SendBotMessageRequest["attachments"];
-    effort?: SendBotMessageRequest["effort"];
-    creationSource?: SendBotMessageRequest["creationSource"]; createdBy?: SendBotMessageRequest["createdBy"];
-    workflowIds?: string[];
-    referencedThreadIds?: string[];
-  }) => Promise<{ runId: string }>;
-  enqueueThreadTurn: (args: {
-    threadId: string;
-    text: string;
-    requestId: string;
-    attachments?: SendBotMessageRequest["attachments"];
-    effort?: SendBotMessageRequest["effort"];
-    creationSource?: SendBotMessageRequest["creationSource"]; createdBy?: SendBotMessageRequest["createdBy"];
-    workflowIds?: string[];
-    referencedThreadIds?: string[];
-  }) => Promise<{ runId: string }>;
-  patchBot: (id: string, values: Partial<BotRecord>) => BotRecord;
-  worktree?: WorktreeMeta;
-}): Promise<SendBotMessageResponse> {
-  const {
-    id,
-    bot,
-    thread,
-    req,
-    appliedPermission,
-    db,
-    isThreadBusy,
-    setThreadPermission,
-    startThreadTurn,
-    enqueueThreadTurn,
-    patchBot,
-  } = opts;
-  if (req.permissionMode && !appliedPermission) {
-    if (isThreadBusy(thread.threadId)) throw httpError(409, "助手正在运行，等本轮结束后再修改权限");
-    setThreadPermission!(thread.threadId, req.permissionMode);
-  }
-  const project = (() => {
-    try { return db.project(thread.projectId); } catch { return undefined; }
-  })();
-  const activeWorktree = opts.worktree ?? (thread as ThreadRecord & { worktree?: WorktreeMeta }).worktree;
-  if (req.attachments?.length && project && activeWorktree?.status === "active") {
-    syncMainAttachmentsToWorktree(project, activeWorktree, req.attachments);
-  }
-  const sourceOrigin = project
-    ? { machineId: project.machineId, projectId: thread.projectId, threadId: thread.threadId }
-    : { projectId: thread.projectId, threadId: thread.threadId };
-  const stampedAttachments = req.attachments?.map((att) => (att.sourceOrigin ? att : { ...att, sourceOrigin }));
-  const queued = isThreadBusy(thread.threadId);
-  const composedText =
-    req.docRef?.relPath && !req.text.includes(`【引用知识库：${req.docRef.relPath}】`)
-      ? `【引用知识库：${req.docRef.relPath}】\n（可用 kb_read 工具或 syn kb read ${JSON.stringify(req.docRef.relPath)} 读取全文）\n${req.text.trim() || "请基于这篇文档给我梳理结论和下一步建议"}`
-      : req.text;
-  const turnExtras = {
-    ...(req.effort !== undefined ? { effort: req.effort } : bot.effort !== undefined ? { effort: bot.effort } : {}),
-    ...(req.createdBy ? { createdBy: req.createdBy } : {}),
-    ...(req.workflowIds?.length ? { workflowIds: req.workflowIds } : {}),
-    ...(req.referencedThreadIds?.length ? { referencedThreadIds: req.referencedThreadIds } : {}),
-  };
-  try {
-    const { runId } = queued
-      ? await enqueueThreadTurn({
-          threadId: thread.threadId,
-          text: composedText,
-          requestId: req.requestId,
-          attachments: stampedAttachments,
-          creationSource: req.creationSource ?? "bot",
-          ...turnExtras,
-        })
-      : await startThreadTurn({
-          thread,
-          text: composedText,
-          requestId: req.requestId,
-          attachments: stampedAttachments,
-          creationSource: req.creationSource ?? "bot",
-          ...turnExtras,
-        });
-    const response: SendBotMessageResponse = {
-      bot: patchBot(id, { status: "running", lastError: null }),
-      thread,
-      runId,
-      queued,
-      deduplicated: false,
-    };
-    db.sql
-      .prepare("INSERT INTO idempotency_requests(thread_id, request_id, run_id, response_json, created_at) VALUES(?,?,?,?,?)")
-      .run("bot:" + id, req.requestId, runId, JSON.stringify(response), now());
-    return response;
-  } catch (error) {
-    patchBot(id, { status: "error", lastError: String(error) });
-    throw error;
-  }
 }
 
 

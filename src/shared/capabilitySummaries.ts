@@ -93,6 +93,7 @@ export const CAPABILITY_SUMMARIES: Readonly<Record<string, string>> = {
   list_threads: "列出对话列表，可按 projectId 过滤",
   read_thread:
     "读取对话详情与消息记录；支持 tail + beforeItemId 分页、maxChars 单条限长、itemId + around 邻近回读，或 userOnly=true 提取全部完整用户原话",
+  spawn_subagent: "创建受控子代理并立即投递主管任务书；非敏感任务默认使用纯苦力按序池（参数：task，可选 projectId、parentThreadId、workflowIds）",
   create_thread: "在项目中新建对话（参数：projectId, entryId）",
   send_message:
     "向对话发送消息（支持可选 delivery: auto 自动｜steer 立即插话/打断｜queue 排队等说完发；默认 auto 输出中排队、思考/调工具中直接插话；参数：threadId, text, delivery?）",
@@ -235,7 +236,7 @@ export function resolveCapabilityModuleId(id: string): string {
   if (/workflow|renewal/.test(id)) return "workflows";
   if (/terminal/.test(id)) return "terminal";
   if (/morning|overview|distill|kb_|startup_context|whoami/.test(id)) return "memory";
-  if (id === "cancel_auto_resume" || /project|thread|file_preview|message/.test(id)) return "conversations";
+  if (id === "spawn_subagent" || id === "cancel_auto_resume" || /project|thread|file_preview|message/.test(id)) return "conversations";
   if (/notification|notify/.test(id)) return "notifications";
   if (/gateway|entries|entry_model_visibility|opencode_auth|official_account|usage/.test(id)) return "gateway";
   if (/node/.test(id)) return "machines";

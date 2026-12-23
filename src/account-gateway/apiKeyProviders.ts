@@ -747,6 +747,7 @@ export async function forwardApiKeyChatCompletion(params: {
   res: ServerResponse;
   sendJson: (res: ServerResponse, data: unknown, status?: number) => void;
   callId: string;
+  requestId?: string;
   turnId?: string;
   nativeProto?: NativeProtocolMatch;
   fetchImpl?: typeof fetch;

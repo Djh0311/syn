@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { MASCOT_BOT_TEMPLATE } from "../../shared/contracts/mascot";
-import { DEFAULT_OPENING_DOCS } from "../../shared/openingDocsDefaults";
 import type {
   AcpEntryDescriptor,
   BotRecord,
@@ -22,10 +21,8 @@ import {
   governanceClient,
   handleNodeSnapshot,
   loadBotThreadDetail,
-  queueMessageToNode,
   refreshModels,
   retainBotView,
-  steerMessageToNode,
   submitBotMessage,
   updateThread,
   useWorkbench,
@@ -33,7 +30,7 @@ import {
   type NodeView,
 } from "./workbenchStore";
 
-export type BotDestinationInput = Omit<SendBotMessageRequest, "requestId" | "creationSource" | "permissionMode">;
+export type BotDestinationInput = Omit<SendBotMessageRequest, "requestId" | "creationSource">;
 export type SnapshotThread = KernelSnapshot["threads"][number];
 export type ThreadDisplayActivity = ReturnType<typeof deriveThreadDisplayActivity>;
 
@@ -118,7 +115,7 @@ export async function createAndBindDefaultMascotBot(
 
 /**
  * Shared bot destination & first-turn atomic permission helper.
- * Used directly by ActiveThreadView (botAutoNew) and composed by useBotChatController across all 3 shells.
+ * All deliveries go through submitBotMessage and the bot message endpoint.
  */
 export function useBotDestination(key: string, snap?: KernelSnapshot, bot?: BotRecord) {
   const choice = useComposerEnhancements((s) => s.entries[key]?.botPermission);
@@ -142,33 +139,10 @@ export function useBotDestination(key: string, snap?: KernelSnapshot, bot?: BotR
   }
 
   async function send(nodeId: string, botId: string, input: BotDestinationInput): Promise<SendBotMessageResponse> {
-    const { text, attachments, effort, workflowIds, referencedThreadIds, docRef, openingDocs } = input;
-    const hasCustomOpeningDocs = Boolean(
-      openingDocs &&
-        (openingDocs.whoamiEnabled !== DEFAULT_OPENING_DOCS.whoamiEnabled ||
-          openingDocs.agentsMdEnabled !== DEFAULT_OPENING_DOCS.agentsMdEnabled),
-    );
-    const response =
-      workflowIds?.length || referencedThreadIds?.length || docRef || hasCustomOpeningDocs
-        ? await governanceClient(nodeId).sendBotMessage(botId, {
-            requestId: crypto.randomUUID(),
-            creationSource: "user",
-            text,
-            ...(attachments?.length ? { attachments } : {}),
-            ...(workflowIds?.length ? { workflowIds } : {}),
-            ...(referencedThreadIds?.length ? { referencedThreadIds } : {}),
-            ...(docRef ? { docRef } : {}),
-            ...(openingDocs !== undefined ? { openingDocs } : {}),
-            ...(effort !== undefined ? { effort } : {}),
-            ...(value ? { permissionMode: value } : {}),
-          })
-        : value
-          ? await submitBotMessage(nodeId, botId, text, attachments, effort, value)
-          : effort !== undefined
-            ? await submitBotMessage(nodeId, botId, text, attachments, effort)
-            : "attachments" in input
-              ? await submitBotMessage(nodeId, botId, text, attachments)
-              : await submitBotMessage(nodeId, botId, text);
+    const response = await submitBotMessage(nodeId, botId, {
+      ...input,
+      ...(input.permissionMode === undefined && value ? { permissionMode: value } : {}),
+    });
     if (choice && getComposerEntry(key).botPermission === choice) setComposerBotPermission(key);
     return response;
   }
@@ -308,7 +282,7 @@ export function useBotChatController(opts: BotChatControllerOptions): BotChatCon
   const botProject = snap?.projects.find((p) => p.projectId === botProjectId && !p.isSystem);
   const hasWorktree = Boolean(bot?.useWorktree || displayThread?.worktree?.status === "active");
   const canLiveThreadSend = Boolean(
-    online && bot && bot.mode === "persistent" && activeThread && !needsApproval && !isDraftFirstTurn && !destination.value,
+    online && bot?.supportsMessageSteer && bot.mode === "persistent" && activeThread && !needsApproval && !isDraftFirstTurn && !destination.value,
   );
 
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
@@ -448,11 +422,7 @@ export function useBotChatController(opts: BotChatControllerOptions): BotChatCon
           threadId: pre.latestActiveThread.threadId,
         };
       }
-
-      const preLiveThread = Boolean(pre.latestCanLiveThread && pre.latestActiveThread && (pre.latestRunning || queued));
-      if (!preLiveThread) {
-        destination.check();
-      }
+      if (!pre.latestRunning) destination.check();
       const uploaded = prepareAttachments ? await prepareAttachments() : destInput.attachments;
       const attArg = uploaded?.length ? uploaded : undefined;
 
@@ -476,43 +446,26 @@ export function useBotChatController(opts: BotChatControllerOptions): BotChatCon
           threadId: post.latestActiveThread.threadId,
         };
       }
-
       const effectiveEffort =
         destInput.effort !== undefined ? destInput.effort : (post.latestBot.effort ?? post.latestActiveThread?.effort ?? undefined);
-      const shouldUseLiveThread = Boolean(post.latestCanLiveThread && post.latestActiveThread && (post.latestRunning || queued));
-
-      if (shouldUseLiveThread && post.latestActiveThread) {
-        const sendLive = queued ? queueMessageToNode : steerMessageToNode;
-        await sendLive(
-          nodeId,
-          post.latestActiveThread.threadId,
-          destInput.text,
-          post.latestActiveThread.entryId,
-          undefined,
-          destInput.workflowIds?.length ? destInput.workflowIds : undefined,
-          destInput.referencedThreadIds?.length ? destInput.referencedThreadIds : undefined,
-          attArg,
-          undefined,
-          effectiveEffort,
-        );
-        return { sent: true, mode: queued ? "queued" : "steered", threadId: post.latestActiveThread.threadId, uploaded: attArg };
-      }
-
       const payload: BotDestinationInput = {
+        ...destInput,
         text: destInput.text,
         ...(attArg ? { attachments: attArg } : "attachments" in destInput ? { attachments: destInput.attachments } : {}),
-        ...(destInput.workflowIds?.length ? { workflowIds: destInput.workflowIds } : {}),
-        ...(destInput.referencedThreadIds?.length ? { referencedThreadIds: destInput.referencedThreadIds } : {}),
-        ...(destInput.docRef ? { docRef: destInput.docRef } : {}),
-        ...(destInput.openingDocs !== undefined ? { openingDocs: destInput.openingDocs } : {}),
         ...(effectiveEffort !== undefined ? { effort: effectiveEffort } : {}),
+        delivery: post.latestRunning ? (queued ? "queue" : "steer") : undefined,
+        ...(isDraftFirstTurn ? { requireFreshSession: true } : {}),
       };
       const response = await destination.send(nodeId, post.latestBot.botId, payload);
+      const activeThreadId =
+        response && "activeThreadId" in response
+          ? (response.activeThreadId ?? undefined)
+          : (response?.bot?.activeThreadId ?? response?.thread?.threadId);
       return {
         sent: true,
         mode: "bot_message",
         response,
-        threadId: response?.thread?.threadId,
+        threadId: activeThreadId,
         uploaded: attArg,
       };
     } finally {

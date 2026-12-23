@@ -34,7 +34,7 @@ import {
   inspectPromptAttachments,
   saveAssistantImageAttachmentDetailed,
 } from "../filePreview";
-import { buildWorkflowPromptPrefix } from "../memory/workflows";
+import { buildSanitizedPureLaborWorkflowPrefix, buildWorkflowPromptPrefix } from "../memory/workflows";
 import { recordTurn, turnPrice } from "../usage/turnLedger";
 import { applyRuntimeUpdate, ensureStrictHostControlledPermission } from "./configOptions";
 import { invalidateContextUsage, recordMeasuredContextUsage } from "./contextUsageState";
@@ -239,7 +239,7 @@ export function dispatchTurn(host: EngineHost, id: string, req: TurnRequest, run
   void host.launch(
     thread,
     entry,
-    (isPureLaborThreadModel(host.dir, thread, entry) ? "" : buildWorkflowPromptPrefix(req.workflows ?? [])) + (prefix ? prefix + "\n\n---\n\n" : "") + req.text,
+    (isPureLaborThreadModel(host.dir, thread, entry) ? buildSanitizedPureLaborWorkflowPrefix(req.workflows ?? []) : buildWorkflowPromptPrefix(req.workflows ?? [])) + (prefix ? prefix + "\n\n---\n\n" : "") + req.text,
     false,
     { ...req, ...(trustedRetryOfVal ? { retryOf: trustedRetryOfVal } : { retryOf: undefined }), rawText: req.text, runId },
   );
@@ -1105,7 +1105,7 @@ function finalizeExecutedTurn(
     const elapsed = Date.now() - s.turn.start;
     const model = s.turn.actualModel ?? s.model ?? thread.modelId ?? null;
     const config = host.getRoutePaths()?.config ?? process.env.MAGPIE_CONFIG_DIR ?? configHome;
-    const { route, event } = resolveTurnRouteAttribution(host, id, thread, entry, s, s.turn, model, opts, internal);
+    const { route, event, receiptCallIds = [], receiptRequestIds = [] } = resolveTurnRouteAttribution(host, id, thread, entry, s, s.turn, model, opts, internal);
     try {
       if (route && !internal) {
         s.turn.assistant.routeAttribution = host.routeBinding.recordTurnRoute(id, entry.id, route, s.sid ?? thread.acpSessionId, config);
@@ -1114,8 +1114,8 @@ function finalizeExecutedTurn(
       s.turn.assistant.turnUsage = recordTurn(
         host.dir,
         {
-          id: s.turn.runId, turnId: s.turn.turnId, callIds: [...s.turn.callIds],
-          threadId: id, projectId: thread.projectId, entryId: entry.id, model,
+          id: s.turn.runId, turnId: s.turn.turnId, callIds: [...new Set([...s.turn.callIds, ...receiptCallIds])],
+          synCallId: receiptCallIds[0], requestIds: receiptRequestIds, threadId: id, projectId: thread.projectId, entryId: entry.id, model,
           effort: s.effort ?? null, durationMs: elapsed, status: s.outcome, retryCount: opts.resume?.retryCount ?? 0,
           ...(roomLedger
             ? {

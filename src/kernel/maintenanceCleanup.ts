@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -6,6 +7,8 @@ import type { AuditStore } from "./auditStore";
 import { CURRENT_DB_SCHEMA_VERSION, type IndexDb } from "./db";
 import { hasActiveProjectVerifyRuns } from "./harness/projectVerifyStore";
 import type { TrashItem, TrashStore } from "./trashStore";
+import type { ConversationMeta } from "./conversationMeta";
+import { FleetJobStoreSchema } from "./upgrade/fleetJobStore";
 
 export const DEFAULT_LOCAL_ARTIFACT_MAX_AGE_MS = 30 * 86_400_000;
 
@@ -29,6 +32,9 @@ export interface PurgeExpiredLocalArtifactsOptions {
   trash?: Pick<TrashStore, "list">;
   db?: CleanupDbLike;
   activeVerifyProjectIds?: ReadonlySet<string>;
+  meta?: Pick<ConversationMeta, "read">;
+  /** Complete set of running, queued or otherwise busy thread IDs from the live engine. */
+  activeThreadIds?: ReadonlySet<string>;
 }
 
 export interface PurgeExpiredLocalArtifactsResult {
@@ -43,6 +49,10 @@ export interface PurgeExpiredLocalArtifactsResult {
     dbSnapshots: number;
     governanceSnapshots: number;
     settingsSnapshots: number;
+    logs: number;
+    runtimeCache: number;
+    orphanWorktrees: number;
+    upgradeStaging: number;
     total: number;
   };
 }
@@ -97,8 +107,8 @@ function isSafeRegularFile(targetPath: string, realRoot: string): fs.Stats | nul
  * Recursively verify that `targetPath` (file or directory) contains zero symlinks,
  * stays inside `realRoot`, and EVERY file and subdirectory under it has `mtimeMs < cutoffMs`.
  */
-function isTreeCompletelyExpired(targetPath: string, realRoot: string, cutoffMs: number, depth = 0): boolean {
-  if (depth > 32) return false;
+function isTreeCompletelyExpired(targetPath: string, realRoot: string, cutoffMs: number, depth = 0, protectNames = false): boolean {
+  if (depth > 32 || (protectNames && PROTECTED_ARTIFACT_NAME.test(path.basename(targetPath)))) return false;
   const st = fs.lstatSync(targetPath, { throwIfNoEntry: false });
   if (!st || st.isSymbolicLink()) return false;
   let realTarget: string;
@@ -126,7 +136,7 @@ function isTreeCompletelyExpired(targetPath: string, realRoot: string, cutoffMs:
   for (const entry of entries) {
     if (entry.isSymbolicLink()) return false;
     const childPath = path.join(realTarget, entry.name);
-    if (!isTreeCompletelyExpired(childPath, realRoot, cutoffMs, depth + 1)) {
+    if (!isTreeCompletelyExpired(childPath, realRoot, cutoffMs, depth + 1, protectNames)) {
       return false;
     }
   }
@@ -369,9 +379,249 @@ function readProtectedAuditSnapshots(
   }
 }
 
+const PROTECTED_ARTIFACT_NAME = /^(?:backup|pi-v4-backup-|kernel\.sqlite|versions$|threads$|bots$|keystore$|secrets$|knowledge$|kb$)/i;
+const ACTIVE_RUNTIME_NAME = /(?:^|[._-])(?:active|running|current|session|run|worker|daemon|heartbeat|control)(?:[._-]|$)|\.(?:sock|pid|lock)(?:$|[._-])/i;
+const CACHE_DIRECTORY_NAME = /^(?:cache|caches|tmp|temp)(?:[._-][a-z0-9._-]+)?$/i;
+
+/** Keep new cleanup categories in this module and recheck every ancestor before removal. */
+function purgeAdditionalArtifacts(
+  realRoot: string, options: PurgeExpiredLocalArtifactsOptions, result: PurgeExpiredLocalArtifactsResult, nowMs: number,
+): void {
+  const { cutoffMs, dryRun } = result;
+  const list = (segments: string[]): fs.Dirent[] => {
+    const target = resolveSafeExistingPath(realRoot, segments);
+    if (!target?.stat.isDirectory()) return [];
+    return fs.readdirSync(target.fullPath, { withFileTypes: true });
+  };
+  const note = (segments: string[], category: "logs" | "runtimeCache" | "orphanWorktrees" | "upgradeStaging") => {
+    result.deleted.push(segments.join("/"));
+    result.counts[category]++;
+  };
+  const removeFile = (segments: string[], category: "logs" | "runtimeCache", cutoff = cutoffMs): boolean => {
+    const target = resolveSafeExistingPath(realRoot, segments);
+    if (!target) return false;
+    const stat = isSafeRegularFile(target.fullPath, realRoot);
+    if (!stat || stat.mtimeMs >= cutoff) return false;
+    if (!dryRun) fs.unlinkSync(target.fullPath);
+    note(segments, category);
+    return true;
+  };
+  const removeTree = (segments: string[], category: "orphanWorktrees" | "upgradeStaging", allowed: () => boolean) => {
+    const target = resolveSafeExistingPath(realRoot, segments);
+    if (!target || !isTreeCompletelyExpired(target.fullPath, realRoot, cutoffMs, 0, true) || !allowed()) return;
+    const recheck = resolveSafeExistingPath(realRoot, segments);
+    if (!recheck || !isTreeCompletelyExpired(recheck.fullPath, realRoot, cutoffMs, 0, true)) return;
+    if (!dryRun) {
+      if (recheck.stat.isDirectory()) fs.rmSync(recheck.fullPath, { recursive: true, force: false });
+      else fs.unlinkSync(recheck.fullPath);
+    }
+    note(segments, category);
+  };
+  const attempt = (category: string, action: () => void) => {
+    try { action(); } catch (error) {
+      console.warn("[maintenanceCleanup] 清理类别读取或操作失败，已停止该类别:", category, error);
+      result.skipped.push({ category, reason: "无法安全确认文件或状态，已跳过" });
+    }
+  };
+
+  // Ordinary logs only; today's local and UTC date-labelled logs remain protected even if backdated.
+  attempt("logs", () => {
+    const today = new Date(nowMs);
+    const dayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+    const localDate = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+    const dates = [localDate, today.toISOString().slice(0, 10)].flatMap(date => [date, date.replaceAll("-", "")]);
+    const scan = (segments: string[], depth = 0) => {
+      if (depth > 8) return;
+      for (const entry of list(segments)) {
+        if (entry.isSymbolicLink() || PROTECTED_ARTIFACT_NAME.test(entry.name) || ACTIVE_RUNTIME_NAME.test(entry.name) || dates.some(date => entry.name.includes(date))) continue;
+        const child = [...segments, entry.name];
+        if (entry.isDirectory()) scan(child, depth + 1);
+        else if (entry.isFile() && /\.(?:log|jsonl|txt)(?:\.\d+)?$/i.test(entry.name)) removeFile(child, "logs", Math.min(cutoffMs, dayStart));
+      }
+    };
+    scan(["logs"]);
+  });
+
+  // Only named temporary/cache locations; runtime/labor and isolated agent homes are intentionally absent.
+  attempt("runtime-cache", () => {
+    const scan = (segments: string[], insideCache: boolean, depth = 0): boolean => {
+      if (depth > 12) return false;
+      const before = resolveSafeExistingPath(realRoot, segments);
+      if (!before?.stat.isDirectory()) return false;
+      let empty = true;
+      for (const entry of list(segments)) {
+        if (entry.isSymbolicLink() || PROTECTED_ARTIFACT_NAME.test(entry.name) || ACTIVE_RUNTIME_NAME.test(entry.name)) { empty = false; continue; }
+        const child = [...segments, entry.name];
+        if (entry.isDirectory()) {
+          if (!(insideCache || CACHE_DIRECTORY_NAME.test(entry.name)) || !scan(child, true, depth + 1)) empty = false;
+        } else {
+          const candidate = entry.isFile() && (insideCache
+            ? /\.(?:tmp|temp|cache|json|jsonl|txt|bin|dat)$/i.test(entry.name)
+            : /^(?:tmp|temp|cache)[._-].*\.(?:tmp|temp|cache|json|txt|bin|dat)$/i.test(entry.name) || /\.(?:tmp|temp|cache)$/i.test(entry.name));
+          if (!candidate || !removeFile(child, "runtimeCache")) empty = false;
+        }
+      }
+      if (!insideCache || !empty || before.stat.mtimeMs >= cutoffMs) return false;
+      const recheck = resolveSafeExistingPath(realRoot, segments);
+      if (!recheck?.stat.isDirectory() || recheck.stat.ino !== before.stat.ino || recheck.stat.dev !== before.stat.dev) return false;
+      if (!dryRun) {
+        if (fs.readdirSync(recheck.fullPath).length) return false;
+        fs.rmdirSync(recheck.fullPath);
+      }
+      note(segments, "runtimeCache");
+      return true;
+    };
+    scan(["runtime"], false);
+  });
+
+  attempt("orphan-worktrees", () => {
+    const root = ["modules", "conversations", "worktrees"];
+    if (!resolveSafeExistingPath(realRoot, root)) return;
+    if (!options.meta || !options.activeThreadIds) {
+      result.skipped.push({ category: "orphan-worktrees", reason: "缺少可信 meta 或活跃线程集合，fail-closed 跳过" });
+      return;
+    }
+    const metaFile = resolveSafeExistingPath(realRoot, ["modules", "conversations", "preferences.json"]);
+    if (!metaFile || !isSafeRegularFile(metaFile.fullPath, realRoot)) {
+      result.skipped.push({ category: "orphan-worktrees", reason: "conversations 元数据文件缺失或不可信，fail-closed 跳过" });
+      return;
+    }
+    const dbThreadIds = (() => {
+      if (!options.db) return null;
+      try {
+        if ("threads" in options.db && typeof (options.db as { threads?: unknown }).threads === "function") {
+          return new Set(((options.db as Pick<IndexDb, "threads">).threads()).map(t => t.threadId));
+        }
+        if ("sql" in options.db) {
+          const rows = options.db.sql.prepare("SELECT thread_id FROM threads").all() as Array<{ thread_id?: unknown }>;
+          return new Set(rows.map(r => String(r.thread_id ?? "")).filter(Boolean));
+        }
+      } catch (err) {
+        console.warn("[maintenanceCleanup] 读取 db 线程集合失败，fail-closed 跳过 orphan-worktrees:", err);
+      }
+      return undefined;
+    })();
+    if (dbThreadIds === undefined) {
+      result.skipped.push({ category: "orphan-worktrees", reason: "无法读取数据库线程归属，fail-closed 跳过" });
+      return;
+    }
+    const isDirtyWorktree = (fullPath: string): boolean => {
+      if (!fs.existsSync(path.join(fullPath, ".git"))) return false;
+      try {
+        const status = execFileSync("git", ["-C", fullPath, "status", "--porcelain"], {
+          encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"],
+        });
+        return status.trim().length > 0;
+      } catch {
+        // Fail-closed: if git status cannot confirm a clean worktree, preserve it.
+        return true;
+      }
+    };
+    const allowed = (threadId: string, fullPath: string) => {
+      const state = options.meta!.read();
+      if (state.unreadable !== false || !state.threads || options.activeThreadIds!.has(threadId)) return false;
+      const own = state.threads[threadId]?.worktree;
+      if (own && !(own.status === "discarded" || (own.status === "merged" && own.cleanupStatus === "cleaned"))) return false;
+      if (!own && dbThreadIds?.has(threadId)) return false;
+      for (const [id, row] of Object.entries(state.threads)) {
+        const worktree = row.worktree;
+        if (!worktree || (worktree.status !== "active" && worktree.status !== "handed_off" && !options.activeThreadIds!.has(id))) continue;
+        if (!path.isAbsolute(worktree.path)) return false;
+        const protectedPath = path.resolve(worktree.path);
+        if (protectedPath === fullPath || isInsideRealRoot(fullPath, protectedPath) || isInsideRealRoot(protectedPath, fullPath)) return false;
+      }
+      if (isDirtyWorktree(fullPath)) return false;
+      return true;
+    };
+    // Verify metadata before even scanning any copies.
+    const initial = options.meta.read();
+    if (initial.unreadable !== false || !initial.threads) {
+      result.skipped.push({ category: "orphan-worktrees", reason: "meta 不可读，fail-closed 跳过" });
+      return;
+    }
+    for (const project of list(root)) {
+      if (!project.isDirectory() || project.isSymbolicLink() || PROTECTED_ARTIFACT_NAME.test(project.name)) continue;
+      for (const thread of list([...root, project.name])) {
+        if (!thread.isDirectory() || thread.isSymbolicLink() || PROTECTED_ARTIFACT_NAME.test(thread.name)) continue;
+        const segments = [...root, project.name, thread.name];
+        removeTree(segments, "orphanWorktrees", () => allowed(thread.name, path.join(realRoot, ...segments)));
+      }
+    }
+  });
+
+  attempt("upgrade-staging", () => {
+    const hasCandidates = ["staging", "staged", "jobs"].some(folder => resolveSafeExistingPath(realRoot, ["upgrade", folder]));
+    if (!hasCandidates) return;
+    const readJson = (segments: string[]): Record<string, unknown> => {
+      const target = resolveSafeExistingPath(realRoot, segments);
+      if (!target || !isSafeRegularFile(target.fullPath, realRoot) || target.stat.size > 2 * 1024 * 1024) throw Error("升级状态文件缺失或异常");
+      const value: unknown = JSON.parse(fs.readFileSync(target.fullPath, "utf8"));
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("升级状态结构异常");
+      return value as Record<string, unknown>;
+    };
+    const protection = () => {
+      const fleet = FleetJobStoreSchema.parse(readJson(["upgrade", "fleet-job.json"]));
+      const state = readJson(["upgrade", "state.json"]);
+      if (!(typeof state.activeVersion === "string" || state.activeVersion === null) ||
+          !(typeof state.previousVersion === "string" || state.previousVersion === null)) throw Error("升级状态缺少有效版本信息");
+      const terminal = new Set(["succeeded", "rolled_back", "failed", "idle", "completed"]);
+      const busy = (fleet.activeJob && !terminal.has(fleet.activeJob.status)) || fleet.updaterPid !== undefined ||
+        fleet.history.some(job => !terminal.has(job.status)) ||
+        (state.status !== undefined && !terminal.has(String(state.status))) ||
+        (state.phase !== undefined && !terminal.has(String(state.phase))) || state.inProgress === true;
+      const protectedNames = new Set<string>();
+      for (const name of [state.activeVersion, state.previousVersion, state.targetVersion, fleet.activeJob?.targetVersion, fleet.activeJob?.jobId, fleet.updaterJobId]) {
+        if (typeof name === "string" && name) protectedNames.add(name.replace(/^v(?=\d)/, ""));
+      }
+      return { busy, protectedNames };
+    };
+    const initial = protection();
+    if (initial.busy) {
+      result.skipped.push({ category: "upgrade-staging", reason: "升级尚未结束，已跳过" });
+      return;
+    }
+    const containsProtectedMetadata = (segments: string[], names: ReadonlySet<string>, depth = 0): boolean => {
+      if (depth > 16) return true;
+      const target = resolveSafeExistingPath(realRoot, segments);
+      if (!target) return true;
+      if (target.stat.isDirectory()) return list(segments).some(entry => containsProtectedMetadata([...segments, entry.name], names, depth + 1));
+      if (!/\.json$/i.test(segments.at(-1)!)) return false;
+      const metadata = readJson(segments);
+      const scan = (value: unknown, level = 0): boolean => {
+        if (level > 16) return true;
+        if (!value || typeof value !== "object") return false;
+        return Object.entries(value).some(([key, child]) => {
+          if (/^(?:targetVersion|activeVersion|version|jobId)$/i.test(key) && typeof child === "string" && names.has(child.replace(/^v(?=\d)/, ""))) return true;
+          if (/^(?:status|phase)$/i.test(key) && typeof child === "string" && /^(?:pending|running|staging|applying|switching|verifying|rolling_back)$/.test(child)) return true;
+          return scan(child, level + 1);
+        });
+      };
+      return scan(metadata);
+    };
+    for (const folder of ["staging", "staged", "jobs"]) {
+      for (const entry of list(["upgrade", folder])) {
+        if (entry.isSymbolicLink() || PROTECTED_ARTIFACT_NAME.test(entry.name) || ACTIVE_RUNTIME_NAME.test(entry.name)) continue;
+        removeTree(["upgrade", folder, entry.name], "upgradeStaging", () => {
+          const guard = protection();
+          if (guard.busy || [...guard.protectedNames].some(name => entry.name.includes(name))) return false;
+          if (containsProtectedMetadata(["upgrade", folder, entry.name], guard.protectedNames)) return false;
+          // Job specs can have UUID filenames while pointing at the currently selected version.
+          if (folder === "jobs") {
+            if (!entry.isFile() || !entry.name.endsWith(".json")) return false;
+            const spec = readJson(["upgrade", folder, entry.name]);
+            if (typeof spec.targetVersion !== "string") return false;
+            if (guard.protectedNames.has(spec.targetVersion.replace(/^v(?=\d)/, ""))) return false;
+          }
+          return true;
+        });
+      }
+    }
+  });
+}
+
 /**
  * Safely purge strictly whitelisted expired (>30d by default) local artifacts inside `dataDir`.
- * Never touches KB, user projects, `kernel.sqlite*`, `threads`, `bots`, `versions`, `upgrade`,
+ * Never touches KB, user projects, `kernel.sqlite*`, `threads`, `bots`, `versions`, upgrade backups/state,
  * `keystore`, `secrets`, `modules/memory/results`, `modules/migrations/backups`, or `backup*`.
  */
 export function purgeExpiredLocalArtifacts(
@@ -394,6 +644,10 @@ export function purgeExpiredLocalArtifacts(
       dbSnapshots: 0,
       governanceSnapshots: 0,
       settingsSnapshots: 0,
+      logs: 0,
+      runtimeCache: 0,
+      orphanWorktrees: 0,
+      upgradeStaging: 0,
       total: 0,
     },
   };
@@ -722,12 +976,18 @@ export function purgeExpiredLocalArtifacts(
     }
   }
 
+  purgeAdditionalArtifacts(realRoot, options, result, nowMs);
+
   result.counts.total =
     result.counts.playgroundReports +
     result.counts.toolboxLogs +
     result.counts.harnessVerifyLogs +
     result.counts.dbSnapshots +
     result.counts.governanceSnapshots +
-    result.counts.settingsSnapshots;
+    result.counts.settingsSnapshots +
+    result.counts.logs +
+    result.counts.runtimeCache +
+    result.counts.orphanWorktrees +
+    result.counts.upgradeStaging;
   return result;
 }

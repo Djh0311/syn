@@ -506,7 +506,7 @@ describe("v0.2.7.1 UI Chat, Popovers, Effort & Boundaries", () => {
       ta.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await click(document.querySelector('button[aria-label="发送"]'));
-    expect(submitBotSpy).toHaveBeenCalledWith("n1", "b1", "助手消息", undefined, "high");
+    expect(submitBotSpy).toHaveBeenCalledWith("n1", "b1", expect.objectContaining({ text: "助手消息", effort: "high" }));
 
     // SpotlightApp placeholder + header shrink-0 + ContextBadge + effort
     await renderEl(h(SpotlightApp));

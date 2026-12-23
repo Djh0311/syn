@@ -116,6 +116,11 @@ export const AutoResumePlan = z.object({
 });
 const RequestBillingMode = z.enum(["free", "subscription", "metered", "unknown"]);
 export const TurnUsageRecord = z.object({
+  synCallId: z.string().regex(/^[a-z0-9][a-z0-9._:-]{0,127}$/i).optional(),
+  requestId: z.string().regex(/^[a-z0-9][a-z0-9._:-]{0,127}$/i).optional(),
+  requestIds: z.array(z.string().regex(/^[a-z0-9][a-z0-9._:-]{0,127}$/i)).optional(),
+  upstreamReceiptId: z.string().regex(/^[a-z0-9][a-z0-9._:-]{0,127}$/i).optional(),
+  upstreamReceiptIds: z.array(z.string().regex(/^[a-z0-9][a-z0-9._:-]{0,127}$/i)).optional(),
   meterIdentity: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   requestSource: z.enum(["gateway", "turn", "native"]).optional(),
   reconciliation: z.enum(["native-overlap", "turn-coverage", "ownership-conflict"]).optional(),
@@ -599,6 +604,13 @@ export const GatewayChangeResponse = z.object({
   warning: z.string().optional(),
 });
 export const GatewayLiveEvent = z.object({
+  callIds: z.array(z.string()).optional(),
+  requestIds: z.array(z.string()).optional(),
+  callId: z.string().optional(),
+  synCallId: z.string().optional(),
+  requestId: z.string().optional(),
+  turnId: z.string().optional(),
+  upstreamReceiptId: z.string().optional(),
   at: timestamp,
   entryId: id,
   provider: z.string().nullable(),

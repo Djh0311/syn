@@ -49,6 +49,7 @@ import {
   type FileInlineEditState,
   type FilePlaybackSession,
   type PermanentDeleteConfirmState,
+  type NodeFileTarget,
 } from "./fileDrawerOps";
 
 const MarkdownBody = lazy(() => import("./ChatCore/MarkdownBody"));
@@ -77,6 +78,7 @@ const ACTION_ICONS: Record<FileContextMenuActionId, typeof FileText> = {
 };
 
 export interface FileDrawerContextMenuProps {
+  readOnly?: boolean;
   menu: FileContextMenuState | null;
   isLocalDesktop: boolean;
   isWindows: boolean;
@@ -91,11 +93,12 @@ export function FileDrawerContextMenu({
   isLocalDesktop,
   isWindows,
   nodeLabel,
+  readOnly,
   onClose,
   onAction,
 }: FileDrawerContextMenuProps) {
   const items: FileContextMenuItem[] = menu
-    ? buildFileContextMenuItems(menu.target, { isLocalDesktop, isWindows, nodeLabel })
+    ? buildFileContextMenuItems(menu.target, { isLocalDesktop, isWindows, nodeLabel, readOnly })
     : [];
 
   return (
@@ -649,6 +652,8 @@ export function FileRawPreviewCard({
   desktopAbsPath,
   nodeLabel,
   selectedKbRelPath,
+  nodeScope,
+  nodePath,
   targetLine,
   focusLine,
   readNumber,
@@ -679,7 +684,7 @@ export function FileRawPreviewCard({
   setError: (msg: string) => void;
   setLightbox: (open: boolean) => void;
   onOpenKbDoc: (rel: string) => void;
-}) {
+} & NodeFileTarget) {
   return (
     <Card
       className={cn(
@@ -691,12 +696,13 @@ export function FileRawPreviewCard({
         {preview.relPath}
         {preview.truncated && " · 内容较长，已截断显示"}
       </p>
-      {nodeId && projectId && !selectedKbRelPath && (
+      {nodeId && (projectId || nodeScope) && (!selectedKbRelPath || nodeScope) && (
         <FileActions
           key={JSON.stringify([nodeId, projectId, threadId, preview.relPath])}
           nodeId={nodeId}
           projectId={projectId}
           threadId={threadId}
+          nodeScope={nodeScope} nodePath={nodePath}
           localPath={desktopAbsPath ?? undefined}
           nodeLabel={nodeLabel}
           preview={preview}
@@ -749,7 +755,7 @@ export function FileRawPreviewCard({
             className="rounded"
             {...(preview.sizeBytes > MAX_RAW_PREVIEW_BYTES && preview.mediaStreamUrl && {
               onError: (event) => void renewVideoPlayback(event.currentTarget, playback.current, {
-                nodeId, projectId, selected, threadId, url, setUrl, setError, resolveMediaUrl: resolveNodeMediaUrl,
+                nodeId, projectId, nodeScope, nodePath, selected, threadId, url, setUrl, setError, resolveMediaUrl: resolveNodeMediaUrl,
               }),
               onLoadedMetadata: (event) => restoreVideoPlayback(event.currentTarget, playback.current),
               onPlaying: () => { if (playback.current) playback.current.retries = 0; },
@@ -763,7 +769,7 @@ export function FileRawPreviewCard({
             src={url}
             className="max-w-full"
             onError={(event) => void renewVideoPlayback(event.currentTarget, playback.current, {
-              nodeId, projectId, selected, threadId, url, setUrl, setError, resolveMediaUrl: resolveNodeMediaUrl,
+              nodeId, projectId, nodeScope, nodePath, selected, threadId, url, setUrl, setError, resolveMediaUrl: resolveNodeMediaUrl,
             })}
             onLoadedMetadata={(event) => restoreVideoPlayback(event.currentTarget, playback.current)}
             onPlaying={() => { if (playback.current) playback.current.retries = 0; }}

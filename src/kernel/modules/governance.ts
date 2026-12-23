@@ -331,12 +331,29 @@ function init(ctx: KernelContext) {
   const runMaintenancePurge = () =>
     ctx.guard(id, () => {
       if (ctx.closing || ctx.shutdown?.signal?.aborted) return;
-      return purgeExpiredLocalArtifacts({
+      const activeThreadIds = new Set(ctx.db.threads().filter(thread =>
+        thread.status === "running" || thread.status === "waiting_approval" || ctx.engine.busy(thread.threadId),
+      ).map(thread => thread.threadId));
+      if (activeThreadIds.size || ctx.engine.upgradeBlockers().length || ctx.bots.hasActiveWork() ||
+          // hasActiveWork() also counts this periodic scan itself; inspect actual jobs here.
+          ctx.jobs.list().some(job => job.status === "running" || job.status === "queued") ||
+          ctx.terminals.list().some(terminal => terminal.status === "running")) return;
+      const result = purgeExpiredLocalArtifacts({
         dataDir: ctx.dir,
         audit: ctx.audit,
         trash: ctx.trash,
         db: ctx.db,
+        meta: ctx.engine.meta,
+        activeThreadIds,
       });
+      if (!result.dryRun && result.counts.total > 0) {
+        ctx.audit.record({
+          capabilityId: "maintenance.purgeExpiredLocal", moduleId: id, caller: "system:maintenance",
+          summary: `定期清理过时本地数据 ${result.counts.total} 项`,
+          paramsPreview: { counts: result.counts },
+        });
+      }
+      return result;
     });
 
   jobs.registerPeriodic({
@@ -345,10 +362,11 @@ function init(ctx: KernelContext) {
     run: runMaintenancePurge,
   });
 
+  // Low-disturbance startup delay (5 min) so 30-day stale-artifact scanning never competes with boot or initial user turns.
   const startupTimer = setTimeout(() => {
     if (ctx.closing || ctx.shutdown?.signal?.aborted) return;
     runMaintenancePurge();
-  }, 15_000);
+  }, 300_000);
   startupTimer.unref?.();
   ctx.shutdown?.signal?.addEventListener("abort", () => clearTimeout(startupTimer), { once: true });
 }

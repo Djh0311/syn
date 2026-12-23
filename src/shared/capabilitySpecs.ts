@@ -10,6 +10,7 @@ import { BrowserActRequestSchema, BrowserInspectRequestSchema } from "./contract
 import { OfficialAccountRemoveInput } from "./contracts/officialAccounts";
 import { InvokeRemoteToolRequest, QueryRemoteToolsRequest } from "./contracts/remoteTools";
 import * as P from "./protocol";
+import { SpawnSubagentRequest } from "./protocol/core";
 
 export interface SharedCapabilitySpec {
   id: string;
@@ -195,11 +196,14 @@ defineSpec("handoff_thread", P.HandoffRequest.extend(thread.shape));
 defineSpec("list_threads", project.partial());
 defineSpec("read_thread", thread);
 defineSpec("create_thread", P.CreateThreadRequest);
+defineSpec("spawn_subagent", SpawnSubagentRequest, {
+  moduleId: "conversations", permission: "normal", mutating: true,
+});
 defineSpec("send_message", message.extend({ delivery: z.enum(["auto", "queue", "steer"]).optional() }));
 defineSpec("queue_message", message);
 defineSpec("steer_thread", message);
 defineSpec("wait_threads", P.WaitThreadRequest, {
-  description: "Wait until any requested thread is idle or in error, or the timeout expires. Returns the current state of all requested threads.",
+  description: "Wait until any requested thread is idle or in error.",
 });
 defineSpec("cancel_thread", thread);
 defineSpec("update_thread", P.UpdateThreadRequest.omit({ queuedCount: true }).extend(thread.shape));

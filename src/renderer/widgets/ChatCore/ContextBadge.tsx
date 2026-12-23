@@ -2,6 +2,7 @@ import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { ArchiveRestore, ArrowLeft, Bot, FileText, TerminalSquare } from "lucide-react";
 import { toast } from "sonner";
 import { ProjectImage } from "./MarkdownBody";
+import { ThreadImageGalleryTrigger } from "./ThreadImageGallery";
 import { routeLabel } from "./RouteMetadata";
 import { DEFAULT_OPENING_DOCS } from "../../../shared/openingDocsDefaults";
 import { OpeningDocsPopover, ThreadOpeningDocs, type OpeningDocToggleItem } from "./OpeningDocsPopover";
@@ -587,6 +588,7 @@ export function TerminalToggle({ open, toggle, running, disabled, external }: { 
 export function ActiveThreadHeader({
   node,
   thread,
+  items,
   bot,
   parentId,
   runtime,
@@ -632,6 +634,7 @@ export function ActiveThreadHeader({
   ) : null;
   const actionButtons = (
     <>
+      <ThreadImageGalleryTrigger node={node} thread={thread} items={items} />
       {showOpeningDocs && online && (
         <ThreadOpeningDocs
           nodeId={node.config.nodeId}

@@ -63,14 +63,6 @@ export const MODEL_ROLE_TAGS: readonly ModelRoleTag[] = Object.freeze([
     preferPureLabor: true,
   }),
   Object.freeze({
-    id: "gpt-6.2-sol",
-    aliases: Object.freeze(["gpt-6-2-sol"]),
-    vendor: "OpenAI",
-    shortTag: "自有 Codex 兜底施工",
-    roles: Object.freeze(["coding", "fallback-worker"]),
-    recommendedEffort: "xhigh",
-  }),
-  Object.freeze({
     id: "gemini-4-neon",
     vendor: "Google",
     shortTag: "轻主管与编排，需强模型把关",

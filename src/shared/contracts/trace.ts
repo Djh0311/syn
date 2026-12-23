@@ -4,6 +4,7 @@ export const TRACE_HEADER_NAMES = {
   runId: "x-syn-run-id",
   turnId: "x-syn-turn-id",
   callId: "x-syn-call-id",
+  requestId: "x-syn-request-id",
   threadId: "x-syn-thread-id",
   sessionId: "x-syn-session-id",
 } as const;

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import * as P from "../shared/protocol";
+import type { SpawnSubagentRequest } from "../shared/protocol/core";
+import { executeSpawnSubagent } from "./spawnSubagent";
 import { checkSecrets, redactSecrets } from "../shared/redaction";
 import { RemoteKernelClient } from "../shared/remoteClient";
 import type { CachedMcpToolSnapshot } from "./gateway/ownGatewayBackend";
@@ -1001,6 +1003,7 @@ bindHandler<z.infer<typeof readThreadInputSchema>>(
   },
 );
 bindHandler<P.CreateThreadRequest>("create_thread", ({ client }, req) => client.createThread(req));
+bindHandler<SpawnSubagentRequest>("spawn_subagent", executeSpawnSubagent);
 bindHandler<
   Omit<P.SendMessageRequest, "creationSource"> & { threadId: string; delivery?: "auto" | "queue" | "steer" }
 >(

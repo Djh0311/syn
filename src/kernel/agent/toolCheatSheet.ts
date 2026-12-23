@@ -208,7 +208,7 @@ export async function buildOpeningToolCheatSheet(ctx: ToolCheatSheetContext): Pr
   ];
   if (hasBuiltinSyn) {
     lines.push(
-      "- **Syn 内置核心（`syn`）**：`kb_search`/`kb_read`（检索与读取知识库）；`browser_inspect`/`browser_act`（内置多 Space 浏览器快照与操作；本机可用原版 ego-browser 时优先调原版，也可按需任选）；`gateway_realtime_state`（账号池实时额度）；`list_capability_catalog`（检索能力目录）；`run_tool`（运行工具箱脚本）",
+      "- **Syn 内置核心（`syn`）**：`kb_search`/`kb_read`（检索与读取知识库）；`browser_inspect`/`browser_act`（内置多 Space 浏览器快照与操作；本机可用原版 ego-browser 时优先调原版，也可按需任选）；`spawn_subagent`/`wait_threads`（派工与等待；非敏感批量调查/施工/测试优先调 `spawn_subagent` 走纯苦力，主管在任务书中直给目标与红线，勿误拿原生 AGY 子代理当苦力烧自有额度）；`gateway_realtime_state`（账号池实时额度）；`list_capability_catalog`（检索能力目录）；`run_tool`（运行工具箱脚本）",
     );
   }
   for (const meta of GROUP_META) {
