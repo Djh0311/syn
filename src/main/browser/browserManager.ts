@@ -153,6 +153,7 @@ export class BrowserEngineManager {
   private activeSpaceId: string = DEFAULT_BROWSER_SPACES[0].spaceId;
   private bounds: BrowserBounds | null = null;
   private attached = false;
+  private attachedHostWindow: HostWindowAdapter | null = null;
   private overlayHidden = false;
   private mountSeq = 0;
   private stateSeq = 0;
@@ -652,16 +653,38 @@ export class BrowserEngineManager {
   private mountView(spaceId: string, view: BrowserViewAdapter): void {
     const win = this.opts.getMainWindow?.();
     if (!this.isWindowAlive(win) || !win.contentView || !this.isViewAlive(view)) return;
-    if (!this.trackedWindows.has(win)) { this.trackedWindows.add(win); win.on?.("closed", () => { void this.dispose(); }); }
+    if (this.attachedHostWindow && this.attachedHostWindow !== win && this.isWindowAlive(this.attachedHostWindow)) {
+      try { this.attachedHostWindow.contentView?.removeChildView(view); } catch (err) { this.warnErr("previous host removeChildView skipped", err); }
+    }
+    this.attachedHostWindow = win;
+    if (!this.trackedWindows.has(win)) { this.trackedWindows.add(win); win.on?.("closed", () => { this.detachHostWindow(win); }); }
     const rt = this.getOrInitRuntime(spaceId);
     if (this.bounds && !this.overlayHidden && this.attached && this.activeSpaceId === spaceId) {
-      win.contentView.addChildView(view);
-      view.setBounds(roundBounds(this.bounds));
-      view.setVisible(true);
-      rt.surfaceReady = true;
-    } else {
-      this.hideViewKeepAlive(win, view);
+      win.contentView.addChildView(view); view.setBounds(roundBounds(this.bounds)); view.setVisible(true); rt.surfaceReady = true;
+    } else this.hideViewKeepAlive(win, view);
+  }
+
+  detachHostWindow(win?: HostWindowAdapter | null): void {
+    if (this.disposed) return;
+    const targetWin = win ?? this.attachedHostWindow ?? this.opts.getMainWindow?.() ?? null;
+    const isCurrentHost = !win || !this.attachedHostWindow || this.attachedHostWindow === win;
+    if (isCurrentHost) { this.mountSeq += 1; this.attached = false; this.attachedHostWindow = null; this.snapshotDataUrl = null; }
+    for (const [spaceId, view] of [...this.views.entries()]) {
+      const alive = this.isViewAlive(view);
+      if (targetWin && this.isWindowAlive(targetWin)) {
+        try { targetWin.contentView?.removeChildView(view); } catch (err) { this.warnErr("detachHostWindow removeChildView skipped", err); }
+      }
+      if (alive) {
+        if (!isCurrentHost) continue;
+        try { view.setVisible(false); } catch (err) { this.warnErr("detachHostWindow setVisible(false) skipped", err); }
+        this.getOrInitRuntime(spaceId).surfaceReady = false;
+      } else {
+        const rt = this.getOrInitRuntime(spaceId); rt.surfaceReady = false; rt.loading = false;
+        this.abortSpaceTasks(spaceId, "host_window_closed");
+        this.cdpDriver.destroySpace(spaceId); this.disposeSpaceCrashGuard(spaceId); this.views.delete(spaceId);
+      }
     }
+    if (isCurrentHost) this.emitState();
   }
 
   private async ensureWarmSurface(spaceId: string): Promise<BrowserWarmSurfaceResult> {
@@ -1156,7 +1179,8 @@ export class BrowserEngineManager {
     for (const sp of this.spaces) { const rt = this.getOrInitRuntime(sp.spaceId); rt.controlEpoch += 1; rt.sessionEpoch += 1; this.abortSpaceTasks(sp.spaceId, "manager_disposed"); }
     for (const spaceId of this.spaceAbortControllers.keys()) this.abortSpaceTasks(spaceId, "manager_disposed");
     this.attached = false;
-    const win = this.opts.getMainWindow?.();
+    const win = this.attachedHostWindow ?? this.opts.getMainWindow?.();
+    this.attachedHostWindow = null;
     // N08: Settle creatingViews BEFORE clearing viewCrashGuards / cdpDriver / views so zero handles leak.
     const pendingCreating = [...this.creatingViews.values()];
     if (pendingCreating.length > 0) {

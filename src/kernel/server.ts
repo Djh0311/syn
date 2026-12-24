@@ -1,4 +1,5 @@
-import { threadPage, verifiedProjectMedia } from "./modules/conversations";
+import { threadPage } from "./modules/conversations";
+import { verifiedNodeMedia, verifiedProjectMedia } from "./modules/projectFilesRoutes";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
@@ -52,6 +53,7 @@ import { acceptsReadOnlyToken } from "./authStore";
 import { loadRuntimeSettings,isReadOnlyMachine,acquireLock, configure, defaultDataDir } from "./config";
 import { collectAllowedOpsHosts, ensureUserEnvMigrated, resolveUserEnvConfig } from "./userEnvConfig";
 import { httpError,CURRENT_DB_SCHEMA_VERSION,IndexDb } from "./db";
+import { recoverInterruptedBackupRestoreIfNeeded } from "./backup";
 import { openIndexDbWithRecovery } from "./dbRecovery";
 import { entries, type Entry } from "./acpEntries";
 const kernelRedactionExit = createRedactionExit("kernel");
@@ -139,7 +141,11 @@ function isAllowedKernelOriginHeader(origin: string, hostHeader: string | undefi
   return Boolean(localOrigin && (!localOrigin[1] || Number(localOrigin[1]) <= 65535));
 }
 
-function isKernelRequestOriginAllowed(req: http.IncomingMessage, isAuthorizedRequest: () => boolean): boolean {
+function isKernelRequestOriginAllowed(
+  req: http.IncomingMessage,
+  isAuthorizedRequest: () => boolean,
+  isVerifiedMedia?: () => boolean,
+): boolean {
   const rawUrl = req.url ?? "/";
   if (req.method === "GET" && rawUrl.includes("oauth/callback")) {
     try {
@@ -155,6 +161,9 @@ function isKernelRequestOriginAllowed(req: http.IncomingMessage, isAuthorizedReq
   const origin = typeof rawOrigin === "string" ? rawOrigin : Array.isArray(rawOrigin) ? rawOrigin[0] : undefined;
   const trustedLocalOrigin = origin !== undefined && isAllowedKernelOriginHeader(origin, req.headers.host);
   if (origin !== undefined && !trustedLocalOrigin) return false;
+  // Native <video>/<audio> elements send Sec-Fetch-Site: cross-site without an Origin header
+  // when streaming a signed single-file HMAC media grant from a paired remote node.
+  if (origin === undefined && isVerifiedMedia?.()) return true;
   if (!trustedLocalOrigin && (site === "cross-site" || (site === "same-site" && !origin))) return false;
   if (!isLoopbackHostHeader(req.headers.host)) {
     if (!isAuthorizedRequest() || ((origin !== undefined || site !== undefined) && !trustedLocalOrigin)) return false;
@@ -165,7 +174,9 @@ function isKernelRequestOriginAllowed(req: http.IncomingMessage, isAuthorizedReq
 export async function startKernel(options: KernelOptions = {}) {
   const port = options.port ?? Number(process.env.SYN_V2_PORT || 18940);
   const dir = path.resolve(options.dataDir ?? defaultDataDir());
-  if (isReadOnlyMachine(dir)) return listenReadOnly(dir,options,port);
+  const readOnlyBefore = isReadOnlyMachine(dir);
+  recoverInterruptedBackupRestoreIfNeeded(dir, { readOnly: readOnlyBefore });
+  if (readOnlyBefore || isReadOnlyMachine(dir)) return listenReadOnly(dir,options,port);
   const unlock = acquireLock(dir);
   let db: IndexDb | undefined;
   try {
@@ -232,21 +243,40 @@ async function listen(
   let observer: ReturnType<typeof createObserverRoute> | undefined;
   const server = http.createServer((req, res) => {
     if (req.url?.startsWith("/api/ops/logs")) res.setHeader("Cache-Control","no-store");
+    let verifiedMediaCache: boolean | undefined;
+    const isVerifiedMedia = (): boolean => {
+      if (verifiedMediaCache !== undefined) return verifiedMediaCache;
+      verifiedMediaCache = false;
+      if (req.method !== "GET" && req.method !== "HEAD") return false;
+      const rawUrl = req.url ?? "";
+      const projectMedia = /^\/api\/projects\/([^/?]+)\/files\/media\?/.exec(rawUrl);
+      if (projectMedia) {
+        try {
+          verifiedProjectMedia(ctx, projectMedia[1], new URL(rawUrl, "http://localhost"));
+          verifiedMediaCache = true;
+        } catch {
+          verifiedMediaCache = false;
+        }
+        return verifiedMediaCache;
+      }
+      if (/^\/api\/fs\/files\/media\?/.test(rawUrl)) {
+        try {
+          const opened = verifiedNodeMedia(ctx, new URL(rawUrl, "http://localhost"));
+          fs.closeSync(opened.fd);
+          verifiedMediaCache = true;
+        } catch {
+          verifiedMediaCache = false;
+        }
+        return verifiedMediaCache;
+      }
+      return false;
+    };
     const isAuthorized = () => {
       const bearer = /^Bearer (.+)$/i.exec(req.headers.authorization ?? "")?.[1] ?? "";
       if (bearer && config.authStore.authenticate(bearer)) return true;
-      // Native media elements use the file-specific playback grant for Range
-      // requests. Leave origin checks in place and recheck the file at open.
-      const media = req.method === "GET" && /^\/api\/projects\/([^/?]+)\/files\/media\?/.exec(req.url ?? "");
-      if (!media) return false;
-      try {
-        verifiedProjectMedia(ctx, media[1], new URL(req.url!, "http://localhost"));
-        return true;
-      } catch {
-        return false;
-      }
+      return isVerifiedMedia();
     };
-    if (!isKernelRequestOriginAllowed(req, isAuthorized) && !htmlPreview.isBrowserPreview(req)) {
+    if (!isKernelRequestOriginAllowed(req, isAuthorized, isVerifiedMedia) && !htmlPreview.isBrowserPreview(req)) {
       res.writeHead(403, { "content-type": "application/json" }).end(JSON.stringify({ error: "Invalid origin" }));
       return;
     }

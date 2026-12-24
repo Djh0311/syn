@@ -346,6 +346,14 @@ export function client(id: string): RemoteKernelClient {
   return connection.client;
 }
 
+export function getNodeActiveOrigin(id: string): string | undefined {
+  const connection = connections.get(id);
+  const active = connection?.client.getActiveOrigin?.();
+  if (active && URL.canParse(active)) return new URL(active).origin;
+  const baseUrl = getState().nodes[id]?.config.baseUrl;
+  return baseUrl && URL.canParse(baseUrl) ? new URL(baseUrl).origin : undefined;
+}
+
 export const governanceClient = client;
 
 export interface ConnectionCallbacks {
@@ -907,9 +915,12 @@ export function refreshNodeConfigs() {
     for (const current of configs()) if (!ids.has(current.nodeId)) disconnectNode(current.nodeId);
     for (const config of latest.nodes) {
       const old = getState().nodes[config.nodeId]?.config;
+      const sameAlternates =
+        JSON.stringify(old?.alternateUrls ?? []) === JSON.stringify(config.alternateUrls ?? []);
       if (
         old &&
         old.baseUrl === config.baseUrl &&
+        sameAlternates &&
         old.label === config.label &&
         old.token === config.token &&
         old.isLocal === config.isLocal

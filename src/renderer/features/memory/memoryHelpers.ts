@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { KbDoc, KbSyncState, KbSyncStatus, MemoryChangeDetail } from "../../../shared/protocol";
+import { KbSyncPublishResult, type KbDoc, type KbSyncState, type KbSyncStatus, type MemoryChangeDetail } from "../../../shared/protocol";
 import * as wb from "../../store/workbenchStore";
 
 export const KbDocWithHashSchema = z.object({
@@ -19,13 +19,7 @@ export const KbDocWithHashSchema = z.object({
 
 export const KbDocSaveResponseSchema = KbDocWithHashSchema.extend({
   changeId: z.string().optional(),
-  kbSync: z
-    .object({
-      status: z.enum(["synced", "pending", "failed", "skipped", "disabled"]).optional(),
-      detail: z.string().optional(),
-      reason: z.string().optional(),
-    })
-    .optional(),
+  kbSync: KbSyncPublishResult.optional(),
 });
 
 export function isProtectedKbDoc(relPath: string): boolean {

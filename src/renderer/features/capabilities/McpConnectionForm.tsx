@@ -8,7 +8,7 @@ import type {
   McpTransport,
   ProbeMcpResult,
 } from "../../../shared/protocol";
-import { errorLabel, governanceClient, useWorkbench } from "../../store/workbenchStore";
+import { errorLabel, getNodeActiveOrigin, governanceClient, useWorkbench } from "../../store/workbenchStore";
 import { Btn, SelectMenu, Switch } from "../../ui";
 import { AlertBanner } from "../../ui/AlertBanner";
 import { reviewMcpInstall } from "../../../shared/externalInstallReview";
@@ -72,6 +72,7 @@ type OAuthRelayDesktopApi = {
   }) => Promise<{ relayId: string; callbackUrl: string }>;
   oauthRelayBind?: (opts: {
     relayId: string;
+    nodeBaseUrl?: string;
     completePath?: string;
     expectedState?: string;
     relayToken?: string;
@@ -147,11 +148,12 @@ export function GatewayMcpLogin({
     setStarting(true);
     try {
       if (canUseRelay) {
+        const activeOrigin = getNodeActiveOrigin(nodeId) ?? nodeConfig?.baseUrl;
         const relay = await desktop!.oauthRelayStart!({
           kind: "mcp",
           callbackPath: "/oauth/callback",
           hostLabel: "127.0.0.1",
-          nodeBaseUrl: nodeConfig?.baseUrl,
+          nodeBaseUrl: activeOrigin,
           completePath: "/api/mcp/gateway/oauth-complete",
           ...(nodeConfig?.token ? { authToken: nodeConfig.token } : {}),
         });
@@ -169,8 +171,10 @@ export function GatewayMcpLogin({
           stop();
           return;
         }
+        const boundOrigin = getNodeActiveOrigin(nodeId) ?? nodeConfig?.baseUrl;
         await desktop!.oauthRelayBind!({
           relayId: relay.relayId,
+          ...(boundOrigin ? { nodeBaseUrl: boundOrigin } : {}),
           completePath: "/api/mcp/gateway/oauth-complete",
           ...(result.state ? { expectedState: result.state } : {}),
         });

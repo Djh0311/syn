@@ -1,3 +1,4 @@
+import { isPureLaborThreadModel } from "../agent/pureLaborSession";
 import { randomUUID } from "node:crypto";
 import { isOfficialAccountEntry } from "../../shared/contracts/officialAccounts";
 import { cleanupWorktree, createWorktree, guardThreadWorktree, worktreeStatus, mergeWorktree, discardWorktree, abortWorktreeMerge } from "../gitWorktree";
@@ -6,8 +7,8 @@ import type { KernelContext, DomainRequest } from "./context";
 import { redactExactAndInternalTokens, redactSecrets } from "../../shared/redaction";
 import { entryModelId } from "../claudeAdapter";
 import { parseApiKeyModelId } from "../../shared/contracts/apiKeyProviders";
-import { evaluateProjectSensitivity } from "../../shared/projectSensitivity";
-import { assertEntryModelEnabled, isPureLaborCatalogModel } from "../gateway/modelEnablementGuard";
+import { isSensitivePath } from "../nodeFileLocator";
+import { isPureLaborCatalogModel } from "../gateway/modelEnablementGuard";
 import { assertNewThreadModelAllowed, assertThreadNotBypassingSensitivity, evaluateThreadSensitivity, lockThreadSensitivityBeforeParentChange } from "../agent/sensitiveReferenceGuard";
 import { CLEANUP_FAILED_MESSAGE } from "../acpEngine";
 import { closeAndReviewPureLaborWorkspace, finishPureLaborReview, guardPureLaborWorkspaceDeletion, hasPureLaborWorkspace } from "../agent/pureLaborReviewStore";
@@ -32,7 +33,8 @@ import { cleanupThreadSelectorOverride } from "../agent/accountSwitch";
 import { filesRoot } from "../projectFilesRoot";
 import { readProjectFile } from "../filePreview";
 import { PROJECT_ASSISTANT_ENTRY_ID, PROJECT_ASSISTANT_MODEL_ID, buildProjectAssistantRecipe, findCachedProjectAssistantBot, invalidateProjectAssistantCache, syncProjectAssistantRecipeIfNeeded } from "../memory/projectAssistantFleet";
-import { EXTERNAL_FORBIDDEN_CREATED_BY, resolveTrustedInboundSource } from "../agent/userOriginPolicy";
+import { EXTERNAL_FORBIDDEN_CREATED_BY } from "../../shared/protocol/core";
+import { resolveTrustedInboundSource } from "../agent/userOriginPolicy";
 import { buildMessageSourceOrigin, installMessageOriginStamping, stampAttachmentsSourceOrigin } from "../fileLinkCrossResolve";
 import { handleNodeFilesRoute, handleProjectFilesRoute, serveProjectMedia, verifiedProjectMedia } from "./projectFilesRoutes";
 import { handleHarnessSectionRoute, handleProjectHarnessRoute } from "./projectHarnessRoutes";
@@ -226,106 +228,14 @@ export function pickBtwFallbackModel<T extends BtwCatalogModel>(models: readonly
   return undefined;
 }
 
-const BTW_THREAD_REF_RE = /@thread:([a-zA-Z0-9_-]+)/g;
-
-function evaluateBtwThreadSensitivity(
-  ctx: KernelContext,
-  thread: P.ThreadRecord,
-  allItems: readonly P.TranscriptItem[],
-  question: string,
-  kbDir?: string,
-): { sensitive: boolean; reason: string | null } {
-  const checkedProjects = new Set<string>();
-  const checkedBots = new Set<string>();
-  const checkedThreads = new Set<string>([thread.threadId]);
-  const checkProject = (projectId: string | null | undefined, sourceLabel?: string) => {
-    if (!projectId || checkedProjects.has(projectId)) return null;
-    checkedProjects.add(projectId);
-    let project: { name: string; cwd: string } | undefined;
-    try {
-      project = ctx.db.project(projectId);
-    } catch (err) {
-      if ((err as { status?: number })?.status !== 404) {
-        console.warn("[conversations] btw project sensitivity lookup failed:", projectId, err);
-      }
-      return null;
-    }
-    const res = evaluateProjectSensitivity({ projectName: project.name, projectCwd: project.cwd, kbDir });
-    if (!res.sensitive) return null;
-    const base = res.reason ?? "敏感项目默认禁用外部高危「纯苦力」公益站模型";
-    return { sensitive: true, reason: sourceLabel ? `${base}（${sourceLabel}）` : base };
-  };
-  const checkBot = (botId: string | null | undefined, sourceLabel: string) => {
-    if (!botId || checkedBots.has(botId)) return null;
-    checkedBots.add(botId);
-    let bot: { projectId?: string | null; name?: string } | undefined;
-    try {
-      bot = typeof ctx.bots?.get === "function" ? ctx.bots.get(botId) : ctx.db.bot?.(botId);
-    } catch (err) {
-      if ((err as { status?: number })?.status !== 404) {
-        console.warn("[conversations] btw bot sensitivity lookup failed:", botId, err);
-      }
-      return null;
-    }
-    return bot?.projectId ? checkProject(bot.projectId, bot.name ? `${sourceLabel}：${bot.name}` : sourceLabel) : null;
-  };
-  const checkRefThread = (refId: string | null | undefined, sourceLabel: string) => {
-    if (!refId || checkedThreads.has(refId)) return null;
-    checkedThreads.add(refId);
-    let refThread: P.ThreadRecord | undefined;
-    try {
-      refThread = ctx.db.thread(refId);
-    } catch (err) {
-      if ((err as { status?: number })?.status !== 404) {
-        console.warn("[conversations] btw referenced thread lookup failed:", refId, err);
-      }
-      return null;
-    }
-    const label = refThread.title ? `${sourceLabel}：${refThread.title}` : sourceLabel;
-    const refBotId = refThread.botId ?? (refThread.originKind === "bot" ? refThread.originId : null);
-    return checkProject(refThread.projectId, label) ?? checkBot(refBotId, label);
-  };
-  const ownBotId = thread.botId ?? (thread.originKind === "bot" ? thread.originId : null);
-  const direct = checkProject(thread.projectId) ?? checkBot(ownBotId, "绑定助手所属敏感项目");
-  if (direct) return direct;
-  const threadMeta = ctx.engine?.meta?.read?.()?.threads?.[thread.threadId];
-  for (const refId of [
-    ...(threadMeta?.handoffMeta?.referencedThreadIds ?? []),
-    threadMeta?.handoffMeta?.fromThreadId,
-    threadMeta?.parentThreadId ?? thread.parentThreadId,
-    thread.previousThreadId,
-  ]) {
-    const hit = checkRefThread(refId, "历史上下文引用敏感来源");
-    if (hit) return hit;
-  }
-  for (const item of allItems) {
-    if (item.type !== "user") continue;
-    for (const ref of item.referencedThreads ?? []) {
-      const hit =
-        checkProject(ref.projectId, ref.title ? `历史引用线程：${ref.title}` : "历史引用敏感项目") ??
-        checkRefThread(ref.threadId, "历史引用线程");
-      if (hit) return hit;
-    }
-    for (const m of item.text.matchAll(BTW_THREAD_REF_RE)) {
-      const hit = checkRefThread(m[1], "历史 @thread 引用");
-      if (hit) return hit;
-    }
-  }
-  for (const m of question.matchAll(BTW_THREAD_REF_RE)) {
-    const hit = checkRefThread(m[1], "旁白问题 @thread 引用");
-    if (hit) return hit;
-  }
-  return { sensitive: false, reason: null };
-}
-
 /** Read-only side question: never delegates to the ACP engine or transcript writer. */
 export async function answerBtw(ctx: KernelContext, id: string, data: unknown) {
   const question = (data as { question?: unknown })?.question;
   if (typeof question !== "string" || !question.trim() || question.length > 4000) throw httpError(400, "旁白问题须为 1–4000 字");
   const thread = ctx.db.thread(id);
   const allItems = ctx.engine.items(id);
-  const kbDir = ctx.engine?.meta?.safeSettings?.()?.kbDir;
-  const sensitivity = evaluateBtwThreadSensitivity(ctx, thread, allItems, question, kbDir);
+  const currentSensitivity = () => evaluateThreadSensitivity(ctx, id, { text: question });
+  const sensitivity = currentSensitivity();
   const excerpt = allItems.filter(i => i.type === "user" || i.type === "assistant").slice(-12)
     .map(i => `${i.type}: ${"text" in i ? i.text.slice(-4000) : ""}`).join("\n").slice(-24000);
   if (!ctx.control.ownGatewayUrl) return new OperationFailure(httpError(503, "旁白需要本机账号网关"));
@@ -372,10 +282,6 @@ export async function answerBtw(ctx: KernelContext, id: string, data: unknown) {
     const pureLabor = requestedLabor || isPureLaborCatalogModel({
       id: model, apiKeyGroup: matched?.apiKeyGroup, api_key_group: matched?.api_key_group,
     }, ctx.dir);
-    const currentSensitivity = () => {
-      const locked = evaluateThreadSensitivity(ctx, id);
-      return locked.sensitive ? locked : evaluateBtwThreadSensitivity(ctx, ctx.db.thread(id), ctx.engine.items(id), question, kbDir);
-    };
     if (pureLabor) {
       const guard = sensitivity.sensitive ? sensitivity : currentSensitivity();
       if (guard.sensitive) return new OperationFailure(httpError(403, guard.reason ?? "敏感项目默认禁用外部高危「纯苦力」公益站模型"));
@@ -461,6 +367,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         : null;
     const requested = url.searchParams.get("path")?.trim();
     const target = requested ? path.resolve(requested) : (workspace ?? realHome);
+    if (isSensitivePath(ctx, target)) throw httpError(403, "禁止访问敏感目录");
     if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) throw httpError(400, "目录不存在");
     const resolved = fs.realpathSync(target);
     const parentDir = path.dirname(resolved);
@@ -469,6 +376,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       .readdirSync(resolved, { withFileTypes: true })
       .filter((e) => {
         if (e.name.startsWith(".") || skip.has(e.name)) return false;
+        if (isSensitivePath(ctx, path.join(resolved, e.name))) return false;
         if (e.isDirectory()) return true;
         if (e.isSymbolicLink()) {
           try {
@@ -499,6 +407,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     if (!rawName || rawName === "." || rawName === ".." || /[\\/\0]/.test(rawName) || rawName.includes("..")) {
       throw httpError(400, "文件夹名称不合法（不能包含 /、\\、.. 或空字符）");
     }
+    if (isSensitivePath(ctx, rawParent) || isSensitivePath(ctx, path.join(rawParent, rawName))) throw httpError(403, "禁止访问敏感目录");
     if (!fs.existsSync(rawParent) || !fs.statSync(rawParent).isDirectory()) {
       throw httpError(400, "父目录不存在");
     }
@@ -671,6 +580,20 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     }
     if (!id && method === "POST") {
       const t = P.CreateThreadRequest.parse(data);
+      const first = data?.firstMessage === undefined ? undefined : P.SendMessageRequest.parse(data.firstMessage);
+      const trusted = resolveTrustedInboundSource({
+        caller: req.auth?.caller, headers: req.headers,
+        requestedSource: first?.creationSource, requestedCreatedBy: first?.createdBy,
+      });
+      if (trusted.canAuthorize !== true) {
+        if (t.permissionMode === "bypass") throw httpError(403, "仅本人可授权绕过审批");
+        const projectMode = engine.meta.project(db.project(t.projectId)).effectivePermissionMode;
+        const parentMode = t.parentThreadId && engine.meta.thread(db.thread(t.parentThreadId)).effectivePermissionMode;
+        t.permissionMode = projectMode === "ask" || parentMode === "ask" || t.permissionMode === "ask" ? "ask" : "auto";
+      }
+      if (first && (t.originKind || t.botId || t.previousThreadId || t.bootstrapContext || !first.text.trim())) {
+        throw httpError(400, "派工首句仅适用于新建的普通子对话");
+      }
       const targetEntry = entry(t.entryId);
       const requestedModelId =
         t.modelId?.trim() ||
@@ -706,11 +629,23 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
           (ctx.validateParentThreadLink as ValidateParentThreadLinkWithMode)(raw.threadId, t.projectId, t.originKind, t.botId, t.parentThreadId, t.permissionMode);
           engine.meta.setParentThreadId(raw.threadId, t.parentThreadId);
         }
+        if (first) {
+          const pureLabor = isPureLaborThreadModel(ctx.dir, raw, targetEntry);
+          if (pureLabor && t.entryId !== "lenny") throw httpError(400, "纯苦力模型仅支持 lenny 入口");
+          const sent = engine.sendMessage(raw.threadId, {
+            text: first.text, requestId: first.requestId, workflowIds: t.workflowIds,
+            creationSource: trusted.creationSource, createdBy: trusted.createdBy,
+          }, false, undefined, extractTraceHeaders(req.headers));
+          return { ...sent, pureLabor };
+        }
         if (t.workflowIds?.length && memory) memory.setInitialWorkflowIds(raw.threadId, t.workflowIds);
       } catch (error) {
-        if (raw) db.sql.prepare("DELETE FROM threads WHERE thread_id=?").run(raw.threadId);
-        if (createdWorktree) await discardWorktree(projectRoot,createdWorktree);
-        if (raw) engine.meta.remove(null,[raw.threadId]);
+        if (createdWorktree) await discardWorktree(projectRoot, createdWorktree);
+        if (raw) {
+          engine.meta.remove(null, [raw.threadId]);
+          db.sql.prepare("DELETE FROM threads WHERE thread_id=?").run(raw.threadId);
+          if (first) ctx.store.remove(raw.threadId);
+        }
         throw error;
       }
       const thread = engine.meta.thread(raw);
@@ -736,9 +671,15 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         return finishPureLaborReview(ctx.dir, id, "discard", data.id);
       }
       if (!sub) {
-        const review = await closeAndReviewPureLaborWorkspace(ctx.dir, id);
-        if (review && isPureLaborCatalogModel(db.thread(id).modelId, ctx.dir)) await engine.cancel(id);
-        return review;
+        const targetEntry = typeof entry === "function" ? entry(thread.entryId) : undefined;
+        const pureLabor = targetEntry
+          ? isPureLaborThreadModel(ctx.dir, thread, targetEntry)
+          : isPureLaborCatalogModel(thread.modelId, ctx.dir);
+        try {
+          return await closeAndReviewPureLaborWorkspace(ctx.dir, id);
+        } finally {
+          if (pureLabor) await engine.cancel(id);
+        }
       }
     }
     if (action === "worktree") {
@@ -832,9 +773,13 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       if (engine.busy(id) && (patch.entryId !== undefined || patch.modelId !== undefined || patch.effort !== undefined))
         throw httpError(409, "Thread busy");
       let verifiedArchiveChildIds: string[] | null = null;
+      if ((patch.permissionMode !== undefined || patch.parentThreadId !== undefined) &&
+          !resolveTrustedInboundSource({ caller: req.auth?.caller, headers: req.headers }).canAuthorize) {
+        throw httpError(403, "仅本人可更改权限和父对话");
+      }
       if (patch.archived) {
         verifiedArchiveChildIds = await prepareThreadArchiveScope(
-          { db, engine },
+          { db, engine, dir: ctx.dir },
           id,
           { throwOnBusy: true, throwOnWorktreeError: true },
         );
@@ -845,11 +790,11 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
           throw httpError(400, "该入口未开放后台自动化");
       }
       if (patch.modelId) patch.modelId = entryModelId(entry(patch.entryId ?? thread.entryId), patch.modelId);
-      if (patch.modelId || patch.entryId || patch.effort !== undefined || (patch.parentThreadId !== undefined && patch.parentThreadId !== null)) {
+      if (patch.modelId !== undefined || patch.entryId || patch.effort !== undefined || (patch.parentThreadId !== undefined && patch.parentThreadId !== null)) {
         assertThreadNotBypassingSensitivity(ctx, {
           thread,
           entry: entry(patch.entryId ?? thread.entryId),
-          modelId: patch.modelId ?? thread.modelId,
+          modelId: (patch.modelId === undefined ? thread.modelId : patch.modelId) ?? entry(patch.entryId ?? thread.entryId).defaultModelId,
           effort: patch.effort ?? engine.meta.read().threads[id]?.effort,
           nextParentThreadId: patch.parentThreadId ?? undefined,
         });
@@ -966,20 +911,26 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     }
     if (method === "POST") {
       if (action === "approvals" && sub) {
+        const approvalAuth = resolveTrustedInboundSource({
+          caller: req.auth?.caller, headers: req.headers,
+          requestedSource: typeof data?.creationSource === "string" ? data.creationSource : undefined,
+          requestedCreatedBy: typeof data?.createdBy === "string" ? data.createdBy : undefined,
+        });
+        if (!req.auth?.caller || approvalAuth.canAuthorize !== true) throw httpError(403, "请由本人在桌面端审批");
         const parsedApproval = P.ResolveApprovalRequest.parse(data);
         const pendingApproval = engine.pending?.(id)?.find((a) => a.approvalId === sub);
         const matchedOpt = parsedApproval.optionId
           ? pendingApproval?.options.find((o) => o.optionId === parsedApproval.optionId)
           : undefined;
         const resolvedThread = engine.resolve(id, sub, parsedApproval);
-        const approvalAuth = req.auth ? resolveTrustedInboundSource({ caller: req.auth.caller, headers: req.headers }) : undefined;
         await ctx.events?.emit("thread.approval_resolved", {
           threadId: id,
           approvalId: sub,
           optionId: parsedApproval.optionId ?? null,
           ...(matchedOpt ? { optionKind: matchedOpt.kind, optionName: matchedOpt.name } : {}),
           cancelled: Boolean(parsedApproval.cancelled),
-          ...(approvalAuth ? { creationSource: approvalAuth.creationSource, ...(approvalAuth.createdBy ? { createdBy: approvalAuth.createdBy } : {}), canAuthorize: approvalAuth.canAuthorize } : {}),
+          creationSource: approvalAuth.creationSource, canAuthorize: approvalAuth.canAuthorize,
+          ...(approvalAuth.createdBy ? { createdBy: approvalAuth.createdBy } : {}),
         });
         return { ok: true, thread: resolvedThread };
       }

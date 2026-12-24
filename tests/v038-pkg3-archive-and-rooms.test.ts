@@ -749,13 +749,20 @@ describe("v0.3.8 Pkg 3: Cross-machine Archive Consistency & Discussion Rooms", (
     expect(writtenMemories).toHaveLength(0);
 
     // Case 2d: Single-message quote pointing unambiguously to OLD Round A (without quotedRoundId) -> approves Round A!
+    // 旧预期：runMentionRound 不传人类授权也会自动拍板
+    // 新预期：按 B-P0-3 拍板，自动拍板必须显式携带 canAuthorize === true
+    // 依据：Wave 1 B-P0-3
     const roundASum = service.getRoom(room.roomId).messages.findLast((m) => m.roundId === roundA && m.kind === "steward_summary")!;
-    await runner.runMentionRound(room.roomId, {
-      prompt: "没问题",
-      quotedMessageIds: [msgA1],
-      seenSummaryMessageId: roundASum.messageId,
-      seenSummaryHash: roundASum.summaryHash ?? computeRoomSummaryHash(roundASum),
-    });
+    await runner.runMentionRound(
+      room.roomId,
+      {
+        prompt: "没问题",
+        quotedMessageIds: [msgA1],
+        seenSummaryMessageId: roundASum.messageId,
+        seenSummaryHash: roundASum.summaryHash ?? computeRoomSummaryHash(roundASum),
+      },
+      true,
+    );
     const approvals = service.getRoom(room.roomId).messages.filter((m) => m.kind === "conclusion_approved");
     expect(approvals).toHaveLength(1);
     expect(approvals[0]!.roundId).toBe(roundA);
@@ -1318,8 +1325,13 @@ describe("v0.3.8 Pkg 3: Cross-machine Archive Consistency & Discussion Rooms", (
     const db = new IndexDb(dir);
     onTestFinished(() => db.sql.close());
 
-    const normalProj = db.createProject("win-1", "Normal Playground", path.join(dir, "normal-app"));
-    const sensitiveProj = db.createProject("win-1", "Prod-ERP-Core", path.join(dir, "prod-erp-core"));
+    // [旧预期 → 新预期 → 依据]
+    // 旧预期：夹具将 normalProj/sensitiveProj 建在内核 dataDir（dir）内部
+    // 新预期：使用独立工作区目录 wsDir 存放普通项目与敏感项目，确保 6a/6b/6c 真正走 Bot/历史引用链路拦截，且 6e cleanThread 允许走 pure_labor
+    // 依据：Astra R1-B05（evaluateProjectSensitivity 传入 dataDir 后，数据目录内未豁免路径按敏感密钥目录拦截）
+    const wsDir = makeTempDir("syn-pkg3-btw-ws-");
+    const normalProj = db.createProject("win-1", "Normal Playground", path.join(wsDir, "normal-app"));
+    const sensitiveProj = db.createProject("win-1", "Prod-ERP-Core", path.join(wsDir, "prod-erp-core"));
     const sensitiveBot = db.createBot({
       name: "ERP 助手",
       entryId: "lenny",

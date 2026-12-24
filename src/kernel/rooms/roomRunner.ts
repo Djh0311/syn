@@ -1,3 +1,4 @@
+import { classifyRoomError } from "../bots/botSubchannel";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import type { Entry } from "../acpEntries";
@@ -62,7 +63,6 @@ import { createRoomService, type RoomService } from "./roomService";
 import {
   buildStewardReferencedContext,
   buildStewardSynthesisPrompt,
-  classifyRoomError,
   computeRoomSummaryHash,
   detectBossApprovalIntent,
   executeRoomApproval,
@@ -541,12 +541,12 @@ export class RoomRunner {
     } else if (seatCtrl.cancelledByRound || this.deps.signal?.aborted) {
       ok = false; errorMsg = ROOM_CANCELLED_MESSAGE; errorCategory = "cancelled";
     } else if (thrownError) {
-      ok = false; errorMsg = thrownError; errorCategory = classifyRoomError(thrownError, false);
+      ok = false; errorMsg = thrownError; errorCategory = classifyRoomError(thrownError);
     } else if (!outcome) {
       ok = false; errorMsg = p.fallbackError; errorCategory = "unknown";
     } else if (!ok) {
       errorMsg = outcome.error || (!outcome.content.trim() ? "成员未返回有效回答" : p.fallbackError);
-      errorCategory = outcome.errorCategory ?? classifyRoomError(errorMsg, false);
+      errorCategory = outcome.errorCategory ?? classifyRoomError(errorMsg);
     }
 
     const snapshotBotId =
@@ -671,8 +671,9 @@ export class RoomRunner {
     quotedMessageIds?: readonly string[],
     seenSummaryMessageId?: string,
     seenSummaryHash?: string,
+    canAuthorize = false,
   ): Promise<void> {
-    if (!detectBossApprovalIntent(prompt)) return;
+    if (canAuthorize !== true || !detectBossApprovalIntent(prompt)) return;
     const room = this.roomService.getRoom(roomId);
     const meta = this.roomService.getRoomMeta(roomId);
     const targetRoundId = resolveAutoApprovalTargetRound({
@@ -712,7 +713,7 @@ export class RoomRunner {
   private async launchConversationalRound(p: {
     roomId: string; mode: RoomMode; kind: "blind_answer" | "mention_reply"; promptText: string;
     includeSteward?: boolean;
-    quotedMessageIds?: string[]; quotedRoundId?: string; seenSummaryMessageId?: string; seenSummaryHash?: string;
+    canAuthorize?: boolean; quotedMessageIds?: string[]; quotedRoundId?: string; seenSummaryMessageId?: string; seenSummaryHash?: string;
     asyncMode?: boolean; fallbackError: string;
     resolveParticipants: (room: DiscussionRoom) => RoomMember[];
     targetMemberIds?: string[];
@@ -733,7 +734,7 @@ export class RoomRunner {
       if (stagedBlockedIds.has(qId)) throw httpError(403, "盲评尚未开牌，不能引用未开牌的回答");
     }
     await this.maybeAutoApproveBossMessage(
-      p.roomId, p.promptText, p.quotedRoundId, p.quotedMessageIds, p.seenSummaryMessageId, p.seenSummaryHash,
+      p.roomId, p.promptText, p.quotedRoundId, p.quotedMessageIds, p.seenSummaryMessageId, p.seenSummaryHash, p.canAuthorize,
     );
 
     const userMsg: RoomMessage = {
@@ -814,12 +815,12 @@ export class RoomRunner {
     return { room: finalRoom, roundId, newMessages: [...appended, ...replyMsgs] };
   }
 
-  async runBlindRound(roomId: string, rawInput: BlindRoundRequest): Promise<RoomRoundResponse> {
+  async runBlindRound(roomId: string, rawInput: BlindRoundRequest, canAuthorize = false): Promise<RoomRoundResponse> {
     const input = BlindRoundRequestSchema.parse(rawInput);
     return this.launchConversationalRound({
       roomId, mode: "blind", kind: "blind_answer", promptText: input.prompt,
       quotedMessageIds: input.quotedMessageIds, quotedRoundId: input.quotedRoundId,
-      seenSummaryMessageId: input.seenSummaryMessageId, seenSummaryHash: input.seenSummaryHash,
+      seenSummaryMessageId: input.seenSummaryMessageId, seenSummaryHash: input.seenSummaryHash, canAuthorize,
       asyncMode: input.async, fallbackError: "成员执行失败",
       resolveParticipants: (room) => {
         const participants = input.memberIds?.length
@@ -835,7 +836,7 @@ export class RoomRunner {
     });
   }
 
-  async runMentionRound(roomId: string, rawInput: MentionRoundRequest): Promise<RoomRoundResponse> {
+  async runMentionRound(roomId: string, rawInput: MentionRoundRequest, canAuthorize = false): Promise<RoomRoundResponse> {
     const input = MentionRoundRequestSchema.parse(rawInput);
     const rawExplicitIds = input.memberIds?.length ? input.memberIds : input.targetMemberIds;
     const parsedSteward = parseStewardMention(input.prompt, this.roomService.getRoom(roomId).members);
@@ -847,7 +848,7 @@ export class RoomRunner {
       allowEmptySteward: stewardMentioned,
       stewardPrompt: parsedSteward.promptWithoutSteward,
       quotedMessageIds: input.quotedMessageIds, quotedRoundId: input.quotedRoundId,
-      seenSummaryMessageId: input.seenSummaryMessageId, seenSummaryHash: input.seenSummaryHash,
+      seenSummaryMessageId: input.seenSummaryMessageId, seenSummaryHash: input.seenSummaryHash, canAuthorize,
       asyncMode: input.async, fallbackError: "成员追问回复失败",
       resolveParticipants: (room) => resolveMentionTargets(room.members, input.prompt, rawExplicitIds),
     });

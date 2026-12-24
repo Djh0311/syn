@@ -465,7 +465,9 @@ it("omits a configured knowledge base with a custom directory name from the ordi
 
 it("runs a pure-labor /btw request through the conversation relay and accounts for it on the same project", async () => {
   const dataDir = mkdtempSync(join(tmpdir(), "syn-w3b4-btw-"));
+  const projectCwd = mkdtempSync(join(tmpdir(), "syn-w3b4-btw-proj-"));
   cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+  cleanups.push(() => rmSync(projectCwd, { recursive: true, force: true }));
   const stateDir = join(dataDir, "account-gateway");
   const upstream = await listenForResponses({
     id: "fixture-btw-receipt", object: "response", status: "completed",
@@ -482,7 +484,8 @@ it("runs a pure-labor /btw request through the conversation relay and accounts f
     providerId: "fixture-btw", displayName: "Synthetic side-answer station", baseUrl: upstream.origin,
     group: "pure_labor", autoRotate: true, apiKey: "sk-fixture-btw-only", models: [{ id: "gpt-6-astra", enabled: true }],
   });
-  const project = { projectId: "fixture-btw-project", name: "Synthetic public sample", cwd: dataDir, machineId: "fixture" };
+  // 旧夹具误将内核机密目录 dataDir 作普通项目 cwd；新夹具改为独立普通项目目录 projectCwd，并显式补测 cwd: dataDir 被 B05 返回 403 拦截。
+  const project = { projectId: "fixture-btw-project", name: "Synthetic public sample", cwd: projectCwd, machineId: "fixture" };
   const thread = {
     projectId: project.projectId, threadId: "fixture-btw-thread", title: "Synthetic conversation",
     entryId: "lenny", modelId: workerModel, effort: "xhigh", originKind: "user",
@@ -503,6 +506,19 @@ it("runs a pure-labor /btw request through the conversation relay and accounts f
     return nodeFetch(input, init);
   });
   cleanups.push(() => fetchSpy.mockRestore());
+
+  // Negative assertion (Astra R1 B05): project cwd pointing at kernel dataDir MUST be blocked (403) from pure-labor /btw.
+  const dataDirProject = { ...project, cwd: dataDir };
+  const dataDirContext = {
+    ...context,
+    db: { thread: () => thread, project: () => dataDirProject, projects: () => [dataDirProject] },
+  } as unknown as Parameters<typeof handleConversations>[0];
+  const dataDirErr = await handleConversations(dataDirContext, {
+    section: "threads", id: thread.threadId, action: "btw", method: "POST", data: { question: "must block dataDir" },
+  } as Parameters<typeof handleConversations>[1]).catch((err: unknown) => err) as { status?: number; message?: string; error?: { status?: number; message?: string } };
+  expect(dataDirErr?.error?.status ?? dataDirErr?.status).toBe(403);
+  expect(dataDirErr?.error?.message ?? dataDirErr?.message).toContain("密钥与凭据目录");
+  expect(upstream.requests).toHaveLength(0);
   const result = await handleConversations(context, {
     section: "threads", id: thread.threadId, action: "btw", method: "POST", data: { question: "Synthetic public side question" },
   } as Parameters<typeof handleConversations>[1]);

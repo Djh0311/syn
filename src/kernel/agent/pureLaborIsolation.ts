@@ -1,6 +1,6 @@
 import { DEFAULT_PURE_LABOR_PRIMARY_MODEL } from "../../shared/contracts/apiKeyProviders";
 import { execFile, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -109,6 +109,51 @@ async function dockerEngineId({ command, host, env }: ReturnType<typeof dockerRu
 
 const LABOR_CONTAINER_LABEL = "com.syn.pure-labor";
 
+function ownerScope(dataDir: string) {
+  return createHash("sha256").update(os.hostname()).update(path.resolve(dataDir)).digest("hex");
+}
+
+// The caller owns the kernel lease for dataDir. Older containers lack PID
+// labels, so require a matching local reservation and Docker engine for them.
+export async function cleanupOrphanPureLaborContainers(
+  dataDir: string,
+  reservations: ReadonlyMap<string, string> = new Map(),
+): Promise<Set<string>> {
+  const stopped = new Set<string>();
+  try {
+    const runtime = dockerRuntime();
+    const { command, host, env } = runtime;
+    const engine = await dockerEngineId(runtime);
+    const format = '{{.Names}}|{{.Label "com.syn.pure-labor"}}|{{.Label "com.syn.pure-labor.pid"}}|{{.Label "com.syn.pure-labor.scope"}}';
+    const { stdout } = await exec(command, [...host, "ps", "-a", "--filter", "label=" + LABOR_CONTAINER_LABEL, "--format", format],
+      { timeout: 7_000, windowsHide: true, env });
+    const seen = new Set<string>();
+    for (const row of stdout.trim().split(/\r?\n/)) {
+      const [name, label, pid, scope] = row.split("|");
+      seen.add(name);
+      if (name !== label || !/^syn-pure-labor-[a-f0-9-]{36}$/.test(name)) continue;
+      if (scope ? scope !== ownerScope(dataDir) : reservations.get(name) !== engine) continue;
+      if (pid) {
+        if (!/^[1-9]\d*$/.test(pid)) continue;
+        try { process.kill(Number(pid), 0); continue; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue; }
+      }
+      await stopIsolatedCodex(name, engine);
+      stopped.add(name);
+    }
+    for (const [name, id] of reservations) {
+      if (!seen.has(name) && id === engine) {
+        await stopIsolatedCodex(name, engine);
+        stopped.add(name);
+      }
+    }
+  } catch {
+    // Docker is optional. Unconfirmed reservations stay sealed for explicit review.
+    return stopped;
+  }
+  return stopped;
+}
+
 export async function stopIsolatedCodex(name: string, expectedEngineId: string): Promise<void> {
   if (!/^syn-pure-labor-[a-f0-9-]{36}$/.test(name)) throw httpError(409, "苦力 Codex 沙箱登记无效");
   const runtime = dockerRuntime();
@@ -117,7 +162,7 @@ export async function stopIsolatedCodex(name: string, expectedEngineId: string):
   const { command, host, env } = runtime;
   const options = { timeout: 10_000, windowsHide: true, env };
   const absent = /no such (?:container|object)/i;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 6; attempt++) {
     try {
       const check = await exec(command, [...host, "container", "inspect", "--format", '{{index .Config.Labels "com.syn.pure-labor"}}', name], options);
       if (check.stdout.trim() !== name) throw httpError(409, "苦力 Codex 容器身份无法核实，已保留工作副本");
@@ -127,8 +172,9 @@ export async function stopIsolatedCodex(name: string, expectedEngineId: string):
       if ((error as { status?: number }).status === 409) throw error;
       const diagnostic = String((error as { stderr?: string }).stderr ?? "");
       if (absent.test(diagnostic)) return;
-      if (!/removal .*already in progress/i.test(diagnostic)) break;
-      await delay(100);
+      // --rm races an explicit stop when the attached bridge exits unexpectedly.
+      if (!/removal .*in progress|already being removed|marked for removal/i.test(diagnostic) || attempt === 5) break;
+      await delay(100 * 2 ** attempt);
     }
   }
   throw httpError(503, "未能确认苦力 Codex 沙箱已停止，已保留工作副本");
@@ -159,7 +205,9 @@ export async function startIsolatedCodex(input: IsolatedCodexInput) {
   input.beforeCreate?.(engineId);
   let containerId: string;
   try {
-    const result = await exec(docker, [...host, "create", "--label", LABOR_CONTAINER_LABEL + "=" + name, ...args.slice(1)], { timeout: 25_000, windowsHide: true, env: dockerEnv });
+    const result = await exec(docker, [...host, "create", "--label", LABOR_CONTAINER_LABEL + "=" + name,
+      "--label", LABOR_CONTAINER_LABEL + ".pid=" + process.pid,
+      "--label", LABOR_CONTAINER_LABEL + ".scope=" + ownerScope(input.dataDir), ...args.slice(1)], { timeout: 25_000, windowsHide: true, env: dockerEnv });
     containerId = result.stdout.trim();
     if (!/^[a-f0-9]{64}$/.test(containerId)) throw Error("Missing Docker container identity");
   } catch {
@@ -189,21 +237,31 @@ export async function startIsolatedCodex(input: IsolatedCodexInput) {
     }
   })());
   const write = (message: object) => child.stdin.write(JSON.stringify(message) + "\n");
+  let running = false;
+  let exited = false;
+  const onExit = () => {
+    if (exited) return;
+    exited = true;
+    destroyRequests();
+    if (running && !removal) input.onExit();
+  };
   const ready = new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => reject(httpError(503, "苦力 Codex 隔离环境启动超时")), 25_000);
     const failed = () => {
       clearTimeout(timer);
-      destroyRequests();
+      onExit();
       reject(httpError(503, "苦力 Codex 隔离环境不可用，请检查 Docker 和预装镜像"));
     };
     child.once("error", failed);
     child.once("close", failed);
+    child.once("exit", failed);
     attachBoundedJsonLines(child.stdout, line => {
       let message: { ready?: unknown; id?: number; cancel?: boolean; body?: string };
       try { message = JSON.parse(line); } catch { return; }
       if (!message || typeof message !== "object") return;
       if (message.ready === true) {
         clearTimeout(timer);
+        running = true;
         resolve();
         return;
       }
@@ -240,6 +298,7 @@ export async function startIsolatedCodex(input: IsolatedCodexInput) {
   });
   try {
     await ready;
+    if (exited) throw httpError(503, "苦力 Codex 桥接已退出");
     const entry: Entry = {
       id: "pure-labor-codex",
       label: "苦力 Codex",
@@ -249,7 +308,7 @@ export async function startIsolatedCodex(input: IsolatedCodexInput) {
       models: [],
       capabilities: { loadSession: false, mcp: false, cancel: true, nativeCompact: false },
     };
-    const rpc = new Rpc(entry, input.workspaceDir, input.dataDir, input.receive, input.onExit, dockerEnv, true);
+    const rpc = new Rpc(entry, input.workspaceDir, input.dataDir, input.receive, onExit, dockerEnv, true);
     return { rpc, close };
   } catch (error) {
     await close();

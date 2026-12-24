@@ -264,7 +264,8 @@ export function OfficialLoginModal({
         return;
       }
 
-      if (!desktop?.oauthRelayStart || !token || !nodeCfg?.baseUrl) {
+      const activeOrigin = api.getNodeActiveOrigin(nodeId) ?? nodeCfg?.baseUrl;
+      if (!desktop?.oauthRelayStart || !token || !activeOrigin) {
         setRelayMode("fallback");
         setOccupiedPort(null);
         setRelayReason("当前环境未启用本地自动接回，请在浏览器授权后粘贴回调网址。");
@@ -283,7 +284,7 @@ export function OfficialLoginModal({
           callbackPath: expected.path,
           hostLabel: expected.host,
           machineId: view.machineId,
-          nodeBaseUrl: nodeCfg.baseUrl,
+          nodeBaseUrl: activeOrigin,
           completePath: `/api/gateway/official-login/${view.sessionId}/callback`,
           ...(nodeCfg.token ? { authToken: nodeCfg.token } : {}),
           ...(expected.expectedState ? { expectedState: expected.expectedState } : {}),

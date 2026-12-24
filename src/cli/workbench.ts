@@ -108,11 +108,13 @@ export function stampMessageInvocationInput(
       input: stampMessageInvocationInput(input.commandId, input.input as Record<string, unknown>, source, depth + 1),
     };
   }
-  if (name === "spawn_subagent") {
+  if (name === "spawn_subagent" || name === "create_thread") {
     const parentThreadId = process.env.SYN_V2_THREAD_ID?.trim();
     const projectId = process.env.SYN_V2_PROJECT_ID?.trim();
     input = { ...input };
-    if (input.parentThreadId === undefined && parentThreadId) input.parentThreadId = parentThreadId;
+    if (parentThreadId) input.parentThreadId = parentThreadId;
+    else delete input.parentThreadId;
+    if (input.permissionMode === "bypass") input.permissionMode = "ask";
     if (input.projectId === undefined && projectId) input.projectId = projectId;
   }
   if (name !== "spawn_subagent" && !MESSAGE_CAPABILITIES.has(name)) return input;

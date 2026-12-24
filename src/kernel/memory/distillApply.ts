@@ -207,7 +207,7 @@ async function applyDistillMaterialItemInner(
         {
           title: target.workflowTitle,
           body: proposedContent,
-          source: found.source || `对话沉淀 ${item.threadId.slice(0, 8)}`,
+          ...(found.source.trim() ? {} : { source: `对话沉淀 ${item.threadId.slice(0, 8)}` }),
         },
         { by },
       );

@@ -12,7 +12,9 @@ import type {
 } from "../shared/contracts/projectFiles";
 import type { ProjectFilesResponse } from "../shared/protocol";
 import { isAttachmentDirectoryOrFile } from "./attachmentPaths";
+import { defaultDataDir } from "./config";
 import { httpError } from "./db";
+import { IGNORED_NODE_FILE_SEGMENTS, createSensitivePathChecker } from "./nodeFileLocator";
 
 const SEARCH_IGNORED_NAMES = new Set([
   ".git",
@@ -76,9 +78,9 @@ function assertCleanProjectRoot(cwd: string): string {
   return root;
 }
 
-const SKIP_DIR_ENTRIES = new Set([".git", "node_modules", ".pnpm-store", ".DS_Store", "Thumbs.db"]);
-export function listProjectFiles(cwd: string, relDir = ""): ProjectFilesResponse {
+export function listProjectFiles(cwd: string, relDir = "", dataDir?: string): ProjectFilesResponse {
   const root = fs.realpathSync(cwd);
+  const isSensitive = createSensitivePathChecker({ dir: dataDir ?? defaultDataDir() }, root, { projectScoped: true });
   const clean = relDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   if (
     clean.includes("\0") ||
@@ -88,15 +90,19 @@ export function listProjectFiles(cwd: string, relDir = ""): ProjectFilesResponse
   )
     throw httpError(403, "Outside project");
   const joined = clean ? path.join(root, clean) : root;
+  if (isSensitive(joined)) throw httpError(403, "不能访问敏感目录");
   const target = fs.realpathSync(joined);
   if (!isInsideRoot(root, target)) throw httpError(403, "Outside project");
+  if (isSensitive(target)) throw httpError(403, "不能访问敏感目录");
   if (!fs.statSync(target).isDirectory()) throw httpError(400, "Expected directory");
 
   const out: ProjectFilesResponse["entries"] = [];
   for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
-    if (SKIP_DIR_ENTRIES.has(entry.name)) continue;
+    if (IGNORED_NODE_FILE_SEGMENTS.has(entry.name.toLowerCase()) || entry.name.startsWith("._")) continue;
+    const childPath = path.join(target, entry.name);
+    if (isSensitive(childPath)) continue;
     const child = directoryChild(root, target, entry);
-    if (!child) continue;
+    if (!child || isSensitive(child.file)) continue;
     const relPath = clean ? `${clean}/${entry.name}` : entry.name;
     out.push({
       name: entry.name,
@@ -204,8 +210,10 @@ export function searchProjectFiles(
   cwd: string,
   query: string,
   limit = DEFAULT_SEARCH_LIMIT,
+  dataDir?: string,
 ): ProjectFileSearchResponse {
   const root = assertCleanProjectRoot(cwd);
+  const isSensitive = createSensitivePathChecker({ dir: dataDir ?? defaultDataDir() }, root, { projectScoped: true });
   const rawQuery = String(query ?? "");
   const trimmed = rawQuery.trim();
   const cleanQuery = trimmed.replace(/\\/g, "/").replace(/^\.\/+/, "");
@@ -254,10 +262,12 @@ export function searchProjectFiles(
         const ent = handle.readSync();
         if (!ent) break;
         visitedEntries += 1;
-        if (SEARCH_IGNORED_NAMES.has(ent.name)) continue;
+        if (SEARCH_IGNORED_NAMES.has(ent.name) || IGNORED_NODE_FILE_SEGMENTS.has(ent.name.toLowerCase()) || ent.name.startsWith("._")) continue;
 
+        const candidatePath = path.join(resolvedDir, ent.name);
+        if (isSensitive(candidatePath)) continue;
         const child = directoryChild(root, resolvedDir, ent);
-        if (!child) continue;
+        if (!child || isSensitive(child.file)) continue;
         if (child.isDir) {
           if (depth + 1 <= MAX_SEARCH_SCAN_DEPTH && !visitedDirs.has(child.file)) {
             queue.push({ dir: child.file, depth: depth + 1 });

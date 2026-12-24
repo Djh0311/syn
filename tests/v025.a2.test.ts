@@ -36,12 +36,13 @@ import {
   MAX_ASSISTANT_TURN_IMAGE_BYTES,
   inspectPromptAttachments,
   promptImages,
-  resolveProjectFileCandidates,
   saveAssistantImageAttachment,
   saveAssistantImageAttachmentDetailed,
   writeVerifiedAttachmentFile,
   type AttachmentFsOps,
 } from "../src/kernel/filePreview";
+import { resolveLocalNodeFileCandidates } from "../src/kernel/nodeFileLocator";
+import { makeLocalLocatorCtx } from "./helpers/nodeFileLocatorFixture";
 import { startGateway } from "../src/account-gateway/server";
 import { GatewayService } from "../src/kernel/gateway/gatewayService";
 import { setAccountRenewalOwner } from "../src/shared/renewalOwnership";
@@ -770,7 +771,7 @@ describe("A2 · I-5b (5 standard syntaxes + T2-03 linked remote images + T3-01 b
         failNextResolve = false;
         throw new Error("simulated resolve transport error");
       }
-      return resolveProjectFileCandidates(proj, body.candidates);
+      return resolveLocalNodeFileCandidates(makeLocalLocatorCtx(), proj, body.candidates);
     });
     const rawRequests: Array<{ relPath: string; fallbackMime?: string }> = [];
     vi.spyOn(wb, "loadFileRawBlobUrl").mockImplementation(async (_n, _p, relPath, _sig, _tid, fallbackMime) => {

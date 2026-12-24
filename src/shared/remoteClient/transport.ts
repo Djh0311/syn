@@ -92,6 +92,10 @@ export class RemoteKernelTransportBase {
     this.defaultTimeoutMs = transport.defaultTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   }
 
+  getActiveOrigin(): string {
+    return this.activeOrigin;
+  }
+
   private buildHeaders(initHeaders?: HeadersInit, hasJsonBody?: boolean): Headers {
     const headers = new Headers(initHeaders);
     if (this.token && !headers.has("authorization")) {

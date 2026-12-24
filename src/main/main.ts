@@ -1,5 +1,5 @@
 import { FileSaves, saveFileName } from "./fileSave";
-import { copyLocalFile, readClipboardFiles, stageTempFileCopy } from "./fileClipboard";
+import { cleanupStaleRemoteTempCopies, copyLocalFile, readClipboardFiles, stageTempFileCopy } from "./fileClipboard";
 import type { StageTempFileCopyOptions } from "../shared/contracts/desktopBridge";
 import { isSystemOpenSafePath } from "../shared/fileLinkProtocol";
 import { parseInboxDeepLink } from "../shared/evolutionProtocol";
@@ -157,7 +157,19 @@ ipcMain.handle("syn:spotlight-transfer", async (event, target) => {
 });
 ipcMain.handle("syn:spotlight-open-file", async (event, target) => {
   trusted(event);
-  if (!target || typeof target.nodeId !== "string" || typeof target.projectId !== "string" || typeof target.relPath !== "string" || !target.nodeId || !target.projectId || !target.relPath || target.relPath.length > 1024) throw Error("无效的文件");
+  const hasNodeScope = target?.nodeScope === "kb" || target?.nodeScope === "user_root";
+  const hasProjectId = typeof target?.projectId === "string" && target.projectId.length > 0;
+  if (
+    !target ||
+    typeof target.nodeId !== "string" ||
+    !target.nodeId ||
+    typeof target.relPath !== "string" ||
+    !target.relPath ||
+    target.relPath.length > 1024 ||
+    (!hasProjectId && !hasNodeScope)
+  ) {
+    throw Error("无效的文件");
+  }
   if (mainOpening) await mainOpening;
   await openFileInMain(() => win, openWindow, target);
 });
@@ -673,54 +685,49 @@ ipcMain.handle("syn:oauth-relay-start", async (event, rawInput: unknown) => {
     nodeBaseUrl: input.nodeBaseUrl,
     completePath: input.completePath,
     localOrigin: origin,
-    configuredNodeUrls: nodes.map((n) => n.baseUrl),
+    configuredNodeUrls: nodes.flatMap((n) => [n.baseUrl, ...(n.alternateUrls ?? [])]),
   });
   let authToken = typeof input.authToken === "string" && input.authToken.trim() ? input.authToken.trim() : undefined;
   if (!authToken && nodeOrigin === origin) {
     authToken = (await localCredential(nodes)) ?? undefined;
   }
   const provider = typeof input.provider === "string" ? input.provider.trim() : undefined;
-  const hostLabel =
-    input.hostLabel === "localhost" || input.hostLabel === "127.0.0.1"
-      ? input.hostLabel
-      : undefined;
-  const preferredPort =
-    typeof input.preferredPort === "number" && Number.isInteger(input.preferredPort)
-      ? input.preferredPort
-      : kind === "account" && provider?.toLowerCase() === "codex"
-        ? 1455
-        : undefined;
-  const listenPort =
-    typeof input.listenPort === "number" && Number.isInteger(input.listenPort) && input.listenPort >= 1 && input.listenPort <= 65535
-      ? input.listenPort
-      : undefined;
-  const machineId =
-    typeof input.machineId === "string" && input.machineId.trim()
-      ? input.machineId.trim()
-      : undefined;
+  const hostLabel = input.hostLabel === "localhost" || input.hostLabel === "127.0.0.1" ? input.hostLabel : undefined;
+  const preferredPort = typeof input.preferredPort === "number" && Number.isInteger(input.preferredPort)
+    ? input.preferredPort : kind === "account" && provider?.toLowerCase() === "codex" ? 1455 : undefined;
+  const listenPort = typeof input.listenPort === "number" && Number.isInteger(input.listenPort) && input.listenPort >= 1 && input.listenPort <= 65535
+    ? input.listenPort : undefined;
+  const machineId = typeof input.machineId === "string" && input.machineId.trim() ? input.machineId.trim() : undefined;
   return await oauthRelay.start({
-    kind,
-    provider,
+    kind, provider, hostLabel, preferredPort, listenPort, machineId,
     callbackPath: typeof input.callbackPath === "string" ? input.callbackPath : undefined,
-    hostLabel,
-    preferredPort,
-    listenPort,
-    machineId,
-    nodeBaseUrl: nodeOrigin,
-    completePath,
-    authToken,
+    nodeBaseUrl: nodeOrigin, completePath, authToken,
     expectedState: typeof input.expectedState === "string" ? input.expectedState : undefined,
     relayToken: typeof input.relayToken === "string" ? input.relayToken : undefined,
     fetchImpl: desktopFetch,
   });
 });
-ipcMain.handle("syn:oauth-relay-bind", (event, rawInput: unknown) => {
+ipcMain.handle("syn:oauth-relay-bind", async (event, rawInput: unknown) => {
   trusted(event);
   if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) throw Error("Invalid OAuth relay bind");
   const input = rawInput as Record<string, unknown>;
   if (typeof input.relayId !== "string" || !input.relayId) throw Error("Missing relayId");
+  let nodeBaseUrl: string | undefined;
+  let completePath = input.completePath !== undefined ? validateOAuthRelayCompletePath(input.completePath) : undefined;
+  if (input.nodeBaseUrl !== undefined) {
+    const nodes = await cachedNodes().catch(() => []);
+    const validated = validateOAuthRelayTarget({
+      nodeBaseUrl: input.nodeBaseUrl,
+      completePath: completePath ?? "/api/gateway/accounts/login/pending/complete",
+      localOrigin: origin,
+      configuredNodeUrls: nodes.flatMap((n) => [n.baseUrl, ...(n.alternateUrls ?? [])]),
+    });
+    nodeBaseUrl = validated.nodeOrigin;
+    if (input.completePath !== undefined) completePath = validated.completePath;
+  }
   return oauthRelay.bind(input.relayId, {
-    completePath: input.completePath !== undefined ? validateOAuthRelayCompletePath(input.completePath) : undefined,
+    ...(nodeBaseUrl ? { nodeBaseUrl } : {}),
+    completePath,
     expectedState: typeof input.expectedState === "string" ? input.expectedState : undefined,
     relayToken: typeof input.relayToken === "string" ? input.relayToken : undefined,
     machineId: typeof input.machineId === "string" ? input.machineId : undefined,
@@ -1125,6 +1132,11 @@ app.whenReady().then(async () => {
     memoryTimer = setInterval(updateTray, 30000);
   }
   try {
+    cleanupStaleRemoteTempCopies();
+  } catch (err) {
+    logger.write("warn", `Stale remote copy cleanup skipped: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  try {
     const token = await localCredential(await cachedNodes().catch(() => []));
     const response = await desktopFetch(origin + "/api/settings", { headers: token ? { authorization: "Bearer " + token } : {}, signal: AbortSignal.timeout(2000) });
     const settings = response.ok ? await response.json() : {};
@@ -1153,6 +1165,11 @@ const windowsStdinGuard = installWindowsStdinShutdownGuard({
   onRequestQuit: () => app.quit?.(),
 });
 app.on("will-quit", () => {
+  try {
+    cleanupStaleRemoteTempCopies();
+  } catch (err) {
+    logger.write("warn", `Remote copy exit cleanup skipped: ${err instanceof Error ? err.message : String(err)}`);
+  }
   mascot.dispose(); gpuCrashGuard.dispose();
   windowsStdinGuard.dispose();
   if (instanceLockHeld) {

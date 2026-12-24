@@ -76,8 +76,39 @@ function findLatestValidSnapshot(dir: string): string | null {
   return null;
 }
 
+const markerPath = (dir: string) => path.join(dir, "modules", "governance", "index-incomplete.json");
+type IncompleteIndex = { reason: string; timestamp: string; recovery: "snapshot" | "fresh" };
+
+export function isIndexIncomplete(dir: string) {
+  return !!fs.lstatSync(markerPath(dir), { throwIfNoEntry: false });
+}
+
+export function readIndexIncomplete(dir: string): IncompleteIndex | undefined {
+  return isIndexIncomplete(dir) ? JSON.parse(fs.readFileSync(markerPath(dir), "utf8")) : undefined;
+}
+
+export function markIndexIncomplete(dir: string, marker: IncompleteIndex) {
+  const file = markerPath(dir);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = file + "." + randomUUID();
+  fs.writeFileSync(tmp, JSON.stringify(marker), { flag: "wx", mode: 0o600, flush: true });
+  fs.renameSync(tmp, file);
+  if (process.platform !== "win32") {
+    const fd = fs.openSync(path.dirname(file), "r");
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  }
+}
+
+// Only clear after the surviving transcripts have been reconciled with the index.
+export function clearIndexIncomplete(dir: string) {
+  fs.rmSync(markerPath(dir), { force: true });
+}
+
 export function recoverCorruptKernelSqlite(dir: string, reason: unknown): KernelSqliteRecoveryResult {
   const dbPath = path.join(dir, "kernel.sqlite");
+  const snapshot = findLatestValidSnapshot(dir);
+  const reasonText = reason instanceof Error ? reason.message : String(reason);
+  markIndexIncomplete(dir, { reason: reasonText, timestamp: new Date().toISOString(), recovery: snapshot ? "snapshot" : "fresh" });
   let quarantineBase = path.join(dir, `kernel.sqlite.corrupt.${Date.now()}`);
   if (fs.existsSync(quarantineBase)) quarantineBase = `${quarantineBase}-${randomUUID().slice(0, 6)}`;
 
@@ -96,7 +127,6 @@ export function recoverCorruptKernelSqlite(dir: string, reason: unknown): Kernel
     }
   }
 
-  const snapshot = findLatestValidSnapshot(dir);
   let restoredFromSnapshot: string | null = null;
   if (snapshot) {
     const tmp = `${dbPath}.restore.${randomUUID().slice(0, 8)}`;
@@ -110,7 +140,6 @@ export function recoverCorruptKernelSqlite(dir: string, reason: unknown): Kernel
     }
   }
 
-  const reasonText = reason instanceof Error ? reason.message : String(reason);
   const action = restoredFromSnapshot
     ? `restored from snapshot ${path.basename(restoredFromSnapshot)}`
     : "no valid snapshot found; rebuilding fresh index DB";

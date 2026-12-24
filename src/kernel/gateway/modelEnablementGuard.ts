@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { readApiKeyProviderMetadataUnlocked } from "../../infra/gateway/credentialBundleOwner";
 import { parseApiKeyModelId, PURE_LABOR_POOL_PROVIDER_ID } from "../../shared/contracts/apiKeyProviders";
 import {
@@ -19,12 +20,12 @@ export interface SensitiveSourceDescriptor {
 }
 
 export interface ModelEnablementCheckOptions {
+  sensitiveProject?: boolean;
   dir?: string;
   effort?: string | null;
   projectName?: string | null;
   projectCwd?: string | null;
   kbDir?: string | null;
-  customSensitivePatterns?: readonly string[] | null;
   additionalSources?: readonly SensitiveSourceDescriptor[] | null;
 }
 
@@ -208,6 +209,20 @@ export function isPureLaborCatalogModel(
   return false;
 }
 
+// Retain lexical protections even if a sensitive directory is itself a symlink.
+export function evaluateResolvedProjectSensitivity(input: Parameters<typeof evaluateProjectSensitivity>[0]) {
+  const lexical = evaluateProjectSensitivity(input);
+  if (lexical.sensitive || !input.projectCwd) return lexical;
+  const resolve = (value?: string | null) => {
+    if (!value) return value;
+    try { return fs.realpathSync(value); }
+    catch { return value; }
+  };
+  return evaluateProjectSensitivity({
+    ...input, projectCwd: resolve(input.projectCwd), kbDir: resolve(input.kbDir), dataDir: resolve(input.dataDir),
+  });
+}
+
 function inspectSensitiveProjectGuard(
   sanitizedModelId: string,
   matchedModel: AcpModelDescriptor | undefined,
@@ -217,11 +232,12 @@ function inspectSensitiveProjectGuard(
   if (!opts || !isPureLaborCatalogModel(sanitizedModelId, { dir: opts.dir, matchedModel })) {
     return null;
   }
-  const sensitivity = evaluateProjectSensitivity({
+  if (opts.sensitiveProject) return { enabled: false, reason: "敏感项目禁止使用纯苦力模型" };
+  const sensitivity = evaluateResolvedProjectSensitivity({
+    dataDir: opts.dir,
     projectName: opts.projectName,
     projectCwd: opts.projectCwd,
     kbDir: opts.kbDir,
-    customSensitivePatterns: opts.customSensitivePatterns,
   });
   if (sensitivity.sensitive) {
     return {
@@ -232,11 +248,11 @@ function inspectSensitiveProjectGuard(
     };
   }
   for (const source of opts.additionalSources ?? []) {
-    const refSensitivity = evaluateProjectSensitivity({
+    const refSensitivity = evaluateResolvedProjectSensitivity({
+      dataDir: opts.dir,
       projectName: source.projectName,
       projectCwd: source.projectCwd,
       kbDir: opts.kbDir,
-      customSensitivePatterns: opts.customSensitivePatterns,
     });
     if (refSensitivity.sensitive) {
       const baseReason = refSensitivity.reason ?? "敏感项目默认禁用外部高危「纯苦力」公益站模型";

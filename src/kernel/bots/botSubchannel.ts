@@ -52,6 +52,7 @@ export interface BotSubchannelDeps {
   bus: EventBus;
   store: TranscriptStore;
   memoryStore: BotMemoryStore;
+  meta?: import("../agent/sensitiveReferenceGuard").ThreadSensitivityContext["meta"];
   dir?: string;
   kbDir?: string | null;
   recipePath: (botId: string) => string;
@@ -65,7 +66,6 @@ export interface BotSubchannelDeps {
   getEntry: (entryId: string) => AcpEntryDescriptor | undefined;
   isThreadBusy: (threadId: string) => boolean;
   setThreadPermission?: (threadId: string, mode: NonNullable<SendBotMessageRequest["permissionMode"]>) => void;
-  setDisabledMcpNames?: (threadId: string, names: string[]) => void;
   setThreadEffort?: (threadId: string, effort: string | null | undefined) => void;
   initializeThreadOpeningDocs?: (threadId: string, openingDocs?: OpeningDocsSelection) => void;
   updateThreadModel?: (threadId: string, modelId: string | null, effort?: string | null) => void;
@@ -115,7 +115,8 @@ interface SubchannelContextMeta {
   member: RoomMember;
 }
 
-export function classifyRoomError(error: unknown): RoomErrorCategory {
+export function classifyRoomError(error: unknown, cancelled = false): RoomErrorCategory {
+  if (cancelled) return "cancelled";
   if (error && typeof error === "object") {
     const rec = error as {
       name?: unknown;
@@ -148,11 +149,11 @@ export function classifyRoomError(error: unknown): RoomErrorCategory {
   if (/\bcancel(?:led|ed)?\b|\babort(?:ed)?\b|已取消|已手动停掉/i.test(raw)) return "cancelled";
   if (/\b401\b|\b403\b|invalid_grant|unauthorized|needs_auth|登录|expired|认证失效/i.test(raw)) return "auth_expired";
   if (/\b429\b|rate[-_ ]?limit|quota|insufficient|额度|限流|exhausted/i.test(raw)) return "quota_rate_limit";
-  if (/ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|fetch failed|socket hang up|network/i.test(raw)) return "network";
-  if (/\b400\b|\b422\b|disabled|停用|unsupported model|invalid_request|Unknown entry/i.test(raw)) {
+  if (/ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|fetch failed|socket hang up|network|eai_again|网络|断连|连接超时/i.test(raw)) return "network";
+  if (/\b400\b|\b422\b|disabled|停用|unsupported model|invalid_request|Unknown entry|invalid.?param|model.?not.?found|context.?length|参数|模型不可用|未采用/i.test(raw)) {
     return "invalid_params";
   }
-  if (/\bmcp\b|\btool\b|sandbox/i.test(raw)) return "tool_error";
+  if (/\bmcp\b|\btool\b|sandbox|enoent|eacces|exit code|spawn|工具执行|工具报错/i.test(raw)) return "tool_error";
   return "unknown";
 }
 
@@ -276,8 +277,7 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
     threadId: string,
     effort: string | null | undefined,
   ): void {
-    this.deps.setThreadPermission?.(threadId, "bypass");
-    this.deps.setDisabledMcpNames?.(threadId, []);
+    this.deps.setThreadPermission?.(threadId, "ask");
     if (effort !== undefined) {
       this.deps.setThreadEffort?.(threadId, effort);
     }

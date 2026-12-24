@@ -4,10 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ProjectFileMutateRequest, ProjectFileMutateResponse } from "../shared/contracts/projectFiles";
+import { defaultDataDir } from "./config";
 import { httpError } from "./db";
 import { inside } from "./filePreview";
+import { isSensitivePath, localUserRoots } from "./nodeFileLocator";
 
 const execFileDefault = promisify(execFile);
+export const MAX_PASTE_TOTAL_BYTES = 256 * 1024 * 1024;
+export const MAX_PASTE_ENTRY_COUNT = 2_000;
 
 export type ExecFileFn = (
   file: string,
@@ -24,6 +28,9 @@ export interface ProjectFileOpsDeps {
   wslDistroName?: string;
   execFileFn?: ExecFileFn;
   now?: () => Date;
+  dataDir?: string;
+  kbDir?: string | null;
+  allowedSourceRoots?: readonly string[];
 }
 
 function toPosix(p: string): string {
@@ -342,6 +349,84 @@ function pickConflictFreePasteName(targetDirReal: string, baseName: string, isDi
   return `${stem} (副本 ${Date.now()})${ext}`;
 }
 
+function assertNotSensitiveOp(
+  dataCtx: { dir: string; memory?: { kbDir?: string | null } },
+  targetPath: string,
+  allowedRoot?: string,
+  label = "目标路径",
+) {
+  if (isSensitivePath(dataCtx, targetPath, allowedRoot, { projectScoped: false })) {
+    throw httpError(403, `出于安全考虑，不能操作敏感文件或凭据（${label}）`);
+  }
+}
+
+function collectRealRoots(candidates: readonly string[]): string[] {
+  const roots = new Set<string>();
+  for (const raw of candidates) {
+    if (!raw) continue;
+    try {
+      const real = fs.realpathSync(raw);
+      if (fs.statSync(real).isDirectory()) roots.add(real);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "EACCES" && code !== "EPERM") {
+        console.warn("[projectFileOps] skipped unreadable paste root:", raw, err);
+      }
+    }
+  }
+  return [...roots];
+}
+
+function validatePasteTree(
+  dataCtx: { dir: string; memory?: { kbDir?: string | null } },
+  entryPath: string,
+  matchedRoot: string,
+  stats: { count: number; bytes: number; visited: Set<string> },
+) {
+  const lst = fs.lstatSync(entryPath);
+  let targetReal: string;
+  if (lst.isSymbolicLink()) {
+    try {
+      targetReal = fs.realpathSync(entryPath);
+    } catch {
+      throw httpError(403, "粘贴内容包含无法解析的符号链接");
+    }
+    if (!inside(matchedRoot, targetReal)) {
+      throw httpError(403, "粘贴内容包含越界符号链接");
+    }
+    assertNotSensitiveOp(dataCtx, targetReal, matchedRoot, path.basename(entryPath));
+    return;
+  }
+  targetReal = fs.realpathSync(entryPath);
+  if (!inside(matchedRoot, targetReal)) {
+    throw httpError(403, "粘贴内容超出允许目录范围");
+  }
+  assertNotSensitiveOp(dataCtx, targetReal, matchedRoot, path.basename(entryPath));
+  const st = fs.statSync(targetReal);
+  stats.count += 1;
+  if (stats.count > MAX_PASTE_ENTRY_COUNT) {
+    throw httpError(413, `粘贴内容超过文件数上限（${MAX_PASTE_ENTRY_COUNT}）`);
+  }
+  if (st.isFile()) {
+    stats.bytes += st.size;
+    if (stats.bytes > MAX_PASTE_TOTAL_BYTES) {
+      throw httpError(413, "粘贴内容超过总大小上限（256 MiB）");
+    }
+    return;
+  }
+  if (!st.isDirectory()) {
+    throw httpError(400, `不支持粘贴该类型条目：${path.basename(entryPath)}`);
+  }
+  if (stats.visited.has(targetReal)) return;
+  stats.visited.add(targetReal);
+  for (const child of fs.readdirSync(targetReal, { withFileTypes: true })) {
+    if (child.name === ".git") {
+      throw httpError(403, "粘贴内容不允许包含 .git 目录");
+    }
+    validatePasteTree(dataCtx, path.join(targetReal, child.name), matchedRoot, stats);
+  }
+}
+
 export async function mutateProjectFile(
   rootDir: string,
   req: ProjectFileMutateRequest,
@@ -349,6 +434,7 @@ export async function mutateProjectFile(
 ): Promise<ProjectFileMutateResponse> {
   const rootReal = assertProjectRoot(rootDir);
   const platform = deps?.platform ?? process.platform;
+  const dataCtx = { dir: deps?.dataDir ?? defaultDataDir(), ...(deps?.kbDir !== undefined ? { memory: { kbDir: deps.kbDir } } : {}) };
 
   if (req.op === "create_file") {
     const { dirReal, cleanDirRel } = resolveDirInsideRoot(rootReal, req.dirRelPath);
@@ -357,6 +443,7 @@ export async function mutateProjectFile(
     if (path.dirname(targetPath) !== dirReal) {
       throw httpError(400, "名称不合法");
     }
+    assertNotSensitiveOp(dataCtx, targetPath, rootReal, name);
     try {
       fs.writeFileSync(targetPath, "", { flag: "wx" });
     } catch (err) {
@@ -382,6 +469,7 @@ export async function mutateProjectFile(
     if (path.dirname(targetPath) !== dirReal) {
       throw httpError(400, "名称不合法");
     }
+    assertNotSensitiveOp(dataCtx, targetPath, rootReal, name);
     if (fs.lstatSync(targetPath, { throwIfNoEntry: false })) {
       throw httpError(409, `文件夹「${name}」已存在`);
     }
@@ -405,11 +493,13 @@ export async function mutateProjectFile(
 
   if (req.op === "rename") {
     const { parentReal, targetPath, lstat } = resolveTargetInsideRoot(rootReal, req.relPath);
+    assertNotSensitiveOp(dataCtx, targetPath, rootReal, req.relPath);
     const newName = assertSingleEntryName(req.newName, platform);
     const nextPath = path.join(parentReal, newName);
     if (path.dirname(nextPath) !== parentReal) {
       throw httpError(400, "名称不合法");
     }
+    assertNotSensitiveOp(dataCtx, nextPath, rootReal, newName);
     const parentRel = toPosix(path.relative(rootReal, parentReal));
     const nextRelPath = parentRel ? `${parentRel}/${newName}` : newName;
 
@@ -436,6 +526,7 @@ export async function mutateProjectFile(
 
   if (req.op === "trash") {
     const { cleanRel, targetPath, lstat } = resolveTargetInsideRoot(rootReal, req.relPath);
+    assertNotSensitiveOp(dataCtx, targetPath, rootReal, cleanRel);
     const trashed = await tryMoveToOsTrash(targetPath, lstat.isDirectory(), deps);
     if (trashed) {
       return {
@@ -465,6 +556,12 @@ export async function mutateProjectFile(
 
   // req.op === "paste"
   const { dirReal: targetDirReal, cleanDirRel } = resolveDirInsideRoot(rootReal, req.targetDirRelPath);
+  assertNotSensitiveOp(dataCtx, targetDirReal, rootReal, cleanDirRel || "/");
+  const allowedSourceRoots = collectRealRoots([
+    rootReal,
+    ...(deps?.allowedSourceRoots ?? localUserRoots()),
+  ]);
+  const pasteStats = { count: 0, bytes: 0, visited: new Set<string>() };
   const resolvedSources = req.sourceAbsPaths.map((rawSrc) => {
     const normalized = normalizePasteSourcePath(rawSrc, deps);
     if (!path.isAbsolute(normalized)) {
@@ -482,6 +579,12 @@ export async function mutateProjectFile(
     } catch (err) {
       throw httpError(400, err instanceof Error ? `无法读取源文件：${err.message}` : "无法读取源文件");
     }
+    const matchedRoot = allowedSourceRoots.find((allowed) => inside(allowed, srcReal));
+    if (!matchedRoot) {
+      throw httpError(403, `粘贴来源不在允许的目录白名单内：${rawSrc}`);
+    }
+    assertNotSensitiveOp(dataCtx, normalized, matchedRoot, rawSrc);
+    assertNotSensitiveOp(dataCtx, srcReal, matchedRoot, rawSrc);
     if (!srcStat.isFile() && !srcStat.isDirectory()) {
       throw httpError(400, `不支持粘贴该类型条目：${rawSrc}`);
     }
@@ -495,6 +598,7 @@ export async function mutateProjectFile(
     if (baseName === ".git") {
       throw httpError(403, "不能操作 .git 目录");
     }
+    validatePasteTree(dataCtx, srcReal, matchedRoot, pasteStats);
     return { srcReal, isDir: srcStat.isDirectory(), baseName };
   });
 
@@ -502,6 +606,7 @@ export async function mutateProjectFile(
   for (const item of resolvedSources) {
     const destName = pickConflictFreePasteName(targetDirReal, item.baseName, item.isDir);
     const destPath = path.join(targetDirReal, destName);
+    assertNotSensitiveOp(dataCtx, destPath, rootReal, destName);
     await fs.promises.cp(item.srcReal, destPath, {
       recursive: item.isDir,
       errorOnExist: true,

@@ -1,3 +1,4 @@
+import { assessWorktreeCleanupSafety } from "../gitWorktree";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,7 +22,9 @@ export const STALE_BACKUP_MS = 26 * 60 * 60 * 1000;
 export const CACHE_TTL_MS = 60_000;
 export const DEFAULT_DU_TIMEOUT_MS = 45_000;
 export const DU_CONCURRENCY = 4;
-export const ACTIVE_REPORT_PREFIX = /^(?:v025|v026)/i;
+// Compatibility for the report cleaner in devState.ts. Only hidden entries are excluded.
+const hiddenReport = /^\./;
+export { hiddenReport as ACTIVE_REPORT_PREFIX };
 export const BUCKET_D_NAMES = new Set([".tmp", ".m1-tmp", "probes", "release", "dist"]);
 function compilePatternList(patterns?: readonly string[]): RegExp | null {
   const escaped = (patterns ?? [])
@@ -235,18 +238,16 @@ function countFilesSync(target: string): number {
 
 function inspectReportsDir(reportsDir: string): { fileCount: number; reportCount: number } {
   let fileCount = 0;
-  let reportCount = 0;
   try {
     for (const entry of entries(reportsDir)) {
       if (entry.name.startsWith(".")) continue;
       const count = countFilesSync(path.join(reportsDir, entry.name));
       fileCount += count;
-      if (!ACTIVE_REPORT_PREFIX.test(entry.name)) reportCount += count;
     }
   } catch {
     return { fileCount: 0, reportCount: 0 };
   }
-  return { fileCount, reportCount };
+  return { fileCount, reportCount: fileCount };
 }
 
 class MeasureTimeoutError extends Error {
@@ -503,16 +504,13 @@ export async function collectReposAndWorktrees(
           ? "syn"
           : "git";
 
-      let dirtyCount = 0;
+      const safety = await assessWorktreeCleanupSafety(resolvedWt, undefined, {
+        run: git,
+        checkUnmergedCommits: false,
+      });
+      const dirtyCount = safety.dirtyFiles.length;
       let lastCommitAt: string | null = null;
       if (fs.existsSync(resolvedWt)) {
-        try {
-          const wtStatus = await git(resolvedWt, ["status", "--porcelain=v1", "--untracked-files=all", "-z"]);
-          const counts = countPorcelainChanges(wtStatus.split("\0"));
-          dirtyCount = counts.changed + counts.untracked;
-        } catch {
-          dirtyCount = 0;
-        }
         lastCommitAt =
           (await git(resolvedWt, ["log", "-1", "--format=%cI"]).catch(() => "")).trim() || null;
       } else if (stanza.head) {
@@ -538,6 +536,7 @@ export async function collectReposAndWorktrees(
         protectedReason = "关联 Syn 对话运行中";
       }
 
+      if (!safety.safe) protectedReason ??= safety.reason ?? "无法核实工作副本状态";
       const isProtected = protectedReason !== null;
       const synFinished = threadInfo?.state === "merged" || threadInfo?.state === "discarded";
       const isIdle =

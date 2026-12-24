@@ -6,6 +6,7 @@ import {
   type MintHtmlPreviewResponse,
 } from "../store/apiClient";
 import {
+  getNodeActiveOrigin,
   openFilePreview,
   resolveProjectFiles,
   useWorkbench,
@@ -144,8 +145,8 @@ export async function mintHtmlPreviewUrl(
   if (!node?.config.baseUrl) {
     throw new Error("目标节点未连接或缺少服务地址");
   }
-  const origin = new URL(node.config.baseUrl).origin;
   const minted = await mintNodeHtmlPreview(nodeId, payload);
+  const origin = getNodeActiveOrigin(nodeId) ?? new URL(node.config.baseUrl).origin;
   const previewUrl = new URL(minted.path, origin);
   if (!previewUrl.pathname.endsWith("/")) {
     previewUrl.pathname = `${previewUrl.pathname}/`;
@@ -232,35 +233,57 @@ export function tryOpenResolvedHtmlMatch(opts: {
   nodeId: string;
   projectId?: string;
   threadId?: string;
-  match: { relPath: string; absPath: string; targetProjectId?: string; targetThreadId?: string; kbRelPath?: string };
+  match: {
+    relPath: string;
+    absPath: string;
+    scope?: "project" | "worktree" | "kb" | "user_root";
+    nodePath?: string;
+    targetNodeId?: string;
+    targetProjectId?: string;
+    targetThreadId?: string;
+    kbRelPath?: string;
+  };
   onOpenKbDoc?: (relPath: string) => void;
 }): boolean {
   const { nodeId, projectId, threadId, match, onOpenKbDoc } = opts;
-  if (match.kbRelPath) {
-    if (!isHtmlPreviewPath(match.kbRelPath)) return false;
+  const targetNodeId = match.targetNodeId ?? nodeId;
+  if (match.scope === "kb" || (!match.scope && match.kbRelPath)) {
+    const kbRel = match.kbRelPath ?? match.relPath;
+    if (!isHtmlPreviewPath(kbRel)) return false;
     void openHtmlPreviewInBrowser({
-      nodeId,
-      projectId,
-      threadId,
-      kbRelPath: match.kbRelPath,
-      absPath: match.absPath,
+      nodeId: targetNodeId,
+      kbRelPath: kbRel,
       fallbackOpenSource: () => {
-        if (onOpenKbDoc) onOpenKbDoc(match.kbRelPath!);
-        else if (projectId) openFilePreview({ nodeId, projectId, threadId, relPath: match.kbRelPath!, kbRelPath: match.kbRelPath });
+        if (onOpenKbDoc) onOpenKbDoc(kbRel);
+        else if (projectId) openFilePreview({ nodeId: targetNodeId, projectId, threadId, relPath: kbRel, kbRelPath: kbRel });
       },
     });
     return true;
   }
+  if (match.scope === "user_root") {
+    const absPath = match.nodePath ?? match.absPath;
+    if (!absPath || !isHtmlPreviewPath(absPath)) return false;
+    void openHtmlPreviewInBrowser({
+      nodeId: targetNodeId,
+      absPath,
+    });
+    return true;
+  }
+  if (!isHtmlPreviewPath(match.relPath)) return false;
   const targetProject = match.targetProjectId ?? projectId;
-  if (!targetProject || !isHtmlPreviewPath(match.relPath)) return false;
   const targetThread = match.targetProjectId ? match.targetThreadId : threadId;
+  if (!targetProject) {
+    const absPath = match.nodePath ?? match.absPath;
+    if (!absPath) return false;
+    void openHtmlPreviewInBrowser({ nodeId: targetNodeId, absPath });
+    return true;
+  }
   void openHtmlPreviewInBrowser({
-    nodeId,
+    nodeId: targetNodeId,
     projectId: targetProject,
     threadId: targetThread,
     relPath: match.relPath,
-    absPath: match.absPath,
-    fallbackOpenSource: () => openFilePreview({ nodeId, projectId: targetProject, threadId: targetThread ?? null, relPath: match.relPath }),
+    fallbackOpenSource: () => openFilePreview({ nodeId: targetNodeId, projectId: targetProject, threadId: targetThread ?? null, relPath: match.relPath }),
   });
   return true;
 }
@@ -302,18 +325,27 @@ export async function openHtmlHrefCandidate(opts: {
       }
       if (first?.status === "resolved" && first.matches.length === 1) {
         const m = first.matches[0];
+        const targetNodeId = m.targetNodeId ?? nodeId;
+        if (m.scope === "kb" || (!m.scope && m.kbRelPath)) {
+          return openHtmlPreviewInBrowser({
+            nodeId: targetNodeId,
+            kbRelPath: m.kbRelPath ?? m.relPath,
+          });
+        }
+        if (m.scope === "user_root") {
+          return openHtmlPreviewInBrowser({
+            nodeId: targetNodeId,
+            absPath: m.nodePath ?? m.absPath,
+          });
+        }
         const targetProject = m.targetProjectId ?? projectId;
         const targetThread = m.targetProjectId ? m.targetThreadId : threadId;
         return openHtmlPreviewInBrowser({
-          nodeId,
+          nodeId: targetNodeId,
           projectId: targetProject,
           threadId: targetThread,
-          relPath: m.kbRelPath ? undefined : m.relPath,
-          kbRelPath: m.kbRelPath,
-          absPath: m.absPath,
-          fallbackOpenSource: m.kbRelPath
-            ? undefined
-            : () => openFilePreview({ nodeId, projectId: targetProject, threadId: targetThread ?? null, relPath: m.relPath }),
+          relPath: m.relPath,
+          fallbackOpenSource: () => openFilePreview({ nodeId: targetNodeId, projectId: targetProject, threadId: targetThread ?? null, relPath: m.relPath }),
         });
       }
       if (first?.status === "outside") {

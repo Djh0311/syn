@@ -752,8 +752,11 @@ it("persists custom services and enable overrides, scrubs sealed stdio env and s
     params: { name: "seal" },
   });
   const text = JSON.stringify(reply);
-  // F-002: The child saw the sealed value and the tool reply returns verbatim; logs/stderr remain redacted.
-  expect(text).toContain("env=fx-sealed-sentinel-0098");
+  // 旧预期（F-002）：tools/call 返回值原样回显注入的 Vault 凭据明文
+  // 新预期：对象级结构化脱敏擦除 Vault 凭据为 [REDACTED]，日志/stderr 同样保持脱敏
+  // 依据：Wave 1 B-P0-7
+  expect(text).not.toContain("fx-sealed-sentinel-0098");
+  expect(text).toContain("env=[REDACTED]");
   expect(text).not.toContain("fx-parent-sentinel");
   expect(text).toContain("env=");
   // Minimal inherited env means the parent marker never reached the child.

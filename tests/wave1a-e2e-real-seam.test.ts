@@ -215,8 +215,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       expect(ans.status).toBe("ok");
       // mcp>=1 proves default syn MCP was injected (unlike deleted roomMemberExec mcpServers: [])
       expect(ans.content).toMatch(/\|mcp=[1-9]\d*\|/);
-      // perm=allow_once proves bypass mode auto-approved execute tool without waiting_approval!
-      expect(ans.content).toContain("|perm=allow_once|");
+      // 旧预期：讨论组子通道硬写 bypass 自动批准 execute（perm=allow_once）
+      // 新预期：按 B-P0-5 拍板，讨论组子通道不再强写 bypass，非只读 execute 权限请求不再自动批准（perm=none）
+      // 依据：Wave 1 B-P0-5
+      expect(ans.content).toContain("|perm=none|");
       expect(ans.content).toContain("|turn=1|");
       expect(ans.ledger?.roundId).toBe(r1.roundId);
       expect(ans.ledger?.machine).toBeTruthy();

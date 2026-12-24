@@ -1,118 +1,54 @@
 import fs from "node:fs";
-import os from "node:os";
 import type { ServerResponse } from "node:http";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { pipeline } from "node:stream/promises";
 import type { FileDiffResponse } from "../shared/fileDiff";
 import {
   FILE_ERROR_CODES,
-  parseFileReference, MAX_RAW_PREVIEW_BYTES, MAX_FILE_RESOLVE_MATCHES, MAX_FILE_RESOLVE_SCAN_DEPTH,
-  MAX_FILE_RESOLVE_SCAN_ENTRIES, MAX_FILE_RESOLVE_SCAN_MS, MEDIA_TOKEN_MAX_TTL_MS,
-  ResolveFilesRequest, isMediaStreamPath, isSystemOpenSafePath, type ResolvedCandidateResult,
-  type ResolvedFileMatch, type ExtendedFilePreviewResponse, type FileAccessScope,
+  MAX_RAW_PREVIEW_BYTES,
+  MEDIA_TOKEN_MAX_TTL_MS,
+  isMediaStreamPath,
+  type ExtendedFilePreviewResponse,
+  type FileAccessScope,
 } from "../shared/fileLinkProtocol";
 import path from "node:path";
 import { isManagedAttachmentPath } from "./attachmentPaths";
 import { defaultDataDir } from "./config";
 import { httpError } from "./db";
-import { isSensitivePath } from "./nodeFileLocator";
+import {
+  FILE_PREVIEW_FORMATS,
+  assertOpenFileUnchanged,
+  nodeFileVersion,
+  openScopedFile,
+} from "./nodeFileLocator";
 import { readDeletedFileDiff, readGitFileDiff } from "./projectFileSearch";
-import { attachmentDisplayName, type AssistantImageRef, type AttachmentLike, type FilePreviewResponse } from "../shared/protocol";
+import { attachmentDisplayName, type AssistantImageRef, type AttachmentLike } from "../shared/protocol";
 export { isManagedAttachmentPath };
 export function inside(root: string, target: string) {
   const r = path.relative(root, target);
   return r !== ".." && !r.startsWith(".." + path.sep) && !path.isAbsolute(r);
 }
 export { listProjectFiles } from "./projectFileSearch";
-const formats: Record<string, [FilePreviewResponse["kind"], string]> = {
-  md: ["markdown", "text/markdown"],
-  mdx: ["markdown", "text/markdown"],
-  png: ["image", "image/png"],
-  gif: ["image", "image/gif"],
-  jpg: ["image", "image/jpeg"],
-  jpeg: ["image", "image/jpeg"],
-  webp: ["image", "image/webp"],
-  svg: ["image", "image/svg+xml"],
-  pdf: ["pdf", "application/pdf"],
-  m4v: ["video", "video/mp4"],
-  mp4: ["video", "video/mp4"],
-  mp3: ["binary", "audio/mpeg"],
-  wav: ["binary", "audio/wav"],
-  ogg: ["binary", "audio/ogg"],
-  m4a: ["binary", "audio/mp4"],
-  flac: ["binary", "audio/flac"],
-  aac: ["binary", "audio/aac"],
-  webm: ["video", "video/webm"],
-  mov: ["video", "video/quicktime"],
-};
-export function fileVersion(st: fs.Stats) {
-  return createHash("sha256").update([st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(":")).digest("hex");
-}
+const formats = FILE_PREVIEW_FORMATS;
+export const fileVersion = nodeFileVersion;
 function fileHttpError(status: number, message: string, code: (typeof FILE_ERROR_CODES)[keyof typeof FILE_ERROR_CODES]) {
   return Object.assign(httpError(status, message), { code });
 }
-export function openProjectFile(cwd: string, rel: string) {
-  let root: string;
-  try {
-    root = fs.realpathSync(cwd);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") throw fileHttpError(404, "Project directory missing", FILE_ERROR_CODES.NOT_FOUND);
-    throw err;
-  }
-  const dataCtx = { dir: defaultDataDir() };
-  if (
-    !rel ||
-    rel.includes("\0") ||
-    path.isAbsolute(rel) ||
-    path.win32.isAbsolute(rel) ||
-    rel.split(/[\\/]/).includes("..")
-  )
-    throw fileHttpError(403, "Outside project", FILE_ERROR_CODES.OUTSIDE_SCOPE);
-  const file = path.join(root, rel);
-  if (isSensitivePath(dataCtx, file, root, { projectScoped: true })) throw fileHttpError(403, "不能访问密钥、凭据或内核数据目录", FILE_ERROR_CODES.SENSITIVE_PATH);
-  let target: string;
-  try {
-    if (!inside(root, fs.realpathSync(path.dirname(file)))) throw fileHttpError(403, "Outside project", FILE_ERROR_CODES.OUTSIDE_SCOPE);
-    target = fs.realpathSync(file);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") {
-      if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
-        throw fileHttpError(403, "Outside project", FILE_ERROR_CODES.OUTSIDE_SCOPE);
-      }
-      let anc = path.dirname(file);
-      while (anc !== root && inside(root, anc)) {
-        const ls = fs.lstatSync(anc, { throwIfNoEntry: false });
-        if (ls?.isSymbolicLink()) throw fileHttpError(403, "Outside project", FILE_ERROR_CODES.OUTSIDE_SCOPE);
-        if (ls) {
-          if (!inside(root, fs.realpathSync(anc))) throw fileHttpError(403, "Outside project", FILE_ERROR_CODES.OUTSIDE_SCOPE);
-          break;
-        }
-        anc = path.dirname(anc);
-      }
-      throw fileHttpError(404, "File not found", FILE_ERROR_CODES.NOT_FOUND);
-    }
-    throw err;
-  }
-  if (!inside(root, target)) throw fileHttpError(403, "Outside project", FILE_ERROR_CODES.OUTSIDE_SCOPE);
-  if (isSensitivePath(dataCtx, target, root, { projectScoped: true })) throw fileHttpError(403, "不能访问密钥或凭据文件", FILE_ERROR_CODES.SENSITIVE_PATH);
-  const fd = fs.openSync(
-    target,
-    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+export function openProjectFile(cwd: string, rel: string, dataDir?: string) {
+  return openScopedFile(
+    { dir: dataDir ?? defaultDataDir() },
+    cwd,
+    rel,
+    {
+      scope: "project",
+      projectScoped: true,
+      relativeOnly: true,
+      enforceIgnored: false,
+      returnUndefinedOnMissing: false,
+      throwOnNonRegular: true,
+      projectErrorMessages: true,
+    },
   );
-  try {
-    const st = fs.fstatSync(fd);
-    const checked = fs.realpathSync(file);
-    if (isSensitivePath(dataCtx, checked, root, { projectScoped: true })) throw fileHttpError(403, "不能访问密钥或凭据文件", FILE_ERROR_CODES.SENSITIVE_PATH);
-    if (!inside(root, checked)) throw fileHttpError(403, "Outside project", FILE_ERROR_CODES.OUTSIDE_SCOPE);
-    const same = fs.statSync(checked);
-    if (same.ino !== st.ino || same.dev !== st.dev) throw httpError(403, "File changed");
-    if (!st.isFile()) throw httpError(400, "Expected regular file");
-    return { fd, st, absPath: checked };
-  } catch (error) {
-    fs.closeSync(fd);
-    throw error;
-  }
 }
 export const MAX_PROMPT_IMAGE_COUNT = 4;
 export const MAX_SINGLE_PROMPT_IMAGE_BYTES = Math.floor(3.5 * 1024 * 1024);
@@ -883,14 +819,15 @@ export function saveAssistantImageAttachment(
   const res = saveAssistantImageAttachmentDetailed(cwd, rawMimeType, rawData, budget, ops);
   return res.ok ? res.attachment : undefined;
 }
-export function readProjectFile(cwd: string, id: string, rel: string, raw: boolean, threadId?: string) {
-  const { fd, st, absPath } = openProjectFile(cwd, rel);
+export function readProjectFile(cwd: string, id: string, rel: string, raw: boolean, threadId?: string, dataDir?: string) {
+  const opened = openProjectFile(cwd, rel, dataDir);
+  const { fd, st, absPath } = opened;
   try {
     if (raw && st.size > MAX_RAW_PREVIEW_BYTES) throw httpError(413, "File exceeds 32 MiB");
-    const format = formats[path.extname(rel).slice(1).toLowerCase()];
+    const format = formats[path.extname(absPath).slice(1).toLowerCase()];
     const limit = raw
       ? st.size
-      : format && format[0] !== "markdown"
+      : format && format[0] !== "markdown" && format[0] !== "text"
         ? 0
         : Math.min(st.size, 2 * 1024 * 1024);
     const buf = Buffer.alloc(limit);
@@ -901,6 +838,7 @@ export function readProjectFile(cwd: string, id: string, rel: string, raw: boole
       read += n;
     }
     const bytes = buf.subarray(0, read);
+    assertOpenFileUnchanged(opened);
     let binary = bytes.includes(0);
     if (!format && !binary) {
       try {
@@ -936,117 +874,6 @@ export function readProjectFile(cwd: string, id: string, rel: string, raw: boole
   }
 }
 
-const ignoredDirectories = new Set(["node_modules", ".git"]);
-const allowedDotDirectories = new Set([".syn", ".harness", ".agents"]);
-
-export function resolveProjectFileCandidates(cwd: string, candidates: string[], stats = { visited: 0 }) {
-  const deadline = performance.now() + MAX_FILE_RESOLVE_SCAN_MS;
-  let exhausted = false;
-  ResolveFilesRequest.parse({ candidates });
-  const root = fs.realpathSync(cwd);
-  const names = new Map<string, ResolvedFileMatch[]>();
-  function match(file: string): ResolvedFileMatch | undefined {
-    // A missing leaf under an escaping directory link must produce the same
-    // result as an existing leaf. Check the nearest resolvable ancestor.
-    let ancestor = file, absPath: string;
-    for (;;) {
-      try {
-        absPath = fs.realpathSync(ancestor);
-        break;
-      } catch (error) {
-        if (!inside(root, ancestor) || ancestor === root ||
-            !["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? ""))
-          throw httpError(403, "Outside project");
-        if (fs.lstatSync(ancestor, {throwIfNoEntry:false})?.isSymbolicLink()) throw httpError(403, "Outside project");
-        ancestor = path.dirname(ancestor);
-      }
-    }
-    if (!inside(root, absPath)) throw httpError(403, "Outside project");
-    if (ancestor !== file || !fs.statSync(absPath).isFile()) return;
-    const relPath = path.relative(root, absPath).split(path.sep).join("/");
-    return { relPath, absPath, isMedia: isMediaStreamPath(relPath), openableWithSystemApp: isSystemOpenSafePath(relPath) };
-  }
-  const results = candidates.map((candidate): ResolvedCandidateResult => {
-    const ref = parseFileReference(candidate);
-    const clean = ref?.file ? (ref.file.startsWith("~/") ? path.join(os.homedir(), ref.file.slice(2)) : ref.file) : undefined;
-    const result: ResolvedCandidateResult = { candidate, status: "missing", matches: [], line: ref?.line, column: ref?.column };
-    if (!clean || (path.win32.isAbsolute(clean) && !path.isAbsolute(clean))) {
-      result.status = "outside";
-    } else if (clean.includes("/")) {
-      try {
-        const hit = match(path.resolve(root, clean));
-        if (hit) { result.matches.push(hit); result.status = "resolved"; }
-      } catch (error) {
-        const denied = error as { status?: number; statusCode?: number };
-        if ((denied.status ?? denied.statusCode) === 403) result.status = "outside";
-      }
-    } else {
-      if (!names.has(clean)) names.set(clean, []);
-      result.matches = names.get(clean)!;
-    }
-    return result;
-  });
-  const queue = [{ dir: root, depth: 0 }];
-  stats.visited = 0;
-  scan: for (let i = 0; names.size && i < queue.length; i++) {
-    const { dir, depth } = queue[i];
-    let handle: fs.Dir | undefined;
-    try {
-      if (performance.now() >= deadline || stats.visited >= MAX_FILE_RESOLVE_SCAN_ENTRIES) {
-        exhausted = true;
-        break;
-      }
-      const resolved = fs.realpathSync(dir);
-      if (!inside(root, resolved)) continue;
-      handle = fs.opendirSync(resolved);
-      for (;;) {
-        if (stats.visited >= MAX_FILE_RESOLVE_SCAN_ENTRIES || performance.now() >= deadline) {
-          exhausted = true;
-          break scan;
-        }
-        const ent = handle.readSync();
-        if (!ent) break;
-        stats.visited++;
-        const file = path.join(resolved, ent.name);
-        if (ent.isDirectory()) {
-          if ((ent.name.startsWith(".") && !allowedDotDirectories.has(ent.name)) || ignoredDirectories.has(ent.name)) continue;
-          if (depth + 1 < MAX_FILE_RESOLVE_SCAN_DEPTH) queue.push({ dir: file, depth: depth + 1 });
-          else exhausted = true;
-        } else {
-          const hits = names.get(ent.name);
-          if (!hits) continue;
-          try {
-            const hit = match(file);
-            if (hit && !hits.some(item => item.absPath === hit.absPath)) hits.push(hit);
-            if (hits.length === MAX_FILE_RESOLVE_MATCHES) names.delete(ent.name);
-            if (!names.size) break scan;
-          } catch { /* Broken, inaccessible or protected entry. */ }
-        }
-      }
-    } catch { exhausted = true; }
-    finally { handle?.closeSync(); }
-  }
-  for (const result of results) {
-    const name = parseFileReference(result.candidate)?.file;
-    const isBare = Boolean(name && !name.includes("/"));
-    if (exhausted && name && names.has(name)) result.incomplete = true;
-    if (result.matches.length) {
-      if (result.matches.length > 1 || result.incomplete) {
-        result.status = "ambiguous";
-        result.errorKind = "ambiguous_location";
-      } else {
-        result.status = "resolved";
-        delete result.errorKind;
-      }
-    } else if (result.status === "missing") {
-      result.errorKind = isBare ? "ambiguous_location" : "missing_original";
-    } else if (result.status === "outside") {
-      result.errorKind = "preview_forbidden";
-    }
-  }
-  return { results };
-}
-
 type MediaBinding = { root: string; projectId: string; relPath: string; threadId?: string; scope?: FileAccessScope };
 function mediaMac(secret: string, binding: MediaBinding, exp: number) {
   const fields = [binding.projectId, binding.relPath, binding.threadId ?? "", binding.root, String(exp)];
@@ -1067,7 +894,7 @@ export function verifyMediaToken(secret: string, token: string, binding: MediaBi
     timingSafeEqual(mediaMac(secret, binding, exp), Buffer.from(parts[2], "hex"));
 }
 
-export function readProjectFileDiff(cwd: string, rel: string): Promise<FileDiffResponse> {
+export function readProjectFileDiff(cwd: string, rel: string, dataDir?: string): Promise<FileDiffResponse> {
   const MAX_DIFF_CHARS = 256 * 1024;
   if (!rel || rel.includes("\0") || path.isAbsolute(rel) || path.win32.isAbsolute(rel) || rel.split(/[\\/]/).includes("..")) {
     throw fileHttpError(403, "Outside project", FILE_ERROR_CODES.OUTSIDE_SCOPE);
@@ -1078,7 +905,7 @@ export function readProjectFileDiff(cwd: string, rel: string): Promise<FileDiffR
     return readDeletedFileDiff(root, cleanRel);
   }
   // Enforce exact same containment + symlink + regular-file security checks as readProjectFile
-  const { fd, st, absPath } = openProjectFile(root, cleanRel);
+  const { fd, st, absPath } = openProjectFile(root, cleanRel, dataDir);
   let fileContent = "";
   try {
     const readSize = Math.min(st.size, MAX_DIFF_CHARS);
@@ -1093,15 +920,15 @@ export function readProjectFileDiff(cwd: string, rel: string): Promise<FileDiffR
   return readGitFileDiff(root, normalizedRel, fileContent);
 }
 
-export async function streamProjectMediaFile(cwd: string, rel: string, range: string | undefined, res: ServerResponse) {
+export async function streamProjectMediaFile(cwd: string, rel: string, range: string | undefined, res: ServerResponse, dataDir?: string) {
   if (!isMediaStreamPath(rel)) throw httpError(403, "Expected media");
-  return streamOpenMedia(openProjectFile(cwd, rel), range, res);
+  return streamOpenMedia(openProjectFile(cwd, rel, dataDir), range, res);
 }
 
 // Takes ownership of the already verified file. Never reopen a path after
 // the project or HTML preview handler has checked its bounds and identity.
 export async function streamOpenMedia(
-  { fd, st, absPath }: ReturnType<typeof openProjectFile>, range: string | undefined, res: ServerResponse,
+  { fd, st, absPath }: Pick<ReturnType<typeof openProjectFile>, "fd" | "st" | "absPath">, range: string | undefined, res: ServerResponse,
 ) {
   let ownsFd = true;
   try {

@@ -196,14 +196,17 @@ export const TurnScrubber = memo(function TurnScrubber({
         update();
       }
     };
+    const cancelJump = () => { jumpSeqRef.current++; };
     const observer = typeof IntersectionObserver === "undefined" ? undefined : new IntersectionObserver(scheduleUpdate, { root });
     visibleUserNodes().forEach(e => observer?.observe(e));
     root.addEventListener("scroll", scheduleUpdate, { passive: true });
+    root.addEventListener("syn:transcript-jump-cancel", cancelJump);
     scheduleUpdate();
     return () => {
       if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
       observer?.disconnect();
       root.removeEventListener("scroll", scheduleUpdate);
+      root.removeEventListener("syn:transcript-jump-cancel", cancelJump);
       onStickyChange?.(false);
     };
   }, [userIdsKey, scroll, compact, onStickyChange]);

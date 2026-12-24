@@ -1,3 +1,5 @@
+import path from "node:path";
+import { hashContent } from "../memory/markdownStore";
 import { fixedCapabilityGavelCategory } from "../../shared/capabilitySummaries";
 import * as P from "../../shared/protocol";
 import type { AuditStore } from "../auditStore";
@@ -291,9 +293,19 @@ export async function resolveRouterGavelDecision(
           : typeof input.path === "string"
             ? input.path
             : "";
-    if (rawRelPath && isProtectedRuleDocPath(rawRelPath)) {
+    const normalized = path.posix.normalize(rawRelPath.trim().replaceAll("\\", "/")).replace(/^\/+/, "");
+    const lessons = /(?:^|\/)教训\.md$/.test(normalized);
+    if (lessons || isProtectedRuleDocPath(rawRelPath)) {
+      let existing: string | undefined;
+      try { existing = ctx.memory.readDoc(rawRelPath).content; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT" && (error as { status?: number }).status !== 404) throw error;
+      }
+      if (lessons && !existing?.includes("已经否决") && !String(input.content ?? "").includes("已经否决")) return undefined;
+      const expectedFileHash = existing === undefined ? "" : hashContent(existing);
       return {
         category: "identity_or_rules",
+        bind: { expectedFileHash },
         summary: `写入受保护长期规则文档（${rawRelPath}），需人工落槌确认`,
       };
     }

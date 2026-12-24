@@ -1,3 +1,4 @@
+import { containsSensitivePathReference } from "../../shared/sensitivePaths";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -226,7 +227,8 @@ export class WorkflowStore {
     return [...candidates].sort((a, b) => a.localeCompare(b, "zh-CN"));
   }
 
-  private loadGlobalWorkflows(): { items: WorkflowItem[]; latestUpdatedAt: string | null; paths: Set<string> } {
+  private loadGlobalWorkflows(view: "redacted" | "raw", editId?: string) {
+    let rawExisting: string | undefined;
     const relPaths = this.collectGlobalWorkflowRelPaths();
     const items: WorkflowItem[] = [];
     const livePaths = new Set<string>();
@@ -247,14 +249,17 @@ export class WorkflowStore {
       }
 
       livePaths.add(doc.relPath);
-      const parsed = parseSingleWorkflowDoc(doc.relPath, doc.content);
-      let id = parsed.id;
+      // Derive IDs from the same source in both views, including legacy files without a marker.
+      const raw = parseSingleWorkflowDoc(doc.relPath, doc.content);
+      const parsed = view === "raw" ? raw : parseSingleWorkflowDoc(doc.relPath, redactSecrets(doc.content));
+      let id = raw.id;
       if (seenIds.has(id)) {
         const disambiguated = `${id}-${titleId(doc.relPath).slice(0, 6)}`;
         console.warn(`[workflows] 通用工作流 ID 冲突，已区分: ${id} -> ${disambiguated} (${doc.relPath})`);
         id = disambiguated;
       }
       seenIds.add(id);
+      if (view === "raw" && id === editId) rawExisting = doc.content;
 
       if (!latestUpdatedAt || doc.updatedAt > latestUpdatedAt) {
         latestUpdatedAt = doc.updatedAt;
@@ -271,7 +276,7 @@ export class WorkflowStore {
       });
     }
 
-    return { items, latestUpdatedAt, paths: livePaths };
+    return { items, latestUpdatedAt, paths: livePaths, rawExisting };
   }
 
   private loadProjectWorkflows(globalIds: ReadonlySet<string>): { items: WorkflowItem[]; latestUpdatedAt: string | null } {
@@ -447,7 +452,7 @@ export class WorkflowStore {
   }
 
   listWorkflows(): WorkflowsPayload {
-    const global = this.loadGlobalWorkflows();
+    const global = this.loadGlobalWorkflows("redacted");
     const usedIds = new Set(global.items.map((i) => i.id));
     const project = this.loadProjectWorkflows(usedIds);
     const items = [...global.items, ...project.items];
@@ -477,7 +482,7 @@ export class WorkflowStore {
     if (hasUnclosedCodeFence(body)) {
       throw invalid("请检查 Markdown 代码围栏是否成对闭合");
     }
-    const global = this.loadGlobalWorkflows();
+    const global = this.loadGlobalWorkflows("raw");
     const stableId = titleId(title);
     if (global.items.some((item) => item.id === stableId)) {
       throw invalid("同名工作流已存在", 409);
@@ -505,18 +510,17 @@ export class WorkflowStore {
 
   updateWorkflow(id: string, patch: UpdateWorkflowRequest, opts?: { by?: string }): WorkflowsPayload {
     const validatedPatch = UpdateWorkflowRequest.parse(patch);
-    const all = this.listWorkflows().items;
-    const existing = all.find((item) => item.id === id);
-    if (!existing) throw invalid("工作流已删除", 404);
-    if (existing.readonly || existing.scope === "project") {
-      throw invalid("项目工作流为只读，请在项目目录维护", 403);
+    const { items, rawExisting } = this.loadGlobalWorkflows("raw", id);
+    const existing = items.find(item => item.id === id);
+    if (!existing || rawExisting === undefined) {
+      const project = this.loadProjectWorkflows(new Set(items.map(item => item.id)));
+      if (project.items.some(item => item.id === id)) throw invalid("项目工作流为只读，请在项目目录维护", 403);
+      throw invalid("工作流已删除", 404);
     }
     const filePath = existing.filePath;
     if (!filePath || !WORKFLOW_DOC_RE.test(filePath)) {
       throw invalid("工作流文件路径无效", 404);
     }
-    const rawExisting = this.store.readOptional(filePath);
-    if (rawExisting === null) throw invalid("工作流已删除", 404);
 
     const newline = rawExisting.includes("\r\n") ? "\r\n" : "\n";
     const merged = CreateWorkflowRequest.parse({
@@ -536,13 +540,13 @@ export class WorkflowStore {
         ? validatedPatch.source
         : (SOURCE_LINE_RE.exec(merged.body)?.[1].trim() ?? existing.source)
     ).trim();
-    const content = formatWorkflowMarkdown({
-      id: existing.id,
-      title: merged.title,
-      origin,
-      steps,
-      newline,
-    });
+    // A rename must also preserve comments, whitespace and examples outside the parsed projection.
+    const heading = validatedPatch.body === undefined && validatedPatch.source === undefined
+      ? findFirstTopHeading(rawExisting) : null;
+    const content = heading
+      ? rawExisting.slice(0, heading.start) + `# ${merged.title} <!-- syn-wf:${existing.id} -->` +
+        (rawExisting[heading.end - 1] === "\n" ? newline : "") + rawExisting.slice(heading.end)
+      : formatWorkflowMarkdown({ id: existing.id, title: merged.title, origin, steps, newline });
     if (!checkSecrets(content).ok) {
       throw invalid("工作流不可包含密文、密码、Token 或卡号");
     }
@@ -570,9 +574,11 @@ export class WorkflowStore {
     return { ...this.listWorkflows(), ...(change.kbSync && { kbSync: change.kbSync }) };
   }
 
-  resolveWorkflowsForPrompt(ids?: string[]): WorkflowItem[] {
+  resolveWorkflowsForPrompt(ids?: string[], { projectId }: { projectId?: string } = {}): WorkflowItem[] {
     if (!ids?.length) return [];
-    const allItems = this.listWorkflows().items;
+    const allItems = this.listWorkflows().items.filter((item) =>
+      item.scope === "global" || (projectId && item.scope === "project" && item.projectId === projectId),
+    );
     const byId = new Map(allItems.map((item) => [item.id, item]));
     const projectByBareId = new Map<string, WorkflowItem[]>();
     for (const item of allItems) {
@@ -623,17 +629,12 @@ export function buildWorkflowPromptPrefix(items: WorkflowItem[]) {
   return "[本轮指定工作流]\n\n" + items.map((i) => "## " + i.title + "\n" + i.body).join("\n\n") + "\n\n---\n[用户消息]\n";
 }
 
-const PURE_LABOR_WORKFLOW_SENSITIVE_PATH_RE =
-  /(?:\/(?:home|Users|root)\/|[a-z]:[\\/]Users[\\/]|(?:^|[\\/])\.(?:ssh|aws|gnupg|codex|syn-v2)(?:[\\/]|$)|(?:^|[\\/])(?:credentials|auth)\.json)/i;
+export function isSafePureLaborWorkflow(workflow: WorkflowItem): boolean {
+  if (workflow.scope !== "global") return false;
+  return Object.values(workflow).every((value) => typeof value !== "string" ||
+    (!value.includes("[REDACTED]") && checkSecrets(value).ok && !containsSensitivePathReference(value) && redactDiagnosticText(value) === value));
+}
 
 export function buildSanitizedPureLaborWorkflowPrefix(items: WorkflowItem[]) {
-  const safe = items.filter((workflow) => {
-    const raw = JSON.stringify(workflow);
-    return checkSecrets(raw).ok && !PURE_LABOR_WORKFLOW_SENSITIVE_PATH_RE.test(raw) && redactDiagnosticText(raw) === raw;
-  }).map((workflow) => ({
-    ...workflow,
-    title: redactDiagnosticText(workflow.title),
-    body: redactDiagnosticText(workflow.body),
-  }));
-  return buildWorkflowPromptPrefix(safe);
+  return buildWorkflowPromptPrefix(items.filter(isSafePureLaborWorkflow));
 }

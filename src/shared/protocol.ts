@@ -75,6 +75,8 @@ export {
   WorkflowItem,
   WorkflowsPayload,
   CreateThreadRequest,
+  EXTERNAL_FORBIDDEN_CREATED_BY,
+  SpawnSubagentRequest,
   SessionMcpRequest,
   UpdateThreadRequest,
 } from "./protocol/core";

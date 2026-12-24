@@ -750,7 +750,8 @@ export function FileDrawer({
       catch (e) { toast.error(errorLabel(e)); }
       return;
     }
-    if (!nodeId || !projectId || node?.status !== "online") { toast.error("来源机器离线"); return; }
+    if (!nodeId || node?.status !== "online") { toast.error("来源机器离线"); return; }
+    if (!projectId) { toast.info("节点级文件不支持在项目目录树中定位"); return; }
     locating.current?.abort();
     const controller = new AbortController();
     locating.current = controller;

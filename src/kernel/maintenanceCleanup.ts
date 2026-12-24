@@ -1,4 +1,7 @@
-import { execFileSync } from "node:child_process";
+import { Worker } from "node:worker_threads";
+import { yieldToEventLoop } from "./eventLoopYield";
+import { assessWorktreeCleanupSafety, pruneWorktrees } from "./gitWorktree";
+import { isIndexIncomplete } from "./dbRecovery";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,6 +24,7 @@ const UUID_NODE_TOKENS_JSON_RE =
 
 export type CleanupDbLike =
   | Pick<IndexDb, "tools">
+  | Pick<IndexDb, "threads">
   | { sql: { prepare: (sql: string) => { all: () => unknown[] } } };
 
 export interface PurgeExpiredLocalArtifactsOptions {
@@ -154,31 +158,60 @@ const REQUIRED_KERNEL_DB_TABLES = [
   "notifications",
 ] as const;
 
-/** Read-only SQLite snapshot integrity check matching `dbRecovery.ts` plus required Syn core tables. */
-function isValidKernelSnapshot(filePath: string, realRoot: string): boolean {
+const healthQuery = `SELECT
+  (SELECT user_version FROM pragma_user_version) BETWEEN 0 AND ${CURRENT_DB_SCHEMA_VERSION}
+  AND (SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN
+    (${REQUIRED_KERNEL_DB_TABLES.map(table => "'" + table + "'").join(",")})) = ${REQUIRED_KERNEL_DB_TABLES.length}
+  AND (SELECT quick_check FROM pragma_quick_check) = 'ok' AS healthy`;
+
+type Checks = {
+  snapshots: Map<string, string>;
+  result?: PurgeExpiredLocalArtifactsResult;
+  worktrees: Array<() => Promise<void>>;
+  busy: () => boolean;
+};
+const signature = (st: fs.Stats) => [st.dev, st.ino, st.size, st.ctimeMs, st.mtimeMs].join(":");
+const snapshotUrl = (file: string) => pathToFileURL(file).href + "?immutable=1";
+
+function isValidKernelSnapshot(filePath: string, realRoot: string, checks?: Checks): boolean {
   const st = isSafeRegularFile(filePath, realRoot);
   if (!st || st.size < 100) return false;
+  if (checks) return checks.snapshots.get(filePath) === signature(st);
   let reader: DatabaseSync | undefined;
   try {
-    reader = new DatabaseSync(pathToFileURL(filePath).href + "?immutable=1", { readOnly: true });
-    const verRow = reader.prepare("PRAGMA user_version").get() as { user_version?: unknown } | undefined;
-    const version = Number(verRow?.user_version ?? 0);
-    if (!Number.isInteger(version) || version < 0 || version > CURRENT_DB_SCHEMA_VERSION) return false;
-    const rows = reader.prepare("PRAGMA quick_check").all() as Array<{ quick_check?: unknown }>;
-    if (rows.length !== 1 || String(rows[0]?.quick_check ?? "").toLowerCase() !== "ok") return false;
-    const tableRows = reader
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-      .all() as Array<{ name?: unknown }>;
-    const existingTables = new Set(
-      tableRows.map((row) => (typeof row?.name === "string" ? row.name : "")).filter(Boolean),
-    );
-    return REQUIRED_KERNEL_DB_TABLES.every((tableName) => existingTables.has(tableName));
+    reader = new DatabaseSync(snapshotUrl(filePath), { readOnly: true });
+    return reader.prepare(healthQuery).get()?.healthy === 1;
   } catch (error) {
     console.warn("[maintenanceCleanup] 跳过不可用数据库快照:", path.basename(filePath), error);
     return false;
   } finally {
     reader?.close();
   }
+}
+
+// One worker per sweep. The main thread only accepts results for unchanged files.
+async function checkSnapshots(files: string[], checks: Checks) {
+  if (!files.length) return;
+  const worker = new Worker(`
+    const { parentPort, workerData } = require("node:worker_threads");
+    const { DatabaseSync } = require("node:sqlite");
+    const healthy = [];
+    for (const [index, url] of workerData.files.entries()) {
+      let reader;
+      try {
+        reader = new DatabaseSync(url, { readOnly: true });
+        if (reader.prepare(workerData.query).get()?.healthy === 1) healthy.push(index);
+      } catch { continue; } finally { reader?.close(); }
+    }
+    parentPort.postMessage(healthy);
+  `, { eval: true, workerData: { files: files.map(snapshotUrl), query: healthQuery } });
+  const healthy = await new Promise<number[]>((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", () => resolve([]));
+  });
+  const verified = new Set(healthy);
+  files.forEach((file, index) => { if (!verified.has(index)) checks.snapshots.delete(file); });
 }
 
 function collectLogReferencesFromJson(value: unknown, refs: Set<string>, depth = 0): void {
@@ -380,12 +413,12 @@ function readProtectedAuditSnapshots(
 }
 
 const PROTECTED_ARTIFACT_NAME = /^(?:backup|pi-v4-backup-|kernel\.sqlite|versions$|threads$|bots$|keystore$|secrets$|knowledge$|kb$)/i;
-const ACTIVE_RUNTIME_NAME = /(?:^|[._-])(?:active|running|current|session|run|worker|daemon|heartbeat|control)(?:[._-]|$)|\.(?:sock|pid|lock)(?:$|[._-])/i;
+const ACTIVE_RUNTIME_NAME = /^(?:kernel|crashes|gateway|desktop|renderer|updater|.*-launchd)\.log$|(?:^|[._-])(?:active|running|current|session|run|worker|daemon|heartbeat|control)(?:[._-]|$)|\.(?:sock|pid|lock)(?:$|[._-])/i;
 const CACHE_DIRECTORY_NAME = /^(?:cache|caches|tmp|temp)(?:[._-][a-z0-9._-]+)?$/i;
 
 /** Keep new cleanup categories in this module and recheck every ancestor before removal. */
 function purgeAdditionalArtifacts(
-  realRoot: string, options: PurgeExpiredLocalArtifactsOptions, result: PurgeExpiredLocalArtifactsResult, nowMs: number,
+  realRoot: string, options: PurgeExpiredLocalArtifactsOptions, result: PurgeExpiredLocalArtifactsResult, nowMs: number, checks?: Checks,
 ): void {
   const { cutoffMs, dryRun } = result;
   const list = (segments: string[]): fs.Dirent[] => {
@@ -486,51 +519,45 @@ function purgeAdditionalArtifacts(
       result.skipped.push({ category: "orphan-worktrees", reason: "conversations 元数据文件缺失或不可信，fail-closed 跳过" });
       return;
     }
-    const dbThreadIds = (() => {
-      if (!options.db) return null;
+    const readDbThreadIds = () => {
+      if (!options.db || isIndexIncomplete(realRoot)) return undefined;
       try {
-        if ("threads" in options.db && typeof (options.db as { threads?: unknown }).threads === "function") {
-          return new Set(((options.db as Pick<IndexDb, "threads">).threads()).map(t => t.threadId));
+        if ("threads" in options.db && typeof options.db.threads === "function") {
+          const ids = options.db.threads().map(t => t.threadId);
+          if (ids.some(id => typeof id !== "string" || !id)) return undefined;
+          return new Set(ids);
         }
         if ("sql" in options.db) {
           const rows = options.db.sql.prepare("SELECT thread_id FROM threads").all() as Array<{ thread_id?: unknown }>;
-          return new Set(rows.map(r => String(r.thread_id ?? "")).filter(Boolean));
+          if (rows.some(row => typeof row.thread_id !== "string" || !row.thread_id)) return undefined;
+          return new Set(rows.map(row => String(row.thread_id)));
         }
       } catch (err) {
         console.warn("[maintenanceCleanup] 读取 db 线程集合失败，fail-closed 跳过 orphan-worktrees:", err);
       }
       return undefined;
-    })();
+    };
+    const dbThreadIds = readDbThreadIds();
     if (dbThreadIds === undefined) {
       result.skipped.push({ category: "orphan-worktrees", reason: "无法读取数据库线程归属，fail-closed 跳过" });
       return;
     }
-    const isDirtyWorktree = (fullPath: string): boolean => {
-      if (!fs.existsSync(path.join(fullPath, ".git"))) return false;
-      try {
-        const status = execFileSync("git", ["-C", fullPath, "status", "--porcelain"], {
-          encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"],
-        });
-        return status.trim().length > 0;
-      } catch {
-        // Fail-closed: if git status cannot confirm a clean worktree, preserve it.
-        return true;
-      }
-    };
-    const allowed = (threadId: string, fullPath: string) => {
+    const allowed = (threadId: string, fullPath: string, ids = dbThreadIds) => {
+      const prefs = resolveSafeExistingPath(realRoot, ["modules", "conversations", "preferences.json"]);
+      if (!prefs || !isSafeRegularFile(prefs.fullPath, realRoot)) return false;
       const state = options.meta!.read();
       if (state.unreadable !== false || !state.threads || options.activeThreadIds!.has(threadId)) return false;
       const own = state.threads[threadId]?.worktree;
       if (own && !(own.status === "discarded" || (own.status === "merged" && own.cleanupStatus === "cleaned"))) return false;
-      if (!own && dbThreadIds?.has(threadId)) return false;
+      if (!own && ids.has(threadId)) return false;
       for (const [id, row] of Object.entries(state.threads)) {
         const worktree = row.worktree;
-        if (!worktree || (worktree.status !== "active" && worktree.status !== "handed_off" && !options.activeThreadIds!.has(id))) continue;
+        if (!worktree || (worktree.status !== "active" && worktree.status !== "handed_off" &&
+            !(worktree.status === "merged" && worktree.cleanupStatus !== "cleaned") && !options.activeThreadIds!.has(id))) continue;
         if (!path.isAbsolute(worktree.path)) return false;
         const protectedPath = path.resolve(worktree.path);
         if (protectedPath === fullPath || isInsideRealRoot(fullPath, protectedPath) || isInsideRealRoot(protectedPath, fullPath)) return false;
       }
-      if (isDirtyWorktree(fullPath)) return false;
       return true;
     };
     // Verify metadata before even scanning any copies.
@@ -544,7 +571,23 @@ function purgeAdditionalArtifacts(
       for (const thread of list([...root, project.name])) {
         if (!thread.isDirectory() || thread.isSymbolicLink() || PROTECTED_ARTIFACT_NAME.test(thread.name)) continue;
         const segments = [...root, project.name, thread.name];
-        removeTree(segments, "orphanWorktrees", () => allowed(thread.name, path.join(realRoot, ...segments)));
+        const target = resolveSafeExistingPath(realRoot, segments);
+        if (!target || target.stat.mtimeMs >= cutoffMs || !allowed(thread.name, target.fullPath)) continue;
+        if (!checks) {
+          result.skipped.push({ category: "orphan-worktrees", reason: "需异步 Git 核验，fail-closed 跳过" });
+          continue;
+        }
+        checks.worktrees.push(async () => {
+          const current = resolveSafeExistingPath(realRoot, segments);
+          if (!current || current.fullPath !== target.fullPath || !isTreeCompletelyExpired(current.fullPath, realRoot, cutoffMs, 0, true)) return;
+          const safety = await assessWorktreeCleanupSafety(current.fullPath);
+          if (!safety.safe || !safety.main || checks.busy()) return;
+          const ids = readDbThreadIds();
+          if (!ids) return;
+          const before = result.counts.orphanWorktrees;
+          removeTree(segments, "orphanWorktrees", () => allowed(thread.name, current.fullPath, ids));
+          if (!dryRun && result.counts.orphanWorktrees > before) await pruneWorktrees(safety.main);
+        });
       }
     }
   });
@@ -561,16 +604,25 @@ function purgeAdditionalArtifacts(
     };
     const protection = () => {
       const fleet = FleetJobStoreSchema.parse(readJson(["upgrade", "fleet-job.json"]));
-      const state = readJson(["upgrade", "state.json"]);
+      const versions = fs.lstatSync(path.join(realRoot, "versions"), { throwIfNoEntry: false })
+        ? readJson(["versions", "state.json"]) : readJson(["upgrade", "state.json"]);
+      const state = fs.lstatSync(path.join(realRoot, "upgrade", "state.json"), { throwIfNoEntry: false })
+        ? readJson(["upgrade", "state.json"]) : versions;
+      if (!(typeof versions.activeVersion === "string" || versions.activeVersion === null)) throw Error("版本状态异常");
       if (!(typeof state.activeVersion === "string" || state.activeVersion === null) ||
           !(typeof state.previousVersion === "string" || state.previousVersion === null)) throw Error("升级状态缺少有效版本信息");
       const terminal = new Set(["succeeded", "rolled_back", "failed", "idle", "completed"]);
       const busy = (fleet.activeJob && !terminal.has(fleet.activeJob.status)) || fleet.updaterPid !== undefined ||
         fleet.history.some(job => !terminal.has(job.status)) ||
-        (state.status !== undefined && !terminal.has(String(state.status))) ||
-        (state.phase !== undefined && !terminal.has(String(state.phase))) || state.inProgress === true;
+        [state, versions].some(record => (record.status !== undefined && !terminal.has(String(record.status))) ||
+          (record.phase !== undefined && !terminal.has(String(record.phase))) || record.inProgress === true);
       const protectedNames = new Set<string>();
-      for (const name of [state.activeVersion, state.previousVersion, state.targetVersion, fleet.activeJob?.targetVersion, fleet.activeJob?.jobId, fleet.updaterJobId]) {
+      if (Array.isArray(versions.history)) {
+        const last = versions.history.findLast(item => item?.ok === true);
+        if (last?.action === "stage" && typeof last.version === "string") protectedNames.add(last.version.replace(/^v(?=\d)/, ""));
+      }
+      for (const name of [versions.activeVersion, versions.previousVersion, versions.pendingVersion, versions.targetVersion,
+          state.pendingVersion, state.activeVersion, state.previousVersion, state.targetVersion, fleet.activeJob?.targetVersion, fleet.activeJob?.jobId, fleet.updaterJobId]) {
         if (typeof name === "string" && name) protectedNames.add(name.replace(/^v(?=\d)/, ""));
       }
       return { busy, protectedNames };
@@ -607,7 +659,13 @@ function purgeAdditionalArtifacts(
           if (containsProtectedMetadata(["upgrade", folder, entry.name], guard.protectedNames)) return false;
           // Job specs can have UUID filenames while pointing at the currently selected version.
           if (folder === "jobs") {
-            if (!entry.isFile() || !entry.name.endsWith(".json")) return false;
+            if (!entry.isFile()) return false;
+            const updater = /^updater-([a-z0-9_-]+)\.cjs$/i.exec(entry.name);
+            if (updater) {
+              const specPath = ["upgrade", folder, updater[1] + ".json"];
+              return !resolveSafeExistingPath(realRoot, specPath) || !containsProtectedMetadata(specPath, guard.protectedNames);
+            }
+            if (!entry.name.endsWith(".json")) return false;
             const spec = readJson(["upgrade", folder, entry.name]);
             if (typeof spec.targetVersion !== "string") return false;
             if (guard.protectedNames.has(spec.targetVersion.replace(/^v(?=\d)/, ""))) return false;
@@ -624,9 +682,9 @@ function purgeAdditionalArtifacts(
  * Never touches KB, user projects, `kernel.sqlite*`, `threads`, `bots`, `versions`, upgrade backups/state,
  * `keystore`, `secrets`, `modules/memory/results`, `modules/migrations/backups`, or `backup*`.
  */
-export function purgeExpiredLocalArtifacts(
-  options: PurgeExpiredLocalArtifactsOptions,
-): PurgeExpiredLocalArtifactsResult {
+function* purgeChunks(
+  options: PurgeExpiredLocalArtifactsOptions, checks?: Checks,
+): Generator<string[] | undefined, PurgeExpiredLocalArtifactsResult> {
   const nowMs = options.nowMs ?? Date.now();
   const maxAgeMs = options.maxAgeMs ?? DEFAULT_LOCAL_ARTIFACT_MAX_AGE_MS;
   const cutoffMs = nowMs - maxAgeMs;
@@ -652,6 +710,7 @@ export function purgeExpiredLocalArtifacts(
     },
   };
 
+  if (checks) checks.result = result;
   if (!Number.isFinite(cutoffMs) || maxAgeMs <= 0) {
     result.skipped.push({ category: "all", reason: "无效的清理时间窗口" });
     return result;
@@ -702,6 +761,7 @@ export function purgeExpiredLocalArtifacts(
     }
   }
 
+  yield;
   // 2. toolbox-logs/<file>.log
   const toolboxLogsDir = resolveSafeExistingPath(realRoot, ["toolbox-logs"]);
   if (toolboxLogsDir?.stat.isDirectory()) {
@@ -737,6 +797,7 @@ export function purgeExpiredLocalArtifacts(
     }
   }
 
+  yield;
   // 3. db-snapshots/kernel-*.sqlite
   const dbSnapshotsDir = resolveSafeExistingPath(realRoot, ["db-snapshots"]);
   if (dbSnapshotsDir?.stat.isDirectory()) {
@@ -757,7 +818,14 @@ export function purgeExpiredLocalArtifacts(
       candidates.push({ name: entry.name, fullPath: target.fullPath, mtimeMs: st.mtimeMs });
     }
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
-    const healthySnapshots = candidates.filter((c) => isValidKernelSnapshot(c.fullPath, realRoot));
+    if (checks) {
+      for (const c of candidates) {
+        const st = isSafeRegularFile(c.fullPath, realRoot);
+        if (st && st.size >= 100) checks.snapshots.set(c.fullPath, signature(st));
+      }
+      yield [...checks.snapshots.keys()];
+    }
+    const healthySnapshots = candidates.filter((c) => isValidKernelSnapshot(c.fullPath, realRoot, checks));
 
     // Delete oldest expired candidates only when at least 2 strictly younger healthy snapshots remain.
     for (const candidate of [...candidates].reverse()) {
@@ -771,7 +839,7 @@ export function purgeExpiredLocalArtifacts(
       if (!recheckTarget || recheckTarget.mtimeMs >= cutoffMs) continue;
       let verifiedYoungerHealthy = 0;
       for (const h of youngerHealthy) {
-        if (isValidKernelSnapshot(h.fullPath, realRoot)) {
+        if (isValidKernelSnapshot(h.fullPath, realRoot, checks)) {
           verifiedYoungerHealthy += 1;
           if (verifiedYoungerHealthy >= MIN_YOUNGER_HEALTHY_DB_SNAPSHOTS) break;
         }
@@ -785,6 +853,7 @@ export function purgeExpiredLocalArtifacts(
     }
   }
 
+  yield;
   // 4. modules/governance/snapshots/<id>.json (+ paired .node-tokens.json) & modules/settings/<id>.json
   const govSnapDir = resolveSafeExistingPath(realRoot, ["modules", "governance", "snapshots"]);
   const settingsSnapDir = resolveSafeExistingPath(realRoot, ["modules", "settings"]);
@@ -911,6 +980,7 @@ export function purgeExpiredLocalArtifacts(
     }
   }
 
+  yield;
   // 5. modules/harness-verify/logs/<projectId>/<runId>.log
   const verifyLogsRoot = resolveSafeExistingPath(realRoot, ["modules", "harness-verify", "logs"]);
   if (verifyLogsRoot?.stat.isDirectory()) {
@@ -976,18 +1046,51 @@ export function purgeExpiredLocalArtifacts(
     }
   }
 
-  purgeAdditionalArtifacts(realRoot, options, result, nowMs);
+  yield;
+  purgeAdditionalArtifacts(realRoot, options, result, nowMs, checks);
 
-  result.counts.total =
-    result.counts.playgroundReports +
-    result.counts.toolboxLogs +
-    result.counts.harnessVerifyLogs +
-    result.counts.dbSnapshots +
-    result.counts.governanceSnapshots +
-    result.counts.settingsSnapshots +
-    result.counts.logs +
-    result.counts.runtimeCache +
-    result.counts.orphanWorktrees +
-    result.counts.upgradeStaging;
+  return summarize(result);
+}
+
+function summarize(result: PurgeExpiredLocalArtifactsResult) {
+  const { total: _previous, ...counts } = result.counts;
+  result.counts.total = Object.values(counts).reduce((sum, count) => sum + count, 0);
   return result;
+}
+
+// Synchronous callers cannot establish Git safety and must preserve worktrees.
+export function purgeExpiredLocalArtifacts(options: PurgeExpiredLocalArtifactsOptions) {
+  const chunks = purgeChunks(options);
+  let step = chunks.next();
+  while (!step.done) step = chunks.next();
+  return step.value;
+}
+
+export async function purgeExpiredLocalArtifactsAsync(options: PurgeExpiredLocalArtifactsOptions, busy = () => false) {
+  const checks: Checks = { snapshots: new Map(), worktrees: [], busy };
+  const chunks = purgeChunks(options, checks);
+  for (;;) {
+    await yieldToEventLoop();
+    if (busy()) return checks.result && summarize(checks.result);
+    const step = chunks.next();
+    if (step.done) {
+      const result = step.value;
+      for (const inspect of checks.worktrees) {
+        if (busy()) break;
+        try { await inspect(); }
+        catch (error) {
+          console.warn("[maintenanceCleanup] 工作副本清理未完成", error);
+          result.skipped.push({ category: "orphan-worktrees", reason: "Git 核验或清理失败" });
+        }
+      }
+      return summarize(result);
+    }
+    if (step.value) {
+      try { await checkSnapshots(step.value, checks); }
+      catch (error) {
+        checks.snapshots.clear();
+        console.warn("[maintenanceCleanup] 快照核验失败，保留全部快照", error);
+      }
+    }
+  }
 }

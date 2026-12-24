@@ -1,5 +1,6 @@
 import { createFileObjectUrl } from "../store/fileObjectUrl";
 import { readFileBytesParallel, type NodeFileScope } from "../store/fileTransfer";
+import { isSystemOpenSafePath } from "../../shared/fileLinkProtocol";
 import { RemoteHttpError } from "../../shared/remoteClient";
 import { toast } from "sonner";
 import type { GitChangedFileEntry, GitChangedFileStatus } from "../../shared/contracts/projectFiles";
@@ -20,6 +21,7 @@ import {
 } from "../store/workbenchStore";
 
 const MAX_REMOTE_COPY_BYTES = 512 * 1024 * 1024;
+const MAX_REMOTE_SYSTEM_OPEN_BYTES = 64 * 1024 * 1024;
 
 export type NodeFileTarget = { nodeScope?: NodeFileScope; nodePath?: string };
 
@@ -472,7 +474,15 @@ export async function executeFileContextAction(
         toast.error("当前桌面端不支持打开远端文件副本");
         return;
       }
+      if (!isSystemOpenSafePath(target.name)) {
+        toast.error("出于安全考虑，不允许直接用系统应用打开该类型的远端文件副本");
+        return;
+      }
       const bytes = await readRemoteFileBytes(env.nodeId, env.projectId, target.relPath, env.threadId, env);
+      if (bytes.byteLength > MAX_REMOTE_SYSTEM_OPEN_BYTES) {
+        toast.error("远端临时副本超过 64 MiB 上限，请改用「保存到本机」");
+        return;
+      }
       await desktop.stageTempFileCopy({
         suggestedName: target.name,
         bytes,

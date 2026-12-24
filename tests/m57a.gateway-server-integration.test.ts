@@ -158,8 +158,13 @@ it("serves the Poracode-style Streamable HTTP lifecycle, stdio and OAuth tools o
       expect(called.ok).toBe(true);
       const payload = await called.text();
       expect(payload).toContain(result);
-      // F-002: Live MCP tool call payloads pass through verbatim without transport redaction.
-      if (expectedTail) expect(payload).toContain(expectedTail);
+      // 旧预期（F-002）：MCP tools/call 原样回显网关注入的 Vault 凭据
+      // 新预期：完整保留业务结果，同时对象级结构化脱敏擦除网关注入的 Vault 凭据为 [REDACTED]
+      // 依据：Wave 1 B-P0-7
+      if (expectedTail) {
+        expect(payload).not.toContain(expectedTail);
+        expect(payload).toContain("[REDACTED]");
+      }
     }
     expect((await fetch(url, { method: "DELETE", headers })).status).toBe(204);
     expect((await rpc(url, "tools/list", {}, headers)).status).toBe(404);
@@ -204,8 +209,11 @@ it("creates custom MCP services and persists sealed edits without modifying disc
   expect((await post(g.main + service + "/reconnect")).status).toBe(200);
   const payload = await (await hubTool(g.main + "/mcp/hub", "call_tool", { name: "custom__echo" })).text();
   expect(payload).toContain("local-ok");
-  // F-002: Live MCP tool call payloads preserve env output verbatim without transport redaction.
-  expect(payload).toContain(replacement);
+  // 旧预期（F-002）：MCP tools/call 原样回显环境变量注入的凭据
+  // 新预期：完整保留业务结果（local-ok），同时擦除网关注入的凭据为 [REDACTED]
+  // 依据：Wave 1 B-P0-7
+  expect(payload).not.toContain(replacement);
+  expect(payload).toContain("[REDACTED]");
   assertNoEcho(payload, marker);
   expect((await post(g.mcp + service, { enabled: false }, undefined, "PATCH")).status).toBe(200);
   expect(await (await post(g.main + service, { description: "new" }, undefined, "PATCH")).json()).toMatchObject({ description: "new", enabled: false, hasEnv: true, custom: true });

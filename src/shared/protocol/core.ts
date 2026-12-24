@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { DEFAULT_PURE_LABOR_PRIMARY_MODEL, PURE_LABOR_AUTO_FULL_MODEL_ID } from "../contracts/apiKeyProviders";
 import { LennyModelMetaSchema, LennyProtocolKindSchema } from "../contracts/lenny";
 import { SynHubCodeModeSettingsSchema } from "../contracts/synHubCodeMode";
 import { EffortLevelSchema } from "../modelIdentity";
@@ -553,20 +552,26 @@ export const CreateThreadRequest = z.object({
   bootstrapContext: z.string().optional(),
 });
 
+export const EXTERNAL_FORBIDDEN_CREATED_BY: ReadonlySet<string> = new Set([
+  "room_dispatch",
+  "harness_closeout_auto",
+  "harness_align_docs",
+]);
+
 export const SpawnSubagentRequest = z.object({
   task: z.string().trim().min(1),
   title: id.optional(),
   projectId: id.optional(),
   parentThreadId: id.optional(),
   entryId: id.default("lenny"),
-  modelId: id.default(PURE_LABOR_AUTO_FULL_MODEL_ID),
-  effort: id.default(DEFAULT_PURE_LABOR_PRIMARY_MODEL.effort!),
+  modelId: id.optional(),
+  effort: id.optional(),
   permissionMode: PermissionMode.optional(),
   workflowIds: z.array(id).max(8).optional(),
   useWorktree: z.boolean().optional(),
   requestId: z.uuid().optional(),
   createdBy: z.string().refine(
-    (value) => value !== "harness_closeout_auto" && value !== "harness_align_docs",
+    (value) => !EXTERNAL_FORBIDDEN_CREATED_BY.has(value.trim()),
     "系统保留来源不可由普通消息入口指定",
   ).optional(),
 });

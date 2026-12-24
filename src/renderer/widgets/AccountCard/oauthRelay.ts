@@ -1,5 +1,6 @@
 import { toast } from "sonner";
 import { normalizeBrandId } from "../../../shared/brandCatalog";
+import { getNodeActiveOrigin } from "../../store/nodeConnectionStore";
 import * as api from "../../store/workbenchStore";
 import { safeLoginUrl } from "../../store/gatewayLoginUrl";
 
@@ -19,6 +20,7 @@ export type OAuthRelayDesktopApi = {
   }) => Promise<{ relayId: string; callbackUrl: string }>;
   oauthRelayBind?: (opts: {
     relayId: string;
+    nodeBaseUrl?: string;
     completePath?: string;
     expectedState?: string;
     relayToken?: string;
@@ -69,13 +71,14 @@ export async function startAccountLoginWithRelay(params: {
   }
 
   const relayProvider = brand === "codex" ? "codex" : "antigravity";
+  const resolveOrigin = () => getNodeActiveOrigin(nodeId) ?? nodeConfig?.baseUrl;
   const startedRelay = await desktop!.oauthRelayStart!({
     kind: "account",
     provider: relayProvider,
     callbackPath: relayProvider === "codex" ? "/auth/callback" : "/oauth2callback",
     hostLabel: relayProvider === "codex" ? "localhost" : "127.0.0.1",
     ...(relayProvider === "codex" ? { preferredPort: 1455 } : {}),
-    nodeBaseUrl: nodeConfig?.baseUrl,
+    nodeBaseUrl: resolveOrigin(),
     completePath: "/api/gateway/accounts/login/pending/complete",
     ...(nodeConfig?.token ? { authToken: nodeConfig.token } : {}),
   });
@@ -94,8 +97,10 @@ export async function startAccountLoginWithRelay(params: {
       api.saveGatewayLoginSession(nodeId, opts.agent, result);
       return result;
     }
+    const activeOriginAfterLogin = resolveOrigin();
     await desktop!.oauthRelayBind!({
       relayId: startedRelay.relayId,
+      ...(activeOriginAfterLogin ? { nodeBaseUrl: activeOriginAfterLogin } : {}),
       completePath: `/api/gateway/accounts/login/${result.sessionId}/complete`,
       ...(result.callbackState ? { expectedState: result.callbackState } : {}),
       ...(result.relayToken ? { relayToken: result.relayToken } : {}),

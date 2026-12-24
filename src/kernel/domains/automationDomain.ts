@@ -219,8 +219,8 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
     startScheduledThread: async (s, jobId) => {
       if (deps.getDeleting().has(s.projectId)) throw httpError(409, "Project being deleted");
       const targetEntry = entry(s.entryId);
-      if (s.modelId) assertEntryModelEnabled(targetEntry, s.modelId, projectGuardOpts(s.projectId));
-      const resolvedModelId = s.modelId ?? defaultModelForEntry(targetEntry) ?? null;
+      const resolvedModelId = s.modelId || defaultModelForEntry(targetEntry) || targetEntry.defaultModelId || null;
+      if (resolvedModelId) assertEntryModelEnabled(targetEntry, resolvedModelId, projectGuardOpts(s.projectId));
       const create = () => {
         const created = db.createThread(s.projectId, s.entryId, s.name, resolvedModelId, {
           originKind: "schedule",
@@ -263,6 +263,7 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
     dir,
     {
       machineId: machine.machineId,
+      getThreadMeta: () => deps.getEngine().meta,
       archiveThread: deps.archiveThread,
       updateThreadModel: (threadId, modelId, effort) => {
         const current = db.thread(threadId);
@@ -459,11 +460,13 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
 
   const origScheduleUpdate = scheduler.update.bind(scheduler);
   scheduler.update = ((id, patch) => {
-    if (patch.modelId !== undefined || patch.entryId !== undefined) {
+    if (patch.projectId !== undefined || patch.modelId !== undefined || patch.entryId !== undefined) {
       const current = db.schedule(id);
       const targetEntryId = patch.entryId ?? current.entryId;
       const targetModelId = patch.modelId !== undefined ? patch.modelId : current.modelId;
-      if (targetModelId) assertEntryModelEnabled(entry(targetEntryId), targetModelId, projectGuardOpts(current.projectId));
+      const targetEntry = entry(targetEntryId);
+      const resolvedModelId = targetModelId || defaultModelForEntry(targetEntry) || targetEntry.defaultModelId;
+      if (resolvedModelId) assertEntryModelEnabled(targetEntry, resolvedModelId, projectGuardOpts(patch.projectId ?? current.projectId));
     }
     return origScheduleUpdate(id, patch);
   }) as typeof scheduler.update;
@@ -483,15 +486,15 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
 
   const origBotUpdate = bots.update.bind(bots);
   bots.update = ((id, patch) => {
-    if (patch.modelId !== undefined || patch.entryId !== undefined || patch.effort !== undefined) {
+    if (patch.projectId !== undefined || patch.modelId !== undefined || patch.entryId !== undefined || patch.effort !== undefined) {
       const current = bots.get(id);
       const targetEntryId = patch.entryId ?? current.entryId;
       const targetModelId = patch.modelId !== undefined ? patch.modelId : current.modelId;
       const targetEffort = patch.effort !== undefined ? patch.effort : current.effort;
-      const targetProjectId = (patch as { projectId?: string | null }).projectId ?? current.projectId;
-      if (targetModelId) {
-        assertEntryModelEnabled(entry(targetEntryId), targetModelId, projectGuardOpts(targetProjectId, targetEffort));
-      }
+      const targetProjectId = patch.projectId === undefined ? current.projectId : patch.projectId;
+      const targetEntry = entry(targetEntryId);
+      const resolvedModelId = targetModelId || targetEntry.defaultModelId || defaultModelForEntry(targetEntry);
+      if (resolvedModelId) assertEntryModelEnabled(targetEntry, resolvedModelId, projectGuardOpts(targetProjectId, targetEffort));
     }
     return origBotUpdate(id, patch);
   }) as typeof bots.update;

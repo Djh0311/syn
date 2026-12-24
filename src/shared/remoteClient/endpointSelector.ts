@@ -50,21 +50,50 @@ export async function selectBestEndpoint(candidates: readonly string[], opts: En
   return results.reduce((best, result) => result.latency < best.latency ? result : best).origin;
 }
 
+function waitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
+
 /** Per-client cache avoids sharing caller credentials or abort lifetimes. */
 export class EndpointSelector {
   private readonly cache = new Map<string, { origin: string; expires: number }>();
+  private readonly inFlight = new Map<string, Promise<string>>();
   async select(primary: string, alternates: readonly string[] = [], opts: EndpointSelectorOptions = {}) {
     opts.signal?.throwIfAborted();
     if (!alternates.length) return primary;
     const key = JSON.stringify([primary, ...alternates]);
     const cached = this.cache.get(key);
     if (cached && cached.expires > Date.now()) return cached.origin;
-    const origin = await selectBestEndpoint([primary, ...alternates], opts);
-    this.remember(key, origin);
-    return origin;
+    let pending = this.inFlight.get(key);
+    if (!pending) {
+      pending = selectBestEndpoint([primary, ...alternates], {
+        timeoutMs: opts.timeoutMs,
+        fetchImpl: opts.fetchImpl,
+        headers: opts.headers,
+      })
+        .then((origin) => {
+          this.remember(key, origin);
+          return origin;
+        })
+        .finally(() => {
+          if (this.inFlight.get(key) === pending) this.inFlight.delete(key);
+        });
+      this.inFlight.set(key, pending);
+    }
+    return opts.signal ? waitWithSignal(pending, opts.signal) : pending;
   }
   fallback(primary: string, alternates: readonly string[] = []) {
-    this.remember(JSON.stringify([primary, ...alternates]), primary);
+    const key = JSON.stringify([primary, ...alternates]);
+    this.inFlight.delete(key);
+    this.remember(key, primary);
   }
   private remember(key: string, origin: string) {
     if (this.cache.size >= 100) this.cache.delete(this.cache.keys().next().value!);

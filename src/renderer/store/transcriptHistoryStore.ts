@@ -225,7 +225,9 @@ export async function waitForThreadReady(): Promise<void> {
 
 export async function ensureThreadItemLoaded(targetItemId: string): Promise<boolean> {
   const seq = ++ensureLoadedSeq;
+  const startGen = getNavigationGeneration();
   const prevFlight = activeEnsureFlight;
+  const stillValid = () => seq === ensureLoadedSeq && getNavigationGeneration() === startGen;
   const run = async (): Promise<boolean> => {
     if (prevFlight) {
       try {
@@ -234,53 +236,38 @@ export async function ensureThreadItemLoaded(targetItemId: string): Promise<bool
         if (!isAbortError(err)) console.warn("[transcript] previous ensureThreadItemLoaded ended:", err);
       }
     }
-    if (seq !== ensureLoadedSeq) return false;
+    if (!stillValid()) return false;
     await waitForThreadReady();
-    if (seq !== ensureLoadedSeq) return false;
+    if (!stillValid()) return false;
     const startSel = getState().selected;
     if (!startSel) return false;
-    for (let step = 0; step < 30; step++) {
-      if (seq !== ensureLoadedSeq) return false;
+    const sameThread = (sel: typeof startSel | undefined) =>
+      sel?.nodeId === startSel.nodeId && sel?.threadId === startSel.threadId;
+    const seenCursors = new Set<string>();
+    while (true) {
+      if (!stillValid()) return false;
+      if (activeSelectFlight) {
+        await waitForThreadReady();
+        if (!stillValid()) return false;
+      }
       const st = getState();
-      if (st.selected?.nodeId !== startSel.nodeId || st.selected?.threadId !== startSel.threadId) return false;
+      if (!sameThread(st.selected)) return false;
       if (st.items.some((i) => i.itemId === targetItemId)) return true;
       const prevCursor = st.oldestPageCursor;
-      if (!prevCursor) return false;
-      if (activeSelectFlight) await waitForThreadReady();
-      if (seq !== ensureLoadedSeq) return false;
-      await loadEarlierMessages(() => {});
-      if (seq !== ensureLoadedSeq) return false;
-      const after = getState();
-      if (after.items.some((i) => i.itemId === targetItemId)) return true;
-      if (after.oldestPageCursor === prevCursor) break;
-    }
-    if (seq !== ensureLoadedSeq) return false;
-    const beforeAnchor = getState();
-    if (beforeAnchor.selected?.nodeId !== startSel.nodeId || beforeAnchor.selected?.threadId !== startSel.threadId) return false;
-    if (beforeAnchor.items.some((i) => i.itemId === targetItemId)) return true;
-    try {
-      const anchored = await client(startSel.nodeId).getThreadDetail(startSel.threadId, undefined, { tail: 50, anchorItemId: targetItemId });
-      if (seq !== ensureLoadedSeq) return false;
-      const cur = getState();
-      if (cur.selected?.nodeId !== startSel.nodeId || cur.selected?.threadId !== startSel.threadId) return false;
-      if (anchored.items.some((i) => i.itemId === targetItemId)) {
-        const seenIds = new Set<string>();
-        const merged: TranscriptItem[] = [];
-        for (const item of [...anchored.items, ...cur.items]) {
-          if (seenIds.has(item.itemId)) continue;
-          seenIds.add(item.itemId);
-          merged.push(item);
-        }
-        setState({
-          items: merged,
-          oldestPageCursor: anchored.hasMoreBefore ? (anchored.oldestItemId ?? anchored.items[0]?.itemId) : undefined,
-        });
-        return true;
+      if (!prevCursor || seenCursors.has(prevCursor)) return false;
+      seenCursors.add(prevCursor);
+      try {
+        await loadEarlierMessages(() => {});
+      } catch (err) {
+        if (!isAbortError(err)) console.warn("[transcript] ensureThreadItemLoaded pagination stopped:", err);
+        return false;
       }
-    } catch (err) {
-      console.warn("[transcriptHistoryStore] anchorItemId fallback failed:", err);
+      if (!stillValid()) return false;
+      const after = getState();
+      if (!sameThread(after.selected)) return false;
+      if (after.items.some((i) => i.itemId === targetItemId)) return true;
+      if (after.oldestPageCursor === prevCursor) return false;
     }
-    return seq === ensureLoadedSeq && getState().items.some((i) => i.itemId === targetItemId);
   };
   const flight = run().finally(() => {
     if (activeEnsureFlight === flight) activeEnsureFlight = undefined;

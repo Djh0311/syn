@@ -558,18 +558,21 @@ export default defineDomain("memory", ["memory", "kb", "overview"], handle, init
 
 export function createContextFreeAcpRunner(
   dir: string,
-  selectEntry: (botId: string) => { entry?: Entry; modelId?: string | null },
+  selectEntry: (botId: string, sensitiveProject?: boolean) => { entry?: Entry; modelId?: string | null },
   signal: AbortSignal,
-): DistillModelRunner {
+) {
   return {
-    async runPrompt({ prompt, botId = "archive-distiller", maxChars = 2_000_000 }) {
-      const { entry, modelId } = selectEntry(botId);
+    async runPrompt({
+      prompt, botId = "archive-distiller", maxChars = 2_000_000, sensitiveProject,
+    }: Parameters<DistillModelRunner["runPrompt"]>[0] & { sensitiveProject?: boolean }) {
+      const { entry, modelId } = selectEntry(botId, sensitiveProject);
+      const guard = { dir, sensitiveProject };
       const entryId = entry?.id ?? "UNKNOWN";
       try {
         signal.throwIfAborted();
         if (!entry?.installed || !automationAllowed(entry)) throw Error("没有可用的后台 ACP 入口");
         if (modelId) {
-          assertEntryModelEnabled(entry, modelId, { dir });
+          assertEntryModelEnabled(entry, modelId, guard);
           if (entry.managedCatalog && !entry.models.some((m) => m.modelId === modelId || m.modelId === splitLegacyModelEffort(modelId).modelId)) {
             throw Error(`后台模型「${modelId}」当前不可用或已停用`);
           }
@@ -640,15 +643,16 @@ export function createContextFreeAcpRunner(
               (typeof option?.currentValue === "string" ? option.currentValue : undefined) ??
               (typeof session.models?.currentModelId === "string" ? session.models.currentModelId : undefined) ??
               entry.defaultModelId;
-            if (currentModel && isEntryModelDisabled(entry, currentModel, { dir })) {
+            if (!currentModel && sensitiveProject) throw Error("敏感项目无法确认后台模型");
+            if (currentModel && isEntryModelDisabled(entry, currentModel, guard)) {
               const optionList: string[] = Array.isArray(option?.options)
                 ? option.options
                     .map((o: { value?: unknown }) => (typeof o?.value === "string" ? o.value : ""))
                     .filter((v: string): v is string => Boolean(v))
                 : [];
               const fallbackModel =
-                entry.models.find((m) => !isEntryModelDisabled(entry, m.modelId, { dir }))?.modelId ??
-                optionList.find((id: string) => !isEntryModelDisabled(entry, id, { dir }));
+                entry.models.find((m) => !isEntryModelDisabled(entry, m.modelId, guard))?.modelId ??
+                optionList.find((id: string) => !isEntryModelDisabled(entry, id, guard));
               if (!fallbackModel) throw Error("默认模型已停用且当前入口没有可用的已启用模型");
               if (option)
                 await rpc.call("session/set_config_option", { sessionId, configId: option.id, value: fallbackModel });

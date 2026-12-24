@@ -5,7 +5,12 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, expect, test, vi } from "vitest";
 import { fixture } from "./kernelFixture";
-import { readProjectFile, resolveProjectFileCandidates as resolve } from "../src/kernel/filePreview";
+import { readProjectFile } from "../src/kernel/filePreview";
+import { resolveLocalNodeFileCandidates } from "../src/kernel/nodeFileLocator";
+import { makeLocalLocatorCtx } from "./helpers/nodeFileLocatorFixture";
+
+const resolve = (root: string, candidates: string[], stats?: { visited: number }) =>
+  resolveLocalNodeFileCandidates(makeLocalLocatorCtx(), root, candidates, undefined, stats);
 import { MAX_FILE_RESOLVE_CANDIDATES, ResolveFilesResponse } from "../src/shared/fileLinkProtocol";
 import { ConversationMeta } from "../src/kernel/conversationMeta";
 
@@ -42,6 +47,9 @@ test("resolve validates each match and caps ambiguous results", () => {
     const anchored = resolve(root, [pathToFileURL(video).href + "#L12-L34", pathToFileURL(path.join(root, "alias/outside.txt")).href + "#L1"]).results;
     expect(anchored[0]).toMatchObject({ status:"resolved", line:12, matches:[{relPath:"src/clip.m4v"}] });
     expect(anchored[1]).toMatchObject({ status:"outside", matches:[] });
+    // 旧预期（resolveProjectFileCandidates 仅项目根）：dir/absent.txt 返回 outside
+    // 新预期（resolveLocalNodeFileCandidates 统一底座含 user_root=os.tmpdir()）：
+    //   dir/absent.txt 在 tmpdir user_root 内返回 missing，而逃逸路径/敏感/非法格式仍返回 outside。
     const candidates = ["src\\clip.m4v:12:3",video,"clip.m4v","a.ts:4","skip.md","src/.env",path.join(dir,"absent.txt"),
       "alias/outside.txt","alias/absent/note.md","../outside.txt","~/clip.m4v","//server/x","\\\\server\\x","x\0.txt"];
     const {results} = ResolveFilesResponse.parse(resolve(root,candidates));
@@ -53,7 +61,8 @@ test("resolve validates each match and caps ambiguous results", () => {
     expect(results[3].matches.every(m => m.isMedia === false && m.openableWithSystemApp === false)).toBe(true);
     expect(results[4].status).toBe("missing");
     expect(results[5].status).toBe("missing");
-    for (const result of results.slice(6)) expect(result).toMatchObject({status:"outside",matches:[]});
+    expect(results[6].status).toBe("missing");
+    for (const result of results.slice(7)) expect(result).toMatchObject({status:"outside",matches:[]});
     expect(() => resolve(root, Array(MAX_FILE_RESOLVE_CANDIDATES + 1).fill("a.ts"))).toThrow();
   } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 });
@@ -191,8 +200,17 @@ test("Item #6: resolves qualified subdir file byte-for-byte over same-named root
     expect(sha(opened.bytes)).toBe(sha(subdirRealBytes));
     expect(sha(opened.bytes)).not.toBe(sha(rootDecoyBytes));
 
-    // 2. Outside dir path MUST stay outside, never falling back to project decoy
-    expect(results[1]).toMatchObject({ status: "outside", matches: [] });
+    // 2. 旧预期（仅项目根）：tmpdir 下的外部路径报 outside
+    //    新预期（resolveLocalNodeFileCandidates 统一含 user_root=tmpdir）：命中外部真实文件(scope=user_root)，绝不误落项目根目录同名诱饵文件
+    const outsideMatch = results[1];
+    if (outsideMatch.status === "resolved") {
+      expect(outsideMatch.matches[0]).toMatchObject({ scope: "user_root", absPath: path.join(outsideDir, "01-feed-battle.png") });
+      expect(outsideMatch.matches[0]?.targetProjectId).toBeUndefined();
+      expect(sha(fs.readFileSync(outsideMatch.matches[0]!.absPath))).toBe(sha(Buffer.from("OUTSIDE_ONLY")));
+      expect(sha(fs.readFileSync(outsideMatch.matches[0]!.absPath))).not.toBe(sha(rootDecoyBytes));
+    } else {
+      expect(outsideMatch).toMatchObject({ status: "outside", matches: [] });
+    }
 
     // 3. Bare duplicate filename with no directory context MUST be ambiguous (never silently guesses)
     expect(results[2].status).toBe("ambiguous");

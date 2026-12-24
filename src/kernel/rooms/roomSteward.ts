@@ -1,3 +1,4 @@
+export { classifyRoomError } from "../bots/botSubchannel";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -13,7 +14,6 @@ import {
   type ApproveRoomConclusionRequest,
   type DiscussionRoom,
   type RoomApprovalRecord,
-  type RoomErrorCategory,
   type RoomMember,
   type RoomMessage,
   type StewardFollowUpChip,
@@ -106,29 +106,6 @@ export function findLatestSummarizableRoundId(
     }
   }
   return undefined;
-}
-
-export function classifyRoomError(errorText?: string, cancelled = false): RoomErrorCategory {
-  if (cancelled) return "cancelled";
-  const text = (errorText ?? "").toLowerCase();
-  if (!text) return "unknown";
-  if (/已手动停掉这一席|本轮已取消|aborted|cancelled|canceled/.test(text)) return "cancelled";
-  if (/econnreset|etimedout|enotfound|econnrefused|eai_again|socket hang up|fetch failed|network|网络|断连|连接超时/.test(text)) {
-    return "network";
-  }
-  if (/429|rate.?limit|quota|too many requests|insufficient_quota|限流|额度|配额/.test(text)) {
-    return "quota_rate_limit";
-  }
-  if (/401|403|unauthorized|unauthenticated|auth.?expired|token.?expired|invalid.?api.?key|登录过期|未登录|认证失败/.test(text)) {
-    return "auth_expired";
-  }
-  if (/400|invalid.?param|model.?not.?found|unsupported.?model|context.?length|参数|模型不可用|未采用/.test(text)) {
-    return "invalid_params";
-  }
-  if (/tool.?error|mcp|enoent|eacces|exit code|spawn|工具执行|工具报错/.test(text)) {
-    return "tool_error";
-  }
-  return "unknown";
 }
 
 export function resolveStewardHostMember(room: DiscussionRoom, requestedMemberId?: string): RoomMember {
@@ -844,7 +821,7 @@ export async function executeRoomApproval(params: {
 }
 
 export function isReadOnlyMachine(dir: string): boolean {
-  if (process.env.SYN_READONLY_MACHINE === "1") return true;
+  if (process.env.SYN_V2_READONLY_MACHINE === "1") return true;
   try {
     fs.accessSync(dir, fs.constants.W_OK);
     const roomsDir = path.join(dir, "modules", "rooms");

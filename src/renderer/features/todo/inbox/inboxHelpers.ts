@@ -23,6 +23,7 @@ import type {
   UnifiedScheduleEntry,
 } from "../../../../shared/protocol";
 import { safeLoginUrl } from "../../../store/gatewayLoginUrl";
+import { getNodeActiveOrigin } from "../../../store/nodeConnectionStore";
 import type { InboxGroup, NodeEntry, NodeInboxSlice, UnifiedInboxItem } from "../../../store/unifiedInbox";
 import * as wb from "../../../store/workbenchStore";
 
@@ -455,13 +456,15 @@ export async function runAccountReloginFlow(opts: {
   };
   if (isRemote && isRelayProvider && desktop?.oauthRelayStart && desktop?.oauthRelayBind && desktop?.oauthRelayWait) {
     const provider = normAgent === "codex" ? "codex" : "antigravity";
+    const resolveOrigin = () => getNodeActiveOrigin(nodeId) ?? nodeConfig?.baseUrl;
+    const initialOrigin = resolveOrigin();
     const started = await desktop.oauthRelayStart({
       kind: "account",
       provider,
       callbackPath: provider === "codex" ? "/auth/callback" : "/oauth2callback",
       hostLabel: provider === "codex" ? "localhost" : "127.0.0.1",
       ...(provider === "codex" ? { preferredPort: 1455 } : {}),
-      ...(nodeConfig?.baseUrl ? { nodeBaseUrl: nodeConfig.baseUrl } : {}),
+      ...(initialOrigin ? { nodeBaseUrl: initialOrigin } : {}),
       completePath: "/api/gateway/accounts/login/pending/complete",
       ...(nodeConfig?.token ? { authToken: nodeConfig.token } : {}),
     });
@@ -473,8 +476,10 @@ export async function runAccountReloginFlow(opts: {
         relayCallback: true,
       });
       if (!res.sessionId) throw new wb.WorkbenchInputError("未返回登录会话编号");
+      const boundOrigin = resolveOrigin();
       await desktop.oauthRelayBind({
         relayId: started.relayId,
+        ...(boundOrigin ? { nodeBaseUrl: boundOrigin } : {}),
         completePath: `/api/gateway/accounts/login/${encodeURIComponent(res.sessionId)}/complete`,
         ...(res.callbackState ? { expectedState: res.callbackState } : {}),
         ...(res.relayToken ? { relayToken: res.relayToken } : {}),

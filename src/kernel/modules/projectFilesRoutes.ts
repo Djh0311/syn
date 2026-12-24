@@ -18,7 +18,7 @@ import {
 } from "../filePreview";
 import { readFileChunk, readNodeFileChunk } from "../fileTransfer";
 import { compressFileResponse } from "../fileCompression";
-import { isSensitivePath, openNodeFile, readNodeFilePreview, readNodeFileRaw, resolveNodeFileCandidates } from "../nodeFileLocator";
+import { isSensitivePath, collectNodeAllowedRoots, openNodeFile, readNodeFilePreview, readNodeFileRaw, resolveNodeFileCandidates } from "../nodeFileLocator";
 import { mutateProjectFile } from "../projectFileOps";
 import { searchProjectFiles } from "../projectFileSearch";
 import { filesRoot } from "../projectFilesRoot";
@@ -108,6 +108,18 @@ export function verifiedProjectMedia(ctx: KernelContext, projectId: string, url:
   return { root, relPath };
 }
 
+export function verifiedNodeMedia(ctx: KernelContext, url: URL) {
+  const { scope, nodePath } = nodeFileQuery(url), token = url.searchParams.get("t") ?? "";
+  if (isSensitivePath(ctx, nodePath)) throw Object.assign(httpError(403, "不能访问密钥、凭据或内核数据目录"), { code: FILE_ERROR_CODES.SENSITIVE_PATH });
+  if (!token || !isMediaStreamPath(nodePath)) throw Object.assign(httpError(403, "媒体访问凭证无效"), { code: FILE_ERROR_CODES.OUTSIDE_SCOPE });
+  const opened = openNodeFile(ctx, { scope, path: nodePath });
+  if (!verifyMediaToken(mediaSecret(ctx), token, { projectId: ctx.machine.machineId, relPath: opened.absPath, root: opened.root, scope })) {
+    fs.closeSync(opened.fd);
+    throw Object.assign(httpError(403, "媒体访问凭证无效或已过期"), { code: FILE_ERROR_CODES.OUTSIDE_SCOPE });
+  }
+  return opened;
+}
+
 export async function serveProjectMedia(
   ctx: KernelContext,
   projectId: string,
@@ -116,7 +128,7 @@ export async function serveProjectMedia(
   res: ServerResponse,
 ) {
   const { root, relPath } = verifiedProjectMedia(ctx, projectId, url);
-  await streamProjectMediaFile(root, relPath, range, res);
+  await streamProjectMediaFile(root, relPath, range, res, ctx.dir);
 }
 
 export async function handleProjectFilesRoute(
@@ -136,13 +148,18 @@ export async function handleProjectFilesRoute(
   if (method === "POST" && sub === "mutate") {
     const parsed = ProjectFileMutateRequest.parse(data);
     const root = safeFilesRoot(ctx, project.projectId, parsed.threadId ?? null);
-    return mutateProjectFile(root, parsed);
+    return mutateProjectFile(root, parsed, {
+      dataDir: ctx.dir,
+      kbDir: ctx.memory?.kbDir,
+      allowedSourceRoots: collectNodeAllowedRoots(ctx),
+    });
   }
   if (method === "GET" && sub === "list") {
     try {
       return listProjectFiles(
         safeFilesRoot(ctx, project.projectId, url.searchParams.get("threadId"), url.searchParams.get("dir")),
         url.searchParams.get("dir") ?? "",
+        ctx.dir,
       );
     } catch (err) {
       tagFileRouteError(err);
@@ -159,6 +176,7 @@ export async function handleProjectFilesRoute(
       safeFilesRoot(ctx, project.projectId, url.searchParams.get("threadId")),
       url.searchParams.get("q") ?? "",
       limit,
+      ctx.dir,
     );
   }
   if (method === "GET" && sub === "diff") {
@@ -166,6 +184,7 @@ export async function handleProjectFilesRoute(
       return readProjectFileDiff(
         safeFilesRoot(ctx, project.projectId, url.searchParams.get("threadId"), url.searchParams.get("path")),
         url.searchParams.get("path") ?? "",
+        ctx.dir,
       );
     } catch (err) {
       tagFileRouteError(err);
@@ -179,6 +198,7 @@ export async function handleProjectFilesRoute(
         url.searchParams.get("path") ?? "",
         Number(url.searchParams.get("offset")?.trim() || NaN),
         url.searchParams.get("version"),
+        ctx.dir,
       );
       const transfer = await compressFileResponse(bytes, url.searchParams.get("path") ?? "", "application/octet-stream", req.headers["accept-encoding"]);
       res!
@@ -199,6 +219,7 @@ export async function handleProjectFilesRoute(
         url.searchParams.get("path") ?? "",
         sub === "raw",
         url.searchParams.get("threadId") ?? undefined,
+        ctx.dir,
       ));
     } catch (err) {
       tagFileRouteError(err);
@@ -241,14 +262,7 @@ function nodeFileQuery(url: URL) {
 
 export async function serveNodeMedia(ctx: KernelContext, url: URL, range: string | undefined, res: ServerResponse) {
   try {
-    const { scope, nodePath } = nodeFileQuery(url), token = url.searchParams.get("t") ?? "";
-    if (isSensitivePath(ctx, nodePath)) throw Object.assign(httpError(403, "不能访问密钥、凭据或内核数据目录"), { code: FILE_ERROR_CODES.SENSITIVE_PATH });
-    if (!token || !isMediaStreamPath(nodePath)) throw Object.assign(httpError(403, "媒体访问凭证无效"), { code: FILE_ERROR_CODES.OUTSIDE_SCOPE });
-    const opened = openNodeFile(ctx, { scope, path: nodePath });
-    if (!verifyMediaToken(mediaSecret(ctx), token, { projectId: ctx.machine.machineId, relPath: opened.absPath, root: opened.root, scope })) {
-      fs.closeSync(opened.fd);
-      throw Object.assign(httpError(403, "媒体访问凭证无效或已过期"), { code: FILE_ERROR_CODES.OUTSIDE_SCOPE });
-    }
+    const opened = verifiedNodeMedia(ctx, url);
     return await streamOpenMedia(opened, range, res);
   } catch (error) { tagFileRouteError(error); }
 }
@@ -260,10 +274,10 @@ export async function handleNodeFilesRoute(ctx: KernelContext, req: DomainReques
     if (method === "POST" && action === "resolve") {
       const parsed = ResolveFilesRequest.parse(req.data);
       const projectId = parsed.threadId ? ctx.db.thread(parsed.threadId).projectId : undefined;
-      const root = projectId ? filesRoot(ctx, projectId, parsed.threadId!) : "";
-      return await resolveNodeFileCandidates(ctx, root, parsed, { projectId, threadId: parsed.threadId });
+      if (projectId) return await resolveThreadFiles(ctx, projectId, parsed);
+      return await resolveNodeFileCandidates(ctx, "", parsed, { threadId: parsed.threadId });
     }
-    if (method !== "GET" || !["preview", "raw", "media"].includes(action)) throw httpError(404, "Not found");
+    if ((method !== "GET" && !(method === "HEAD" && action === "media")) || !["preview", "raw", "media"].includes(action)) throw httpError(404, "Not found");
     if (action === "media") return await serveNodeMedia(ctx, url, req.headers.range, res!);
     const { scope, nodePath } = nodeFileQuery(url);
     if (action === "preview") {
@@ -282,7 +296,7 @@ export async function handleNodeFilesRoute(ctx: KernelContext, req: DomainReques
     if (url.searchParams.has("offset")) {
       const chunk = readNodeFileChunk(ctx, scope, nodePath, Number(url.searchParams.get("offset")?.trim() || NaN), url.searchParams.get("version"));
       bytes = chunk.bytes;
-      Object.assign(headers, { "content-type": "application/octet-stream", "x-syn-sha256": chunk.sha256, "x-syn-transfer-cap": chunk.transferCap });
+      Object.assign(headers, { "content-type": "application/octet-stream", "x-syn-transfer-cap": chunk.transferCap });
     } else {
       const raw = readNodeFileRaw(ctx, scope, nodePath);
       bytes = raw.bytes;

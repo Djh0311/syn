@@ -1,5 +1,6 @@
 import { stripVTControlCharacters } from "node:util";
 import { createRedactLineState, redactLine, redactSecrets, scanOversizedPrefix, type RedactLineState } from "../shared/redaction";
+import { isSensitiveLexicalPath } from "../shared/sensitivePaths";
 import fs from "node:fs";
 import os from "node:os";
 import { createHash } from "node:crypto";
@@ -159,9 +160,8 @@ export class ToolboxManager {
         const t = svc.trim().toLowerCase();
         return Boolean(t) && path.basename(file).toLowerCase().includes(t);
       }) ||
-      /\/(?:\.ssh|\.aws|\.gnupg|\.git)(?:\/|$)/.test(file) ||
-      /(?:^|[/\\])(?:auth|logins|plugin-auth|credentials)\.json$/i.test(file) ||
-      /\.(?:pem|key|p12|env|db|sqlite)$/i.test(file) ||
+      isSensitiveLexicalPath(file, { projectScoped: false, includeCredentialDirNames: true }) ||
+      /\/\.git(?:\/|$)|\.(?:db|sqlite)$/i.test(file) ||
       /^\/(?:etc|sys|proc|dev|boot|usr\/(?:bin|sbin|lib\d*)|bin|sbin|lib\d*|run|var|private\/(?:etc|var)|System|Library)(?:\/|$)/i.test(file);
     const quote = (s: string) => /^[\w./-]+$/.test(s) ? s : "'" + s.replaceAll("'", "'\\''") + "'";
     const templates: Record<string,[string,string,string]> = {

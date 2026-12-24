@@ -1,3 +1,5 @@
+import { isReadOnlyToolKind } from "../agent/types";
+import { hasPureLaborWorkspace } from "../agent/pureLaborReviewStore";
 import { ConversationMeta, isPermissionModeExceeding } from "../conversationMeta";
 import {
   readLegacyThreadContextSafe,
@@ -83,7 +85,7 @@ function orderThreadsTopDown<T extends P.ThreadRecord>(
 }
 
 export async function prepareThreadArchiveScope(
-  deps: { db: IndexDb; engine: AcpEngine },
+  deps: { db: IndexDb; engine: AcpEngine; dir?: string },
   id: string,
   opts: { throwOnBusy: boolean; throwOnWorktreeError: boolean },
 ): Promise<string[] | null> {
@@ -101,6 +103,12 @@ export async function prepareThreadArchiveScope(
 
     if (targetIds.some((tid) => engine.busy(tid))) {
       if (opts.throwOnBusy) throw httpError(409, "Thread busy");
+      return null;
+    }
+
+    const { dir } = deps;
+    if (dir && targetIds.some((tid) => hasPureLaborWorkspace(dir, tid))) {
+      if (opts.throwOnWorktreeError) throw httpError(409, "请先审阅或丢弃纯苦力工作副本再归档");
       return null;
     }
 
@@ -162,7 +170,7 @@ export interface SessionsDomainDeps {
   issueManusOrigin?: (thread: P.ThreadRecord) => string | undefined;
   healthy: (id: string) => boolean;
   getMemory: () => MarkdownStore | undefined;
-  getWorkflows: () => { resolveWorkflowsForPrompt(ids: string[]): P.WorkflowItem[] } | undefined;
+  getWorkflows: () => { resolveWorkflowsForPrompt(ids: string[], opts: { projectId: string }): P.WorkflowItem[] } | undefined;
   getBots: () => BotManager;
   resolveManagedModel: ConstructorParameters<typeof AcpEngine>[8];
   customMcpServers?: unknown[];
@@ -280,11 +288,12 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
     resolveWorkflows(threadId, ids) {
       const workflows = deps.getWorkflows();
       if (!workflows || !healthy("workflows")) return [];
-      if (ids) return workflows.resolveWorkflowsForPrompt(ids);
+      const scope = { projectId: db.thread(threadId).projectId };
+      if (ids) return workflows.resolveWorkflowsForPrompt(ids, scope);
       const memory = deps.getMemory();
       const initial = readLegacyThreadContextSafe(memory, threadId)?.workflowIds;
       if (!initial?.length || store.read(threadId).some((item) => item.type === "user")) return [];
-      return workflows.resolveWorkflowsForPrompt(initial);
+      return workflows.resolveWorkflowsForPrompt(initial, scope);
     },
     resolveOpeningDocs(thread) {
       const memory = deps.getMemory();
@@ -340,6 +349,16 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
     deps.resolveManagedModel,
   );
 
+  // Room requests are hidden from desktop approval UI. Resolve them without granting
+  // persistent permissions or treating an untyped tool as a read.
+  host.eventBus.on?.("approval.requested", "sessions-room-readonly", (raw) => {
+    const approval = P.PendingApproval.parse(raw);
+    const { threadId, approvalId } = approval;
+    if (!isRoomThreadId(threadId) || !engine.pending(threadId).some((a) => a.approvalId === approvalId)) return;
+    const once = isReadOnlyToolKind(approval.kind) && approval.options.find((o) => o.kind === "allow_once");
+    engine.resolve(threadId, approvalId, once ? { optionId: once.optionId } : { cancelled: true }, "system");
+  });
+
   engine.setKernelEnvProvider((t) => ({
     ...kernelEnv(),
     SYN_V2_THREAD_ID: t.threadId,
@@ -382,6 +401,7 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
       if ((error as { status?: number }).status === 404) throw httpError(400, "父对话不存在");
       throw error;
     }
+    if (parent.originKind === "room") throw httpError(403, "讨论组席位不能作为父对话");
     const childProject = db.project(childProjectId);
     const parentProject = db.project(parent.projectId);
     const parentIsBot = parent.originKind === "bot" || Boolean(parent.botId);
@@ -658,7 +678,7 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
 
   async function archiveThread(id: string) {
     const verified = await prepareThreadArchiveScope(
-      { db, engine },
+      { db, engine, dir },
       id,
       { throwOnBusy: false, throwOnWorktreeError: false },
     );

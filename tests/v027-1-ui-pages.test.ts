@@ -196,11 +196,16 @@ describe("v0.2.7 Wave 1 UI pages regressions & contracts", () => {
       callbackUrl: "http://127.0.0.1:41999/oauth2callback",
       relayCallback: true,
     }));
+    // [旧预期 → 新预期 → 依据]
+    // 旧预期：oauthRelayBind 不包含 nodeBaseUrl
+    // 新预期：oauthRelayBind 显式透传 nodeBaseUrl: remoteConfig.baseUrl 以刷新 Electron relay 的 activeOrigin
+    // 依据：Astra R2-B03（防 failover 后回写错节点）
     expect(oauthRelayBind).toHaveBeenCalledWith({
       relayId: "relay-1",
       completePath: "/api/gateway/accounts/login/sess-1/complete",
       expectedState: "st-1",
       relayToken: "rt-1",
+      nodeBaseUrl: remoteConfig.baseUrl,
     });
     expect(openExternal).toHaveBeenCalledWith("https://accounts.google.com/o/oauth2/v2/auth?state=abc");
     expect(oauthRelayWait).toHaveBeenCalledWith("relay-1");
@@ -246,10 +251,15 @@ describe("v0.2.7 Wave 1 UI pages regressions & contracts", () => {
       completePath: "/api/mcp/gateway/oauth-complete",
     }));
     expect(startMcpOAuth).toHaveBeenCalledWith("notion", { callbackUrl: "http://127.0.0.1:42001/oauth/callback" }, expect.any(AbortSignal));
+    // [旧预期 → 新预期 → 依据]
+    // 旧预期：oauthRelayBind 不包含 nodeBaseUrl
+    // 新预期：oauthRelayBind 显式透传 nodeBaseUrl: remoteConfig.baseUrl 以刷新 Electron relay 的 activeOrigin
+    // 依据：Astra R2-B03（防 failover 后回写错节点）
     expect(oauthRelayBind).toHaveBeenCalledWith({
       relayId: "mcp-r1",
       completePath: "/api/mcp/gateway/oauth-complete",
       expectedState: "mcp-st-1",
+      nodeBaseUrl: remoteConfig.baseUrl,
     });
     expect(onAuthorized).toHaveBeenCalled();
   });

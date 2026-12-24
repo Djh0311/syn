@@ -115,6 +115,7 @@ const api = {
     ipcRenderer.invoke("syn:oauth-relay-start", opts),
   oauthRelayBind: (opts: {
     relayId: string;
+    nodeBaseUrl?: string;
     completePath?: string;
     expectedState?: string;
     relayToken?: string;

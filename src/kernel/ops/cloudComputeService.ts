@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { evaluateProjectSensitivity } from "../../shared/projectSensitivity";
+import { isSensitiveLexicalPath } from "../../shared/sensitivePaths";
 import type { CloudComputeTasksQuery, CloudTaskDispatchRequest, CloudTaskFinishRequest, CloudTaskRecord, CloudProviderKind } from "../../shared/contracts/cloudCompute";
 import { CloudArtifactEntry, CloudTaskDispatchRequest as DispatchSchema, CloudTaskFinishRequest as FinishSchema } from "../../shared/contracts/cloudCompute";
 import { isCredentialPath, redactSecrets } from "./opsSanitizeGuard";
@@ -22,10 +23,10 @@ const failure = (message: string, statusCode = 400) => Object.assign(new Error(m
 const ACTIVE = new Set(["running", "uncertain"]);
 const TERMINAL_JOB_RE = /^(done|complete|completed|succeeded|success|failed|error|errored|cancelled|canceled|killed|exited)$/;
 const NON_CONSUMING_INSTANCE_RE = /^(terminated|stopped|deleted|exited|shutdown|off)$/;
-const SENSITIVE_SEGMENT_RE = /(?:^|[/\\])(?:\.ssh|\.gnupg|\.aws|secrets|credentials)(?:[/\\]|$)/i;
-
 function inside(candidate: string, base: string): boolean { const rel = path.relative(base, candidate); return rel === "" || (!rel.startsWith(".." + path.sep) && rel !== ".." && !path.isAbsolute(rel)); }
-function hasSensitivePath(target: string): boolean { return SENSITIVE_SEGMENT_RE.test(target) || isCredentialPath(target); }
+function hasSensitivePath(target: string): boolean {
+  return isSensitiveLexicalPath(target, { projectScoped: false, includeCredentialDirNames: true }) || isCredentialPath(target);
+}
 function resolveRealPathOrAncestor(targetPath: string): string {
   const resolved = path.resolve(targetPath);
   let cursor = resolved;
@@ -93,7 +94,9 @@ function assertExternalAllowed(input: Pick<CloudTaskDispatchRequest, "externalTr
   const thread = ctx.resolveThread(input.threadId);
   if (!thread || thread.projectId !== input.projectId) throw failure("线程不存在或不属于指定项目，禁止外发", 403);
   const realCwd = fs.realpathSync(project.cwd);
-  if (evaluateProjectSensitivity({ projectName: project.name, projectCwd: realCwd, kbDir: ctx.kbDir }).sensitive || ctx.isThreadSensitive(input.threadId)) {
+  if ([project.cwd, realCwd].some(projectCwd => evaluateProjectSensitivity({
+    dataDir: ctx.dataDir, projectName: project.name, projectCwd, kbDir: ctx.kbDir,
+  }).sensitive) || ctx.isThreadSensitive(input.threadId)) {
     throw failure("敏感项目或线程禁止外发", 403);
   }
   return { ...project, realCwd };

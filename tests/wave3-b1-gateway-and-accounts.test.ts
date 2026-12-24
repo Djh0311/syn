@@ -1766,12 +1766,17 @@ setTimeout(() => process.exit(2), 15000).unref();
   });
 
   it("6. B1 regression: multi-hop transitive sensitivity (2nd-turn @thread citation, 9-hop lineage blocks pure-labor/auto, OMP allowed, cyclic refs safe)", () => {
+    // [旧预期 → 新预期 → 依据]
+    // 旧预期：夹具将 sensProj/normProj 与 ctx.dir 共用同一个 root 目录
+    // 新预期：将 sensProj/normProj 放到独立于 ctx.dir（dataDir）的 wsDir 目录，确保 normProj 是真正非敏感普通项目、citingNormB 走 2nd-turn 谱系命中 "Prod ERP Billing"
+    // 依据：Astra R1-B05（evaluateProjectSensitivity 传入 dataDir 后，数据目录内未豁免路径按敏感密钥目录拦截）
     const root = mkTempDir("syn-w3b1-b1-");
+    const wsDir = mkTempDir("syn-w3b1-b1-ws-");
     const sensProj: ProjectRecord = {
       projectId: "p-sens",
       machineId: "m1",
       name: "Prod ERP Billing",
-      cwd: path.join(root, "prod-erp-billing"),
+      cwd: path.join(wsDir, "prod-erp-billing"),
       isSystem: false,
       createdAt: "2026-12-17T00:00:00.000Z",
       updatedAt: "2026-12-17T00:00:00.000Z",
@@ -1780,7 +1785,7 @@ setTimeout(() => process.exit(2), 15000).unref();
       projectId: "p-norm",
       machineId: "m1",
       name: "Public Sandbox",
-      cwd: path.join(root, "public-sandbox"),
+      cwd: path.join(wsDir, "public-sandbox"),
       isSystem: false,
       createdAt: "2026-12-17T00:00:00.000Z",
       updatedAt: "2026-12-17T00:00:00.000Z",

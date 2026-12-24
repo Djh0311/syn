@@ -7,7 +7,7 @@ import { publishSettings, undoConnectionUpdate } from "./settingsMcp";
 import { invalidateOpsResponseCaches } from "./machinesOpsRead";
 import { docPath as renewalPath } from "../memory/renewals";
 import { getSnapshot } from "../gitSnapshot";
-import { purgeExpiredLocalArtifacts } from "../maintenanceCleanup";
+import { purgeExpiredLocalArtifactsAsync } from "../maintenanceCleanup";
 import {
   GavelAccountDeleteRedeemRequest,
   GavelAccountDeleteRedeemResponse,
@@ -328,33 +328,39 @@ function init(ctx: KernelContext) {
     run: () => ctx.guard(id, () => trash.purgeExpired()),
   });
 
-  const runMaintenancePurge = () =>
-    ctx.guard(id, () => {
-      if (ctx.closing || ctx.shutdown?.signal?.aborted) return;
-      const activeThreadIds = new Set(ctx.db.threads().filter(thread =>
-        thread.status === "running" || thread.status === "waiting_approval" || ctx.engine.busy(thread.threadId),
-      ).map(thread => thread.threadId));
-      if (activeThreadIds.size || ctx.engine.upgradeBlockers().length || ctx.bots.hasActiveWork() ||
-          // hasActiveWork() also counts this periodic scan itself; inspect actual jobs here.
-          ctx.jobs.list().some(job => job.status === "running" || job.status === "queued") ||
-          ctx.terminals.list().some(terminal => terminal.status === "running")) return;
-      const result = purgeExpiredLocalArtifacts({
-        dataDir: ctx.dir,
-        audit: ctx.audit,
-        trash: ctx.trash,
-        db: ctx.db,
-        meta: ctx.engine.meta,
-        activeThreadIds,
+  let inFlight = false;
+  const busy = () => ctx.closing || ctx.shutdown?.signal?.aborted || ctx.switchGuard.switching ||
+    ctx.switchGuard.roomBusy?.() || ctx.engine.upgradeBlockers().length > 0 || ctx.bots.hasActiveWork() ||
+    ctx.jobs.list().some(job => job.status === "running" || job.status === "queued") ||
+    ctx.terminals.list().some(terminal => terminal.status === "running") ||
+    ctx.db.threads().some(thread => thread.status === "running" || thread.status === "waiting_approval" || ctx.engine.busy(thread.threadId));
+  const runMaintenancePurge = async () => {
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      return await ctx.guard(id, async () => {
+        if (busy()) return;
+        const result = await purgeExpiredLocalArtifactsAsync({
+          dataDir: ctx.dir,
+          audit: ctx.audit,
+          trash: ctx.trash,
+          db: ctx.db,
+          meta: ctx.engine.meta,
+          activeThreadIds: new Set<string>(),
+        }, busy);
+        if (result && !result.dryRun && result.counts.total > 0) {
+          ctx.audit.record({
+            capabilityId: "maintenance.purgeExpiredLocal", moduleId: id, caller: "system:maintenance",
+            summary: `定期清理过时本地数据 ${result.counts.total} 项`,
+            paramsPreview: { counts: result.counts },
+          });
+        }
+        return result;
       });
-      if (!result.dryRun && result.counts.total > 0) {
-        ctx.audit.record({
-          capabilityId: "maintenance.purgeExpiredLocal", moduleId: id, caller: "system:maintenance",
-          summary: `定期清理过时本地数据 ${result.counts.total} 项`,
-          paramsPreview: { counts: result.counts },
-        });
-      }
-      return result;
-    });
+    } finally {
+      inFlight = false;
+    }
+  };
 
   jobs.registerPeriodic({
     id: "maintenance.purgeExpiredLocal",
@@ -365,7 +371,7 @@ function init(ctx: KernelContext) {
   // Low-disturbance startup delay (5 min) so 30-day stale-artifact scanning never competes with boot or initial user turns.
   const startupTimer = setTimeout(() => {
     if (ctx.closing || ctx.shutdown?.signal?.aborted) return;
-    runMaintenancePurge();
+    void runMaintenancePurge().catch(error => console.warn("[governance] 启动清理失败", error));
   }, 300_000);
   startupTimer.unref?.();
   ctx.shutdown?.signal?.addEventListener("abort", () => clearTimeout(startupTimer), { once: true });

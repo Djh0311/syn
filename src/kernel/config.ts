@@ -1,3 +1,4 @@
+import { withBoundedFileLock } from "../infra/gateway/moduleStorage";
 import { AuthStore } from "./authStore";
 import { isSqliteCorruptError, recoverCorruptKernelSqlite } from "./dbRecovery";
 import { AlreadyRunningError } from "../shared/serviceUnit";
@@ -322,7 +323,19 @@ export function loadKernelNodes(dir: string, _readOnly = false): MachineNodeConf
   return [];
 }
 
+export const backupStagePath = (dir: string) => path.join(dir, ".syn-backup-stage");
+
 export function acquireLock(dir: string) {
+  // A restore can start between the startup preflight and the SQLite lock.
+  const stage = backupStagePath(dir);
+  return withBoundedFileLock(stage + ".lock", () => {
+    if (fs.lstatSync(stage, { throwIfNoEntry: false }))
+      throw Error("备份恢复正在进行或尚未完成，拒绝打开内核数据库：" + stage);
+    return acquireKernelLock(dir);
+  });
+}
+
+function acquireKernelLock(dir: string) {
   fs.mkdirSync(dir, { mode: 0o700, recursive: true });
   fs.chmodSync(dir, 0o700);
   const lock = path.join(dir, "kernel.lock");

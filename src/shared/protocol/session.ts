@@ -10,6 +10,7 @@ import {
   creationSource,
   CreateThreadRequest,
   cursor,
+  EXTERNAL_FORBIDDEN_CREATED_BY,
   HandoffMeta,
   id,
   KbSyncPublishResult,
@@ -562,7 +563,7 @@ export const SendMessageRequest = z.object({
   createdBy: z
     .string()
     .refine(
-      (v) => v !== "harness_closeout_auto" && v !== "harness_align_docs",
+      (v) => !EXTERNAL_FORBIDDEN_CREATED_BY.has(v.trim()),
       "系统保留来源不可由普通消息入口指定",
     )
     .optional(),
@@ -648,6 +649,7 @@ export const MachineNodeConfig = z.object({
 export const KernelNodeStatus = MachineNodeConfig.omit({ token: true }).extend({
   online: z.boolean(),
   version: z.string().nullable(),
+  machineId: id.optional(),
   osKind: MachineDescriptor.shape.osKind.optional(),
   hostname: id.optional(),
   lastProbedAt: timestamp.nullable().transform(v => v ?? undefined).optional(), failureKind: z.enum(["address_restricted", "unreachable", "auth_failed", "protocol_error"]).nullish(), failureDetail: z.string().nullish(),

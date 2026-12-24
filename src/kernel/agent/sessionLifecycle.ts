@@ -19,7 +19,7 @@ import { redactSecrets } from "../../shared/redaction";
 import { isSameBaseModelId, normalizeBaseModelId } from "../../shared/modelIdentity";
 import type { LennyTurnGatewayReceipt } from "./routeAttribution";
 import { startLennySessionProxy, type ActiveTurnTrace, type LennySessionProxy } from "./lennySessionProxy";
-import { isPureLaborThreadModel, PureLaborSession } from "./pureLaborSession";
+import { isPureLaborThreadModel, PURE_LABOR_IDLE_TTL_MS, PureLaborSession } from "./pureLaborSession";
 import { isThreadSensitive } from "./sensitiveReferenceGuard";
 import { isOfficialDevinEntry, type Entry } from "../acpEntries";
 import { DevinAccountRpc } from "./devinAuth";
@@ -231,6 +231,7 @@ export function settleSessionTurnOnce(
 export interface LifecycleState {
   memoryTimer: ReturnType<typeof setInterval>;
   idleTimeoutMs: number;
+  pureLaborIdleTtlMs?: number;
   idleLimit: number;
   hibernations: Set<Promise<void>>;
   hibernating: Map<string, Promise<void>>;
@@ -304,7 +305,7 @@ export function clearQueue(host: EngineHost, id: string, releaseReceipts = false
 
 export function hibernatable(host: EngineHost, id: string, s: Session): boolean {
   return (
-    s.restorable === true &&
+    (s.rpc instanceof PureLaborSession ? s.rpc.idle : s.restorable === true) &&
     !!s.sid &&
     host.db.thread(id).status === "idle" &&
     !host.busy(id) &&
@@ -341,8 +342,12 @@ export async function reclaimIdle(host: EngineHost, state: LifecycleState, all =
     .sort((a, b) => a[1].lastActiveAt - b[1].lastActiveAt);
   let count = 0;
   const closes: Promise<void>[] = [];
-  for (const [index, [id, s]] of idle.entries()) {
-    if (!all && Date.now() - s.lastActiveAt < state.idleTimeoutMs && index >= idle.length - state.idleLimit) continue;
+  let regularExcess = idle.filter(([, s]) => !(s.rpc instanceof PureLaborSession)).length - state.idleLimit;
+  for (const [id, s] of idle) {
+    const isolated = s.rpc instanceof PureLaborSession;
+    const ttl = isolated ? state.pureLaborIdleTtlMs ?? PURE_LABOR_IDLE_TTL_MS : state.idleTimeoutMs;
+    const overLimit = !isolated && regularExcess-- > 0;
+    if (!all && !overLimit && Date.now() - s.lastActiveAt < ttl) continue;
     if (!hibernatable(host, id, s)) continue;
     s.closing = true;
     host.sessions.delete(id);

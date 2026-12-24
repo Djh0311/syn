@@ -1,3 +1,4 @@
+import { PureLaborSession } from "./pureLaborSession";
 import {
   AcpConfigOption,
   AcpModelDescriptor,
@@ -22,7 +23,8 @@ import {
 import { checkSecrets, redactImageData, redactSecrets, redactValue } from "../../shared/redaction";
 import { hasPrebakedEffortModelId, isSameBaseModelId, sanitizeDoubleEffortModelId, splitHyphenEffortSuffix, splitLegacyModelEffort, stripModelEffortSuffix } from "../../shared/modelIdentity";
 import { ClaudeCliRunner, splitModelEffort } from "../claudeAdapter";
-import { inspectEntryModelEnablement } from "../gateway/modelEnablementGuard";
+import { buildThreadGuardOptions } from "./sensitiveReferenceGuard";
+import { inspectEntryModelEnablement, isPureLaborCatalogModel } from "../gateway/modelEnablementGuard";
 import type { Entry } from "../acpEntries";
 import type { RpcData } from "../acpRpc";
 import { httpError, now } from "../db";
@@ -781,19 +783,18 @@ export async function setConfigOption(
     target.id === "thought_level" ||
     target.id === "reasoning_effort" ||
     target.id === "effort";
-  if (isModelTargetPre) {
-    const check = inspectEntryModelEnablement(entry, value, { dir: host.dir, effort: s.effort });
-    if (!check.enabled) {
-      throw configOptionClientError(host, id, 400, "model_not_found", check.reason!, configId);
+  const isolated = s.rpc instanceof PureLaborSession;
+  const guardLiveModel = (model: string, effort?: string | null) => {
+    const check = inspectEntryModelEnablement(entry, model, buildThreadGuardOptions(host, thread, effort));
+    if (!check.enabled) throw configOptionClientError(host, id, 400, "model_not_found", check.reason!, configId);
+    if (isolated !== isPureLaborCatalogModel(model, { dir: host.dir, matchedModel: check.matchedModel })) {
+      throw httpError(409, "不能在活会话中切换纯苦力隔离状态，请新建对话");
     }
-  } else if (isEffortTargetPre) {
-    const activeModel = s.model ?? thread.modelId;
-    if (activeModel) {
-      const check = inspectEntryModelEnablement(entry, activeModel, { dir: host.dir, effort: value });
-      if (!check.enabled) {
-        throw configOptionClientError(host, id, 400, "model_not_found", check.reason!, configId);
-      }
-    }
+  };
+  if (isModelTargetPre) guardLiveModel(value, s.effort);
+  else if (isEffortTargetPre) {
+    const activeModel = s.model ?? thread.modelId ?? entry.defaultModelId;
+    if (activeModel) guardLiveModel(activeModel, value);
   }
 
   const prevOptions = s.configOptions;
@@ -862,6 +863,7 @@ export async function setConfigOption(
         }
         const prevThreadModelId = host.db.thread(id).modelId;
         if (isModelTarget || persistedModelId !== prevThreadModelId) {
+          guardLiveModel(persistedModelId, effortReadback?.currentValue ?? s.effort);
           host.update(id, { modelId: persistedModelId });
           if (!isSameBaseModelId(persistedModelId, prevThreadModelId) || (isModelTarget && !isSameBaseModelId(persistedModelId, prevModel))) {
             invalidateContextUsage(host, id, "model_switched", persistedModelId);

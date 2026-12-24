@@ -393,7 +393,7 @@ export function ResolvedImageSlot({ candidate, children, fallbackAlt }: { candid
       </span>
     );
   }
-  if (!nodeId || !projectId || !loaded) {
+  if (!nodeId || !loaded) {
     return <code>{children ?? labelText}</code>;
   }
   if (error) {
@@ -631,16 +631,20 @@ export function FileLink({ path, children, choice }: { path: string; children?: 
     setExpanded(false);
     const targetNodeId = match.targetNodeId ?? nodeId;
     const nodeScope = match.scope === "kb" || match.scope === "user_root" ? match.scope : undefined;
+    if (tryOpenResolvedHtmlMatch({ nodeId: targetNodeId, projectId, threadId, match, onOpenKbDoc })) return;
+    if (match.kbRelPath && onOpenKbDoc && /\.mdx?$/i.test(match.kbRelPath)) {
+      onOpenKbDoc(match.kbRelPath);
+      return;
+    }
     if (nodeScope) {
       void openMessageFileTarget({ nodeId: targetNodeId, nodeScope, nodePath: match.nodePath ?? match.absPath,
         relPath: match.relPath, line: result.line, shell });
       return;
     }
-    if (tryOpenResolvedHtmlMatch({ nodeId: targetNodeId, projectId, threadId, match, onOpenKbDoc })) return;
     if (match.kbRelPath) {
       if (onOpenKbDoc) onOpenKbDoc(match.kbRelPath);
       else if (projectId) {
-        void openMessageFileTarget({ nodeId, projectId, threadId, relPath: match.kbRelPath, kbRelPath: match.kbRelPath, shell });
+        void openMessageFileTarget({ nodeId: targetNodeId, projectId, threadId, relPath: match.kbRelPath, kbRelPath: match.kbRelPath, shell });
       }
       return;
     }

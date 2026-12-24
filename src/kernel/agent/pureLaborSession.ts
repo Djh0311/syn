@@ -30,6 +30,8 @@ export function isPureLaborThreadModel(dir: string, thread: ThreadRecord, entry:
     isPureLaborCatalogModel(modelId, { matchedModel: entry.models.find(model => model.modelId === modelId) })));
 }
 
+export const PURE_LABOR_IDLE_TTL_MS = 120_000;
+
 export class PureLaborSession {
   private readonly token = randomUUID();
   private relay?: LennySessionProxy;
@@ -44,6 +46,7 @@ export class PureLaborSession {
 
   constructor(private readonly options: SessionOptions) {}
 
+  get idle() { return !this.activePolicy; }
   get child() { return this.worker?.rpc.child; }
   getTurnGatewayReceipts(turnId: string) { return this.relay?.getTurnReceipts(turnId) ?? []; }
 
@@ -55,10 +58,11 @@ export class PureLaborSession {
     const { host, thread, cwd, entry } = this.options;
     const kbDir = host.meta.safeSettings?.()?.kbDir;
     const physicalKbDir = kbDir && fs.existsSync(kbDir) ? fs.realpathSync(kbDir) : kbDir;
-    const paths = new Set([cwd, fs.realpathSync(cwd), fs.realpathSync(host.db.project(thread.projectId).cwd)]);
+    const project = host.db.project(thread.projectId);
+    const paths = new Set([cwd, fs.realpathSync(cwd), project.cwd, fs.realpathSync(project.cwd)]);
     return !isPureLaborThreadModel(host.dir, host.meta.thread(host.db.thread(thread.threadId)), entry) ||
       isThreadSensitive(host, thread.threadId) || (this.workspace !== undefined && !this.workspace.coversKnowledgeBase(kbDir)) ||
-      [...paths].some(projectCwd => evaluateProjectSensitivity({ projectCwd, kbDir: physicalKbDir }).sensitive);
+      [...paths].some(projectCwd => evaluateProjectSensitivity({ dataDir: host.dir, projectName: project.name, projectCwd, kbDir: physicalKbDir }).sensitive);
   }
 
   setResolvedEffort(effort: string | undefined) { this.requestedEffort = effort ?? null; }
@@ -146,8 +150,8 @@ export class PureLaborSession {
       await this.relay?.close();
       if (this.worker) {
         await this.worker.close();
-        await this.worker.rpc.close();
-        await this.workspace?.workerStopped();
+        try { await this.worker.rpc.close(); }
+        finally { await this.workspace?.workerStopped(); }
       }
     })().catch(error => {
       this.stopping = undefined;

@@ -605,6 +605,9 @@ describe("Phase 1 · Astra Round-2 Re-Verification Fixes (All 9 Remaining PARTIA
         },
       },
     };
+    // 旧预期：无人类桌面授权上下文也放行审批
+    // 新预期：按 B-P0-3 拍板，审批接口必须携带人类桌面授权上下文（caller: "desktop" / x-syn-desktop-ui: 1）
+    // 依据：Wave 1 B-P0-3
     await handleConversations(
       convCtx as never,
       {
@@ -616,6 +619,8 @@ describe("Phase 1 · Astra Round-2 Re-Verification Fixes (All 9 Remaining PARTIA
         rest: [],
         url: new URL("http://localhost/api/threads/t-exec/approvals/APP-EXEC"),
         data: { optionId: "opt-run" },
+        headers: { "x-syn-desktop-ui": "1" },
+        auth: { caller: "desktop" },
       } as never,
     );
     expect(readMorningDecisionReceipts(store)["dec-exec-auth"]?.status).toBe("authorized_once");

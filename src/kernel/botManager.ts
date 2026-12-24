@@ -57,6 +57,7 @@ export {
 export const BOT_RECIPE_PRESETS: readonly { id: string; name: string; mode: BotRecord["mode"]; recipe: string }[] = [];
 
 export interface BotManagerDeps {
+  getThreadMeta?: () => import("./agent/sensitiveReferenceGuard").ThreadSensitivityContext["meta"];
   machineId: string;
   getEntry(entryId: string): AcpEntryDescriptor | undefined;
   pickDefaultEntry(): { entryId: string; modelId?: string };
@@ -184,6 +185,9 @@ export class BotManager {
       (deps.botMemory instanceof BotMemoryStore ? deps.botMemory : new BotMemoryStore(dataDir));
     this.subchannelService = new BotSubchannelService({
       ...this.deps,
+      dir: dataDir,
+      get meta() { return deps.getThreadMeta?.(); },
+      get kbDir() { return deps.getThreadMeta?.()?.safeSettings?.()?.kbDir; },
       db: this.db,
       bus: this.bus,
       store: this.store,

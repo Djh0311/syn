@@ -91,22 +91,64 @@ export function wslPathToWindows(value: string): string {
   return match ? `${match[1].toUpperCase()}:\\${(match[2] ?? "").replaceAll("/", "\\")}` : value;
 }
 
-export function normalizeFilePath(value: string, options: { platform?: string; home?: string } = {}): string | undefined {
+export const WSL_UNC_PATH_RE = /^(?:\\\\|\/\/)(wsl\.localhost|wsl\$)[\\/]([^\\/]+)(?:[\\/](.*))?$/i;
+
+export function isWslUncPath(value: string): boolean {
+  return WSL_UNC_PATH_RE.test(value.trim());
+}
+
+export function wslUncToLinuxPath(value: string, wslDistroName?: string): string | undefined {
+  const match = WSL_UNC_PATH_RE.exec(value.trim());
+  if (!match) return undefined;
+  const distro = match[2]!;
+  if (wslDistroName && distro.toLowerCase() !== wslDistroName.toLowerCase()) return undefined;
+  const rest = (match[3] ?? "").replaceAll("\\", "/").replace(/^\/+/, "");
+  return rest ? `/${rest}` : "/";
+}
+
+export function normalizeFilePath(
+  value: string,
+  options: { platform?: string; home?: string; wslDistroName?: string } = {},
+): string | undefined {
   let file = value.trim();
   if (/^file:/i.test(file)) {
     let tail = file.replace(/^file:/i, "").replaceAll("\\", "/");
     if (tail.startsWith("//")) {
       tail = tail.slice(2);
-      if (!tail.startsWith("/") && !/^localhost\//i.test(tail) && !/^[a-z]:\//i.test(tail)) return undefined;
-      if (/^localhost\//i.test(tail)) tail = tail.replace(/^localhost/i, "");
+      if (/^(?:wsl\.localhost|wsl\$)\//i.test(tail)) {
+        try { file = decodeURIComponent(`//${tail}`); } catch { return undefined; }
+        file = file.replace(/^(?:\/\/)+/, "//");
+      } else {
+        if (!tail.startsWith("/") && !/^localhost\//i.test(tail) && !/^[a-z]:\//i.test(tail)) return undefined;
+        if (/^localhost\//i.test(tail)) tail = tail.replace(/^localhost/i, "");
+        tail = tail.replace(/^\/+/, "/");
+        try { file = decodeURIComponent(tail); } catch { return undefined; }
+        file = file.replace(/^\/([a-z]:[\/])/i, "$1").replace(/\/{2,}/g, "/");
+      }
+    } else {
+      tail = tail.replace(/^\/+/, "/");
+      try { file = decodeURIComponent(tail); } catch { return undefined; }
+      file = file.replace(/^\/([a-z]:[\/])/i, "$1").replace(/\/{2,}/g, "/");
     }
-    tail = tail.replace(/^\/+/, "/");
-    try { file = decodeURIComponent(tail); } catch { return undefined; }
-    file = file.replace(/^\/([a-z]:[\/])/i, "$1").replace(/\/{2,}/g, "/");
+  }
+  const uncMatch = WSL_UNC_PATH_RE.exec(file);
+  if (uncMatch) {
+    const [, host, distro, restRaw = ""] = uncMatch;
+    if (options.platform === "wsl") {
+      return wslUncToLinuxPath(file, options.wslDistroName);
+    }
+    if (options.platform === "win32") {
+      const restWin = restRaw.replaceAll("/", "\\").replace(/^\\+/, "");
+      return restWin ? `\\\\${host}\\${distro}\\${restWin}` : `\\\\${host}\\${distro}`;
+    }
+    const restPosix = restRaw.replaceAll("\\", "/").replace(/^\/+/, "");
+    return restPosix ? `//${host}/${distro}/${restPosix}` : `//${host}/${distro}`;
   }
   file = file.replaceAll("\\", "/");
   if (file.startsWith("~/") && options.home) file = `${options.home.replaceAll("\\", "/").replace(/\/$/, "")}/${file.slice(2)}`;
-  if ((options.platform === "wsl" || options.platform === "linux") && /^([a-z]):\//i.test(file)) file = windowsPathToWsl(file);
+  if ((options.platform === "wsl" || options.platform === "linux") && /^([a-z]):\//i.test(file)) {
+    if (options.platform === "wsl") file = windowsPathToWsl(file);
+  }
   if (options.platform === "win32") file = wslPathToWindows(file);
   return file;
 }
@@ -131,7 +173,8 @@ export function parseFileReference(value: string) {
   const normalized = normalizeFilePath(file);
   if (!normalized) return;
   file = normalized;
-  if (!file || /[\x00-\x1f]/.test(file) || /^(?:[a-z]:)?\/\//i.test(file) || file === "~/" ||
+  const isWslUnc = isWslUncPath(file);
+  if (!file || /[\x00-\x1f]/.test(file) || (!isWslUnc && /^(?:[a-z]:)?\/\//i.test(file)) || file === "~/" ||
       file.split("/").includes("..") || file.replace(/^[a-z]:\//i, "").includes(":")) return;
   const line = Number(suffix?.[1] ?? suffix?.[3]);
   const endLine = Number(suffix?.[2]);

@@ -179,6 +179,7 @@ function mockStandardProjectApis(node: store.NodeView) {
       entries: [
         { name: "src", relPath: "src", isDir: true },
         { name: "README.md", relPath: "README.md", isDir: false, sizeBytes: 512 },
+        { name: "report.pdf", relPath: "report.pdf", isDir: false, sizeBytes: 1024 },
       ],
     };
   });
@@ -507,12 +508,20 @@ describe("Phase 1B-W2: FileDrawer context menu, mutations, cross-machine & works
     });
     expect(toastSuccess).toHaveBeenCalledWith("已复制文件副本到本机剪贴板（来自 远端MacStudio）");
 
-    // Open with system app (copy)
+    // 旧预期：右键远端 README.md 点 open-system 直接调 stageTempFileCopy
+    // 新预期：按 B-P0-2 拍板，远端 open-system 严格遵守 SYSTEM_OPEN_SAFE_EXTENSIONS 白名单；
+    //   README.md（非白名单）不得调用 stageTempFileCopy；白名单安全文件（report.pdf）正常调用。
+    // 依据：Wave 1 B-P0-2
     await contextMenuOn(host.querySelector('[data-project-file="README.md"]'));
+    await clickEl(menuItemButton("open-system"));
+    expect(stageTempFileCopy).toHaveBeenCalledTimes(1);
+
+    await vi.waitFor(() => expect(host.querySelector('[data-project-file="report.pdf"]')).toBeTruthy());
+    await contextMenuOn(host.querySelector('[data-project-file="report.pdf"]'));
     await clickEl(menuItemButton("open-system"));
     await vi.waitFor(() => expect(stageTempFileCopy).toHaveBeenCalledTimes(2));
     expect(stageTempFileCopy).toHaveBeenLastCalledWith({
-      suggestedName: "README.md",
+      suggestedName: "report.pdf",
       bytes: expect.any(Uint8Array),
       sourceLabel: "远端MacStudio",
       openWithSystem: true,

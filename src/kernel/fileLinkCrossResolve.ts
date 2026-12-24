@@ -12,15 +12,6 @@ import { isManagedAttachmentPath } from "./filePreview";
 import { filesRoot } from "./projectFilesRoot";
 import { resolveLocalNodeFileCandidates, resolveNodeFileCandidates } from "./nodeFileLocator";
 
-export function resolveProjectFileCandidatesWithContext(
-  ctx: KernelContext,
-  cwd: string,
-  candidates: string[],
-  stats = { visited: 0 },
-): ResolveFilesResponse {
-  return resolveLocalNodeFileCandidates(ctx, cwd, candidates, undefined, stats);
-}
-
 export function resolveThreadFiles(ctx: KernelContext, projectId: string, req: ResolveFilesRequest & { allowCrossNode: false }): ResolveFilesResponse;
 export function resolveThreadFiles(ctx: KernelContext, projectId: string, req: ResolveFilesRequest): Promise<ResolveFilesResponse>;
 export function resolveThreadFiles(ctx: KernelContext, projectId: string, req: ResolveFilesRequest): ResolveFilesResponse | Promise<ResolveFilesResponse> {

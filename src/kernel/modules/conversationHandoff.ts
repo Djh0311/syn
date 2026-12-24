@@ -1,3 +1,4 @@
+import { minPermissionMode } from "../conversationMeta";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -593,13 +594,14 @@ async function executeForkOrHandoff(params: {
       .join("\n");
   }
 
-  const parentPermissionMode = engine.meta.thread(thread).permissionMode;
-  const effectivePermissionMode =
-    options.permissionMode !== undefined ? (options.permissionMode ?? null) : parentPermissionMode;
+  const source = engine.meta.thread(thread);
+  const ceiling = source.effectivePermissionMode;
+  const effectivePermissionMode = minPermissionMode(options.permissionMode ?? ceiling, ceiling);
   const baseHandoffMeta =
     action === "handoff"
       ? {
           ...options,
+          permissionMode: effectivePermissionMode,
           note,
           fromThreadId: id,
           fromTitle: safeTitle,
@@ -631,6 +633,7 @@ async function executeForkOrHandoff(params: {
     );
     if (child.entryId === "omp") engine.bindNewThreadAccount(child);
     engine.meta.setThread(child.threadId, effectivePermissionMode, baseHandoffMeta);
+    if (source.parentThreadId) engine.meta.setParentThreadId(child.threadId, source.parentThreadId);
     engine.meta.initializeThreadOpeningDocs(child.threadId, options.openingDocs);
     if (wt?.status === "active") engine.meta.transferWorktree(id, child.threadId, wt);
   });

@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { redactSecrets } from "../shared/blackbox";
+import { isSensitiveLexicalPath } from "../shared/sensitivePaths";
 import { redactGovernanceJson } from "./governanceRedaction";
 import { defaultDataDir, isReadOnlyMachine, loadRuntimeSettings, resolveKbWriteMode } from "./config";
 import { isCenterVaultOrigin } from "./memory/kbGitSync";
@@ -46,9 +47,11 @@ const filename = (id: string) => "snapshots/" + z.uuid().parse(id) + ".json";
 function targetPath(root: string, rel: string, kind: Kind) {
   if (!path.isAbsolute(root) || fs.realpathSync(root) !== root) throw Error("快照根目录已变更");
   const parts = rel.split("/");
-  if (parts.some(p => !p || p === "." || p === ".." || /[\\:\0]|[. ]$/.test(p) ||
-      /^(?:\.git|\.syn-memory|\.ssh|\.aws|\.gnupg|auth\.json|credentials?(?:\.json)?)$/i.test(p) ||
-      /oauth|(?:^|\.)env(?:\.|$)|\.(?:pem|key)(?:\.|$)/i.test(p)) || redactSecrets(rel) !== rel)
+  if (
+    parts.some((p) => !p || p === "." || p === ".." || /[\\:\0]|[. ]$/.test(p) || /^(?:\.git|\.syn-memory)$/i.test(p) || /oauth/i.test(p)) ||
+    isSensitiveLexicalPath(rel, { projectScoped: false, includeCredentialDirNames: true }) ||
+    redactSecrets(rel) !== rel
+  )
     throw Error("禁止访问凭据或不安全的快照路径");
   const isAllowedKbFile = /\.md$/i.test(rel) || MORNING_COMPANION_JSON_RE.test(rel);
   if (kind === "config" ? !configFiles.has(rel) : !isAllowedKbFile) throw Error("不支持的快照文件");

@@ -1,3 +1,4 @@
+import { checkSecrets } from "../shared/redaction";
 import { once } from "node:events";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { maskApiKeyHint } from "../infra/gateway/apiKeyBundleHelpers";
@@ -489,6 +490,13 @@ export async function forwardApiKeyChatCompletionWithStore(
     return true;
   }
 
+  if (isPureLaborTarget) {
+    const serialized = JSON.stringify(body);
+    if (!checkSecrets(serialized).ok || maskAccountSecrets(serialized) !== serialized) {
+      sendError(403, "pure_labor_secret_blocked", "请求正文含敏感凭据，已阻止发送到纯苦力站", "gateway");
+      return true;
+    }
+  }
   if (isPureLaborTarget && hasSensitiveProjectHeader(req)) {
     const msg = "敏感项目默认禁用外部高危「纯苦力」公益站模型，已拦截本次网关请求";
     sendError(403, "sensitive_project_blocked", msg, "gateway");

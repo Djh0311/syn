@@ -320,8 +320,11 @@ describe("Wave 1A: Bot subchannel base, per-thread locking, ledger tags & zero-l
     expect(ensured.recreated).toBe(true);
     expect(ensured.thread.originKind).toBe("room");
     expect(ensured.thread.originId).toBe("room-1:seat-1");
-    expect(h.permissions.get(ensured.thread.threadId)).toBe("bypass");
-    expect(h.disabledMcp.get(ensured.thread.threadId)).toEqual([]);
+    // 旧预期：讨论组子通道硬写 permissionMode = "bypass" 并清空 disabledMcpNames 为 []
+    // 新预期：按 B-P0-5 拍板，讨论组子通道不再强写 bypass（默认 ask，不清空禁用 MCP 列表）
+    // 依据：Wave 1 B-P0-5
+    expect(h.permissions.get(ensured.thread.threadId)).toBe("ask");
+    expect(h.disabledMcp.get(ensured.thread.threadId)).toBeUndefined();
     expect(h.efforts.get(ensured.thread.threadId)).toBe("high");
     expect(h.accountOverrides.get(ensured.thread.threadId)?.account).toBe("acct-override");
     expect(h.manager.get(bot.botId).activeThreadId ?? null).toBeNull();

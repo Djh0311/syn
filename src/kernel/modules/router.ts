@@ -302,8 +302,9 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
     if (alignDocsRoute) {
       url.pathname = `/api/projects/${alignDocsRoute[1]}/harness-plan/align-docs`;
     }
-    const media = method === "GET" && /^\/api\/projects\/([^/]+)\/files\/media$/.exec(url.pathname);
-    if (method === "GET" && isNodeFilesMediaPath(url.pathname)) { if (ctx.closing) throw httpError(503, "Kernel shutting down"); await host.runGuarded("conversations", () => {}); return serveNodeMedia(ctx, url, req.headers.range, res); }
+    const isMediaMethod = method === "GET" || method === "HEAD";
+    const media = isMediaMethod && /^\/api\/projects\/([^/]+)\/files\/media$/.exec(url.pathname);
+    if (isMediaMethod && isNodeFilesMediaPath(url.pathname)) { if (ctx.closing) throw httpError(503, "Kernel shutting down"); await host.runGuarded("conversations", () => {}); return serveNodeMedia(ctx, url, req.headers.range, res); }
     if (media) {
       if (ctx.closing) throw httpError(503, "Kernel shutting down");
       await host.runGuarded("conversations", () => {});

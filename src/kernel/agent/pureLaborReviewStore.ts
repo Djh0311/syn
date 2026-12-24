@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { httpError } from "../db";
-import { stopIsolatedCodex } from "./pureLaborIsolation";
+import { cleanupOrphanPureLaborContainers as reapContainers, stopIsolatedCodex } from "./pureLaborIsolation";
 import { createPureLaborWorkspace, openPureLaborWorkspace, type PureLaborReview } from "./pureLaborWorkspace";
 
 const workspaceRecord = z.strictObject({
@@ -87,6 +87,33 @@ async function dropEmpty(file: string, entry: PendingReview) {
   }
 }
 
+export async function cleanupOrphanPureLaborContainers(dir: string) {
+  try {
+    const root = runtime(dir);
+    const pending = new Map<string, PendingReview>();
+    const reservations = new Map<string, string>();
+    if (fs.existsSync(root)) for (const name of await fs.promises.readdir(root)) {
+      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+      const file = path.join(root, name);
+      try {
+        const entry = readPending(file);
+        if (!entry || entry.inUse || starting.has(file)) continue;
+        pending.set(file, entry);
+        if (entry.record.phase === "may_be_running" && entry.record.engineId)
+          reservations.set(entry.record.containerName, entry.record.engineId);
+      } catch { continue; }
+    }
+    const stopped = await reapContainers(dir, reservations);
+    for (const [file, entry] of pending) {
+      if (cached.get(file) !== entry || entry.inUse || entry.finishing || starting.has(file)) continue;
+      if (stopped.has(entry.record.containerName)) setPhase(file, entry, "stopped");
+      await dropEmpty(file, entry);
+    }
+  } catch (error) {
+    console.warn("[pure-labor] 启动回收未完成，保留工作副本", error);
+  }
+}
+
 export function hasPureLaborWorkspace(dir: string, threadId: string): boolean {
   return fs.existsSync(reviewFile(dir, threadId));
 }
@@ -103,20 +130,20 @@ export async function reservePureLaborWorkspace(dir: string, threadId: string, c
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });
     const files = fs.readdirSync(root).filter(name => /^[a-f0-9]{64}\.json$/.test(name));
     const reserved = [...starting].filter(key => path.dirname(key) === root).length;
-    let occupied = files.length + reserved;
+    // Reviews persist after the container stops. Only reservations and live or
+    // unconfirmed workers consume runtime capacity.
+    let occupied = reserved;
     for (const name of files) {
-      if (occupied <= 32) break;
       const existing = path.join(root, name);
       if (starting.has(existing)) continue;
       try {
         const entry = readPending(existing);
-        if (entry && await dropEmpty(existing, entry)) occupied--;
+        if (entry?.inUse || entry?.record.phase === "may_be_running") occupied++;
       } catch {
-        // Keep invalid or inaccessible workspace records for explicit recovery.
-        continue;
+        occupied++;
       }
     }
-    if (occupied > 32) throw httpError(409, "请先处理已有苦力工作副本");
+    if (occupied > 32) throw httpError(409, "苦力容器运行槽已满，请稍后重试");
     const workspace = await createPureLaborWorkspace(cwd, root, kbDir);
     const record: WorkspaceRecord = {
       version: 1, workspace: workspace.reference, containerName: "syn-pure-labor-" + randomUUID(), phase: "stopped",

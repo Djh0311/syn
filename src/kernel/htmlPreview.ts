@@ -4,13 +4,17 @@ import type http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { FILE_ERROR_CODES, MAX_RAW_PREVIEW_BYTES } from "../shared/fileLinkProtocol";
+import { FILE_ERROR_CODES, MAX_RAW_PREVIEW_BYTES, parseFileReference } from "../shared/fileLinkProtocol";
 import { httpError } from "./db";
 import { inside, streamOpenMedia } from "./filePreview";
 import { filesRoot } from "./projectFilesRoot";
-import { effectiveThreadCwd } from "./gitWorktree";
 import type { KernelContext } from "./modules/context";
-import { isIgnoredNodeFilePath, isSensitivePath, resolveNodeKbRoot as resolveKbRoot } from "./nodeFileLocator";
+import {
+  collectNodeAllowedRoots,
+  isIgnoredNodeFilePath,
+  isSensitivePath,
+  resolveNodeKbRoot as resolveKbRoot,
+} from "./nodeFileLocator";
 
 export const HTML_PREVIEW_TOKEN_TTL_MS = 15 * 60 * 1000;
 export const MAX_HTML_PREVIEW_TOKENS = 500;
@@ -118,12 +122,13 @@ function assertNoEscapingSymlinkAncestor(rootReal: string, candidatePath: string
 function openVerifiedFile(
   rootReal: string,
   relPath: string,
-  opts: { requireHtml: boolean; extraRootReal?: string; dataDir: string },
+  opts: { requireHtml: boolean; extraRootReal?: string; dataDir: string; kbDir?: string | null },
 ) {
   assertSafeRelativePath(relPath);
   const candidate = path.join(rootReal, relPath);
+  const sensitiveCtx = { dir: opts.dataDir, ...(opts.kbDir !== undefined ? { memory: { kbDir: opts.kbDir } } : {}) };
   const guard = (file: string) => {
-    if (isSensitivePath({ dir: opts.dataDir }, file, rootReal) || isIgnoredNodeFilePath(path.relative(rootReal, file))) {
+    if (isSensitivePath(sensitiveCtx, file, rootReal) || isIgnoredNodeFilePath(path.relative(rootReal, file))) {
       throw Object.assign(httpError(403, "不能访问密钥、凭据或受保护资源"), { code: FILE_ERROR_CODES.SENSITIVE_PATH });
     }
   };
@@ -216,49 +221,32 @@ function openVerifiedFile(
   }
 }
 
+function buildHtmlPreviewCsp(req: http.IncomingMessage, token: string): string {
+  const rawHost = req.headers.host;
+  const host = typeof rawHost === "string" && /^[\w.\-[\]:]+$/.test(rawHost) ? rawHost : undefined;
+  const tokenOrigins = host
+    ? `http://${host}/api/preview-html/${token}/ https://${host}/api/preview-html/${token}/`
+    : "";
+  const allowedSrc = tokenOrigins ? `data: blob: ${tokenOrigins}` : "data: blob:";
+  // Deliberately omit `allow-same-origin` so previewed HTML runs in an opaque origin,
+  // blocking access to Kernel Origin storage/APIs while still loading same-token local assets.
+  return [
+    "sandbox allow-scripts allow-forms allow-popups",
+    `default-src ${allowedSrc}`,
+    `style-src 'unsafe-inline' ${allowedSrc}`,
+    `script-src 'unsafe-inline' ${allowedSrc}`,
+    `img-src ${allowedSrc}`,
+    `media-src ${allowedSrc}`,
+    `font-src ${allowedSrc}`,
+    "connect-src 'none'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+}
+
 function collectWhitelistedRoots(ctx: KernelContext): string[] {
-  const weighted: Array<{ realRoot: string; isWorktree: boolean }> = [];
-  const projects = ctx.db.projects().filter((p) => !p.isSystem && p.machineId === ctx.machine.machineId);
-  const projectMap = new Map(projects.map((p) => [p.projectId, p]));
-  const metaThreads = ctx.engine.meta.read().threads;
-
-  for (const thread of ctx.db.threads()) {
-    const project = projectMap.get(thread.projectId);
-    if (!project) continue;
-    const wt = metaThreads[thread.threadId]?.worktree;
-    if (wt?.status !== "active") continue;
-    try {
-      const wtBaseReal = fs.realpathSync(wt.path);
-      const wtReal = fs.realpathSync(effectiveThreadCwd(project.cwd, wt));
-      if (!inside(wtBaseReal, wtReal)) continue;
-      weighted.push({ realRoot: wtReal, isWorktree: true });
-    } catch {
-      /* Skip inaccessible worktree directories. */
-    }
-  }
-
-  for (const project of projects) {
-    try {
-      const realRoot = fs.realpathSync(project.cwd);
-      if (fs.statSync(realRoot).isDirectory()) {
-        weighted.push({ realRoot, isWorktree: false });
-      }
-    } catch {
-      /* Skip inaccessible project directories. */
-    }
-  }
-
-  weighted.sort((a, b) => {
-    const lenDiff = b.realRoot.length - a.realRoot.length;
-    if (lenDiff !== 0) return lenDiff;
-    if (a.isWorktree === b.isWorktree) return 0;
-    return a.isWorktree ? -1 : 1;
-  });
-
-  const roots = weighted.map((entry) => entry.realRoot);
-  const kbRoot = resolveKbRoot(ctx);
-  if (kbRoot) roots.push(kbRoot);
-  return [...new Set(roots)];
+  return collectNodeAllowedRoots(ctx, true, false);
 }
 
 function isAbsPathInsideRoot(rootReal: string, absCandidate: string): { inTree: boolean; relPath?: string } {
@@ -298,7 +286,11 @@ function resolveMintTarget(ctx: KernelContext, input: z.infer<typeof MintHtmlPre
     if (hasIgnoredKbSegment(input.kbRelPath)) {
       throw httpError(403, "Outside allowed directory");
     }
-    const { targetReal } = openVerifiedFile(kbRoot, input.kbRelPath, { requireHtml: true, dataDir: ctx.dir });
+    const { targetReal } = openVerifiedFile(kbRoot, input.kbRelPath, {
+      requireHtml: true,
+      dataDir: ctx.dir,
+      kbDir: ctx.memory?.kbDir,
+    });
     return {
       rootReal: kbRoot,
       htmlDirReal: fs.realpathSync(path.dirname(targetReal)),
@@ -312,7 +304,11 @@ function resolveMintTarget(ctx: KernelContext, input: z.infer<typeof MintHtmlPre
       throw httpError(400, "projectId is required");
     }
     const rootReal = filesRoot(ctx, input.projectId, input.threadId ?? null, input.relPath);
-    const { targetReal } = openVerifiedFile(rootReal, input.relPath, { requireHtml: true, dataDir: ctx.dir });
+    const { targetReal } = openVerifiedFile(rootReal, input.relPath, {
+      requireHtml: true,
+      dataDir: ctx.dir,
+      kbDir: ctx.memory?.kbDir,
+    });
     return {
       rootReal,
       htmlDirReal: fs.realpathSync(path.dirname(targetReal)),
@@ -322,7 +318,8 @@ function resolveMintTarget(ctx: KernelContext, input: z.infer<typeof MintHtmlPre
   }
 
   if (input.absPath) {
-    const raw = input.absPath.trim();
+    const parsedRef = parseFileReference(input.absPath);
+    const raw = (parsedRef?.file ?? input.absPath).trim();
     if (!raw || raw.includes("\0") || raw.split(/[\\/]/).includes("..")) {
       throw httpError(403, "Outside allowed directory");
     }
@@ -352,7 +349,11 @@ function resolveMintTarget(ctx: KernelContext, input: z.infer<typeof MintHtmlPre
         missingInAllowedTree = true;
         continue;
       }
-      const { targetReal } = openVerifiedFile(rootReal, check.relPath, { requireHtml: true, dataDir: ctx.dir });
+      const { targetReal } = openVerifiedFile(rootReal, check.relPath, {
+        requireHtml: true,
+        dataDir: ctx.dir,
+        kbDir: ctx.memory?.kbDir,
+      });
       return {
         rootReal,
         htmlDirReal: fs.realpathSync(path.dirname(targetReal)),
@@ -513,7 +514,11 @@ export function createHtmlPreviewHandler(ctx: KernelContext, options: HtmlPrevie
 
     let served: ReturnType<typeof openVerifiedFile>;
     if (!subpath) {
-      served = openVerifiedFile(grant.rootReal, grant.relPath, { requireHtml: true, dataDir: ctx.dir });
+      served = openVerifiedFile(grant.rootReal, grant.relPath, {
+        requireHtml: true,
+        dataDir: ctx.dir,
+        kbDir: ctx.memory?.kbDir,
+      });
     } else {
       const relSubpath = decodeSubresourceRelPath(subpath);
       const htmlDirCurrent = fs.realpathSync(grant.htmlDirReal);
@@ -523,17 +528,26 @@ export function createHtmlPreviewHandler(ctx: KernelContext, options: HtmlPrevie
       served = openVerifiedFile(htmlDirCurrent, relSubpath, {
         requireHtml: false,
         dataDir: ctx.dir,
+        kbDir: ctx.memory?.kbDir,
         extraRootReal: grant.rootReal,
       });
     }
 
     if (served.media) return streamOpenMedia(served.media, req.headers.range, res);
+    const isHtmlResponse = served.mimeType.startsWith("text/html");
+    const isSvgResponse = served.mimeType === "image/svg+xml";
+    const csp = isHtmlResponse
+      ? buildHtmlPreviewCsp(req, token)
+      : isSvgResponse
+        ? "sandbox; default-src 'none'"
+        : undefined;
     res.writeHead(200, {
       "content-type": served.mimeType,
       "content-length": served.bytes.length,
       "x-content-type-options": "nosniff",
       "referrer-policy": "no-referrer",
       "cache-control": "no-store",
+      ...(csp ? { "content-security-policy": csp } : {}),
     });
     res.end(req.method === "HEAD" ? undefined : served.bytes);
     return undefined;

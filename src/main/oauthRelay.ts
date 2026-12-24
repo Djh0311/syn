@@ -29,6 +29,7 @@ export interface OAuthRelayStartResult {
 }
 
 export interface OAuthRelayBindOptions {
+  nodeBaseUrl?: string;
   completePath?: string;
   expectedState?: string;
   relayToken?: string;
@@ -450,6 +451,7 @@ export function createOAuthRelayManager() {
   function bind(relayId: string, opts: OAuthRelayBindOptions): { ok: true; callbackUrl: string } {
     const relay = relays.get(relayId);
     if (!relay) throw Error("OAuth relay session not found or already closed");
+    if (opts.nodeBaseUrl !== undefined) relay.nodeBaseUrl = opts.nodeBaseUrl;
     if (opts.completePath !== undefined) relay.completePath = validateOAuthRelayCompletePath(opts.completePath);
     if (opts.expectedState !== undefined) relay.expectedState = opts.expectedState;
     if (opts.relayToken !== undefined) relay.relayToken = opts.relayToken;

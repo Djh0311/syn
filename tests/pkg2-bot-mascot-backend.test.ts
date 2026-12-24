@@ -401,8 +401,11 @@ describe("Package 2 backend: BotManager isProjectAssistant hydration, atomic per
         mode: "dispatch_supervisor",
         sections: { approved: ["方案 A 落地"], pending: [], suggestions: [] },
       },
-      headers: {},
-      auth: { caller: "user" },
+      // 旧预期：auth: { caller: "user" }、无桌面 UI 头也放行 export-conclusion(dispatch_supervisor)
+      // 新预期：按 B-P0-3 拍板，export-conclusion(dispatch_supervisor) 必须携带人类桌面授权上下文（caller: "desktop" / x-syn-desktop-ui: 1）
+      // 依据：Wave 1 B-P0-3
+      headers: { "x-syn-desktop-ui": "1" },
+      auth: { caller: "desktop" },
       setUndo: () => {},
     } as never)) as { ok: boolean; exportReceipt: { dispatchedBotId: string | null; dispatchedThreadId: string | null } };
 

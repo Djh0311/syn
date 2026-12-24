@@ -227,8 +227,13 @@ describe("v0.3.8 pkg1: data security, origin-bound keys, SSE pre-write redaction
     expect(isPureLaborCatalogModel({ id: "lenny/apikey/trusted-std/gpt-5", apiKeyGroup: "standard" }, dir)).toBe(false);
     expect(isPureLaborCatalogModel("codex/gpt-5", { dir })).toBe(false);
 
-    const normalDir = path.join(dir, "demo-playground");
-    const erpDir = path.join(dir, "erp-billing-prod");
+    // [旧预期 → 新预期 → 依据]
+    // 旧预期：夹具将 normalDir/erpDir 建在内核 dataDir（dir）内部
+    // 新预期：使用独立工作区目录 wsDir 存放普通项目与敏感 ERP 项目，确保 normalProj 不被 dataDir 密钥保护短路，真实测到跨线程 @thread: 敏感传播拦截
+    // 依据：Astra R1-B05（evaluateProjectSensitivity 传入 dataDir 后，数据目录内未豁免路径按敏感密钥目录拦截）
+    const wsDir = makeTempDir("syn-pkg1-ws-");
+    const normalDir = path.join(wsDir, "demo-playground");
+    const erpDir = path.join(wsDir, "erp-billing-prod");
     fs.mkdirSync(normalDir, { recursive: true });
     fs.mkdirSync(erpDir, { recursive: true });
 
@@ -1093,8 +1098,13 @@ describe("v0.3.8 pkg1: data security, origin-bound keys, SSE pre-write redaction
     const store = new TranscriptStore(dir);
     const memoryStore = new BotMemoryStore(dir);
 
-    const normalDir = path.join(dir, "demo-public");
-    const erpDir = path.join(dir, "erp-billing-prod");
+    // [旧预期 → 新预期 → 依据]
+    // 旧预期：夹具将 normalDir/erpDir 建在内核 dataDir（dir）内部
+    // 新预期：使用独立工作区目录 wsDir 存放普通项目与敏感 ERP 项目，确保 normalProj 不被 dataDir 密钥保护短路，真实测到敏感 ERP Bot 记忆在普通讨论组中被拦
+    // 依据：Astra R1-B05（evaluateProjectSensitivity 传入 dataDir 后，数据目录内未豁免路径按敏感密钥目录拦截）
+    const wsDir = makeTempDir("syn-pkg1-bot-ws-");
+    const normalDir = path.join(wsDir, "demo-public");
+    const erpDir = path.join(wsDir, "erp-billing-prod");
     fs.mkdirSync(normalDir, { recursive: true });
     fs.mkdirSync(erpDir, { recursive: true });
 

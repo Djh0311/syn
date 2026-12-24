@@ -667,6 +667,9 @@ describe("Phase 1 · Astra Incremental Re-Verification Fixes (All 10 PARTIAL Fin
     expect(recentAfterRevoke).not.toContain("[decisionId:dec-social-A]");
 
     // 3) P1-14: Original thread resolves approval APP-1 with optionId="2" (`kind: "reject_once"`) -> receipt MUST be rejected (`decided`), NEVER `authorized_once`!
+    // 旧预期：无人类桌面授权上下文也放行审批
+    // 新预期：按 B-P0-3 拍板，审批接口必须携带人类桌面授权上下文（caller: "desktop" / x-syn-desktop-ui: 1）
+    // 依据：Wave 1 B-P0-3
     await handleConversations(
       fakeCtx as never,
       {
@@ -678,6 +681,8 @@ describe("Phase 1 · Astra Incremental Re-Verification Fixes (All 10 PARTIAL Fin
         rest: [],
         url: new URL("http://localhost/api/threads/t-rev/approvals/APP-1"),
         data: { optionId: "2" },
+        headers: { "x-syn-desktop-ui": "1" },
+        auth: { caller: "desktop" },
       } as never,
     );
     const receiptsAfterRevSync = readMorningDecisionReceipts(store);

@@ -14,7 +14,7 @@ import { invoke } from "../src/cli/workbench";
 import { ConversationMeta } from "../src/kernel/conversationMeta";
 import { runDoctorChecks } from "../src/kernel/doctor";
 import { buildSanitizedPureLaborWorkflowPrefix } from "../src/kernel/memory/workflows";
-import { purgeExpiredLocalArtifacts } from "../src/kernel/maintenanceCleanup";
+import { purgeExpiredLocalArtifacts, purgeExpiredLocalArtifactsAsync } from "../src/kernel/maintenanceCleanup";
 import { emptyFleetJobStore } from "../src/kernel/upgrade/fleetJobStore";
 import { DEFAULT_PURE_LABOR_MODEL_ORDER } from "../src/shared/contracts/apiKeyProviders";
 import { FILE_CHUNK_BYTES, ResolveFilesResponse } from "../src/shared/fileLinkProtocol";
@@ -146,9 +146,10 @@ describe("v0.3.14 A1 · node file locator / real HTTP and disk", () => {
     paths.push(link);
     // A normal same-named peer file must never rescue a sensitive local result.
     await b.f.project();
+    const peerMachineId = (await b.f.client.health()).machine.machineId;
     put(path.join(b.f.root, "linked.txt"), "public decoy");
     for (const file of paths) {
-      const result = (await a.resolve({ candidates: [file], allowCrossNode: true, sourceMachineId: "peer" })).results[0];
+      const result = (await a.resolve({ candidates: [file], allowCrossNode: true, sourceMachineId: peerMachineId })).results[0];
       expect(result, file).toMatchObject({ status: "outside", errorCode: "FILE_SENSITIVE_PATH", matches: [] });
       for (const action of ["preview", "raw"]) {
         const route = "/api/fs/files/" + action + "?" + new URLSearchParams({ scope: "user_root", path: file });
@@ -179,9 +180,14 @@ describe("v0.3.14 A1 · node file locator / real HTTP and disk", () => {
     expect(["linux", "wsl"]).toContain((await b.f.client.health()).machine.osKind);
     expect((await a.resolve({ candidates: [foreign], allowCrossNode: false })).results[0]!.matches).toEqual([]);
     // Relative names select the peer explicitly; /home selects its Linux OS.
+    // 旧预期：sourceMachineId 传节点别名 "peer-linux"（ID 撞车假绿）
+    // 新预期：sourceMachineId 传真实对端 UUID machineId（与 nodeId "peer-linux" 不同）
+    const peerHealth = await b.f.client.health();
+    const peerMachineId = peerHealth.machine.machineId;
     const candidate = routing === "sourceMachineId" ? path.basename(file) : foreign;
     await a.f.client.saveNodes([{ nodeId: "peer-linux", label: "Linux", baseUrl: b.f.url, token: b.token, isLocal: false }]);
-    const input = { candidates: [candidate], allowCrossNode: true, ...(routing === "sourceMachineId" ? { sourceMachineId: "peer-linux" } : {}) };
+    await a.f.client.listNodes();
+    const input = { candidates: [candidate], allowCrossNode: true, ...(routing === "sourceMachineId" ? { sourceMachineId: peerMachineId } : {}) };
     const result = (await a.resolve(input)).results[0]!;
     expect(result.status).toBe("resolved");
     expect(result.matches).toHaveLength(1);
@@ -251,7 +257,7 @@ describe("v0.3.14 B · pure labor dispatch and sanitized workflows", () => {
     expect((await f.client.snapshot()).threads.map(t => t.threadId).sort()).toEqual(before);
   });
 
-  const workflow = (id: string, body: string): WorkflowItem => ({ id, title: id, source: "generic", summary: "通用验收步骤", body });
+  const workflow = (id: string, body: string): WorkflowItem => ({ id, title: id, source: "generic", summary: "通用验收步骤", body, scope: "global" });
   it("passes a clean explicitly selected workflow through the sanitizer intact", () => {
     const prefix = buildSanitizedPureLaborWorkflowPrefix([workflow("通用测试", "运行项目测试，逐条核对结果并汇报。")]);
     expect(prefix).toContain("## 通用测试\n运行项目测试，逐条核对结果并汇报。");
@@ -347,14 +353,29 @@ function cleanupDisk() {
   const dir = temp(), nowMs = Date.now(), old = new Date(nowMs - 31 * day);
   const files = {
     log: "logs/expired.log", fresh: "logs/recent.log", cache: "runtime/cache/old.tmp",
-    orphan: "modules/conversations/worktrees/project/orphan", active: "modules/conversations/worktrees/project/active",
+    orphan: "modules/conversations/worktrees/project/orphan",
+    noGitOrphan: "modules/conversations/worktrees/project/no-git-orphan",
+    active: "modules/conversations/worktrees/project/active",
     staging: "upgrade/staging/old-version", staged: "upgrade/staged/old-version", job: "upgrade/jobs/old-job.json",
     backup: "upgrade/staging/backup-old-version", labor: "runtime/labor/important.txt",
   };
   for (const [key, rel] of Object.entries(files)) {
-    if (["orphan", "active", "staging", "staged", "backup"].includes(key)) put(path.join(dir, rel, "payload.txt"), key);
+    if (key === "orphan") continue;
+    if (["noGitOrphan", "active", "staging", "staged", "backup"].includes(key)) put(path.join(dir, rel, "payload.txt"), key);
     else put(path.join(dir, rel), key === "job" ? JSON.stringify({ targetVersion: "0.1.0", status: "completed" }) : key);
   }
+  // Create a real registered clean git worktree for `orphan` so async Git safety verification can confirm it is clean.
+  const mainRepo = path.join(dir, "fixture-main-repo");
+  put(path.join(mainRepo, "README.md"), "fixture\n");
+  execFileSync("git", ["init", "-b", "main", mainRepo]);
+  execFileSync("git", ["-C", mainRepo, "config", "user.name", "Seam Test"]);
+  execFileSync("git", ["-C", mainRepo, "config", "user.email", "seams@example.invalid"]);
+  execFileSync("git", ["-C", mainRepo, "add", "README.md"]);
+  execFileSync("git", ["-C", mainRepo, "commit", "-m", "init"]);
+  const orphanWtPath = path.join(dir, files.orphan);
+  fs.mkdirSync(path.dirname(orphanWtPath), { recursive: true });
+  execFileSync("git", ["-C", mainRepo, "worktree", "add", "-b", "syn/wt-orphan", orphanWtPath, "main"]);
+
   const ageTree = (root: string) => {
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
       const full = path.join(root, entry.name);
@@ -369,33 +390,42 @@ function cleanupDisk() {
   put(path.join(dir, "upgrade/state.json"), JSON.stringify({ activeVersion: "0.3.14", previousVersion: "0.3.13", status: "idle" }));
   const meta = new ConversationMeta(dir);
   meta.setWorktree("active", { path: path.join(dir, files.active), branch: "active", baseBranch: "main", baseCommit: "abcdef", status: "active", createdAt: old.toISOString() });
-  return { dir, files, nowMs, meta, activeThreadIds: new Set(["active"]) };
+  const db = { sql: { prepare: () => ({ all: () => [{ thread_id: "active" }] }) } };
+  return { dir, files, nowMs, meta, db, activeThreadIds: new Set(["active"]) };
 }
 describe("v0.3.14 D · M5 real 30-day cleanup", () => {
-  it("dry-runs, then removes only expired logs/cache/orphans/staging/jobs while protecting active worktrees and backups", () => {
+  it("dry-runs, then removes only expired logs/cache/clean-git-orphans/staging/jobs while protecting active, no-.git orphans, and backups", async () => {
+    // 旧预期：sync purgeExpiredLocalArtifacts 盲删无 .git 的普通目录 orphan
+    // 新预期：缺 .git 判脏必须 fail-closed 保留；真实干净 git worktree 经 purgeExpiredLocalArtifactsAsync 校验后才可 dry-run + 实删
+    // 依据：Wave 1 A-P0-7
     const { dir, files, ...options } = cleanupDisk();
     const expected = [files.log, files.cache, files.orphan, files.staging, files.staged, files.job];
-    const dry = purgeExpiredLocalArtifacts({ dataDir: dir, ...options, dryRun: true });
-    expect(dry.deleted).toEqual(expect.arrayContaining(expected));
+    const dry = await purgeExpiredLocalArtifactsAsync({ dataDir: dir, ...options, dryRun: true });
+    expect(dry?.deleted).toEqual(expect.arrayContaining(expected));
+    expect(dry?.deleted).not.toContain(files.noGitOrphan);
     for (const rel of Object.values(files)) expect(fs.existsSync(path.join(dir, rel)), rel).toBe(true);
-    const result = purgeExpiredLocalArtifacts({ dataDir: dir, ...options });
-    expect(result.counts).toMatchObject({ logs: 1, orphanWorktrees: 1, upgradeStaging: 3 });
+    const result = await purgeExpiredLocalArtifactsAsync({ dataDir: dir, ...options });
+    expect(result?.counts).toMatchObject({ logs: 1, orphanWorktrees: 1, upgradeStaging: 3 });
     for (const rel of expected) expect(fs.existsSync(path.join(dir, rel)), rel).toBe(false);
-    for (const rel of [files.active, files.backup, files.fresh, files.labor]) expect(fs.existsSync(path.join(dir, rel)), rel).toBe(true);
+    for (const rel of [files.active, files.noGitOrphan, files.backup, files.fresh, files.labor]) expect(fs.existsSync(path.join(dir, rel)), rel).toBe(true);
   });
-  it("fails closed without readable conversation metadata, missing preferences.json, or db-known idle threads", () => {
-    const { dir, files, nowMs, meta } = cleanupDisk();
-    const missing = purgeExpiredLocalArtifacts({ dataDir: dir, nowMs, meta });
+  it("fails closed without readable conversation metadata, missing db, missing preferences.json, or db-known idle threads", () => {
+    const { dir, files, nowMs, meta, db } = cleanupDisk();
+    // 旧预期：不传 db 时 fail-OPEN 删除 orphan；新预期：缺 db 必须 fail-closed 跳过 orphan-worktrees
+    const missingDb = purgeExpiredLocalArtifacts({ dataDir: dir, nowMs, meta, activeThreadIds: new Set(["active"]) });
+    expect(missingDb.skipped).toEqual(expect.arrayContaining([{ category: "orphan-worktrees", reason: expect.stringMatching(/fail-closed/) }]));
+    expect(fs.existsSync(path.join(dir, files.orphan))).toBe(true);
+    const missing = purgeExpiredLocalArtifacts({ dataDir: dir, nowMs, meta, db });
     expect(missing.skipped).toEqual(expect.arrayContaining([{ category: "orphan-worktrees", reason: expect.stringMatching(/fail-closed/) }]));
     expect(fs.existsSync(path.join(dir, files.orphan))).toBe(true);
     // B-1: missing preferences.json must fail-closed instead of treating empty threads as orphan deletion permission.
     fs.rmSync(path.join(dir, "modules/conversations/preferences.json"), { force: true });
-    const absent = purgeExpiredLocalArtifacts({ dataDir: dir, nowMs, meta: new ConversationMeta(dir), activeThreadIds: new Set() });
+    const absent = purgeExpiredLocalArtifacts({ dataDir: dir, nowMs, meta: new ConversationMeta(dir), db, activeThreadIds: new Set() });
     expect(absent.skipped).toEqual(expect.arrayContaining([{ category: "orphan-worktrees", reason: expect.stringMatching(/fail-closed/) }]));
     expect(fs.existsSync(path.join(dir, files.active))).toBe(true);
     expect(fs.existsSync(path.join(dir, files.orphan))).toBe(true);
     put(path.join(dir, "modules/conversations/preferences.json"), "{corrupt");
-    const corrupt = purgeExpiredLocalArtifacts({ dataDir: dir, nowMs, meta: new ConversationMeta(dir), activeThreadIds: new Set() });
+    const corrupt = purgeExpiredLocalArtifacts({ dataDir: dir, nowMs, meta: new ConversationMeta(dir), db, activeThreadIds: new Set() });
     expect(corrupt.skipped).toEqual(expect.arrayContaining([{ category: "orphan-worktrees", reason: expect.stringMatching(/fail-closed/) }]));
     // B-1 R2: merged worktree with cleanupStatus pending/failed AND db-known idle thread must never be deleted.
     const { dir: d2, nowMs: n2, meta: m2 } = cleanupDisk();

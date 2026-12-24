@@ -615,6 +615,7 @@ export function useTranscriptScroll(
     if (!view) return;
     flushDetachedTailIfNeeded(nodeId, threadId);
     pendingJumpRef.current = null;
+    view.dispatchEvent(new CustomEvent("syn:transcript-jump-cancel"));
     pointerDown.current = false;
     pointerDownTop.current = undefined;
     followDespiteSelection.current = true;

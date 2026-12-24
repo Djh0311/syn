@@ -338,6 +338,9 @@ describe("Phase 1 Astra review Batch 1 fixes", () => {
       entry: vi.fn(),
     } as never;
 
+    // 旧预期：无 auth/桌面上下文也放行审批
+    // 新预期：按 B-P0-3 拍板，审批接口必须具备人类桌面授权上下文（caller: "desktop" / x-syn-desktop-ui: 1）
+    // 依据：Wave 1 B-P0-3
     const approvalRes = await handleConversations(ctx, {
       section: "threads",
       id: "t1",
@@ -346,15 +349,17 @@ describe("Phase 1 Astra review Batch 1 fixes", () => {
       method: "POST",
       url: new URL("http://localhost/api/threads/t1/approvals/appr-1"),
       data: { optionId: "allow_once" },
-      headers: {},
+      headers: { "x-syn-desktop-ui": "1" },
+      auth: { caller: "desktop" },
     } as never);
     expect(approvalRes).toMatchObject({ ok: true });
-    expect(events.emit).toHaveBeenCalledWith("thread.approval_resolved", {
+    expect(events.emit).toHaveBeenCalledWith("thread.approval_resolved", expect.objectContaining({
       threadId: "t1",
       approvalId: "appr-1",
       optionId: "allow_once",
       cancelled: false,
-    });
+      canAuthorize: true,
+    }));
 
     const answerRes = await handleConversations(ctx, {
       section: "threads",

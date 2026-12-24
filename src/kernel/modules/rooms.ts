@@ -1,3 +1,4 @@
+import { resolveTrustedInboundSource } from "../agent/userOriginPolicy";
 import { z, ZodError } from "zod";
 import { defineDomain, OperationFailure } from "./domain";
 import type { DomainRequest, KernelContext } from "./context";
@@ -164,6 +165,11 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<un
   const { id, action, sub, method, url, data } = req;
   if (sub) throw httpError(404, "Not found");
   const { service, runner } = getServices(ctx);
+  const canAuthorize = () => Boolean(req.auth?.caller) && resolveTrustedInboundSource({
+    caller: req.auth?.caller, headers: req.headers,
+    requestedSource: typeof data?.creationSource === "string" ? data.creationSource : undefined,
+    requestedCreatedBy: typeof data?.createdBy === "string" ? data.createdBy : undefined,
+  }).canAuthorize === true;
 
   try {
     if (!id && !action && method === "GET") {
@@ -204,11 +210,11 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<un
     }
     if (id && action === "blind" && method === "POST") {
       const parsed = BlindRoundRequestSchema.parse(data ?? {});
-      return await runner.runBlindRound(id, parsed);
+      return await runner.runBlindRound(id, parsed, canAuthorize());
     }
     if (id && action === "mention" && method === "POST") {
       const parsed = MentionRoundRequestSchema.parse(data ?? {});
-      return await runner.runMentionRound(id, parsed);
+      return await runner.runMentionRound(id, parsed, canAuthorize());
     }
     if (id && action === "judge" && method === "POST") {
       const parsed = JudgeRoundRequestSchema.parse(data ?? {});
@@ -242,10 +248,12 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<un
       return { ok: true, draft: await service.saveDraft(id, parsed) };
     }
     if (id && action === "approve" && method === "POST") {
+      if (!canAuthorize()) throw httpError(403, "请由本人在桌面端确认讨论组结论");
       const parsed = ApproveRoomConclusionRequestSchema.parse(data ?? {});
       return await runner.approveConclusion(id, parsed);
     }
     if (id && action === "export-conclusion" && method === "POST") {
+      if (!canAuthorize()) throw httpError(403, "请由本人在桌面端确认讨论组结论");
       const parsed = ExportRoomConclusionRequestSchema.parse(data ?? {});
       const result = await exportRoomConclusion(id, parsed, {
         service,

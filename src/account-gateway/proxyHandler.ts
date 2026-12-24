@@ -1,3 +1,4 @@
+import { createApiKeyStreamRedactionGate } from "./apiKeyStreamRedactionGate";
 import type { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -905,6 +906,7 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
         let timer = setTimeout(() => deadline.abort(), deps.firstChunkMs ?? 300000);
         const signal = AbortSignal.any([abort.signal, deadline.signal]);
         let reader: ReadableStreamDefaultReader<Uint8Array> | undefined, rejectRequest!: (reason: unknown) => void;
+        let streamGate: ReturnType<typeof createApiKeyStreamRedactionGate> | undefined;
         const interrupted = new Promise<never>((_, reject) => { rejectRequest = reject; });
         const cancelReader = () => { rejectRequest(signal.reason); void reader?.cancel().catch(() => {}); };
         signal.addEventListener("abort", cancelReader, { once: true });
@@ -1031,18 +1033,25 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
           attemptObserved = observed;
           if (usageAttempt.upstreamReceiptId) res.setHeader("X-Syn-Upstream-Receipt-Id", usageAttempt.upstreamReceiptId);
           res.writeHead(status, { "content-type": type, "cache-control": "no-store" });
+          const gate = createApiKeyStreamRedactionGate({ isSse: type === "text/event-stream" });
+          streamGate = gate;
+          const writeSafe = async (chunks: Uint8Array[]) => {
+            for (const bytes of chunks) {
+              if (!res.write(bytes)) await once(res, "drain", { signal });
+            }
+          };
           let chunk = first;
           for (;;) {
             clearTimeout(timer);
             timer = setTimeout(() => deadline.abort(), deps.streamIdleMs ?? 300000);
-            const ready = !chunk.value.length || res.write(chunk.value);
             observed.push(chunk.value);
-            if (!ready) await once(res, "drain", { signal });
+            await writeSafe(gate.push(chunk.value));
             const next = await reader.read();
             signal.throwIfAborted();
             if (next.done) break;
             chunk = next;
           }
+          await writeSafe(gate.finish());
           const streamState = observed.flushEnd();
           if (!streamState.streamError && streamState.sawTerminal) {
             complete = true;
@@ -1082,6 +1091,14 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
             terminalError = cause;
             failedAttempts.push(makeAttemptEntry(provider, account, targetAccountId, cause));
             if (!clientAborted) {
+              if (streamGate && !res.destroyed && !res.writableEnded) {
+                for (const bytes of streamGate.finish()) {
+                  if (!bytes.length || res.destroyed || res.writableEnded) break;
+                  await new Promise<void>((resolve) => {
+                    try { res.write(bytes, () => resolve()); } catch { resolve(); }
+                  });
+                }
+              }
               engine.circuitBreaker.recordFailure({
                 source: choice.source, accountId: account ?? targetAccountId, modelId: choice.model,
                 status, code: cause.code, message: cause.redactedText,

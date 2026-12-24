@@ -1,3 +1,4 @@
+import { isPureLaborExcludedSegment } from "../../shared/sensitivePaths";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -8,7 +9,6 @@ import { httpError } from "../db";
 
 const WORKSPACE_LIMIT = 256 * 1024 * 1024;
 const PATCH_LIMIT = 8 * 1024 * 1024;
-const EXCLUDED = /^(?:\.git|\.ssh|\.gnupg|\.aws|\.codex|\.syn(?:-v2)?|\.pi|\.obsidian|\.cursor|\.claude|\.agents|\.lenny|node_modules|\.npmrc|\.netrc|\.git-credentials|\.mcp\.json|\.env(?:\..*)?|credentials(?:\..*)?|secrets?(?:\..*)?|auth\.json|id_(?:rsa|ecdsa|ed25519)(?:\..*)?|.*\.(?:key|pem|p12|pfx|kdbx))$/i;
 const UNPORTABLE = /[\\:\x00-\x1f\x7f]|[. ]$|^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)|~[1-9]/i;
 
 function git(cwd: string, args: string[], limit: number, input?: Buffer, allowed = [0]): Promise<Buffer> {
@@ -102,7 +102,7 @@ async function writeCommittedFiles(repo: string, source: string, head: string, e
     const [, mode, oid, rel] = match;
     if (excluded(rel)) continue;
     const parts = pathParts(rel);
-    if (mode === "120000" || mode === "160000" || parts.some(part => EXCLUDED.test(part)) || evaluateProjectSensitivity({ projectCwd: rel }).sensitive) continue;
+    if (mode === "120000" || mode === "160000" || parts.some(isPureLaborExcludedSegment) || evaluateProjectSensitivity({ projectCwd: rel }).sensitive) continue;
     for (let length = 1; length <= parts.length; length++) {
       const prefix = parts.slice(0, length).join("/");
       const key = prefix.normalize("NFC").toLowerCase();
@@ -140,7 +140,7 @@ async function checkReviewFiles(work: string, excluded: (relative: string) => bo
   for (let i = 0; i < queue.length; i++) {
     for (const name of await fs.promises.readdir(path.join(work, queue[i]))) {
       const rel = queue[i] ? queue[i] + "/" + name : name;
-      if (excluded(rel) || pathParts(rel).some(part => EXCLUDED.test(part))) throw httpError(409, "苦力工作副本包含受限路径");
+      if (excluded(rel) || pathParts(rel).some(isPureLaborExcludedSegment)) throw httpError(409, "苦力工作副本包含受限路径");
       const stat = await fs.promises.lstat(path.join(work, rel));
       if (++count > 100_000) throw httpError(409, "苦力工作副本文件数量超出审核上限");
       if (stat.isDirectory() && !stat.isSymbolicLink()) {
@@ -206,13 +206,13 @@ export function openPureLaborWorkspace(runtimeDir: string, reference: PureLaborW
   const compare = pathComparison(repo);
   const reviewNonce = randomUUID();
 
-  const compute = async (): Promise<PureLaborReview> => {
+  const compute = async () => {
     assertDirectories();
     await checkReviewFiles(dir, relative => isExcludedPrefix(compare(relative), excludedPrefixes));
     const bytes = await git(root, ["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--binary", "--", "base", "work"], PATCH_LIMIT, undefined, [0, 1]);
     return {
       id: createHash("sha256").update(reviewNonce).update(root).update(head).update(bytes).digest("hex"),
-      patch: bytes.toString("utf8"),
+      bytes,
     };
   };
   let reviewed: string | undefined;
@@ -222,15 +222,15 @@ export function openPureLaborWorkspace(runtimeDir: string, reference: PureLaborW
     coversKnowledgeBase(kbDir?: string | null) {
       return knowledgeBasePrefixes(projectDir, repo, kbDir).every(prefix => isExcludedPrefix(prefix, excludedPrefixes));
     },
-    async isEmpty() { return !(await compute()).patch; },
+    async isEmpty() { return (await compute()).bytes.length === 0; },
     async review() {
-      const result = await compute();
-      reviewed = result.id;
-      return result;
+      const { id, bytes } = await compute();
+      reviewed = id;
+      return { id, patch: bytes.toString("utf8") };
     },
     async apply(reviewId: string, expectedProjectDir = projectDir) {
       if (!reviewed || reviewed !== reviewId) throw httpError(409, "请先审阅这版工作副本");
-      const { id, patch } = await compute();
+      const { id, bytes } = await compute();
       if (id !== reviewId) throw httpError(409, "工作副本已经变化，请重新审阅");
       let sameRepository = false;
       try {
@@ -242,8 +242,7 @@ export function openPureLaborWorkspace(runtimeDir: string, reference: PureLaborW
       if (!sameRepository || (await git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], 65_536)).toString("utf8").trim() !== head) {
         throw httpError(409, "项目基线已经变化，已停止合并");
       }
-      if (patch) {
-        const bytes = Buffer.from(patch);
+      if (bytes.length) {
         await git(repo, ["apply", "--check", "--binary", "-p2", "-"], PATCH_LIMIT, bytes);
         await git(repo, ["apply", "--binary", "-p2", "-"], PATCH_LIMIT, bytes);
       }

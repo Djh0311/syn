@@ -1,3 +1,4 @@
+import { evaluateResolvedProjectSensitivity } from "../gateway/modelEnablementGuard";
 import path from "node:path";
 import { z } from "zod";
 import { readModuleJson, writeModuleJson } from "../../infra/gateway/moduleStorage";
@@ -617,7 +618,15 @@ export class DailySummaryService {
               meta.detectiveCalls++;
               try {
                 const prompt = buildDetectivePrompt(thread, project, items, touchedFiles, metrics);
-                const detectiveText = (await runFresh(detectiveRunner, prompt, "archive-distiller")).trim();
+                const { sensitive } = evaluateResolvedProjectSensitivity({
+                  projectName: project.name, projectCwd: project.cwd, kbDir: store.kbDir,
+                });
+                const detectiveText = (await runFresh({
+                  runPrompt(input) {
+                    const request = { ...input, sensitiveProject: sensitive };
+                    return detectiveRunner.runPrompt(request);
+                  },
+                }, prompt, "archive-distiller")).trim();
                 if (!detectiveText) throw Error("Empty detective summary");
                 await this.recordDetectiveCache(dataDir, quotaDay, materialHash, detectiveText);
                 rowText = `${thread.title}：${clipDistillText(detectiveText, 400)}`;

@@ -79,7 +79,7 @@ export function createNodeService(
         let failureKind: P.KernelNodeStatus["failureKind"] = null;
         let failureDetail: string | null = null;
         let authorized: boolean | null = node.isLocal ? true : null;
-        let status: Pick<P.KernelNodeStatus, "online" | "version" | "osKind" | "hostname"> = {
+        let status: Pick<P.KernelNodeStatus, "online" | "version" | "machineId" | "osKind" | "hostname"> = {
           online: false,
           version: null,
         };
@@ -94,6 +94,7 @@ export function createNodeService(
             status = {
               online: true,
               version: health.version ?? null,
+              machineId: health.machine.machineId,
               osKind: health.machine.osKind,
               hostname: health.machine.hostname,
             };

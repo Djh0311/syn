@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { assessWorktreeCleanupSafety } from "../gitWorktree";
 import { httpError } from "../db";
 import { resolveUserEnvConfig } from "../userEnvConfig";
 import { entries, run, safePath, type Runner } from "./io";
@@ -296,9 +297,19 @@ export async function executeDevStateClean(
       }
 
       if (fs.existsSync(worktreePath)) {
+        const safety = await assessWorktreeCleanupSafety(worktreePath, undefined, {
+          run: git,
+          checkUnmergedCommits: false,
+        });
         const inspected = await inspectWorktreeDirtyCount(worktreePath, runner);
         if (inspected.count === null) {
           throw httpError(500, `无法检查 worktree 脏改动状态，拒绝执行清理：${inspected.error ?? "Git 异常"}`);
+        }
+        if (!safety.safe && inspected.count === 0) {
+          throw httpError(409, safety.reason ?? "工作副本不满足安全清理条件，已拒绝删除");
+        }
+        if (safety.reason === "工作副本处于游离提交且含独有未合并提交") {
+          throw httpError(409, safety.reason);
         }
         const args =
           inspected.count > 0

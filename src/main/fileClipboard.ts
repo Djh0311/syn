@@ -7,8 +7,48 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import type { Clipboard } from "electron";
 import type { StageTempFileCopyOptions } from "../shared/contracts/desktopBridge";
+import { isSystemOpenSafePath } from "../shared/fileLinkProtocol";
 
 const execFileDefault = promisify(execFile);
+export const MAX_STAGE_TEMP_COPY_BYTES = 64 * 1024 * 1024;
+export const REMOTE_TEMP_COPY_DIR_NAME = "syn-remote-copies";
+export const REMOTE_TEMP_COPY_TTL_MS = 24 * 60 * 60 * 1000;
+
+export function cleanupStaleRemoteTempCopies(
+  tmpDir = os.tmpdir(),
+  opts?: { maxAgeMs?: number; nowMs?: number },
+): number {
+  const baseDir = path.join(tmpDir, REMOTE_TEMP_COPY_DIR_NAME);
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(baseDir, { withFileTypes: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      console.warn("[fileClipboard] failed to read remote temp copy dir:", baseDir, err);
+    }
+    return 0;
+  }
+  const maxAgeMs = opts?.maxAgeMs ?? REMOTE_TEMP_COPY_TTL_MS;
+  const nowMs = opts?.nowMs ?? Date.now();
+  let removed = 0;
+  for (const entry of entries) {
+    const full = path.join(baseDir, entry.name);
+    try {
+      const st = fs.lstatSync(full);
+      if (maxAgeMs <= 0 || nowMs - st.mtimeMs >= maxAgeMs) {
+        fs.rmSync(full, { recursive: true, force: true });
+        removed += 1;
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT") {
+        console.warn("[fileClipboard] failed to remove stale remote temp copy:", full, err);
+      }
+    }
+  }
+  return removed;
+}
 
 export type ClipboardExecFileFn = (
   file: string,
@@ -208,13 +248,22 @@ export async function stageTempFileCopy(
   if (!opts || typeof opts !== "object") throw new Error("无效的临时副本参数");
   if (typeof opts.suggestedName !== "string" || !opts.suggestedName.trim()) throw new Error("缺少文件名");
   if (!(opts.bytes instanceof Uint8Array)) throw new Error("缺少文件内容");
+  if (opts.bytes.byteLength > MAX_STAGE_TEMP_COPY_BYTES) {
+    throw new Error("远端临时副本超过 64 MiB 上限，请改用「保存到本机」");
+  }
 
   const safeName = sanitizeTempFileName(opts.suggestedName, opts.openWithSystem, opts.sourceLabel);
+  if (opts.openWithSystem && !isSystemOpenSafePath(safeName)) {
+    throw new Error("出于安全考虑，不允许直接用系统应用打开该类型的远端文件副本");
+  }
   const baseTmp = deps?.tmpDir ?? os.tmpdir();
-  const stageDir = path.join(baseTmp, "syn-remote-copies", randomUUID());
+  const stageDir = path.join(baseTmp, REMOTE_TEMP_COPY_DIR_NAME, randomUUID());
   fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
   const tempPath = path.join(stageDir, safeName);
   if (path.dirname(tempPath) !== stageDir) throw new Error("文件名不合法");
+  if (opts.openWithSystem && !isSystemOpenSafePath(tempPath)) {
+    throw new Error("出于安全考虑，不允许直接用系统应用打开该类型的远端文件副本");
+  }
   fs.writeFileSync(tempPath, opts.bytes, { mode: 0o600, flag: "wx" });
 
   if (opts.copyToClipboard) {

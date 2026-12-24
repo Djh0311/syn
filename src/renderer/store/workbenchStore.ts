@@ -31,6 +31,7 @@ import {
 } from "./gavelActionStore";
 import {
   client,
+  getNodeActiveOrigin,
   getState,
   registerConnectionCallbacks,
   setState,
@@ -200,7 +201,7 @@ export function loadFilePreviewWithMedia(
   return client(id).getFilePreviewWithMedia(projectId, path, signal, threadId);
 }
 export function resolveNodeMediaUrl(id: string, streamPath: string) {
-  const origin = new URL(getState().nodes[id].config.baseUrl).origin;
+  const origin = getNodeActiveOrigin(id) ?? new URL(getState().nodes[id].config.baseUrl).origin;
   const url = new URL(streamPath, origin);
   if (url.origin !== origin || !["http:", "https:"].includes(url.protocol)) throw new Error("无效的媒体地址");
   return url.href;

@@ -1,3 +1,4 @@
+import { CURRENT_DB_SCHEMA_VERSION } from "./db";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,7 +6,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
-import { defaultDataDir } from "./config";
+import { backupStagePath, defaultDataDir, isReadOnlyMachine } from "./config";
+import { withBoundedFileLock } from "../infra/gateway/moduleStorage";
 import { prefs as gatewayPreferences } from "../infra/gateway/preferences";
 import { MachineNodeConfig } from "../shared/protocol";
 import { getAppVersion } from "../shared/serviceUnit";
@@ -240,28 +242,176 @@ function isStageOwnerAlive(pid: number, ownerBootedAt?: number): boolean {
   }
 }
 
-function acquireStageDir(stage: string, kind: "backup" | "restore") {
-  const lockFile = path.join(stage, "lock.json"), rollbackMarker = path.join(stage, "rollback-incomplete");
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      fs.mkdirSync(stage, { mode: 0o700 });
-      fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, bootedAt: Math.round(Date.now() / 1000 - os.uptime()), kind, startedAt: new Date().toISOString() }), { flag: "wx", mode: 0o600 });
-      return;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (stat(rollbackMarker)) throw Error("上次备份或恢复回滚未完成，请检查临时目录：" + stage);
-      let owner: { pid?: unknown; bootedAt?: unknown } | undefined;
-      if (stat(lockFile)?.isFile()) try { owner = JSON.parse(fs.readFileSync(lockFile, "utf8")) as { pid?: unknown; bootedAt?: unknown }; } catch { owner = undefined; }
-      if (typeof owner?.pid === "number" && Number.isSafeInteger(owner.pid) && owner.pid > 0) {
-        if (!isStageOwnerAlive(owner.pid, typeof owner.bootedAt === "number" ? owner.bootedAt : undefined) && attempt === 0) {
-          fs.rmSync(stage, { force: true, recursive: true });
-          continue;
-        }
-        throw Error(`已有备份或恢复操作正在运行（PID ${owner.pid}），请稍候或检查临时目录：${stage}`);
-      }
-      throw Error("已有备份或恢复操作，或上次操作意外中断，请检查临时目录：" + stage);
-    }
+// A managed leaf may still be a file while its replacement children are staged.
+function treeStat(file: string) {
+  try { return stat(file); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return undefined;
+    throw error;
   }
+}
+
+const txSchema = z.object({
+  phase: z.enum(["applying", "rolling_back", "committed"]),
+  entries: z.array(z.object({ target: z.string(), saved: z.string(), existed: z.boolean() })),
+  directories: z.array(z.object({ target: z.string(), mode: z.number().int().nullable() })),
+  publish: z.boolean(),
+});
+type Transaction = z.infer<typeof txSchema>;
+
+function syncPath(file: string, directory = false) {
+  if (directory && process.platform === "win32") return;
+  const fd = fs.openSync(file, "r");
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
+function persistTx(stage: string, tx: Transaction) {
+  const tmp = path.join(stage, randomUUID());
+  fs.writeFileSync(tmp, JSON.stringify(tx), { flag: "wx", mode: 0o600, flush: true });
+  fs.renameSync(tmp, path.join(stage, "tx.json"));
+  syncPath(stage, true);
+}
+
+function preserveOriginal(target: string, saved: string) {
+  regular(target);
+  try { fs.linkSync(target, saved); }
+  catch (error) {
+    if (!["ENOTSUP", "EOPNOTSUPP", "EPERM", "ENOSYS", "EXDEV"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    const old = fs.statSync(target);
+    fs.copyFileSync(target, saved, fs.constants.COPYFILE_EXCL);
+    fs.utimesSync(saved, old.atime, old.mtime);
+    syncPath(saved);
+  }
+}
+
+// Flush the affected directory entries before a committed journal can outlive them.
+function commitStage(stage: string, tx: Transaction) {
+  const root = path.dirname(stage);
+  const dirs = new Set<string>([root]);
+  if (tx.publish) dirs.add(path.join(root, "backup"));
+  for (const { target } of [...tx.entries, ...tx.directories]) dirs.add(path.dirname(target));
+  for (const dir of dirs) {
+    if (treeStat(dir)?.isDirectory()) syncPath(dir, true);
+  }
+  persistTx(stage, { ...tx, phase: "committed" });
+}
+
+// Never consume the journal's only copy. A second interruption can replay the entire rollback.
+function rollbackStage(stage: string) {
+  const root = path.dirname(stage);
+  const file = path.join(stage, "tx.json");
+  const originals = path.join(stage, "originals");
+  try {
+    if (!stat(file)) {
+      if ((stat(originals) && fs.readdirSync(originals).length) ||
+          fs.readdirSync(stage).some(name => !["lock.json", "originals"].includes(name)))
+        throw Error("旧暂存目录含未登记文件，保留原件");
+      return;
+    }
+    regular(file);
+    const tx = txSchema.parse(JSON.parse(fs.readFileSync(file, "utf8")));
+    if (tx.phase === "committed") return;
+    const keyOf = (target: string) => path.relative(root, target).split(path.sep).join("/");
+    for (const { target, saved, existed } of tx.entries) {
+      const key = keyOf(target);
+      if (!(managed(key) || sidecars.includes(key) || key === legacyMcpSeal || key === "manifest.json") ||
+          target !== path.join(root, key) || path.dirname(saved) !== stage || !z.uuid().safeParse(path.basename(saved)).success)
+        throw Error("回滚文件路径无效");
+      if (existed) regular(saved);
+    }
+    for (const { target } of tx.directories) {
+      const key = keyOf(target);
+      if (target !== path.join(root, key) || !(managed(key + "/file") || gatewayFiles.some(f => f.startsWith(key + "/"))))
+        throw Error("回滚目录路径无效");
+    }
+    persistTx(stage, { ...tx, phase: "rolling_back" });
+    if (tx.publish) {
+      const retained = path.join(root, "backup", "pre-restore");
+      const previous = path.join(stage, "previous");
+      checkDir(retained);
+      if (!stat(originals)) fs.renameSync(retained, originals);
+      if (stat(previous)) fs.renameSync(previous, retained);
+    }
+    // A replacement may have changed a file into a parent directory or vice versa.
+    for (const { target, existed } of tx.entries) {
+      if (existed || !treeStat(target)?.isFile()) continue;
+      regular(target);
+      fs.unlinkSync(target);
+    }
+    const dirs = tx.directories.sort((a, b) => a.target.length - b.target.length);
+    for (const { target, mode } of [...dirs].reverse()) {
+      if (mode !== null || !treeStat(target)?.isDirectory()) continue;
+      checkDir(target);
+      fs.rmdirSync(target);
+    }
+    for (const { target, mode } of dirs) {
+      if (mode === null) continue;
+      checkDir(target);
+      if (!stat(target)) fs.mkdirSync(target, { mode });
+    }
+    for (const { target, saved, existed } of tx.entries) {
+      if (!existed) continue;
+      checkDir(path.dirname(target));
+      const tmp = path.join(stage, randomUUID());
+      preserveOriginal(saved, tmp);
+      fs.renameSync(tmp, target);
+    }
+    commitStage(stage, tx);
+  } catch (cause) {
+    fs.writeFileSync(path.join(stage, "rollback-incomplete"), new Date().toISOString(), { flag: "wx", mode: 0o600, flush: true });
+    syncPath(stage, true);
+    throw Error("回滚未完成，请保留临时目录：" + stage, { cause });
+  }
+}
+
+function assertRecoverableStage(stage: string) {
+  checkDir(stage);
+  if (stat(path.join(stage, "rollback-incomplete")))
+    throw Error("上次备份或恢复回滚未完成，拒绝启动或覆写。请先人工修复或从备份完成恢复，保留临时目录：" + stage);
+  const lockFile = path.join(stage, "lock.json");
+  if (stat(lockFile)) {
+    regular(lockFile);
+    const owner = z.object({ pid: z.number().int().positive(), bootedAt: z.number().optional() })
+      .parse(JSON.parse(fs.readFileSync(lockFile, "utf8")));
+    if (isStageOwnerAlive(owner.pid, owner.bootedAt))
+      throw Error(`已有备份或恢复操作正在运行（PID ${owner.pid}），请稍候或检查临时目录：${stage}`);
+  } else if (!stat(path.join(stage, "tx.json"))) {
+    throw Error("已有备份或恢复操作，或上次操作意外中断，请检查临时目录：" + stage);
+  }
+}
+
+function recoverStageIfPresent(stage: string) {
+  if (!stat(stage)) return;
+  assertRecoverableStage(stage);
+  rollbackStage(stage);
+  fs.rmSync(stage, { force: true, recursive: true });
+}
+
+export function recoverInterruptedBackupRestoreIfNeeded(
+  dataDir: string,
+  options: { readOnly?: boolean } = {},
+): void {
+  const data = path.resolve(dataDir);
+  const stage = backupStagePath(data);
+  if (!stat(stage)) return;
+  assertRecoverableStage(stage);
+  const readOnly = options.readOnly ?? isReadOnlyMachine(data);
+  if (readOnly)
+    throw Error("存在未清理的恢复现场，只读模式不能回滚，请先在可写环境完成恢复：" + stage);
+  withRestoreLocks(data, false, lock => {
+    withBoundedFileLock(stage + ".lock", () => {
+      lock?.assertOwned();
+      recoverStageIfPresent(stage);
+    });
+  });
+}
+
+function acquireStageDir(stage: string, kind: "backup" | "restore") {
+  recoverStageIfPresent(stage);
+  const lockFile = path.join(stage, "lock.json");
+  fs.mkdirSync(stage, { mode: 0o700 });
+  const owner = { pid: process.pid, bootedAt: Math.round(Date.now() / 1000 - os.uptime()), kind, startedAt: new Date().toISOString() };
+  fs.writeFileSync(lockFile, JSON.stringify(owner), { flag: "wx", mode: 0o600, flush: true });
 }
 
 // Keep replaced files on the same filesystem until the entire update succeeds.
@@ -269,102 +419,84 @@ type PrepareUpdate = (temp: () => string, changes: Map<string, string | null>,
   current: ReturnType<typeof inventory>) => void;
 
 function updateTree(root: string, kind: "backup" | "restore", work: PrepareUpdate) {
-  const stage = path.join(root, ".syn-backup-stage");
-  acquireStageDir(stage, kind);
+  const stage = backupStagePath(root);
+  // Serialize stale-owner takeover too, so two retries cannot replay or remove the same stage.
+  withBoundedFileLock(stage + ".lock", () => acquireStageDir(stage, kind));
   const temp = () => path.join(stage, randomUUID());
   const originals = path.join(stage, "originals");
-  function originalPath(key: string, target: string) {
-    if (kind === "backup") return temp();
-    const saved = path.join(originals, key);
-    fs.mkdirSync(path.dirname(saved), { recursive: true, mode: 0o700 });
-    // The published scene must be private and independent of other hard links.
-    // Keep the exact original separately for rollback if the retained copy differs.
-    if (key === "nodes.json") fs.writeFileSync(saved, backupNodes(target), { mode: 0o600 });
-    else if (key === gatewayState) fs.writeFileSync(saved, readGatewayState(target), { mode: 0o600 });
-    else {
-      const info = fs.lstatSync(target);
-      if (info.nlink === 1 && (info.mode & 0o777) === 0o600) return saved;
-      copy(target, saved);
-    }
-    return temp();
-  }
   const changes = new Map<string, string | null>();
-  const undo: (() => void)[] = [];
+  const tx: Transaction = { phase: "applying", entries: [], directories: [], publish: kind === "restore" };
   let clean = true;
   try {
-    if (kind === "restore") fs.mkdirSync(originals, { mode: 0o700 });
+    if (tx.publish) fs.mkdirSync(originals, { mode: 0o700 });
     const current = inventory(root);
     work(temp, changes, current);
-    // Remove obsolete files first, then empty directories, before installing replacements.
-    // This also permits a managed file to become a nested directory and vice versa.
+    const dirs = new Map<string, number | null>();
+    const retainedDirs = new Set<string>();
+    for (const key of current.dirs) {
+      const dir = path.join(root, key);
+      dirs.set(dir, fs.statSync(dir).mode);
+    }
+    for (const [key, incoming] of changes) {
+      const target = path.join(root, key);
+      if (incoming) {
+        syncPath(incoming);
+        for (let dir = path.dirname(target); dir !== root && !treeStat(dir)?.isDirectory(); dir = path.dirname(dir))
+          dirs.set(dir, null);
+      }
+      const old = treeStat(target);
+      if (old && !old.isFile() && !(incoming && old.isDirectory() && dirs.has(target)))
+        throw Error("目标文件类型不安全：" + key);
+      const saved = temp();
+      tx.entries.push({ target, saved, existed: !!old?.isFile() });
+      if (!old?.isFile()) continue;
+      if (!tx.publish && key === "nodes.json") readBackupNodes(target);
+      preserveOriginal(target, saved);
+      if (tx.publish) {
+        const retained = path.join(originals, key);
+        fs.mkdirSync(path.dirname(retained), { recursive: true, mode: 0o700 });
+        for (let dir = path.dirname(retained); dir !== stage; dir = path.dirname(dir)) retainedDirs.add(dir);
+        if (key === "nodes.json") fs.writeFileSync(retained, backupNodes(target), { mode: 0o600 });
+        else if (key === gatewayState) fs.writeFileSync(retained, readGatewayState(target), { mode: 0o600 });
+        else if (old.nlink === 1 && (old.mode & 0o777) === 0o600) preserveOriginal(target, retained);
+        else copy(target, retained);
+        syncPath(retained);
+      }
+    }
+    for (const dir of retainedDirs) syncPath(dir, true);
+    syncPath(root, true);
+    tx.directories = [...dirs].map(([target, mode]) => ({ target, mode }));
+    persistTx(stage, tx);
+    clean = false;
     for (const [key, incoming] of changes) {
       if (incoming) continue;
       const target = path.join(root, key);
       checkDir(path.dirname(target));
-      if (!stat(target)) continue;
-      regular(target);
-      const saved = originalPath(key, target);
-      fs.renameSync(target, saved);
-      undo.push(() => fs.renameSync(saved, target));
+      if (stat(target)) fs.unlinkSync(target);
     }
     for (const key of current.dirs) {
       const dir = path.join(root, key);
-      if (fs.readdirSync(dir).length) continue;
-      const mode = fs.statSync(dir).mode;
-      fs.rmdirSync(dir);
-      undo.push(() => { fs.mkdirSync(dir, { mode }); });
+      if (!fs.readdirSync(dir).length) fs.rmdirSync(dir);
     }
     for (const [key, incoming] of changes) {
       if (!incoming) continue;
       const target = path.join(root, key);
-      const parent = path.dirname(target);
-      checkDir(parent);
-      const old = stat(target);
-      if (old) {
-        if (!old.isFile()) throw Error("目标文件类型不安全：" + key);
-        const saved = originalPath(key, target);
-        // Leave the current pathname visible until the atomic replacement.
-        try { fs.linkSync(target, saved); }
-        catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (!["ENOTSUP", "EOPNOTSUPP", "EPERM", "ENOSYS"].includes(code ?? "")) throw error;
-          // Some external drives lack hard links. Validate node credentials before copying.
-          if (kind === "backup" && key === "nodes.json") readBackupNodes(target);
-          fs.copyFileSync(target, saved, fs.constants.COPYFILE_EXCL);
-          fs.utimesSync(saved, old.atimeMs / 1000, old.mtimeMs / 1000);
-        }
-        fs.renameSync(incoming, target);
-        undo.push(() => fs.renameSync(saved, target));
-      } else {
-        const missing: string[] = [];
-        for (let dir = parent; !stat(dir); dir = path.dirname(dir)) missing.push(dir);
-        fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
-        for (const dir of missing.reverse()) undo.push(() => fs.rmdirSync(dir));
-        fs.renameSync(incoming, target);
-        undo.push(() => fs.unlinkSync(target));
-      }
+      checkDir(path.dirname(target));
+      fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+      fs.renameSync(incoming, target);
     }
-    if (kind === "restore") {
-      const backup = path.join(root, "backup");
-      checkDir(backup);
-      fs.mkdirSync(backup, { mode: 0o700, recursive: true });
-      const retained = path.join(backup, "pre-restore");
+    if (tx.publish) {
+      const retained = path.join(root, "backup", "pre-restore");
       checkDir(retained);
-      if (stat(retained)) {
-        const previous = temp();
-        fs.renameSync(retained, previous);
-        undo.push(() => fs.renameSync(previous, retained));
-      }
+      fs.mkdirSync(path.dirname(retained), { mode: 0o700, recursive: true });
+      if (stat(retained)) fs.renameSync(retained, path.join(stage, "previous"));
       fs.renameSync(originals, retained);
     }
+    commitStage(stage, tx);
+    clean = true;
   } catch (error) {
-    try { for (const revert of undo.reverse()) revert(); }
-    catch {
-      clean = false;
-      try { fs.writeFileSync(path.join(stage, "rollback-incomplete"), new Date().toISOString(), { mode: 0o600 }); }
-      catch { /* best effort marker */ }
-      throw Error("回滚未完成，请保留临时目录：" + stage, { cause: error });
-    }
+    if (!clean) rollbackStage(stage);
+    clean = true;
     throw error;
   } finally { if (clean) fs.rmSync(stage, { force: true, recursive: true }); }
 }
@@ -377,7 +509,9 @@ function copy(source: string, dest: string) {
 export function runIncrementalBackup(options: Locations = {}) {
   const { data, dest } = locations(options.dataDir, options.destDir);
   if (!stat(data)?.isDirectory()) throw Error("源数据目录不存在");
-  if (stat(dest) && !stat(path.join(dest, "manifest.json")) && fs.readdirSync(dest).length)
+  if (stat(backupStagePath(data))) throw Error("本机恢复尚未完成，暂停备份以保留可恢复版本");
+  if (stat(dest) && !stat(path.join(dest, "manifest.json")) &&
+      fs.readdirSync(dest).some(name => name !== ".syn-backup-stage" && name !== ".syn-backup-stage.lock"))
     throw Error("目标目录非空且不是 Syn 备份");
   const source = inventory(data).files;
 
@@ -520,6 +654,19 @@ function claimRestoreLock(data: string) {
   };
 }
 
+// Startup recovery and explicit restore must take the leases in the same order.
+function withRestoreLocks(data: string, allowWhileRunning: boolean, action: (lock?: ReturnType<typeof claimRestoreLock>) => void) {
+  if (!allowWhileRunning) checkKernelStopped(data);
+  const gatewayLock = claimGatewayRestoreLock(data);
+  let lock: ReturnType<typeof claimRestoreLock> | undefined;
+  try {
+    if (!allowWhileRunning) lock = claimRestoreLock(data);
+    action(lock);
+  } finally {
+    try { lock?.release(); } finally { gatewayLock.close(); }
+  }
+}
+
 function computeRestoreDiff(data: string, manifest: Manifest): RestoreDiffPreview {
   const current = inventory(data);
   const added: string[] = [];
@@ -562,7 +709,7 @@ function computeRestoreDiff(data: string, manifest: Manifest): RestoreDiffPrevie
 export function previewRestoreBackup(options: Omit<RestoreOptions, "dryRun"> = {}) {
   const { data, dest } = locations(options.dataDir, options.backupDir);
   const manifest = readManifest(dest);
-  verify(dest, manifest, options.maxSupportedDbVersion ?? 1);
+  verify(dest, manifest, options.maxSupportedDbVersion ?? CURRENT_DB_SCHEMA_VERSION);
   if (!manifest.files[dbName]) throw Error("备份不含核心数据库，拒绝恢复");
   const diff = computeRestoreDiff(data, manifest);
   return {
@@ -584,15 +731,14 @@ export function restoreBackup(options: RestoreOptions = {}) {
     return previewRestoreBackup(options);
   }
   const { data, dest } = locations(options.dataDir, options.backupDir);
-  const manifest = readManifest(dest);
-  verify(dest, manifest, options.maxSupportedDbVersion ?? 1);
-  if (!manifest.files[dbName]) throw Error("备份不含核心数据库，拒绝恢复");
-  if (!options.allowWhileRunning) checkKernelStopped(data);
-  const gatewayLock = claimGatewayRestoreLock(data);
-  let lock: ReturnType<typeof claimRestoreLock> | undefined;
-  try {
-    if (!options.allowWhileRunning) lock = claimRestoreLock(data);
+  let restoredCount = 0;
+  withRestoreLocks(data, options.allowWhileRunning === true, lock => {
     updateTree(data, "restore", (temp, changes, current) => {
+      // Even a missing or corrupt retry source must not strand the previous transaction.
+      const manifest = readManifest(dest);
+      verify(dest, manifest, options.maxSupportedDbVersion ?? CURRENT_DB_SCHEMA_VERSION);
+      if (!manifest.files[dbName]) throw Error("备份不含核心数据库，拒绝恢复");
+      restoredCount = Object.keys(manifest.files).length;
       for (const key of [...sidecars, ...current.files.keys()]) {
         if (key === "nodes.json" || key === "machine.json") continue;
         if (!Object.hasOwn(manifest.files, key)) changes.set(key, null);
@@ -609,10 +755,8 @@ export function restoreBackup(options: RestoreOptions = {}) {
       }
       lock?.assertOwned();
     });
-  } finally {
-    try { lock?.release(); } finally { gatewayLock.close(); }
-  }
-  return { backupDir: dest, preRestoreDir: path.join(data, "backup", "pre-restore"), restoredCount: Object.keys(manifest.files).length };
+  });
+  return { backupDir: dest, preRestoreDir: path.join(data, "backup", "pre-restore"), restoredCount };
 }
 
 export function getBackupStatus(options: Locations & { backupDir?: string; verify?: boolean } = {}) {

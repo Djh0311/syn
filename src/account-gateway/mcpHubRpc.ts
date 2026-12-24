@@ -1,4 +1,4 @@
-import { redactSecrets } from "../shared/blackbox";
+import { redactExactAndInternalTokens, redactSecrets } from "../shared/redaction";
 import {
   classifyToolForCodeMode,
   isToolReadOnlyByHeuristic,
@@ -16,7 +16,7 @@ import type {
 import { fail, isRow, type Row } from "../infra/gateway/storage";
 import type { WorkerBlockedTool, WorkerCatalogTool } from "./codemodeWorker";
 import type { CodeModeWorkerClient } from "./codemodeWorkerClient";
-import type { McpVault } from "./mcpVault";
+import { maskAccountSecrets, type McpVault } from "./mcpVault";
 import { McpAuthRequiredError } from "./mcpHttpGuard";
 import { StdioMcpGuard, initFrame } from "./mcpStdioGuard";
 import { HubHttpGuard, type Entry } from "./mcpHubCatalog";
@@ -534,6 +534,20 @@ function lookupCachedToolAnnotations(
   return null;
 }
 
+// Business results may contain presigned URLs, cursors and original artifacts.
+// Only replace registered credentials, before encoding the transport JSON.
+function maskHubResult(host: McpHubRpcHost, value: unknown): unknown {
+  if (typeof value === "string") return maskAccountSecrets(host.vault.redact(redactExactAndInternalTokens(value)));
+  if (Array.isArray(value)) return value.map((item) => maskHubResult(host, item));
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, maskHubResult(host, item)]));
+}
+
+function encodeHubResult(host: McpHubRpcHost, value: unknown): string {
+  const safe = maskHubResult(host, value);
+  return typeof safe === "string" ? safe : JSON.stringify(safe ?? null);
+}
+
 async function callToolReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
   const args = isRow(frame.params?.arguments) ? frame.params.arguments : {};
   const name = args.name;
@@ -566,13 +580,11 @@ async function callToolReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
         },
       };
     }
-    const serialized =
-      typeof outcome.value === "string" ? outcome.value : JSON.stringify(outcome.value ?? null);
     return {
       jsonrpc: "2.0",
       id: frame.id,
       result: {
-        content: [{ type: "text", text: host.vault.redact(redactSecrets(serialized)) }],
+        content: [{ type: "text", text: encodeHubResult(host, outcome.value) }],
       },
     };
   }
@@ -828,7 +840,7 @@ async function executeCodeReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
       id: frame.id,
       result: {
         isError: true,
-        content: [{ type: "text", text: host.vault.redact(redactSecrets(JSON.stringify(fallbackPayload))) }],
+        content: [{ type: "text", text: encodeHubResult(host, fallbackPayload) }],
       },
     };
   }
@@ -843,7 +855,7 @@ async function executeCodeReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
     blockedCalls: report.blockedCalls,
   });
 
-  const safeText = host.vault.redact(redactSecrets(JSON.stringify(report)));
+  const safeText = encodeHubResult(host, report);
   return {
     jsonrpc: "2.0",
     id: frame.id,
@@ -1009,12 +1021,11 @@ export async function executeMcpRpc(host: McpHubRpcHost, body: Row): Promise<Row
         error: { code: -32000, message: host.vault.redact(redactSecrets(outcome.error)).slice(0, 240) },
       };
     }
-    const serialized = typeof outcome.value === "string" ? outcome.value : JSON.stringify(outcome.value ?? null);
     return {
       jsonrpc: "2.0",
       id: frame.id,
       result: {
-        content: [{ type: "text", text: host.vault.redact(redactSecrets(serialized)) }],
+        content: [{ type: "text", text: encodeHubResult(host, outcome.value) }],
       },
     };
   }
@@ -1031,7 +1042,11 @@ export async function executeMcpRpc(host: McpHubRpcHost, body: Row): Promise<Row
     const reply = await guard.request(frame);
     entry.lastError = undefined;
     entry.lastCheckedAt = new Date().toISOString();
-    return reply;
+    return {
+      ...reply,
+      ...(reply.result !== undefined ? { result: maskHubResult(host, reply.result) } : {}),
+      ...(reply.error !== undefined ? { error: maskHubResult(host, reply.error) } : {}),
+    };
   } catch (error) {
     entry.lastCheckedAt = new Date().toISOString();
     if (error instanceof McpAuthRequiredError) {

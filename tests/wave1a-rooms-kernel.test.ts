@@ -469,7 +469,9 @@ describe("Wave 1A Rooms Kernel Clean Rewrite", () => {
       expect(Buffer.byteLength(w.input.conclusionMarkdown, "utf8")).toBeLessThanOrEqual(ROOM_BOT_MEMORY_BLOCK_MAX_BYTES);
     }
 
-    // Boss says "方案没问题" in follow-up on a new steward round -> auto-approves & writes memory
+    // 旧预期：runMentionRound 不传人类授权也会自动拍板写 bot 记忆
+    // 新预期：按 B-P0-3 拍板，讨论组自动拍板必须显式具备 canAuthorize === true；无授权时绝不自动拍板
+    // 依据：Wave 1 B-P0-3 审批与讨论组拍板人类身份校验
     written.length = 0;
     const r2 = await runner.runBlindRound(room.roomId, { prompt: "第二轮讨论" });
     const r2Sum = await runner.summarizeRound(room.roomId, { roundId: r2.roundId });
@@ -480,6 +482,19 @@ describe("Wave 1A Rooms Kernel Clean Rewrite", () => {
       seenSummaryMessageId: r2Steward.messageId,
       seenSummaryHash: r2Steward.summaryHash ?? computeRoomSummaryHash(r2Steward),
     });
+    expect(written).toHaveLength(0);
+    expect(service.getRoom(room.roomId).messages.some((m) => m.kind === "conclusion_approved" && m.roundId === r2.roundId)).toBe(false);
+
+    await runner.runMentionRound(
+      room.roomId,
+      {
+        prompt: "方案没问题",
+        targetMemberIds: ["m1"],
+        seenSummaryMessageId: r2Steward.messageId,
+        seenSummaryHash: r2Steward.summaryHash ?? computeRoomSummaryHash(r2Steward),
+      },
+      true,
+    );
     expect(written.length).toBeGreaterThanOrEqual(2);
     expect(service.getRoom(room.roomId).messages.some((m) => m.kind === "conclusion_approved" && m.roundId === r2.roundId)).toBe(true);
 

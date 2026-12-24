@@ -514,7 +514,7 @@ export function createApiKeyStreamRedactionGate(opts: {
   const encoder = new TextEncoder();
 
   const encodeNonEmpty = (text: string, out: Uint8Array[]) => {
-    if (text.length > 0) out.push(encoder.encode(text));
+    if (text.length > 0) out.push(encoder.encode(maskAccountSecrets(text)));
   };
 
   if (!isSse) {

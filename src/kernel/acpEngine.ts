@@ -1,3 +1,4 @@
+import { cleanupOrphanPureLaborContainers } from "./agent/pureLaborReviewStore";
 import type { OfficialAccountChoice, OfficialAccountQuery, OfficialAccountRemoveInput } from "../shared/contracts/officialAccounts";
 import { listOfficialAccounts, pinNewOmpThread, removeOfficialAccount, withOfficialSelection } from "./agent/officialAccounts";
 import path from "node:path";
@@ -162,9 +163,10 @@ export class AcpEngine {
     private notify: (request: CreateNotificationRequest) => void,
     private startupContextProvider?: StartupContextProvider,
     private resolveManagedModel?: ManagedModelResolver,
-    memoryOptions: { idleTimeoutMs?: number; idleLimit?: number; sweepIntervalMs?: number } = {},
+    memoryOptions: { pureLaborIdleTtlMs?: number; idleTimeoutMs?: number; idleLimit?: number; sweepIntervalMs?: number } = {},
   ) {
     const positive = (value: number, fallback: number) => (Number.isFinite(value) && value >= 0 ? value : fallback);
+    void cleanupOrphanPureLaborContainers(this.dir);
     const idleTimeoutMs = positive(memoryOptions.idleTimeoutMs ?? Number(process.env.SYN_AGENT_IDLE_TIMEOUT_MS ?? 1800000), 1800000);
     const idleLimit = Math.floor(positive(memoryOptions.idleLimit ?? Number(process.env.SYN_AGENT_IDLE_LIMIT ?? 3), 3));
     const sweepIntervalMs = Math.max(1, positive(memoryOptions.sweepIntervalMs ?? Number(process.env.SYN_AGENT_IDLE_SWEEP_MS ?? 60000), 60000));
@@ -174,6 +176,7 @@ export class AcpEngine {
     memoryTimer.unref();
     this.lifecycle = {
       memoryTimer,
+      pureLaborIdleTtlMs: memoryOptions.pureLaborIdleTtlMs,
       idleTimeoutMs,
       idleLimit,
       hibernations: new Set<Promise<void>>(),
@@ -400,7 +403,8 @@ export class AcpEngine {
       await Promise.all(tasks);
     })();
     this.callbacksInFlight.add(settlementTask);
-    void settlementTask.finally(() => this.callbacksInFlight.delete(settlementTask));
+    const cleanup = () => this.callbacksInFlight.delete(settlementTask);
+    void settlementTask.then(cleanup, cleanup);
   }
 
   waitForThreads(ids: string[], timeoutMs = 30000) {

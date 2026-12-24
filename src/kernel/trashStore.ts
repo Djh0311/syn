@@ -1,3 +1,4 @@
+import { isIndexIncomplete } from "./dbRecovery";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -111,6 +112,10 @@ export class TrashStore {
   }
   private purgeOrphanedTranscripts(remainingIds: string[]) {
     if (!this.liveThreadIds) return;
+    if (isIndexIncomplete(this.dataDir)) {
+      console.warn("[trash] 索引恢复后尚未对账，跳过孤儿正文清扫");
+      return;
+    }
     const keep = new Set<string>(this.liveThreadIds());
     for (const id of remainingIds) {
       for (const threadId of this.itemThreadIds(this.get(id))) keep.add(threadId);

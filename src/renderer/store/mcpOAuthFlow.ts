@@ -20,6 +20,7 @@ interface McpOAuthRelayDesktopApi {
   }) => Promise<{ relayId: string; callbackUrl: string }>;
   oauthRelayBind?: (opts: {
     relayId: string;
+    nodeBaseUrl?: string;
     completePath?: string;
     expectedState?: string;
     relayToken?: string;
@@ -134,11 +135,12 @@ export async function startMcpReloginFlow(
           "纯浏览器远程访问不支持直接完成 MCP 网页回调，请在 Syn 桌面端或目标机器上重新授权",
         );
       }
+      const activeOrigin = wb.getNodeActiveOrigin(nodeId) ?? nodeConfig?.baseUrl;
       const relay = await desktop.oauthRelayStart({
         kind: "mcp",
         callbackPath: "/oauth/callback",
         hostLabel: "127.0.0.1",
-        ...(nodeConfig?.baseUrl ? { nodeBaseUrl: nodeConfig.baseUrl } : {}),
+        ...(activeOrigin ? { nodeBaseUrl: activeOrigin } : {}),
         completePath: "/api/mcp/gateway/oauth-complete",
         ...(nodeConfig?.token ? { authToken: nodeConfig.token } : {}),
       });
@@ -150,8 +152,10 @@ export async function startMcpReloginFlow(
       }
       sessionEntry.relayId = relay.relayId;
       const started = await api.startMcpOAuth(cleanServiceId, { callbackUrl: relay.callbackUrl }, controller.signal);
+      const boundOrigin = wb.getNodeActiveOrigin(nodeId) ?? nodeConfig?.baseUrl;
       await desktop.oauthRelayBind({
         relayId: relay.relayId,
+        ...(boundOrigin ? { nodeBaseUrl: boundOrigin } : {}),
         completePath: "/api/mcp/gateway/oauth-complete",
         ...(started.state ? { expectedState: started.state } : {}),
       });

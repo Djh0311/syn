@@ -1,6 +1,9 @@
 import type * as P from "../../shared/protocol";
+import { EXTERNAL_FORBIDDEN_CREATED_BY } from "../../shared/protocol/core";
 import { httpError } from "../db";
 import { isInternalMaintenancePrompt, stripTrailingMaintenanceText } from "./replayMaintenanceFilter";
+
+export { EXTERNAL_FORBIDDEN_CREATED_BY };
 
 export interface ClassifyUserItemContext {
   thread?: {
@@ -19,12 +22,6 @@ const AUTOMATED_CREATED_BY = new Set([
   "acp_replay_recovery",
   "handoff_auto",
   "handoff_preamble",
-  "room_dispatch",
-  "harness_closeout_auto",
-  "harness_align_docs",
-]);
-
-export const EXTERNAL_FORBIDDEN_CREATED_BY = new Set([
   "room_dispatch",
   "harness_closeout_auto",
   "harness_align_docs",

@@ -5,10 +5,12 @@ import { createHash } from "node:crypto";
 import {
   FILE_CHUNK_BYTES, FILE_ERROR_CODES, MAX_RAW_PREVIEW_BYTES, MAX_FILE_RESOLVE_MATCHES,
   MAX_FILE_RESOLVE_SCAN_DEPTH, MAX_FILE_RESOLVE_SCAN_ENTRIES, MAX_FILE_RESOLVE_SCAN_MS,
-  ResolveFilesRequest, ResolveFilesResponse, isMediaStreamPath, isSystemOpenSafePath, normalizeFilePath, parseFileReference,
+  ResolveFilesRequest, ResolveFilesResponse, isMediaStreamPath, isSystemOpenSafePath, isWslUncPath, normalizeFilePath, parseFileReference,
   type ExtendedFilePreviewResponse, type FileAccessScope, type ResolveFilesRequest as ResolveRequest,
   type ResolveFilesResponse as ResolveResponse, type ResolvedCandidateResult, type ResolvedFileMatch,
 } from "../shared/fileLinkProtocol";
+import { isLocalNodeRef, resolvePeerNodeByIdentity } from "../shared/nodeIdentity";
+import { isSensitiveLexicalPath, isSensitivePathSegment } from "../shared/sensitivePaths";
 import { defaultDataDir, loadRuntimeSettings } from "./config";
 import { httpError } from "./db";
 import { getPeerBridge, isPeerTransportFailure } from "./peerBridge";
@@ -17,10 +19,16 @@ import type { KernelContext } from "./modules/context";
 type RootEntry = { root: string; scope: FileAccessScope; projectId?: string; threadId?: string };
 type Owner = { projectId?: string; threadId?: string };
 export type NodeFileOpenRequest = Owner & { scope: FileAccessScope; path: string };
-type ScanBudget = { visited: number; deadline: number; incomplete: boolean };
-const ignoredSegments = new Set([".git", ".syn-memory", ".vault-index", "node_modules", ".ds_store"]);
-const sensitiveNames = new Set([".ssh", ".gnupg", ".aws", ".kube", ".syn-v2", "keybox", "key-box"]);
-const nonProjectSensitiveNames = new Set(["id_rsa", "id_ed25519", "auth.json"]);
+type BareIndexEntry = { incomplete: boolean; byName: Map<string, string[]> };
+type ScanBudget = {
+  visited: number;
+  deadline: number;
+  incomplete: boolean;
+  wantedBareNames: ReadonlySet<string>;
+  bareCache: Map<string, BareIndexEntry>;
+};
+type SensitiveCtx = (Pick<KernelContext, "dir"> & { memory?: { kbDir?: string | null } }) | string;
+export const IGNORED_NODE_FILE_SEGMENTS = new Set([".git", ".syn-memory", ".vault-index", "node_modules", ".pnpm-store", ".ds_store", "thumbs.db"]);
 const inside = (root: string, target: string) => {
   const rel = path.relative(root, target);
   return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
@@ -30,65 +38,91 @@ const sensitiveError = () => fileError(403, "出于安全考虑，不能访问�
 const missingFs = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
 const unavailableFs = (error: unknown) => missingFs(error) || ["EACCES", "EPERM", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "");
 
-function localPath(value: string): string | undefined {
-  return normalizeFilePath(value, { platform: process.platform === "win32" ? "win32" : "linux", home: os.homedir() });
+export function isWslRuntime(): boolean {
+  return process.platform === "linux" && Boolean(process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP || /microsoft/i.test(os.release()));
 }
 
-const dataSensitiveSegments = new Set(["secrets", "keystore", "account-gateway", "node-tokens.json"]);
+function localPath(value: string): string | undefined {
+  const platform = process.platform === "win32"
+    ? "win32"
+    : process.platform === "darwin"
+      ? "darwin"
+      : isWslRuntime()
+        ? "wsl"
+        : "linux";
+  return normalizeFilePath(value, {
+    platform,
+    home: os.homedir(),
+    wslDistroName: process.env.WSL_DISTRO_NAME,
+  });
+}
 
-/** Check both the spelling and nearest existing ancestor, including missing leaves under aliases. */
+function withRealpathVariants(candidates: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const resolved = path.resolve(raw);
+    out.add(resolved);
+    try { out.add(fs.realpathSync(resolved)); }
+    catch (error) { if (!unavailableFs(error)) throw error; }
+  }
+  return [...out];
+}
+
+function collectConfiguredKbCandidates(ctx: SensitiveCtx, dataDir: string): string[] {
+  const candidates = [path.join(dataDir, "kb")];
+  const explicit =
+    (typeof ctx === "object" ? ctx.memory?.kbDir : undefined) ||
+    process.env.SYN_V2_KB_DIR ||
+    loadRuntimeSettings(dataDir).kbDir;
+  if (explicit) candidates.push(explicit);
+  return withRealpathVariants(candidates);
+}
+
+/** Build a reusable sensitivity checker with pre-resolved data/kb/allowed roots (avoids per-file settings.json I/O). */
+export function createSensitivePathChecker(
+  ctx: SensitiveCtx,
+  allowedRoot?: string,
+  opts?: { projectScoped?: boolean; includeCredentialDirNames?: boolean },
+): (candidate?: string) => boolean {
+  const dataDir = typeof ctx === "string" ? defaultDataDir() : (ctx.dir || defaultDataDir());
+  const dataRoots = withRealpathVariants([dataDir]);
+  const kbRoots = collectConfiguredKbCandidates(ctx, dataDir);
+  const allowedRoots = allowedRoot ? withRealpathVariants([allowedRoot]) : [];
+  const projectScoped = Boolean(opts?.projectScoped);
+  const includeCredentialDirNames = opts?.includeCredentialDirNames;
+  const checkOpts = { dataRoots, kbRoots, allowedRoots, projectScoped, includeCredentialDirNames };
+  return (candidate?: string) => {
+    const raw = typeof ctx === "string" ? ctx : candidate ?? "";
+    const file = localPath(parseFileReference(raw)?.file ?? raw);
+    if (!file || /[\x00-\x1f]/.test(file)) return true;
+    const lexical = path.resolve(file);
+    if (isSensitiveLexicalPath(lexical, checkOpts)) return true;
+    let ancestor = lexical;
+    for (;;) {
+      try {
+        const realCandidate = path.join(fs.realpathSync(ancestor), path.relative(ancestor, lexical));
+        if (realCandidate !== lexical && isSensitiveLexicalPath(realCandidate, checkOpts)) return true;
+        break;
+      } catch (error) {
+        if (!missingFs(error)) return true;
+        const parent = path.dirname(ancestor);
+        if (parent === ancestor) break;
+        ancestor = parent;
+      }
+    }
+    return false;
+  };
+}
+
+/** Check both the spelling and nearest existing ancestor, backed by shared/sensitivePaths SSOT. */
 export function isSensitivePath(
-  ctx: Pick<KernelContext, "dir"> | string,
+  ctx: SensitiveCtx,
   candidate?: string,
   allowedRoot?: string,
-  opts?: { projectScoped?: boolean },
+  opts?: { projectScoped?: boolean; includeCredentialDirNames?: boolean },
 ): boolean {
-  const dataDir = typeof ctx === "string" ? defaultDataDir() : ctx.dir;
-  const raw = typeof ctx === "string" ? ctx : candidate ?? "";
-  const file = localPath(parseFileReference(raw)?.file ?? raw);
-  if (!file || /[\x00-\x1f]/.test(file)) return true;
-  const lexical = path.resolve(file), paths = [lexical];
-  let ancestor = lexical;
-  for (;;) {
-    try { paths.push(path.join(fs.realpathSync(ancestor), path.relative(ancestor, lexical))); break; }
-    catch (error) {
-      if (!missingFs(error)) return true;
-      const parent = path.dirname(ancestor);
-      if (parent === ancestor) break;
-      ancestor = parent;
-    }
-  }
-  const dataRoots = [path.resolve(dataDir)];
-  try { dataRoots.push(fs.realpathSync(dataDir)); }
-  catch (error) { if (!unavailableFs(error)) throw error; }
-  const allowedResolved = allowedRoot ? path.resolve(allowedRoot) : undefined;
-  const projectScoped = Boolean(opts?.projectScoped);
-  const checkSensitiveParts = (parts: string[], fullClean: string) =>
-    parts.some((part) => sensitiveNames.has(part) || (!projectScoped && (nonProjectSensitiveNames.has(part) || /^\.env(?:\..*)?$/.test(part) || /\.(?:pem|key)$/.test(part)))) ||
-    /(?:^|\/)etc\/(?:shadow|passwd)$/.test(fullClean);
-  return paths.some((abs) => {
-    const clean = abs.replaceAll("\\", "/").toLowerCase();
-    for (const root of dataRoots) {
-      if (!inside(root, abs)) continue;
-      const relLower = path.relative(root, abs).replaceAll("\\", "/").toLowerCase();
-      // Active/handed-off git worktrees live under <dataDir>/modules/conversations/worktrees/...
-      // Inspect only segments *inside* the worktree so ~/.syn-v2 in the ancestor path does not trigger false 403.
-      if (relLower === "modules/conversations/worktrees" || relLower.startsWith("modules/conversations/worktrees/")) {
-        const wtRel = relLower.slice("modules/conversations/worktrees".length);
-        return checkSensitiveParts(wtRel.split("/").filter(Boolean), clean);
-      }
-      // When a whitelisted project/KB root itself lives under dataDir (e.g., shared temp test dir),
-      // only block sensitive kernel internals rather than normal project files.
-      if (allowedResolved && inside(root, allowedResolved) && inside(allowedResolved, abs)) {
-        const relParts = relLower.split("/").filter(Boolean);
-        if (relParts.some((part) => dataSensitiveSegments.has(part) || part.startsWith("kernel.sqlite"))) return true;
-        const innerRel = path.relative(allowedResolved, abs).replaceAll("\\", "/").toLowerCase();
-        return checkSensitiveParts(innerRel.split("/").filter(Boolean), clean);
-      }
-      return true;
-    }
-    return checkSensitiveParts(clean.split("/").filter(Boolean), clean);
-  });
+  return createSensitivePathChecker(ctx, allowedRoot, opts)(candidate);
 }
 
 function realDirectory(candidate: string, rejectLink = false): string | undefined {
@@ -99,16 +133,16 @@ function realDirectory(candidate: string, rejectLink = false): string | undefine
 }
 
 export function resolveNodeKbRoot(ctx: KernelContext): string | undefined {
-  const configured = ctx.memory?.kbDir || process.env.SYN_V2_KB_DIR || loadRuntimeSettings(ctx.dir).kbDir;
+  const configured = ctx.memory?.kbDir || process.env.SYN_V2_KB_DIR || loadRuntimeSettings(ctx.dir).kbDir || path.join(ctx.dir, "kb");
   return configured ? realDirectory(configured, true) : undefined;
 }
 
 let userRootsCache: { key: string; expiresAt: number; roots: string[] } | undefined;
 let wslDriveRootsCache: { expiresAt: number; roots: string[] } | undefined;
 
-function localUserRoots(): string[] {
+export function localUserRoots(includeTmp = true): string[] {
   const home = os.homedir();
-  const tmp = os.tmpdir();
+  const tmp = includeTmp ? os.tmpdir() : "";
   const key = `${home}\0${tmp}`;
   const nowMs = Date.now();
   if (userRootsCache && userRootsCache.key === key && userRootsCache.expiresAt > nowMs) {
@@ -116,14 +150,14 @@ function localUserRoots(): string[] {
   }
   const roots = ["workspace", "Desktop", "Downloads", "Documents"].map((name) => path.join(home, name));
   const existing = roots.map((root) => realDirectory(root, true));
-  existing.push(realDirectory(tmp));
+  if (includeTmp) existing.push(realDirectory(tmp));
   const list = [...new Set(existing.filter((root): root is string => Boolean(root)))].sort((a, b) => b.length - a.length);
   userRootsCache = { key, expiresAt: nowMs + 60_000, roots: list };
   return list;
 }
 
 function wslUserRoots(): string[] {
-  if (!(process.platform === "linux" && (process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP || /microsoft/i.test(os.release())))) {
+  if (!isWslRuntime()) {
     return [];
   }
   const nowMs = Date.now();
@@ -149,11 +183,19 @@ function wslUserRoots(): string[] {
   return list;
 }
 
-function userRoots(includeWsl = true): string[] {
-  const local = localUserRoots();
+export function userRoots(includeWsl = true, includeTmp = true): string[] {
+  const local = localUserRoots(includeTmp);
   if (!includeWsl) return local;
   const wsl = wslUserRoots();
   return wsl.length ? [...new Set([...local, ...wsl])].sort((a, b) => b.length - a.length) : local;
+}
+
+export function collectNodeAllowedRoots(ctx: KernelContext, includeUserRoots = true, includeTmp = true): string[] {
+  const roots: string[] = projectRoots(ctx).map((entry) => entry.root);
+  const kb = resolveNodeKbRoot(ctx);
+  if (kb) roots.push(kb);
+  if (includeUserRoots) roots.push(...userRoots(true, includeTmp));
+  return [...new Set(roots)];
 }
 
 function projectRoots(ctx: KernelContext): RootEntry[] {
@@ -196,54 +238,186 @@ function orderedRoots(ctx: KernelContext, cwd: string, owner?: Owner, preferNest
 }
 
 export function isIgnoredNodeFilePath(relPath: string) {
-  return relPath.split(/[\\/]/).some((part) => ignoredSegments.has(part.toLowerCase()) || part.startsWith("._"));
+  return relPath.split(/[\\/]/).some((part) => IGNORED_NODE_FILE_SEGMENTS.has(part.toLowerCase()) || part.startsWith("._"));
 }
 
-/** Retain this descriptor through reads/streaming; re-opening the pathname loses the identity check. */
-function safeOpen(ctx: Pick<KernelContext, "dir">, root: string, lexical: string, scope?: FileAccessScope) {
-  const projectScoped = scope === "project" || scope === "worktree";
-  const sensOpts = { projectScoped };
-  if (isSensitivePath(ctx, lexical, root, sensOpts)) throw sensitiveError();
-  if (!inside(root, lexical)) throw fileError(403, "文件不在指定只读范围内", FILE_ERROR_CODES.OUTSIDE_SCOPE);
-  if (isIgnoredNodeFilePath(path.relative(root, lexical))) throw sensitiveError();
-  // Reject any symlink segment strictly under root (prevents symlink escape even when target shares a user_root).
+export interface OpenScopedFileOptions {
+  scope?: FileAccessScope;
+  projectScoped?: boolean;
+  /** When true, rejects absolute paths and `..` segments in `targetPath` before joining with `rootInput`. */
+  relativeOnly?: boolean;
+  /** When false, skips `IGNORED_NODE_FILE_SEGMENTS` rejection (used by project drawer/attachment reads). */
+  enforceIgnored?: boolean;
+  /** Return `undefined` on missing regular files instead of throwing 404 (used by batch candidate resolution). */
+  returnUndefinedOnMissing?: boolean;
+  /** Throw 400 `"Expected regular file"` when target is a directory/special file (used by `openProjectFile`). */
+  throwOnNonRegular?: boolean;
+  /** Use project-oriented error messages for backwards compatibility with `openProjectFile`. */
+  projectErrorMessages?: boolean;
+}
+
+export interface OpenedScopedFile {
+  fd: number;
+  st: fs.Stats;
+  absPath: string;
+  relPath: string;
+  root: string;
+}
+
+/**
+ * Single authoritative fd-verified file opener for both node-level and project-level engines.
+ * Holds the open descriptor with `O_NOFOLLOW | O_NONBLOCK`, validates lexical + realpath containment,
+ * applies the unified symlink policy (project/worktree in-root non-sensitive symlinks allowed;
+ * escaping/sensitive symlinks and kb/user_root symlinks blocked), and confirms `(dev, ino)` identity.
+ */
+export function openScopedFile(
+  ctx: Pick<KernelContext, "dir"> & { memory?: { kbDir?: string | null } },
+  rootInput: string,
+  targetPath: string,
+  opts: OpenScopedFileOptions & { returnUndefinedOnMissing?: false },
+): OpenedScopedFile;
+export function openScopedFile(
+  ctx: Pick<KernelContext, "dir"> & { memory?: { kbDir?: string | null } },
+  rootInput: string,
+  targetPath: string,
+  opts?: OpenScopedFileOptions,
+): OpenedScopedFile | undefined;
+export function openScopedFile(
+  ctx: Pick<KernelContext, "dir"> & { memory?: { kbDir?: string | null } },
+  rootInput: string,
+  targetPath: string,
+  opts: OpenScopedFileOptions = {},
+): OpenedScopedFile | undefined {
+  let root: string;
+  try {
+    root = fs.realpathSync(rootInput);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw fileError(404, opts.projectErrorMessages ? "Project directory missing" : "允许范围内未找到原文件", FILE_ERROR_CODES.NOT_FOUND);
+    }
+    throw error;
+  }
+  const outsideMsg = opts.projectErrorMessages ? "Outside project" : "文件不在指定只读范围内";
+  const notFoundMsg = opts.projectErrorMessages ? "File not found" : "允许范围内未找到原文件";
+  const projectScoped = opts.projectScoped ?? (opts.scope === "project" || opts.scope === "worktree");
+  const enforceIgnored = opts.enforceIgnored !== false;
+  const checkSensitive = createSensitivePathChecker(ctx, root, { projectScoped });
+
+  let lexical: string;
+  if (opts.relativeOnly) {
+    if (
+      !targetPath ||
+      targetPath.includes("\0") ||
+      path.isAbsolute(targetPath) ||
+      path.win32.isAbsolute(targetPath) ||
+      targetPath.split(/[\\/]/).includes("..")
+    ) {
+      throw fileError(403, outsideMsg, FILE_ERROR_CODES.OUTSIDE_SCOPE);
+    }
+    lexical = path.join(root, targetPath);
+  } else {
+    lexical = targetPath;
+  }
+
+  if (checkSensitive(lexical)) throw sensitiveError();
+  if (!inside(root, lexical)) throw fileError(403, outsideMsg, FILE_ERROR_CODES.OUTSIDE_SCOPE);
+  if (enforceIgnored && isIgnoredNodeFilePath(path.relative(root, lexical))) throw sensitiveError();
+
+  // Symlink policy:
+  // - project/worktree: allow symlinks whose real target stays inside the same root and is non-sensitive/non-ignored.
+  // - kb/user_root: reject any symlink segment strictly under root.
   let linkCheck = lexical;
   while (linkCheck !== root && inside(root, linkCheck)) {
     const lst = fs.lstatSync(linkCheck, { throwIfNoEntry: false });
-    if (lst?.isSymbolicLink()) throw sensitiveError();
+    if (lst?.isSymbolicLink()) {
+      if (!projectScoped) throw opts.projectErrorMessages ? fileError(403, outsideMsg, FILE_ERROR_CODES.OUTSIDE_SCOPE) : sensitiveError();
+      try {
+        const linkReal = fs.realpathSync(linkCheck);
+        if (!inside(root, linkReal)) throw opts.projectErrorMessages ? fileError(403, outsideMsg, FILE_ERROR_CODES.OUTSIDE_SCOPE) : sensitiveError();
+        if (checkSensitive(linkReal) || (enforceIgnored && isIgnoredNodeFilePath(path.relative(root, linkReal)))) {
+          throw sensitiveError();
+        }
+      } catch (linkError) {
+        const code = (linkError as { code?: string })?.code;
+        if (code === FILE_ERROR_CODES.SENSITIVE_PATH || code === FILE_ERROR_CODES.OUTSIDE_SCOPE) throw linkError;
+        if (missingFs(linkError)) throw opts.projectErrorMessages ? fileError(403, outsideMsg, FILE_ERROR_CODES.OUTSIDE_SCOPE) : sensitiveError();
+        throw linkError;
+      }
+    }
     const parent = path.dirname(linkCheck);
     if (parent === linkCheck) break;
     linkCheck = parent;
   }
+
   let target: string;
-  try { target = fs.realpathSync(lexical); }
-  catch (error) {
+  try {
+    if (!inside(root, fs.realpathSync(path.dirname(lexical)))) {
+      throw fileError(403, outsideMsg, FILE_ERROR_CODES.OUTSIDE_SCOPE);
+    }
+    target = fs.realpathSync(lexical);
+  } catch (error) {
+    if ((error as { code?: string })?.code === FILE_ERROR_CODES.OUTSIDE_SCOPE) throw error;
     if (!missingFs(error)) throw error;
     let ancestor = lexical;
     while (ancestor !== root && inside(root, ancestor)) {
       const entry = fs.lstatSync(ancestor, { throwIfNoEntry: false });
       if (entry) {
+        if (entry.isSymbolicLink() && !projectScoped) {
+          throw opts.projectErrorMessages ? fileError(403, outsideMsg, FILE_ERROR_CODES.OUTSIDE_SCOPE) : sensitiveError();
+        }
         try {
           const real = fs.realpathSync(ancestor);
-          if (!inside(root, real) || isIgnoredNodeFilePath(path.relative(root, real))) throw sensitiveError();
-        } catch (linkError) { if (missingFs(linkError)) throw sensitiveError(); throw linkError; }
+          if (!inside(root, real) || (enforceIgnored && isIgnoredNodeFilePath(path.relative(root, real)))) {
+            throw opts.projectErrorMessages ? fileError(403, outsideMsg, FILE_ERROR_CODES.OUTSIDE_SCOPE) : sensitiveError();
+          }
+        } catch (linkError) {
+          if (missingFs(linkError)) throw opts.projectErrorMessages ? fileError(403, outsideMsg, FILE_ERROR_CODES.OUTSIDE_SCOPE) : sensitiveError();
+          throw linkError;
+        }
         break;
       }
-      ancestor = path.dirname(ancestor);
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) break;
+      ancestor = parent;
     }
-    return undefined;
+    if (opts.returnUndefinedOnMissing) return undefined;
+    throw fileError(404, notFoundMsg, FILE_ERROR_CODES.NOT_FOUND);
   }
-  if (!inside(root, target) || isSensitivePath(ctx, target, root, sensOpts) || isIgnoredNodeFilePath(path.relative(root, target))) throw sensitiveError();
+
+  if (!inside(root, target)) throw fileError(403, outsideMsg, FILE_ERROR_CODES.OUTSIDE_SCOPE);
+  if (checkSensitive(target) || (enforceIgnored && isIgnoredNodeFilePath(path.relative(root, target)))) throw sensitiveError();
   const fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   try {
     const st = fs.fstatSync(fd), checked = fs.realpathSync(lexical);
-    if (fs.realpathSync(root) !== root || !inside(root, checked) || isSensitivePath(ctx, checked, root, sensOpts) ||
-        isIgnoredNodeFilePath(path.relative(root, checked))) throw sensitiveError();
+    if (fs.realpathSync(root) !== root || !inside(root, checked)) {
+      throw fileError(403, outsideMsg, FILE_ERROR_CODES.OUTSIDE_SCOPE);
+    }
+    if (checkSensitive(checked) || (enforceIgnored && isIgnoredNodeFilePath(path.relative(root, checked)))) {
+      throw sensitiveError();
+    }
     const same = fs.statSync(checked);
-    if (st.dev !== same.dev || st.ino !== same.ino) throw sensitiveError();
-    if (!st.isFile()) { fs.closeSync(fd); return undefined; }
-    return { fd, st, absPath: checked, relPath: path.relative(root, checked).split(path.sep).join("/") };
-  } catch (error) { fs.closeSync(fd); throw error; }
+    if (st.dev !== same.dev || st.ino !== same.ino) {
+      throw opts.projectErrorMessages ? httpError(403, "File changed") : sensitiveError();
+    }
+    if (!st.isFile()) {
+      if (opts.throwOnNonRegular) throw httpError(400, "Expected regular file");
+      fs.closeSync(fd);
+      return undefined;
+    }
+    return { fd, st, absPath: checked, relPath: path.relative(root, checked).split(path.sep).join("/"), root };
+  } catch (error) {
+    fs.closeSync(fd);
+    throw error;
+  }
+}
+
+/** Retain this descriptor through reads/streaming; re-opening the pathname loses the identity check. */
+function safeOpen(ctx: Pick<KernelContext, "dir"> & { memory?: { kbDir?: string | null } }, root: string, lexical: string, scope?: FileAccessScope) {
+  return openScopedFile(ctx, root, lexical, {
+    scope,
+    returnUndefinedOnMissing: true,
+    enforceIgnored: true,
+  });
 }
 
 function matchInRoot(ctx: KernelContext, entry: RootEntry, file: string): ResolvedFileMatch | undefined {
@@ -266,41 +440,73 @@ function matchInRoot(ctx: KernelContext, entry: RootEntry, file: string): Resolv
   } finally { fs.closeSync(opened.fd); }
 }
 
-function scanBareName(ctx: KernelContext, entry: RootEntry, basename: string, budget: ScanBudget): ResolvedFileMatch[] {
-  const hits: ResolvedFileMatch[] = [], queue = [{ dir: entry.root, depth: 0 }];
-  for (let i = 0; i < queue.length; i++) {
-    if (budget.visited >= MAX_FILE_RESOLVE_SCAN_ENTRIES || performance.now() >= budget.deadline) { budget.incomplete = true; break; }
-    const current = queue[i];
-    let handle: fs.Dir | undefined;
-    try {
-      const sensOpts = { projectScoped: entry.scope === "project" || entry.scope === "worktree" };
-      const real = fs.realpathSync(current.dir);
-      if (!inside(entry.root, real) || isSensitivePath(ctx, real, entry.root, sensOpts)) continue;
-      handle = fs.opendirSync(real);
-      for (;;) {
-        if (budget.visited >= MAX_FILE_RESOLVE_SCAN_ENTRIES || performance.now() >= budget.deadline) { budget.incomplete = true; break; }
-        const item = handle.readSync();
-        if (!item) break;
-        budget.visited++;
-        if (isIgnoredNodeFilePath(item.name)) continue;
-        if (item.isDirectory() && item.name.startsWith(".") && ![".syn", ".harness", ".agents"].includes(item.name)) continue;
-        const file = path.join(real, item.name);
-        if (isSensitivePath(ctx, file, entry.root, sensOpts)) continue;
-        if (item.isDirectory()) {
-          if (current.depth + 1 < MAX_FILE_RESOLVE_SCAN_DEPTH) queue.push({ dir: file, depth: current.depth + 1 });
-          else budget.incomplete = true;
-        } else if (item.name === basename && (item.isFile() || item.isSymbolicLink())) {
-          try {
-            const hit = matchInRoot(ctx, entry, file);
-            if (hit && !hits.some((other) => other.absPath === hit.absPath)) hits.push(hit);
-          } catch (error) { if (!unavailableFs(error) && (error as { status?: number }).status !== 403) throw error; }
-        }
-        if (hits.length >= MAX_FILE_RESOLVE_MATCHES) { budget.incomplete = true; return hits; }
+function scanBareName(ctx: KernelContext, entry: RootEntry, basename: string, budget: ScanBudget): { hits: ResolvedFileMatch[]; incomplete: boolean } {
+  let cached = budget.bareCache.get(entry.root);
+  if (!cached) {
+    const byName = new Map<string, string[]>();
+    let traversalIncomplete = false;
+    const queue = [{ dir: entry.root, depth: 0 }];
+    const sensOpts = { projectScoped: entry.scope === "project" || entry.scope === "worktree" };
+    for (let i = 0; i < queue.length; i++) {
+      if (budget.visited >= MAX_FILE_RESOLVE_SCAN_ENTRIES || performance.now() >= budget.deadline) {
+        traversalIncomplete = true;
+        break;
       }
-    } catch (error) { if (!unavailableFs(error)) throw error; budget.incomplete = true; }
-    finally { handle?.closeSync(); }
+      const current = queue[i];
+      let handle: fs.Dir | undefined;
+      try {
+        const real = i === 0 ? entry.root : fs.realpathSync(current.dir);
+        if (i > 0 && (!inside(entry.root, real) || isSensitivePath(ctx, real, entry.root, sensOpts))) continue;
+        handle = fs.opendirSync(real);
+        for (;;) {
+          if (budget.visited >= MAX_FILE_RESOLVE_SCAN_ENTRIES || performance.now() >= budget.deadline) {
+            traversalIncomplete = true;
+            break;
+          }
+          const item = handle.readSync();
+          if (!item) break;
+          budget.visited++;
+          if (isIgnoredNodeFilePath(item.name) || isSensitivePathSegment(item.name, sensOpts)) continue;
+          if (item.isDirectory() && item.name.startsWith(".") && ![".syn", ".harness", ".agents"].includes(item.name)) continue;
+          const file = path.join(real, item.name);
+          if (item.isDirectory()) {
+            if (current.depth + 1 < MAX_FILE_RESOLVE_SCAN_DEPTH) queue.push({ dir: file, depth: current.depth + 1 });
+            else traversalIncomplete = true;
+          } else if (budget.wantedBareNames.has(item.name) && (item.isFile() || item.isSymbolicLink())) {
+            let bucket = byName.get(item.name);
+            if (!bucket) {
+              bucket = [];
+              byName.set(item.name, bucket);
+            }
+            if (bucket.length <= MAX_FILE_RESOLVE_MATCHES) bucket.push(file);
+          }
+        }
+      } catch (error) {
+        if (!unavailableFs(error)) throw error;
+        traversalIncomplete = true;
+      } finally {
+        handle?.closeSync();
+      }
+    }
+    cached = { incomplete: traversalIncomplete, byName };
+    budget.bareCache.set(entry.root, cached);
   }
-  return hits;
+  const bucket = cached.byName.get(basename) ?? [];
+  let nameIncomplete = cached.incomplete;
+  const hits: ResolvedFileMatch[] = [];
+  for (const file of bucket) {
+    try {
+      const hit = matchInRoot(ctx, entry, file);
+      if (hit && !hits.some((other) => other.absPath === hit.absPath)) hits.push(hit);
+    } catch (error) {
+      if (!unavailableFs(error) && (error as { status?: number }).status !== 403) throw error;
+    }
+    if (hits.length >= MAX_FILE_RESOLVE_MATCHES) {
+      if (bucket.length > MAX_FILE_RESOLVE_MATCHES) nameIncomplete = true;
+      break;
+    }
+  }
+  return { hits, incomplete: nameIncomplete };
 }
 
 function localResult(ctx: KernelContext, relativeRoots: RootEntry[][], absoluteRoots: RootEntry[][], candidate: string, budget: ScanBudget): ResolvedCandidateResult {
@@ -315,14 +521,18 @@ function localResult(ctx: KernelContext, relativeRoots: RootEntry[][], absoluteR
   const candidateGroups = absolute
     ? [...absoluteRoots, userRoots(/^\/mnt\/[a-z]\//i.test(clean)).map((root): RootEntry => ({ root, scope: "user_root" }))]
     : relativeRoots;
+  let candidateIncomplete = false;
   for (const group of candidateGroups) {
     const hits: ResolvedFileMatch[] = [];
     for (const entry of group) {
       if (entry.scope === "user_root" && !absolute) continue;
       inTree ||= inside(entry.root, path.resolve(clean));
       try {
-        const matches = bare ? scanBareName(ctx, entry, clean, budget) : [matchInRoot(ctx, entry, clean)].filter((hit): hit is ResolvedFileMatch => Boolean(hit));
-        for (const hit of matches) if (!hits.some((other) => other.absPath === hit.absPath)) hits.push(hit);
+        const scanned = bare
+          ? scanBareName(ctx, entry, clean, budget)
+          : { hits: [matchInRoot(ctx, entry, clean)].filter((hit): hit is ResolvedFileMatch => Boolean(hit)), incomplete: false };
+        if (scanned.incomplete) candidateIncomplete = true;
+        for (const hit of scanned.hits) if (!hits.some((other) => other.absPath === hit.absPath)) hits.push(hit);
         if (absolute && hits.length) break;
       } catch (error) {
         const rec = error as { code?: string; status?: number };
@@ -332,20 +542,34 @@ function localResult(ctx: KernelContext, relativeRoots: RootEntry[][], absoluteR
       }
     }
     if (hits.length) {
-      const ambiguous = hits.length > 1 || (bare && budget.incomplete);
+      const ambiguous = hits.length > 1 || (bare && candidateIncomplete);
       return { ...result, status: ambiguous ? "ambiguous" : "resolved", matches: hits.slice(0, MAX_FILE_RESOLVE_MATCHES),
-        ...(ambiguous ? { errorKind: "ambiguous_location" } : {}), ...(bare && budget.incomplete ? { incomplete: true } : {}) };
+        ...(ambiguous ? { errorKind: "ambiguous_location" } : {}), ...(bare && candidateIncomplete ? { incomplete: true } : {}) };
     }
   }
   return { ...result, status: inTree ? "missing" : "outside", errorKind: inTree ? "missing_original" : "preview_forbidden",
     errorCode: inTree ? FILE_ERROR_CODES.NOT_FOUND : FILE_ERROR_CODES.OUTSIDE_SCOPE,
     errorDetail: inTree ? "允许范围内未找到原文件" : "文件不在已登记项目、知识库或用户只读目录中",
-    ...(bare && budget.incomplete ? { incomplete: true, errorKind: "ambiguous_location" } : {}) };
+    ...(bare && candidateIncomplete ? { incomplete: true, errorKind: "ambiguous_location" } : {}) };
 }
 
 export function resolveLocalNodeFileCandidates(ctx: KernelContext, cwd: string, candidates: string[], owner?: Owner, stats = { visited: 0 }): ResolveResponse {
   ResolveFilesRequest.parse({ candidates });
-  const budget: ScanBudget = { visited: 0, deadline: performance.now() + MAX_FILE_RESOLVE_SCAN_MS, incomplete: false };
+  const wantedBareNames = new Set<string>();
+  for (const candidate of candidates) {
+    const ref = parseFileReference(candidate);
+    const clean = ref && localPath(ref.file);
+    if (clean && !path.isAbsolute(clean) && !path.win32.isAbsolute(clean) && !clean.includes("/") && !clean.includes("\\")) {
+      wantedBareNames.add(clean);
+    }
+  }
+  const budget: ScanBudget = {
+    visited: 0,
+    deadline: performance.now() + MAX_FILE_RESOLVE_SCAN_MS,
+    incomplete: false,
+    wantedBareNames,
+    bareCache: new Map(),
+  };
   const relativeRoots = orderedRoots(ctx, cwd, owner, false);
   const absoluteRoots = orderedRoots(ctx, cwd, owner, true);
   const results = candidates.map((candidate) => localResult(ctx, relativeRoots, absoluteRoots, candidate, budget));
@@ -355,10 +579,15 @@ export function resolveLocalNodeFileCandidates(ctx: KernelContext, cwd: string, 
 
 function foreignPath(ctx: KernelContext, candidate: string): string | undefined {
   const file = parseFileReference(candidate)?.file ?? candidate;
-  if (/^[a-z]:\//i.test(file) && !["win", "wsl"].includes(ctx.machine.osKind)) return "win";
+  if (isWslUncPath(file)) return ctx.machine.osKind === "wsl" ? undefined : "wsl";
+  if (/^[a-z]:\//i.test(file) && ctx.machine.osKind !== "win") return "win";
   if (/^\/Users\//.test(file) && ctx.machine.osKind !== "mac") return "mac";
-  if (/^\/mnt\/[a-z]\//i.test(file) && !["wsl", "win"].includes(ctx.machine.osKind)) return "wsl";
-  if (/^\/home\//.test(file) && !["linux", "wsl"].includes(ctx.machine.osKind)) return "linux";
+  if (/^\/mnt\/[a-z]\//i.test(file)) {
+    if (ctx.machine.osKind === "wsl") return "win";
+    if (ctx.machine.osKind !== "win") return "wsl";
+  }
+  if (/^\/home\//.test(file) && ctx.machine.osKind !== "linux" && ctx.machine.osKind !== "wsl") return "linux";
+  if (/^\/home\//.test(file) && ctx.machine.osKind === "win") return "wsl";
   return undefined;
 }
 
@@ -381,20 +610,31 @@ async function resolveRemote(ctx: KernelContext, node: ReturnType<KernelContext[
 export async function resolveNodeFileCandidates(ctx: KernelContext, cwd: string, input: ResolveRequest, owner?: Owner): Promise<ResolveResponse> {
   const req = ResolveFilesRequest.parse(input), local = resolveLocalNodeFileCandidates(ctx, cwd, req.candidates, owner);
   if (!req.allowCrossNode) return local;
-  const sourceId = req.sourceMachineId && req.sourceMachineId !== ctx.machine.machineId ? req.sourceMachineId : undefined;
+  const localConfig = ctx.nodeConfigs().find((entry) => entry.isLocal);
+  const sourceId = req.sourceMachineId && !isLocalNodeRef(req.sourceMachineId, { machineId: ctx.machine.machineId, nodeId: localConfig?.nodeId })
+    ? req.sourceMachineId.trim()
+    : undefined;
   const nodes = ctx.nodeConfigs().filter((entry) => !entry.isLocal);
   const pending = local.results.flatMap((result, index) => {
     const desiredOs = foreignPath(ctx, result.candidate);
     // A denial is final and must never be retried on another node.
     if (result.errorCode === FILE_ERROR_CODES.SENSITIVE_PATH || (!sourceId && !desiredOs) ||
         result.status === "resolved" || result.status === "ambiguous" || !parseFileReference(result.candidate)) return [];
-    return [{ result, index, targets: nodes.filter((entry) => {
-      if (sourceId) return entry.nodeId === sourceId;
-      const status = ctx.lastNodeStatus.find((s) => s.nodeId === entry.nodeId);
-      if (status?.online === false) return false;
-      if (!status?.osKind) return true;
-      return status.osKind === desiredOs || ((desiredOs === "win" || desiredOs === "linux") && status.osKind === "wsl");
-    }) }];
+    let targets: typeof nodes;
+    if (sourceId) {
+      const matched = resolvePeerNodeByIdentity(nodes, ctx.lastNodeStatus, sourceId);
+      targets = matched ? [matched.node] : [];
+    } else {
+      targets = nodes.filter((entry) => {
+        const status = ctx.lastNodeStatus.find((s) => s.nodeId === entry.nodeId);
+        if (status?.online === false) return false;
+        if (!status?.osKind) return true;
+        return status.osKind === desiredOs
+          || ((desiredOs === "win" || desiredOs === "linux") && status.osKind === "wsl")
+          || (desiredOs === "wsl" && status.osKind === "win");
+      });
+    }
+    return [{ result, index, targets }];
   });
   // One bounded, read-only request per paired node for the whole candidate batch.
   const batches = await Promise.all(nodes.map(async (node) => {
@@ -434,7 +674,8 @@ function scopeRoots(ctx: KernelContext, scope: FileAccessScope, owner: Owner): R
 }
 
 export function openNodeFile(ctx: KernelContext, req: NodeFileOpenRequest) {
-  if (isSensitivePath(ctx, req.path)) throw sensitiveError();
+  const projectScoped = req.scope === "project" || req.scope === "worktree";
+  if (isSensitivePath(ctx, req.path, undefined, { projectScoped })) throw sensitiveError();
   const parsed = parseFileReference(req.path), ref = parsed && localPath(parsed.file);
   if (!ref) throw fileError(403, "文件路径格式无效或越界", FILE_ERROR_CODES.OUTSIDE_SCOPE);
   const roots = scopeRoots(ctx, req.scope, req), absolute = path.isAbsolute(ref) || path.win32.isAbsolute(ref);
@@ -443,7 +684,7 @@ export function openNodeFile(ctx: KernelContext, req: NodeFileOpenRequest) {
     const candidate = absolute ? path.resolve(ref) : path.resolve(entry.root, ref);
     if (!inside(entry.root, candidate)) continue;
     inTree = true;
-    const opened = safeOpen(ctx, entry.root, candidate);
+    const opened = safeOpen(ctx, entry.root, candidate, entry.scope);
     if (opened) return { ...opened, root: entry.root, scope: entry.scope };
   }
   throw fileError(inTree || !roots.length ? 404 : 403, inTree || !roots.length ? "允许范围内未找到原文件" : "文件不在指定只读范围内",
@@ -454,7 +695,7 @@ export function nodeFileVersion(st: fs.Stats) {
   return createHash("sha256").update([st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(":")).digest("hex");
 }
 
-const formats: Record<string, [ExtendedFilePreviewResponse["kind"], string]> = {
+export const FILE_PREVIEW_FORMATS: Record<string, [ExtendedFilePreviewResponse["kind"], string]> = {
   md: ["markdown", "text/markdown"], mdx: ["markdown", "text/markdown"], pdf: ["pdf", "application/pdf"],
   png: ["image", "image/png"], jpg: ["image", "image/jpeg"], jpeg: ["image", "image/jpeg"], gif: ["image", "image/gif"],
   webp: ["image", "image/webp"], svg: ["image", "image/svg+xml"], avif: ["image", "image/avif"], bmp: ["image", "image/bmp"],
@@ -466,7 +707,10 @@ const formats: Record<string, [ExtendedFilePreviewResponse["kind"], string]> = {
   docx: ["binary", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"], zip: ["binary", "application/zip"],
 };
 
-function assertUnchanged(opened: ReturnType<typeof openNodeFile>, version = nodeFileVersion(opened.st)) {
+export function assertOpenFileUnchanged(
+  opened: { fd: number; st: fs.Stats; absPath: string; root: string },
+  version = nodeFileVersion(opened.st),
+) {
   const checked = fs.realpathSync(opened.absPath);
   if (!inside(opened.root, checked) || nodeFileVersion(fs.fstatSync(opened.fd)) !== version || nodeFileVersion(fs.statSync(checked)) !== version)
     throw httpError(409, "来源文件已变化，请重新打开后复制");
@@ -485,7 +729,7 @@ function readBytes(fd: number, size: number, offset = 0) {
 export function readNodeFilePreview(ctx: KernelContext, scope: FileAccessScope, nodePath: string) {
   const opened = openNodeFile(ctx, { scope, path: nodePath });
   try {
-    const known = formats[path.extname(opened.absPath).slice(1).toLowerCase()];
+    const known = FILE_PREVIEW_FORMATS[path.extname(opened.absPath).slice(1).toLowerCase()];
     const bytes = readBytes(opened.fd, !known || ["text", "markdown"].includes(known[0]) ? Math.min(opened.st.size, 2 * 1024 * 1024) : 0);
     let format = known;
     if (!format) {
@@ -494,7 +738,7 @@ export function readNodeFilePreview(ctx: KernelContext, scope: FileAccessScope, 
       catch { binary = true; }
       format = binary ? ["binary", "application/octet-stream"] : ["text", "text/plain"];
     }
-    assertUnchanged(opened);
+    assertOpenFileUnchanged(opened);
     const [kind, mimeType] = format, isText = kind === "text" || kind === "markdown";
     const preview: ExtendedFilePreviewResponse & { absPath: string; nodePath: string } = {
       kind, mimeType, relPath: opened.relPath, absPath: opened.absPath, nodePath: opened.absPath, scope, sizeBytes: opened.st.size,
@@ -510,19 +754,28 @@ export function readNodeFileRaw(ctx: KernelContext, scope: FileAccessScope, node
   try {
     if (opened.st.size > MAX_RAW_PREVIEW_BYTES) throw httpError(413, "文件超过 32 MiB，请使用分片读取");
     const bytes = readBytes(opened.fd, opened.st.size);
-    assertUnchanged(opened);
-    const mimeType = formats[path.extname(opened.absPath).slice(1).toLowerCase()]?.[1] ?? "application/octet-stream";
+    assertOpenFileUnchanged(opened);
+    const mimeType = FILE_PREVIEW_FORMATS[path.extname(opened.absPath).slice(1).toLowerCase()]?.[1] ?? "application/octet-stream";
     return { bytes, mimeType, fileVersion: nodeFileVersion(opened.st), absPath: opened.absPath };
   } finally { fs.closeSync(opened.fd); }
+}
+
+export function readOpenedFileChunk(
+  opened: Pick<OpenedScopedFile, "fd" | "st" | "absPath" | "root">,
+  offset: number,
+  version: string | null,
+) {
+  if (!version || !Number.isSafeInteger(offset) || offset < 0) throw httpError(400, "无效的复制位置");
+  if (nodeFileVersion(opened.st) !== version || offset > opened.st.size) throw httpError(409, "来源文件已变化，请重新打开后复制");
+  const bytes = readBytes(opened.fd, Math.min(FILE_CHUNK_BYTES, opened.st.size - offset), offset);
+  assertOpenFileUnchanged(opened, version);
+  return { bytes, transferCap: version };
 }
 
 export function readNodeFileChunk(ctx: KernelContext, scope: FileAccessScope, nodePath: string, offset: number, version: string | null) {
   if (!version || !Number.isSafeInteger(offset) || offset < 0) throw httpError(400, "无效的复制位置");
   const opened = openNodeFile(ctx, { scope, path: nodePath });
   try {
-    if (nodeFileVersion(opened.st) !== version || offset > opened.st.size) throw httpError(409, "来源文件已变化，请重新打开后复制");
-    const bytes = readBytes(opened.fd, Math.min(FILE_CHUNK_BYTES, opened.st.size - offset), offset);
-    assertUnchanged(opened, version);
-    return { bytes, sha256: createHash("sha256").update(bytes).digest("hex"), transferCap: version };
+    return readOpenedFileChunk(opened, offset, version);
   } finally { fs.closeSync(opened.fd); }
 }

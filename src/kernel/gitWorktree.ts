@@ -72,16 +72,77 @@ function worktreeSubdirPrefix(wt: Pick<WorktreeMeta, "subdir">) {
   const normalized = (wt.subdir ?? "").replace(/\\/g, "/");
   return normalized && !normalized.endsWith("/") ? `${normalized}/` : normalized;
 }
-async function changedPaths(cwd: string) {
-  const rows = (await git(cwd,"status","--porcelain","-z","--untracked-files=all")).split("\0");
-  const paths: string[] = [];
-  for (let i=0;i<rows.length;i++) {
-    const row=rows[i]; if (!row) continue;
-    paths.push(row.slice(3));
-    if (/R|C/.test(row.slice(0,2)) && rows[i+1]) paths.push(rows[++i]);
+const rebuildable = /(?:^|\/)(?:node_modules|\.next|\.turbo|\.cache|\.vite|__pycache__|dist|coverage|target|build)\//;
+type CleanupSafety = {
+  safe: boolean; reason?: string; dirtyFiles: string[]; aheadCount: number; main?: string;
+};
+
+/** Without sidecar metadata compare HEAD to the primary checkout, never to the worktree itself. */
+export async function assessWorktreeCleanupSafety(
+  dir: string, wt?: WorktreeMeta,
+  options: {
+    run?: (cwd: string, args: string[]) => Promise<string>;
+    migrated?: ReadonlySet<string>;
+    discard?: boolean;
+    checkUnmergedCommits?: boolean;
+  } = {},
+): Promise<CleanupSafety> {
+  const dirtyFiles: string[] = [];
+  let aheadCount = 0;
+  const run = options.run ?? ((cwd: string, args: string[]) => git(cwd, ...args));
+  const unsafe = (reason: string) => ({ safe: false, reason, dirtyFiles, aheadCount });
+  try {
+    if (!fs.lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false })?.isFile())
+      return unsafe("工作副本缺少有效 .git 登记");
+    const records = (await run(dir, ["worktree", "list", "--porcelain", "-z"])).split("\0\0").map(row => row.split("\0"));
+    const main = records[0]?.[0]?.slice("worktree ".length);
+    const own = records.slice(1).find(row => row[0] === "worktree " + path.resolve(dir).replaceAll(path.sep, "/"));
+    if (!main || !path.isAbsolute(main) || !own || own.some(line => /^locked(?: |$)/.test(line)))
+      return unsafe("工作副本未登记或已锁定");
+    if (wt && !own.includes("branch refs/heads/" + wt.branch)) return unsafe("工作副本分支已变化");
+    const rows = (await run(dir, ["status", "--porcelain=v1", "--ignored", "--untracked-files=all", "-z"])).split("\0");
+    let attachments = false, ignored = false;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row) continue;
+      const file = row.slice(3);
+      if (options.migrated?.has(file) && /^(?:!!|\?\?) /.test(row)) continue;
+      if (row.startsWith("!! ") && /(?:^|\/)cache\.tmp$/.test(file)) continue;
+      if (/(?:^|\/)\.syn\/attachments(?:\/|$)/.test(file)) {
+        attachments = true;
+      } else if (row.startsWith("!! ")) {
+        if (rebuildable.test(file)) continue;
+        ignored = true;
+      }
+      dirtyFiles.push(file);
+      if (/[RC]/.test(row.slice(0, 2))) i++;
+    }
+    if (attachments) return unsafe("工作副本的附件目录中有未迁移文件，已保留副本，请先合并聊天附件或移走本地文件");
+    if (ignored) return unsafe("工作副本含被 Git 忽略的本地文件，请先移走");
+    if (options.discard) return { safe: true, main, dirtyFiles, aheadCount };
+    if (dirtyFiles.length) return unsafe("工作副本有未提交改动");
+    const hasNamedBranch = own.some((line) => line.startsWith("branch refs/heads/"));
+    if (options.checkUnmergedCommits !== false || !hasNamedBranch) {
+      if (!hasNamedBranch) {
+        const containing = (await run(dir, ["for-each-ref", "--format=%(refname:short)", "--contains", "HEAD", "refs/heads/"])).trim();
+        if (!containing) return unsafe("工作副本处于游离提交且含独有未合并提交");
+      } else {
+        const base = wt ? "refs/heads/" + wt.baseBranch : records[0].find(line => line.startsWith("HEAD "))?.slice(5);
+        if (!base) return unsafe("无法核实主仓提交");
+        aheadCount = Number((await run(dir, ["rev-list", "--count", base + "..HEAD"])).trim() || NaN);
+        if (aheadCount !== 0) return unsafe("工作副本含未合并提交");
+      }
+    }
+    return { safe: true, main, dirtyFiles, aheadCount };
+  } catch {
+    return unsafe("无法安全核实工作副本状态");
   }
-  return paths;
 }
+
+export async function pruneWorktrees(main: string) {
+  await git(main, "worktree", "prune");
+}
+
 async function nonAttachmentDirtyPaths(cwd: string, subdir = "") {
   const prefix = worktreeSubdirPrefix({ subdir });
   const rows = (await git(cwd,"status","--porcelain","-z","--untracked-files=all")).split("\0");
@@ -275,13 +336,16 @@ export async function guardThreadWorktree(
 ) {
   const wt = meta.requireReadable().threads[threadId]?.worktree;
   if (wt?.status !== "active") return;
-  if (!cleanup || (await worktreeStatus(cleanup.cwd, wt)).hasUnmergedChanges)
+  if (!cleanup) throw httpError(409, "请先合并或丢弃工作副本，再删除或归档对话");
+  if (fs.existsSync(wt.path)) {
+    const assessment = await assessWorktreeCleanupSafety(wt.path, wt);
+    if (!assessment.safe) throw httpError(409, assessment.reason + "，请先合并或丢弃工作副本");
+  } else if ((await worktreeStatus(cleanup.cwd, wt)).hasUnmergedChanges) {
     throw httpError(409, "请先合并或丢弃工作副本，再删除或归档对话");
-  // "git status" / non-attachment status is clean even when automatic removal would destroy chat uploads.
-  if ((await untrackedManagedAttachments(wt)).length)
-    throw httpError(409, "工作副本中有未合并的聊天附件，请先点「合并回去」保存附件，或明确丢弃副本");
+  }
   if (cleanup.dryRun) return;
-  await discardWorktree(cleanup.cwd, wt);
+  if (fs.existsSync(wt.path)) await removeOwned(cleanup.cwd, wt, false);
+  else await discardWorktree(cleanup.cwd, wt);
   meta.setWorktree(threadId, { ...wt, status: "discarded", discardedAt: new Date().toISOString() });
 }
 
@@ -297,31 +361,22 @@ async function removeOwned(cwd: string, wt: WorktreeMeta, force: boolean) {
   if ((own && !own.includes(ref)) || (!own && fs.existsSync(target)) ||
       records.some(fields=>fields !== own && fields.includes(ref))) throw httpError(409,"工作副本归属已变化");
   const tip = await branchCommit(cwd, wt.branch);
-  if (!force && tip) {
+  if (wt.status === "merged" && tip) {
     // Older merged sidecars did not record the worktree tip. Only accept the exact merge parent.
     const expected = wt.mergedBranchCommit ?? (wt.mergeCommit && await maybe(cwd,"rev-parse","--verify",wt.mergeCommit+"^2"));
     if (tip !== expected) throw httpError(409,"分支在合并后已变化");
   }
-  if (own && !force) {
-    let preserved: string[];
-    try { preserved = await keepLocalAttachments(cwd, wt); }
-    catch (err) { throw httpError(409, `聊天附件未保存到主项目，已保留工作副本：${(err as Error).message}`); }
-    if (preserved.length) {
-      const prefix = worktreeSubdirPrefix(wt);
-      const preservedWtRels = new Set(preserved.map((rel) => `${prefix}${rel}`));
-      const rawDirty = await changedPaths(wt.path);
-      if (rawDirty.every((file) => preservedWtRels.has(file))) {
-        const source = path.resolve(wt.path, wt.subdir ?? "");
-        for (const rel of preserved) {
-          fs.rmSync(path.join(source, rel), { force: true });
-        }
-        for (const dir of [path.join(source, ".syn", "attachments"), path.join(source, ".syn")]) {
-          if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() && fs.readdirSync(dir).length === 0) {
-            fs.rmdirSync(dir);
-          }
-        }
-      }
+  if (own && fs.existsSync(target)) {
+    let preserved: string[] = [];
+    if (wt.status === "merged") {
+      try { preserved = await keepLocalAttachments(cwd, wt); }
+      catch (err) { throw httpError(409, `聊天附件未保存到主项目，已保留工作副本：${(err as Error).message}`); }
     }
+    const prefix = worktreeSubdirPrefix(wt);
+    const migrated = new Set(preserved.map(rel => prefix + rel));
+    const safety = await assessWorktreeCleanupSafety(target, wt, { migrated, discard: force });
+    if (!safety.safe) throw httpError(409, safety.reason ?? "无法确认清理安全");
+    for (const file of migrated) fs.rmSync(path.join(target, file), { force: true });
   }
   if (own) await git(cwd,"worktree","remove",...(force ? ["--force"] : []),target);
   if (tip) await git(cwd,"branch",force ? "-D" : "-d",wt.branch);

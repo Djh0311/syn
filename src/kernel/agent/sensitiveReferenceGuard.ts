@@ -1,10 +1,11 @@
+import { isSafePureLaborWorkflow } from "../memory/workflows";
+import { httpError } from "../db";
 import fs from "node:fs";
 import path from "node:path";
-import { evaluateProjectSensitivity } from "../../shared/projectSensitivity";
 import type { ProjectRecord, QueueMessageRequest, ThreadRecord, TranscriptItem } from "../../shared/protocol";
 import type { Entry } from "../acpEntries";
 import {
-  assertEntryModelEnabled,
+  assertEntryModelEnabled, isPureLaborCatalogModel, evaluateResolvedProjectSensitivity,
   type ModelEnablementCheckOptions,
   type SensitiveSourceDescriptor,
 } from "../gateway/modelEnablementGuard";
@@ -26,6 +27,7 @@ interface ThreadMetaSensitivitySlice {
 }
 
 export interface ThreadSensitivityContext {
+  workflows?: { listWorkflows(): { items: import("../../shared/protocol").WorkflowItem[] } };
   db: {
     project(id: string): ProjectRecord;
     projects?: () => ProjectRecord[];
@@ -341,6 +343,10 @@ function makeSourceCollector(ctx: ThreadSensitivityContext, excludeProjectId?: s
       const items = readTranscriptItemsSafe(ctx, thread.threadId);
       for (const item of items) {
         if (item.type !== "user") continue;
+        for (const workflow of item.workflows ?? []) {
+          const separator = workflow.id.indexOf(":");
+          if (separator > 0) pushProject(workflow.id.slice(0, separator), "历史工作流");
+        }
         for (const ref of item.referencedThreads ?? []) {
           if (ref.projectId) {
             pushProject(ref.projectId, `历史引用 · ${ref.title}`);
@@ -450,7 +456,8 @@ export function evaluateThreadSensitivity(
   threadOrId: ThreadRecord | string,
   opts?: {
     referenced?: readonly ThreadRecord[];
-    customSensitivePatterns?: readonly string[] | null;
+    text?: string;
+    workflowIds?: readonly string[];
   },
 ): ThreadSensitivityResult {
   const thread = typeof threadOrId === "string" ? readThreadSafe(ctx, threadOrId) : threadOrId;
@@ -459,7 +466,12 @@ export function evaluateThreadSensitivity(
   }
   const kbDir = resolveKbDir(ctx);
   const primaryProj = readProjectSafe(ctx, thread.projectId);
-  const report = collectThreadSensitiveReport(ctx, thread, opts?.referenced);
+  const referenced = [...(opts?.referenced ?? [])];
+  for (const match of opts?.text?.matchAll(THREAD_REFERENCE_RE) ?? []) {
+    const ref = readThreadSafe(ctx, match[1]);
+    if (ref) referenced.push(ref);
+  }
+  const report = collectThreadSensitiveReport(ctx, thread, referenced);
   const additionalSources = report.sources;
   const allSources: SensitiveSourceDescriptor[] = [
     ...(primaryProj
@@ -468,11 +480,20 @@ export function evaluateThreadSensitivity(
     ...additionalSources,
   ];
 
-  const primaryEval = evaluateProjectSensitivity({
+  if (opts?.workflowIds?.length) {
+    const items = ctx.workflows?.listWorkflows().items ?? [];
+    for (const id of opts.workflowIds) {
+      const item = items.find((w) => w.id === id);
+      if (!item || !isSafePureLaborWorkflow(item)) {
+        return { sensitive: true, reason: "纯苦力仅允许脱敏通用工作流", sources: allSources };
+      }
+    }
+  }
+  const primaryEval = evaluateResolvedProjectSensitivity({
     projectName: primaryProj?.name,
     projectCwd: primaryProj?.cwd,
+    dataDir: ctx.dir,
     kbDir,
-    customSensitivePatterns: opts?.customSensitivePatterns,
   });
   if (primaryEval.sensitive) {
     return {
@@ -490,11 +511,11 @@ export function evaluateThreadSensitivity(
   }
   for (const source of additionalSources) {
     if (source.label === TRUNCATED_LINEAGE_REASON) continue;
-    const srcEval = evaluateProjectSensitivity({
+    const srcEval = evaluateResolvedProjectSensitivity({
       projectName: source.projectName,
       projectCwd: source.projectCwd,
+      dataDir: ctx.dir,
       kbDir,
-      customSensitivePatterns: opts?.customSensitivePatterns,
     });
     if (srcEval.sensitive) {
       const baseReason = srcEval.reason ?? "敏感项目默认禁用外部高危「纯苦力」公益站模型";
@@ -552,7 +573,7 @@ export function assertTurnModelAllowedWithReferences(
   host: EngineHost,
   thread: ThreadRecord,
   entry: Entry,
-  req: Pick<QueueMessageRequest, "modelId" | "effort">,
+  req: Pick<QueueMessageRequest, "modelId" | "effort" | "workflowIds">,
   referenced: readonly ThreadRecord[],
 ): void {
   const liveSessionModel = entry.id !== "lenny" ? host.sessions.get(thread.threadId)?.model : undefined;
@@ -562,7 +583,14 @@ export function assertTurnModelAllowedWithReferences(
       : (thread.modelId ?? liveSessionModel ?? entry.defaultModelId);
   if (!modelToCheck) return;
   const effort = req.effort ?? host.meta.read().threads[thread.threadId]?.effort;
-  assertEntryModelEnabled(entry, modelToCheck, buildThreadGuardOptions(host, thread, effort, referenced));
+  const guard = buildThreadGuardOptions(host, thread, effort, referenced);
+  assertEntryModelEnabled(entry, modelToCheck, guard);
+  if (req.workflowIds?.length && isPureLaborCatalogModel(modelToCheck, guard)) {
+    const items = host.getStartupContextProvider()?.resolveWorkflows?.(thread.threadId, req.workflowIds) ?? [];
+    if (req.workflowIds.some((id) => !items.some((item) => item.id === id && isSafePureLaborWorkflow(item)))) {
+      throw httpError(403, "纯苦力仅允许脱敏通用工作流");
+    }
+  }
 }
 
 export function collectParentChainSensitiveSources(
@@ -633,7 +661,7 @@ export function assertThreadNotBypassingSensitivity(
     nextParentThreadId?: string | null;
   },
 ): void {
-  const modelToCheck = params.modelId ?? params.thread.modelId;
+  const modelToCheck = params.modelId ?? params.thread.modelId ?? params.entry.defaultModelId;
   if (!modelToCheck) return;
   const baseGuard = buildThreadGuardOptions(ctx, params.thread, params.effort);
   const nextParentSources = params.nextParentThreadId

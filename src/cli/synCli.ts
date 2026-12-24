@@ -26,8 +26,6 @@ import { invoke, resolveDoctorTarget, stampMessageInvocationInput, capabilityToo
 import { runManusCli } from "./manusCli";
 import { runBrowserCli } from "./browserCli";
 
-const CURRENT_DB_SCHEMA_VERSION = 1;
-
 function isReadOnlyMachine(dir: string = defaultDataDir()): boolean {
   if (process.env.SYN_V2_READONLY_MACHINE === "1") return true;
   if (isGatewayReadOnly(dir)) return true;
@@ -390,8 +388,7 @@ async function main() {
           result = getBackupStatus({ dataDir, destDir: values.dest, verify: values.verify });
           if (result.integrityOk === false) process.exitCode = 1;
           break;
-        case "backup restore": result = restoreBackup({ dataDir, backupDir: values.from,
-          maxSupportedDbVersion: CURRENT_DB_SCHEMA_VERSION }); break;
+        case "backup restore": result = restoreBackup({ dataDir, backupDir: values.from }); break;
         case "upgrade status": result = { ...readUpgradeState(dataDir), installedVersions: listInstalledVersions(dataDir) }; break;
         case "upgrade stage": result = stageVersion({ dataDir, version: required(values.version, "version"),
           sourceDir: required(values.from, "from"), overwrite: values.overwrite }); break;

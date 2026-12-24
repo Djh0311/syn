@@ -637,10 +637,15 @@ async function ignoredUpload(subdir = "") {
   return { c, cwd, f, p, t, dest, source, image, relPath, target:path.join(dest,relPath) };
 }
 
-test.each([false,true])("交接后合并，Git 忽略的聊天图片不进提交，仍可从两条对话打开，自动清理 %s",async auto=>{
+test.each([false,true])("交接后合并，Git 忽略的聊天图片不进提交，未迁移个人文件阻止静默删副本，自动清理 %s",async auto=>{
+  // 旧预期：.syn/attachments/个人资料.txt 不迁入主仓但合并清理仍静默删光整个 worktree（真实丢失用户文件）
+  // 新预期：① 托管聊天图片迁回主仓，个人资料.txt 不迁入主仓；② 个人资料.txt 仍在副本内时拒绝静默删除（cleanupStatus: "failed"，副本与文件均保留）；
+  //        ③ 移走个人资料.txt 后再次 cleanupThreadWorktree 返回 cleanupStatus: "cleaned" 并安全清理副本。
+  // 依据：Astra R1 B02 & B-P1-11
   const {c,cwd,p,t,dest,source,image,relPath}=await ignoredUpload(auto?"子项目/a b":"");
   const other=path.join(".syn","attachments","个人资料.txt");
-  fs.writeFileSync(path.join(source,other),"private");
+  const otherPath=path.join(source,other);
+  fs.writeFileSync(otherPath,"private");
   const next=await c.handoffThread(t.threadId,{agentId:"lenny"});
   const check=async()=>{
     for(const threadId of [t.threadId,next.threadId]){
@@ -649,14 +654,19 @@ test.each([false,true])("交接后合并，Git 忽略的聊天图片不进提交
     }
   };
   await check();
-  expect(await c.mergeThreadWorktree(next.threadId,auto)).toMatchObject({ok:true,cleanupStatus:auto?"cleaned":"pending"});
+  expect(await c.mergeThreadWorktree(next.threadId,auto)).toMatchObject({ok:true,cleanupStatus:auto?"failed":"pending"});
   await check();
-  if(!auto)expect(await c.cleanupThreadWorktree(next.threadId)).toMatchObject({ok:true,cleanupStatus:"cleaned"});
-  expect(fs.existsSync(t.worktree!.path)).toBe(false);
+  if(!auto)expect(await c.cleanupThreadWorktree(next.threadId)).toMatchObject({cleanupStatus:"failed"});
+  expect(fs.existsSync(t.worktree!.path)).toBe(true);
+  expect(fs.readFileSync(otherPath,"utf8")).toBe("private");
   expect(fs.existsSync(path.join(dest,other))).toBe(false);
   expect(fs.readFileSync(path.join(dest,"交接.md"),"utf8")).toBe("本次工作");
   expect(git(cwd,"ls-files")).not.toContain(".syn/attachments/");
   expect(git(cwd,"status","--porcelain")).toBe("");
+  // Move user's personal file away; cleanup must now succeed cleanly.
+  fs.rmSync(otherPath);
+  expect(await c.cleanupThreadWorktree(next.threadId)).toMatchObject({ok:true,cleanupStatus:"cleaned"});
+  expect(fs.existsSync(t.worktree!.path)).toBe(false);
   await check();
   await c.deleteThread(next.threadId);
   expect(Buffer.from((await c.getFileRaw(p.projectId,relPath,undefined,t.threadId)).data).equals(image)).toBe(true);

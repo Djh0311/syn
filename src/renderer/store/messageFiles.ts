@@ -4,6 +4,7 @@ import {
   type MessageFileErrorKind,
   type ResolveFilesResponse,
 } from "../../shared/fileLinkProtocol";
+import { findNodeStatusByIdentity } from "../../shared/nodeIdentity";
 import { RemoteHttpError } from "../../shared/remoteClient";
 import { client, openFilePreview, resolveProjectFiles, type NodeView } from "./workbenchStore";
 
@@ -47,15 +48,20 @@ export function resolveMessageOriginNodeId(
 ): { nodeId: string | null; offline: boolean } {
   const wantedNode = origin.nodeId?.trim() || "";
   const wantedMachine = origin.machineId?.trim() || "";
-  const explicitNode = wantedNode ? nodes.find((n) => n.nodeId === wantedNode) : undefined;
+  const normalized = nodes.map((n) => ({
+    ...n,
+    online: !isNodeExplicitlyOffline(n.status),
+  }));
+  const explicitNode = wantedNode ? normalized.find((n) => n.nodeId === wantedNode) : undefined;
   if (explicitNode && (!wantedMachine || !explicitNode.machineId || explicitNode.machineId === wantedMachine)) {
-    return { nodeId: explicitNode.nodeId, offline: isNodeExplicitlyOffline(explicitNode.status) };
+    return { nodeId: explicitNode.nodeId, offline: !explicitNode.online };
   }
   if (wantedMachine) {
-    const matches = nodes.filter((n) => n.machineId === wantedMachine);
-    const chosen = matches.find((n) => !isNodeExplicitlyOffline(n.status)) ?? matches[0];
-    if (chosen) {
-      return { nodeId: chosen.nodeId, offline: isNodeExplicitlyOffline(chosen.status) };
+    // Sort online matches first so single-source findNodeStatusByIdentity prefers a live node.
+    const ordered = [...normalized].sort((a, b) => Number(b.online) - Number(a.online));
+    const chosen = findNodeStatusByIdentity(ordered, wantedMachine);
+    if (chosen && chosen.machineId === wantedMachine) {
+      return { nodeId: chosen.nodeId, offline: !chosen.online };
     }
     return { nodeId: null, offline: true };
   }
@@ -132,20 +138,6 @@ export function classifyMessageFileError(
       detail: worktreeDetail ?? "来源节点上的原文件可能已被移动、重命名或删除，请提供该节点上的新路径",
     };
   }
-  if (
-    isNodeExplicitlyOffline(opts?.nodeStatus) ||
-    httpStatus === 401 ||
-    httpStatus === 502 ||
-    httpStatus === 503 ||
-    httpStatus === 504 ||
-    /offline|unreachable|econnrefused|fetch|network|timeout|超时|离线|无法连接/i.test(msg)
-  ) {
-    return {
-      kind: "node_offline",
-      label: "来源设备离线",
-      detail: httpStatus === 401 ? "来源设备连接凭证已失效，请在「设置 → 机器」里重新连接" : "来源设备当前未连接，连上后可重试",
-    };
-  }
   return {
     kind: "missing_original",
     label: "原件已移走",
@@ -181,8 +173,7 @@ export async function openMessageFileTarget(target: OpenMessageFileTargetInput):
     if (desktop?.spotlightOpenFile) {
       await desktop.spotlightOpenFile({
         nodeId,
-        // The existing desktop IPC requires an owner key, even for a node-only drawer.
-        projectId: target.projectId || nodeId,
+        projectId: target.projectId ?? "",
         ...nodeFields,
         relPath: target.relPath,
         ...(target.threadId !== undefined ? { threadId: target.threadId } : {}),
