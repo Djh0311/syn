@@ -360,6 +360,8 @@ export async function runWslDetachedSwitch(opts: WslSwitchOptions): Promise<WslS
   const needsApply = Boolean(sourceDir) || (stagedExists && activeVersion !== opts.targetVersion);
 
   await opts.beforeSwitch?.();
+  // The data schema can change during the idle wait.
+  if (opts.beforeSwitch) assertDowngradeDataCompatible({ targetVersion: opts.targetVersion, dataDir });
   if (needsApply) {
     try {
       await opts.onStep?.(

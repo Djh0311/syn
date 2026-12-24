@@ -566,6 +566,10 @@ export async function runMacDetachedSwitch(opts: MacSwitchOptions): Promise<MacS
     await execFn("codesign", ["--verify", "--deep", "--strict", nextAppPath], { timeoutMs: 30_000 });
     steps.push("codesign:verify");
     await opts.beforeSwitch?.();
+    if (opts.beforeSwitch && opts.dataDir) {
+      assertDowngradeDataCompatible({ targetVersion: opts.targetVersion, dataDir: opts.dataDir });
+      await execFn("codesign", ["--verify", "--deep", "--strict", nextAppPath], { timeoutMs: 30_000 });
+    }
   } catch (err) {
     if (fsOps.existsSync(nextAppPath)) { fsOps.rmSync(nextAppPath, { recursive: true, force: true }); steps.push("cleanup:next"); }
     return baseFail(err instanceof Error ? err.message : String(err));

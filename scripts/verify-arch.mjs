@@ -22,6 +22,7 @@ import {
   checkSingleBotChatController,
   checkUpgradeArtifactConsistency,
 } from "./verify-arch-v038.mjs";
+import { checkV0316 } from "./verify-arch-v0316.mjs";
 
 const ALL_RULES = [
   "l0",
@@ -40,6 +41,9 @@ const ALL_RULES = [
   "single-alert-engine",
   "no-first-run-prepare",
   "no-new-empty-catch",
+  "no-unguarded-exec-or-open",
+  "single-sensitive-and-auth-gate",
+  "protocol-schema-ssot",
   "file-size-ratchet",
   "single-writer-boundaries",
   "no-private-hardcoding",
@@ -424,10 +428,8 @@ function scanSource(text) {
           i += 2;
           continue;
         }
-        if (c === 10) {
-          line++;
-          break;
-        }
+        // The outer loop consumes this newline (e.g. a quote in a regexp).
+        if (c === 10) break;
         if (hasEscape) val += text[i];
         i++;
       }
@@ -1914,6 +1916,8 @@ export function runVerifyArch(repoRoot = process.cwd(), argv = process.argv.slic
   if (activeRules.has("upgrade-artifact-consistency")) {
     checkUpgradeArtifactConsistency(v038Ctx);
   }
+
+  checkV0316(v038Ctx, activeRules);
 
   const elapsedMs = Math.round(performance.now() - started);
   return {

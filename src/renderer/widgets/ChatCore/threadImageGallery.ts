@@ -24,6 +24,125 @@ export interface ThreadGalleryImage {
 
 export interface ThreadGalleryContext { nodeId: string; projectId: string; threadId: string }
 
+/** Strip fenced Markdown code blocks (``` or ~~~) while preserving line structure for plain-text parsing. */
+function stripMarkdownCodeFences(text: string): string {
+  const lines = text.split(/\r?\n/);
+  const out: string[] = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+  for (const line of lines) {
+    const trimmed = line.trimStart();
+    if (!fenceChar) {
+      const open = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (open) {
+        fenceChar = open[1][0] as "`" | "~";
+        fenceLen = open[1].length;
+        continue;
+      }
+      out.push(line);
+    } else {
+      const closeRe = new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`);
+      if (closeRe.test(trimmed)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+  }
+  return out.join("\n");
+}
+
+/** Extract Markdown image references supporting angle-bracket paths and balanced parentheses in paths. */
+function extractMarkdownImages(text: string, onImage: (target: string, alt: string) => void): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const start = text.indexOf("![", i);
+    if (start < 0) {
+      out += text.slice(i);
+      break;
+    }
+    const altEnd = text.indexOf("](", start + 2);
+    if (altEnd < 0) {
+      out += text.slice(i);
+      break;
+    }
+    const alt = text.slice(start + 2, altEnd);
+    let pos = altEnd + 2;
+    while (pos < text.length && /\s/.test(text[pos])) pos++;
+    let target = "";
+    let closed = false;
+    if (text[pos] === "<") {
+      const gt = text.indexOf(">", pos + 1);
+      if (gt >= 0) {
+        target = text.slice(pos + 1, gt);
+        let after = gt + 1;
+        while (after < text.length && /\s/.test(text[after])) after++;
+        if (text[after] === '"' || text[after] === "'") {
+          const q = text[after];
+          const qEnd = text.indexOf(q, after + 1);
+          if (qEnd >= 0) after = qEnd + 1;
+        }
+        while (after < text.length && /\s/.test(text[after])) after++;
+        if (text[after] === ")") {
+          out += text.slice(i, start) + " ";
+          onImage(target, alt);
+          i = after + 1;
+          closed = true;
+        }
+      }
+    } else {
+      let depth = 0;
+      let cursor = pos;
+      while (cursor < text.length) {
+        const ch = text[cursor];
+        if (ch === "(") {
+          depth++;
+          cursor++;
+        } else if (ch === ")") {
+          if (depth === 0) {
+            target = text.slice(pos, cursor).trim();
+            closed = true;
+            out += text.slice(i, start) + " ";
+            onImage(target, alt);
+            i = cursor + 1;
+            break;
+          }
+          depth--;
+          cursor++;
+        } else if (/\s/.test(ch)) {
+          const maybeTarget = text.slice(pos, cursor);
+          let after = cursor;
+          while (after < text.length && /\s/.test(text[after])) after++;
+          if (text[after] === '"' || text[after] === "'") {
+            const q = text[after];
+            const qEnd = text.indexOf(q, after + 1);
+            if (qEnd >= 0) {
+              after = qEnd + 1;
+              while (after < text.length && /\s/.test(text[after])) after++;
+            }
+          }
+          if (text[after] === ")") {
+            target = maybeTarget;
+            closed = true;
+            out += text.slice(i, start) + " ";
+            onImage(target, alt);
+            i = after + 1;
+            break;
+          }
+          break;
+        } else {
+          cursor++;
+        }
+      }
+    }
+    if (!closed) {
+      out += text.slice(i, start + 2);
+      i = start + 2;
+    }
+  }
+  return out;
+}
+
 /** Pure projection. File paths remain references until the existing backend resolver authorizes them. */
 export function extractThreadImages(items: readonly TranscriptItem[], context: ThreadGalleryContext): ThreadGalleryImage[] {
   const images: ThreadGalleryImage[] = [];
@@ -68,11 +187,10 @@ export function extractThreadImages(items: readonly TranscriptItem[], context: T
     const texts = item.type === "assistant"
       ? [item.text, ...(item.contentBlocks ?? []).flatMap(block => block.type === "text" ? [block.text] : [])]
       : [item.text];
-    for (const text of texts) {
-      // Explicit Markdown images include inline data and angle-bracket paths with spaces.
-      const withoutImages = text.replace(/!\[([^\]]*)\]\(\s*(?:<([^>]+)>|([^\s]+?))(?:\s+["'][^"']*["'])?\s*\)/g, (_match, alt: string, angled: string, plain: string) => {
-        if (item.type === "assistant") add(angled ?? plain, alt);
-        return " ";
+    for (const rawText of texts) {
+      const text = stripMarkdownCodeFences(rawText);
+      const withoutImages = extractMarkdownImages(text, (target, alt) => {
+        if (item.type === "assistant") add(target, alt);
       });
       for (const segment of extractPlainTextFileSegments(withoutImages).segments) {
         if (segment.kind === "file" && isImageCandidatePath(segment.candidate)) add(segment.candidate);

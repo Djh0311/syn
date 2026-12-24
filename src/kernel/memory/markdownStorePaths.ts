@@ -209,7 +209,7 @@ export function business(rel: string): string {
   const lower = key.toLowerCase();
   const isAllowedDoc = lower.endsWith(".md") || MORNING_COMPANION_JSON_RE.test(key);
   if (!isAllowedDoc || key.split("/").some(isIgnoredKbSegment))
-    throw httpError(400, "Expected a KB Markdown document");
+    throw httpError(400, "知识库笔记接口仅支持 .md 文档（图片、PDF、表格等附件请走文件预览接口）");
   return key;
 }
 

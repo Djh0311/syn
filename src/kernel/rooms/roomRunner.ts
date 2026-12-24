@@ -456,7 +456,7 @@ export class RoomRunner {
 
   private async runSeatSubchannelTurn(p: {
     roomId: string; roundId: string; mode: RoomMode; kind: ActiveRoomStreamingKind; member: RoomMember;
-    stream: InternalRoomStreamState; fallbackError: string; messageId: string; retryRelation: string;
+    stewardHostId?: string; stream: InternalRoomStreamState; fallbackError: string; messageId: string; retryRelation: string;
     maxSeqLimit?: number; fixedPrompt?: string; userPrompt: string; userMsgSeq?: number;
     quotedMessageIds?: readonly string[]; quotedRoundId?: string;
   }): Promise<RoomMessage> {
@@ -473,12 +473,18 @@ export class RoomRunner {
     let effectiveMember: RoomMember = p.member;
 
     try {
+      const requireMember = () => {
+        const current = this.roomService.getRoom(p.roomId);
+        if (p.member.memberId === STEWARD_MEMBER_ID) return resolveStewardHostMember(current, p.stewardHostId);
+        const member = current.members.find(m => m.memberId === p.member.memberId);
+        if (!member || member.enabled === false) throw httpError(409, "席位不存在或已停用");
+        return member;
+      };
+      requireMember();
       await this.enqueueMemberTurn(p.roomId, p.member.memberId, async () => {
         if (signal.aborted) return;
         const room = this.roomService.getRoom(p.roomId);
-        const liveMember =
-          (p.member.memberId === STEWARD_MEMBER_ID ? undefined : room.members.find((m) => m.memberId === p.member.memberId)) ??
-          p.member;
+        const liveMember = requireMember();
         effectiveMember = liveMember;
         if (liveMember.botId) this.deps.checkBotExecution?.(liveMember.botId);
         const meta = this.roomService.getRoomMeta(p.roomId);
@@ -507,6 +513,7 @@ export class RoomRunner {
           roomId: p.roomId, roundId: p.roundId, memberId: liveMember.memberId,
           account: liveMember.accountOverride ?? liveMember.lastAccount ?? null, machine: this.machineId, retryRelation: p.retryRelation,
         };
+        requireMember();
         outcome = await this.subchannels.executeTurn({
           threadId: ensured.thread.threadId, prompt: promptText, entryId: liveMember.entryId,
           modelId: liveMember.modelId ?? null, effort: liveMember.effort ?? null, accountOverride: liveMember.accountOverride ?? null,
@@ -826,7 +833,7 @@ export class RoomRunner {
         const participants = input.memberIds?.length
           ? [...new Set(input.memberIds)].map((id) => {
               const found = room.members.find((m) => m.memberId === id);
-              if (!found) throw httpError(400, `成员不存在：${id}`);
+              if (!found || found.enabled === false) throw httpError(400, `成员不存在：${id}`);
               return found;
             })
           : room.members.filter((m) => m.enabled !== false);
@@ -937,7 +944,7 @@ export class RoomRunner {
     const room = this.roomService.getRoom(roomId);
     if (room.archived) throw httpError(409, "讨论组已归档，请先恢复后再执行裁判综合");
     const judge = room.members.find((m) => m.memberId === input.judgeMemberId);
-    if (!judge) throw httpError(400, `裁判成员不存在：${input.judgeMemberId}`);
+    if (!judge || judge.enabled === false) throw httpError(400, `裁判成员不存在：${input.judgeMemberId}`);
 
     const roundMsgs = room.messages.filter((m) => m.roundId === input.roundId);
     const answers = roundMsgs.filter((m) => (m.kind === "blind_answer" || m.kind === "mention_reply") && m.status === "ok" && m.content.trim());
@@ -1087,7 +1094,7 @@ export class RoomRunner {
       const stream = streams.get(host.memberId)!;
       try {
         const rawMsg = await this.runSeatSubchannelTurn({
-          roomId, roundId: opts.roundId, mode, kind: "steward_summary", member: host, stream, fallbackError: "AI 管家汇总失败",
+          roomId, roundId: opts.roundId, mode, kind: "steward_summary", member: host, stewardHostId: opts.stewardMemberId, stream, fallbackError: "AI 管家汇总失败",
           messageId: stream.attemptId, retryRelation: "initial",
           fixedPrompt: stewardPrompt, userPrompt: userQuestion,
         });

@@ -20,9 +20,15 @@ export function expectDesktopReceipt(job: FleetUpgradeJob, receiptId: string) {
 // Invalidate an unclaimed offer under the same lock as claim. A desktop
 // that has already taken ownership must report a result, however long it takes.
 export function expireUnclaimedDesktop(dir: string, job: FleetUpgradeJob, now: Date) {
-  if (!job.desktopReceiptHash || now.getTime() - Date.parse(job.startedAt) < CLAIM_WINDOW_MS) return job;
+  if (!job.desktopReceiptHash) return job;
   const win = job.targets.find(t => t.platform === "win32" && t.status === "pending");
   if (!win) return job;
+  const backendTargets = job.targets.filter(t => t.platform !== "win32");
+  if (backendTargets.some(t => t.status === "pending" || t.status === "running" || t.status === "queued_wait_idle")) {
+    return job;
+  }
+  const windowStartRaw = job.desktopClaimReadyAt ?? (backendTargets.length > 0 ? job.updatedAt : job.startedAt);
+  if (now.getTime() - Date.parse(windowStartRaw) < CLAIM_WINDOW_MS) return job;
   const detail = "Windows 桌面未接手，本次换包请求已失效，未自动重试";
   return mergeFleetJobTarget(dir, job.jobId, win.nodeId, { status: "failed", detail }, {
     expectedStatus: "pending", error: detail, nowIso: now.toISOString(),
@@ -38,7 +44,9 @@ export function recordDesktopReceipt(dir: string, input: FleetUpgradeDesktopRece
   const win = job.targets.find(t => t.platform === "win32");
   const claim = input.event === "claim";
   const success = input.event === "installed";
-  if (job.status !== "running" || !win || (win.status !== "pending" && win.status !== "running") ||
+  const jobAllowsEvent =
+    job.status === "running" || (input.event === "failed" && job.status === "queued_wait_idle");
+  if (!jobAllowsEvent || !win || (win.status !== "pending" && win.status !== "running") ||
       (claim && win.status !== "pending") || (success && win.status !== "running"))
     throw httpError(409, "桌面接手请求已失效或已处理");
   if (claim && job.targets.some(t => t.platform !== "win32" && t.status !== "succeeded"))

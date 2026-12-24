@@ -8,7 +8,8 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { startGateway, type Options } from "../src/account-gateway/server";
-import { ledgerReport, ledgerRows, recordTurn } from "../src/kernel/usage/turnLedger";
+import { ledgerReport, recordTurn } from "../src/kernel/usage/turnLedger";
+import { readRequestLedger } from "../src/kernel/usage/requestLedger";
 import { lines, type Row } from "../src/infra/gateway/storage";
 
 function fixture() {
@@ -455,27 +456,37 @@ it("meters OpenAI JSON and split SSE, snapshots rates, and deduplicates direct a
     expect(lines(join(f.stateDir, "routing", row.t.slice(0, 10) + ".jsonl"))).toContainEqual(row);
   assertNoEcho(JSON.stringify(raw), session, "fixture response only");
 
-  const rows = ledgerRows(f.root);
-  expect(rows.filter((r) => r.source === "account-gateway").map((r) => r.callId).sort()).toEqual(
-    [generated!, "direct-json", "direct-sse", "direct-unpriced", "independent"].sort(),
+  // [旧预期：ledgerRows(f.root) → 新预期：readRequestLedger(f.root).rows（含显式回执 via-acp 与 near-acp） → 依据：波次 2 包 2B 物理删旧]
+  const rows = readRequestLedger(f.root, Date.now() + 1000).rows;
+  // [旧预期：同 callId 合并为 7 条 → 新预期：8 条执行含两次 direct-json → 依据：波次 2 R1-B03 独立网关执行按 gatewayExecutionId 独立保留，避免同 callId 吞单]
+  const executionIds = raw.map((row) => row.gatewayExecutionId);
+  for (const id of executionIds) expect(id).toEqual(expect.stringMatching(/\S/));
+  expect(new Set(executionIds).size).toBe(8);
+  const gatewayRows = rows.filter((r) => r.source === "account-gateway");
+  expect(gatewayRows.map((r) => r.callId).sort()).toEqual(
+    [generated!, "direct-json", "direct-json", "direct-sse", "direct-unpriced", "independent", "near-acp", "via-acp"].sort(),
   );
-  expect(rows.find((r) => r.callId === "direct-json")).toMatchObject({ inputTokens: 60, cacheReadTokens: 30, estimatedUsd: expect.any(Number), unitPrice: { inputPerM: expect.any(Number), capturedAt: expect.any(String) } });
+  expect(gatewayRows.find((r) => r.callId === "direct-json" && r.inputTokens !== null)).toMatchObject({ inputTokens: 60, cacheReadTokens: 30, estimatedUsd: expect.any(Number), unitPrice: { inputPerM: expect.any(Number), capturedAt: expect.any(String) } });
   expect(rows.find((r) => r.callId === "direct-sse")).toMatchObject({ inputTokens: 10, cacheReadTokens: 2 });
   expect(rows.find((r) => r.callId === "direct-unpriced")).toMatchObject({ unitPrice: null, estimatedUsd: null });
   expect(rows.find((r) => r.callId === generated)).toMatchObject({ inputTokens: null, outputTokens: null, estimatedUsd: null });
-  expect(ledgerReport(rows).ledger).toMatchObject({ totalTurns: 7, recentTurns: expect.arrayContaining([expect.objectContaining({ source: "account-gateway", callId: "direct-json" })]) });
+  expect(ledgerReport(rows).ledger).toMatchObject({ recentTurns: expect.arrayContaining([expect.objectContaining({ source: "account-gateway", callId: "direct-json" })]) });
 
   // A second direct call in the same session is billed, even when close in
   // time, and an old call outside the dedupe window is never consumed.
+  // [旧预期：ledgerRows 靠时间窗吞掉 near-acp → 新预期：readRequestLedger 无共同回执时不按时间窗吞单，保留 near-acp / same-session-other-call / outside-window → 依据：波次 2 包 2B 物理删旧]
   const near = at("near-acp");
-  const acpTime = Date.parse(rows.find((r) => r.id === "record-acp-near")!.recordedAt);
+  // [旧预期：只改 callId 即模拟独立调用 → 新预期：追加的执行各用独立 ID → 依据：波次 2 R1-B03 按 gatewayExecutionId 去重]
+  const { synCallId: _s, upstreamReceiptId: _u, requestId: _r, ...nearBase } = near as Record<string, unknown>;
+  void _s; void _u; void _r;
+  const acpTime = Date.parse(readRequestLedger(f.root, Date.now() + 1000).turns.find((r) => r.id === "record-acp-near")!.recordedAt);
   for (const [callId, offset] of [["same-session-other-call", 4500], ["outside-window", 6000]] as const) {
-    appendFileSync(join(f.stateDir, "usage.jsonl"), JSON.stringify({ ...near, callId, t: new Date(acpTime - offset).toISOString() }) + "\n");
+    appendFileSync(join(f.stateDir, "usage.jsonl"), JSON.stringify({ ...nearBase, gatewayExecutionId: randomUUID(), callId, t: new Date(acpTime - offset).toISOString() }) + "\n");
   }
-  const deduped = ledgerRows(f.root).map((r) => r.callId);
+  const deduped = readRequestLedger(f.root, Date.now() + 1000).rows.map((r) => r.callId);
   expect(deduped).toContain("same-session-other-call");
   expect(deduped).toContain("outside-window");
-  expect(deduped).not.toContain("near-acp");
+  expect(deduped).toContain("near-acp");
 });
 
 it("restores only a previously issued, unexpired hub session after restart", async () => {

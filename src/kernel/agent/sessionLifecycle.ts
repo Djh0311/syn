@@ -31,6 +31,7 @@ import { captureTreeAsync } from "../processTree";
 import { applyRuntimeUpdate } from "./configOptions";
 import { finalizeAsyncContinuation } from "./asyncContinuation";
 import { invalidateContextUsage } from "./contextUsageState";
+import { clearCancelledQueue } from "./queueJournal";
 import { clearThreadCommandWait, disposeThreadStatusTracker, syncThreadBackgroundWait } from "./threadStatusProjector";
 import { isTurnTerminal, stepTurnState, transitionTurnState, type TurnState } from "./turnStateMachine";
 import {
@@ -878,7 +879,12 @@ export async function cancelSession(host: EngineHost, id: string, preserveQueue 
   if (!isSteeringReplace && !s?.turn?.internal && !host.isDisposed() && host.getAutoResume()?.pending(id)) {
     host.getAutoResume()?.cancel(id);
   }
-  if (!preserveQueue) clearQueue(host, id, s?.steering);
+  const clearing = !preserveQueue && !host.isDisposed() ? clearCancelledQueue(host, id, s?.steering) : undefined;
+  if (!preserveQueue) clearQueue(host, id);
+  await Promise.all([clearing, stopSession(host, id, s, preserveQueue, isSteeringReplace)]);
+}
+
+async function stopSession(host: EngineHost, id: string, s: Session | undefined, preserveQueue: boolean, isSteeringReplace: boolean) {
   clearThreadCommandWait(host, id);
   if (!s) return retryClose(host, id);
   if (!preserveQueue) s.steering = false;

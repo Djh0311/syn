@@ -93,7 +93,7 @@ export async function fixture({ mockModelIds = [], ...extra }: KernelOptions & {
   const script = path.join(root, "mock.mjs"),
     token = extra.authToken ?? randomUUID();
   fs.writeFileSync(script, mock(mockModelIds));
-  const dataDir = path.join(root, "data");
+  const dataDir = extra.dataDir ?? path.join(root, "data");
   const entries: Entry[] = ["mock", "lenny"].map((id) => ({
     id,
     label: id,
@@ -109,11 +109,49 @@ export async function fixture({ mockModelIds = [], ...extra }: KernelOptions & {
       : raw.trim();
   const fixtureOwnGatewayUrl = resolveFixtureUrl(process.env.SYN_OWN_GATEWAY_URL, "3460");
   const fixtureOwnMcpUrl = resolveFixtureUrl(process.env.SYN_OWN_MCP_URL, "3450");
+  const fixtureId = randomUUID().slice(0, 8);
+  const defaultFixtureMachine: {
+    machineId: string;
+    displayName: string;
+    hostname: string;
+    osKind: "wsl" | "mac" | "linux" | "win";
+  } = {
+    machineId: `mach-fixture-${fixtureId}`,
+    displayName: `Fixture ${fixtureId}`,
+    hostname: `host-fixture-${fixtureId}`,
+    // [旧预期：固定 Linux → 新预期：按宿主识别系统且保持机器、节点和主机名各异 → 依据：波次 2 运维任务按真实系统注册]
+    osKind: process.platform === "darwin" ? "mac" : process.platform === "win32" ? "win" : /microsoft/i.test(os.release()) ? "wsl" : "linux",
+  };
+  const machineFile = path.join(dataDir, "machine.json");
+  let fixtureMachine = defaultFixtureMachine;
+  if (fs.existsSync(machineFile)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(machineFile, "utf8")) as Record<string, unknown>;
+      if (
+        typeof existing.machineId === "string" &&
+        typeof existing.displayName === "string" &&
+        typeof existing.hostname === "string" &&
+        (existing.osKind === "wsl" || existing.osKind === "mac" || existing.osKind === "linux" || existing.osKind === "win")
+      ) {
+        fixtureMachine = {
+          machineId: existing.machineId,
+          displayName: existing.displayName,
+          hostname: existing.hostname,
+          osKind: existing.osKind,
+        };
+      }
+    } catch {
+      // Preserve malformed machine.json fixtures as-is so error-handling tests keep working.
+    }
+  } else {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(machineFile, JSON.stringify(fixtureMachine, null, 2) + "\n", "utf8");
+  }
   const defaultGatewayService = new GatewayService({
     dataDir, magpieConfigDir: root, lennyDir: root,
     ownGatewayUrl: fixtureOwnGatewayUrl,
     ownMcpUrl: fixtureOwnMcpUrl,
-    machine: { machineId:"fixture", displayName:"Fixture", hostname:"fixture", osKind:"linux" },
+    machine: fixtureMachine,
     execFileImpl: async () => { throw Error("No gateway process in ACP fixture"); },
     claudeStatusProvider: () => ({loggedIn:false}),
   });

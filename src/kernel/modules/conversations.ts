@@ -585,12 +585,6 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         caller: req.auth?.caller, headers: req.headers,
         requestedSource: first?.creationSource, requestedCreatedBy: first?.createdBy,
       });
-      if (trusted.canAuthorize !== true) {
-        if (t.permissionMode === "bypass") throw httpError(403, "仅本人可授权绕过审批");
-        const projectMode = engine.meta.project(db.project(t.projectId)).effectivePermissionMode;
-        const parentMode = t.parentThreadId && engine.meta.thread(db.thread(t.parentThreadId)).effectivePermissionMode;
-        t.permissionMode = projectMode === "ask" || parentMode === "ask" || t.permissionMode === "ask" ? "ask" : "auto";
-      }
       if (first && (t.originKind || t.botId || t.previousThreadId || t.bootstrapContext || !first.text.trim())) {
         throw httpError(400, "派工首句仅适用于新建的普通子对话");
       }
@@ -773,10 +767,6 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       if (engine.busy(id) && (patch.entryId !== undefined || patch.modelId !== undefined || patch.effort !== undefined))
         throw httpError(409, "Thread busy");
       let verifiedArchiveChildIds: string[] | null = null;
-      if ((patch.permissionMode !== undefined || patch.parentThreadId !== undefined) &&
-          !resolveTrustedInboundSource({ caller: req.auth?.caller, headers: req.headers }).canAuthorize) {
-        throw httpError(403, "仅本人可更改权限和父对话");
-      }
       if (patch.archived) {
         verifiedArchiveChildIds = await prepareThreadArchiveScope(
           { db, engine, dir: ctx.dir },

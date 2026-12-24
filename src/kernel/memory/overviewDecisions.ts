@@ -557,6 +557,49 @@ export function isOverviewDecisionLedgerItem(item: P.LedgerItem): boolean {
   );
 }
 
+export interface ResolveEffectiveOverviewTodosContext {
+  overviewDecisions: readonly P.LedgerItem[];
+  decisionReceipts: Record<string, P.MorningDecisionReceipt>;
+  deferredNotes?: Record<string, P.MorningDeferredNote>;
+  suppressedInboxIds?: ReadonlySet<string>;
+  nowMs?: number;
+  projectFilter?: {
+    projectName: string;
+    projectCwd?: string | null;
+    projectCardPath?: string | null;
+    explicitAliases?: readonly string[];
+  };
+  isReceiptActiveForTodo: (
+    ledgerItem: P.LedgerItem,
+    receipt: P.MorningDecisionReceipt | undefined,
+    isAcceptance: boolean,
+  ) => boolean;
+  expandSubQuestions?: (ledgerItem: P.LedgerItem) => ReadonlyArray<{
+    decisionId: string;
+    title: string;
+    summary?: string;
+    subQuestionClause?: string;
+  }>;
+  hasSplitSubQuestions?: (ledgerItem: P.LedgerItem) => boolean;
+}
+
+export interface EffectiveOverviewTodoEntry {
+  decisionId: string;
+  inboxItemId: string;
+  ledgerItem: P.LedgerItem;
+  acceptance: boolean;
+  title: string;
+  waitingKind: "decision" | "verify";
+  waitingLabel: string;
+  subQuestionClause?: string;
+  morningAcceptance?: P.MorningAcceptanceBinding;
+}
+
+export interface ResolvedEffectiveOverviewTodos {
+  entries: EffectiveOverviewTodoEntry[];
+  resolvedDecisionIds: Set<string>;
+}
+
 export interface ResolveProjectOverviewAwaitingParams {
   projectName: string;
   projectCwd?: string | null;
@@ -592,14 +635,16 @@ function isDeferredActive(snoozeUntil: string | null | undefined, nowMs: number)
 }
 
 /**
- * Resolve active `总览.md` awaiting decisions AND the full set of resolved/deferred/suppressed
- * `decisionId`s so `plan.md` can never resurrect an already-answered or snoozed decision.
+ * Single source of truth for arbitrating effective overview awaiting items across
+ * Morning Report, Unified Inbox, Overview Ledger, and Project Harness Plan.
+ * Consumes receipts + deferredNotes + hasSplitSubQuestions + acceptance state together
+ * so answered/snoozed items and fully-answered compound parents can never resurrect.
  */
-export function resolveProjectOverviewAwaitingState(
-  params: ResolveProjectOverviewAwaitingParams,
-): ResolvedProjectOverviewAwaiting {
-  const nowMs = params.nowMs ?? Date.now();
-  const suppressedInboxIds = params.suppressedInboxIds;
+export function resolveEffectiveOverviewTodos(
+  ctx: ResolveEffectiveOverviewTodosContext,
+): ResolvedEffectiveOverviewTodos {
+  const nowMs = ctx.nowMs ?? Date.now();
+  const suppressedInboxIds = ctx.suppressedInboxIds;
   const resolvedDecisionIds = new Set<string>();
 
   const recordResolved = (...ids: Array<string | null | undefined>) => {
@@ -610,7 +655,7 @@ export function resolveProjectOverviewAwaitingState(
   };
 
   // 1. Collect decisionIds from active receipts (decided / authorized_once / artifact_accepted / active deferred)
-  for (const receipt of Object.values(params.decisionReceipts)) {
+  for (const receipt of Object.values(ctx.decisionReceipts)) {
     if (!receipt || receipt.status === "revoked") continue;
     const activeDecided =
       receipt.status === "decided" ||
@@ -618,10 +663,10 @@ export function resolveProjectOverviewAwaitingState(
       receipt.status === "artifact_accepted";
     const activeDeferred = receipt.status === "deferred" && isDeferredActive(receipt.snoozeUntil, nowMs);
     if (!activeDecided && !activeDeferred) continue;
-    if (receipt.status === "artifact_accepted" && params.overviewDecisions.some(item =>
+    if (receipt.status === "artifact_accepted" && ctx.overviewDecisions.some((item) =>
       isOverviewAcceptanceLedgerItem(item) &&
       [receipt.decisionId, receipt.overviewDecisionId, receipt.sourceItemId].includes(item.itemId) &&
-      !params.isReceiptActiveForTodo(item, receipt, true)
+      !ctx.isReceiptActiveForTodo(item, receipt, true),
     )) continue;
     // Only suppress the parent overviewDecisionId if this receipt answers the whole item (not a single sub-clause)
     recordResolved(
@@ -633,11 +678,12 @@ export function resolveProjectOverviewAwaitingState(
   }
 
   // 2. Collect decisionIds from active standalone deferred notes (`decisions.deferred.json`)
-  for (const note of Object.values(params.deferredNotes ?? {})) {
+  for (const note of Object.values(ctx.deferredNotes ?? {})) {
     if (!note || !isDeferredActive(note.snoozeUntil, nowMs)) continue;
     recordResolved(
       note.decisionId,
-      ...(note.subQuestionClause ? [] : [note.overviewDecisionId]),
+      note.sourceItemId,
+      ...(note.subQuestionClause ? [] : [note.overviewDecisionId, note.sourceOverviewHash]),
     );
   }
 
@@ -649,20 +695,13 @@ export function resolveProjectOverviewAwaitingState(
     }
   }
 
-  const items: ProjectAwaitingDecisionItem[] = [];
+  const entries: EffectiveOverviewTodoEntry[] = [];
   const seen = new Set<string>();
 
-  for (const ledgerItem of params.overviewDecisions) {
+  for (const ledgerItem of ctx.overviewDecisions) {
     if (
-      !matchesOverviewProjectAlias(
-        {
-          projectName: params.projectName,
-          projectCwd: params.projectCwd,
-          projectCardPath: params.projectCardPath,
-          explicitAliases: params.explicitAliases,
-        },
-        ledgerItem.projectName,
-      )
+      ctx.projectFilter &&
+      !matchesOverviewProjectAlias(ctx.projectFilter, ledgerItem.projectName)
     ) {
       continue;
     }
@@ -671,8 +710,8 @@ export function resolveProjectOverviewAwaitingState(
     if (!acceptance && status !== "unhandled" && status !== "awaiting_user") continue;
     if (!acceptance && !isOverviewDecisionLedgerItem(ledgerItem)) continue;
 
-    const matchedReceipt = findReceiptForOverviewLedgerItem(ledgerItem, params.decisionReceipts);
-    if (params.isReceiptActiveForTodo(ledgerItem, matchedReceipt, acceptance)) {
+    const matchedReceipt = findReceiptForOverviewLedgerItem(ledgerItem, ctx.decisionReceipts);
+    if (ctx.isReceiptActiveForTodo(ledgerItem, matchedReceipt, acceptance)) {
       recordResolved(ledgerItem.itemId, matchedReceipt?.decisionId, matchedReceipt?.overviewDecisionId);
       continue;
     }
@@ -680,15 +719,15 @@ export function resolveProjectOverviewAwaitingState(
       recordResolved(ledgerItem.itemId, matchedReceipt.decisionId, matchedReceipt.overviewDecisionId);
       continue;
     }
-    const directDeferred = params.deferredNotes?.[ledgerItem.itemId];
+    const directDeferred = ctx.deferredNotes?.[ledgerItem.itemId];
     if (directDeferred && !directDeferred.subQuestionClause && isDeferredActive(directDeferred.snoozeUntil, nowMs)) {
       recordResolved(ledgerItem.itemId, directDeferred.decisionId);
       continue;
     }
 
-    const wasSplitIntoSubs = Boolean(!acceptance && params.hasSplitSubQuestions?.(ledgerItem));
-    const expandedSubs = !acceptance && params.expandSubQuestions ? params.expandSubQuestions(ledgerItem) : [];
-    if (wasSplitIntoSubs) {
+    const wasSplitIntoSubs = Boolean(!acceptance && ctx.hasSplitSubQuestions?.(ledgerItem));
+    const expandedSubs = !acceptance && ctx.expandSubQuestions ? ctx.expandSubQuestions(ledgerItem) : [];
+    if (wasSplitIntoSubs || expandedSubs.length > 0) {
       let emittedSubs = 0;
       for (const sub of expandedSubs) {
         if (!sub.decisionId || seen.has(sub.decisionId)) continue;
@@ -700,41 +739,25 @@ export function resolveProjectOverviewAwaitingState(
         seen.add(sub.decisionId);
         emittedSubs++;
         const subClause = cleanDecisionClause(sub.subQuestionClause ?? sub.title) || sub.title;
-        items.push({
+        entries.push({
           decisionId: sub.decisionId,
           inboxItemId: subInboxId,
+          ledgerItem: {
+            ...ledgerItem,
+            itemId: sub.decisionId,
+            title: subClause,
+            detail: sub.summary || subClause,
+          },
+          acceptance: false,
           title: subClause,
           waitingKind: "decision",
           waitingLabel: "等你定",
-          origin: "overview_md",
-          source: null,
+          subQuestionClause: subClause,
         });
       }
-      // If all sub-questions of a compound overview decision are answered/suppressed, mark parent resolved too!
-      if (emittedSubs === 0) {
+      // If all sub-questions of a compound overview decision are answered/suppressed, mark parent resolved too.
+      if (wasSplitIntoSubs && emittedSubs === 0) {
         recordResolved(ledgerItem.itemId);
-      }
-      continue;
-    }
-    if (expandedSubs.length > 0) {
-      for (const sub of expandedSubs) {
-        if (!sub.decisionId || seen.has(sub.decisionId)) continue;
-        const subInboxId = `overview-decision:${sub.decisionId}`;
-        if (suppressedInboxIds?.has(subInboxId) || resolvedDecisionIds.has(sub.decisionId)) {
-          recordResolved(sub.decisionId);
-          continue;
-        }
-        seen.add(sub.decisionId);
-        const subClause = cleanDecisionClause(sub.subQuestionClause ?? sub.title) || sub.title;
-        items.push({
-          decisionId: sub.decisionId,
-          inboxItemId: subInboxId,
-          title: subClause,
-          waitingKind: "decision",
-          waitingLabel: "等你定",
-          origin: "overview_md",
-          source: null,
-        });
       }
       continue;
     }
@@ -746,17 +769,77 @@ export function resolveProjectOverviewAwaitingState(
     }
     if (seen.has(ledgerItem.itemId)) continue;
     seen.add(ledgerItem.itemId);
-    items.push({
+    const morningAcceptance = (ledgerItem as { morningAcceptance?: P.MorningAcceptanceBinding }).morningAcceptance;
+    entries.push({
       decisionId: ledgerItem.itemId,
       inboxItemId,
+      ledgerItem,
+      acceptance,
       title: ledgerItem.title,
       waitingKind: acceptance ? "verify" : "decision",
       waitingLabel: acceptance ? "等你验" : "等你定",
-      origin: "overview_md",
-      source: null,
+      ...(acceptance && morningAcceptance ? { morningAcceptance } : {}),
     });
   }
-  return { items, resolvedDecisionIds };
+  return { entries, resolvedDecisionIds };
+}
+
+/** Project a single pre-arbitrated overview decision result onto one project without re-arbitrating. */
+export function projectOverviewAwaitingFromResolved(
+  resolved: ResolvedEffectiveOverviewTodos,
+  projectFilter: NonNullable<ResolveEffectiveOverviewTodosContext["projectFilter"]>,
+): ResolvedProjectOverviewAwaiting {
+  return {
+    items: resolved.entries
+      .filter((e) => matchesOverviewProjectAlias(projectFilter, e.ledgerItem.projectName))
+      .map((e) => ({
+        decisionId: e.decisionId,
+        inboxItemId: e.inboxItemId,
+        title: e.title,
+        waitingKind: e.waitingKind,
+        waitingLabel: e.waitingLabel,
+        origin: "overview_md",
+        source: null,
+      })),
+    resolvedDecisionIds: resolved.resolvedDecisionIds,
+  };
+}
+
+/**
+ * Resolve active `总览.md` awaiting decisions AND the full set of resolved/deferred/suppressed
+ * `decisionId`s so `plan.md` can never resurrect an already-answered or snoozed decision.
+ */
+export function resolveProjectOverviewAwaitingState(
+  params: ResolveProjectOverviewAwaitingParams,
+): ResolvedProjectOverviewAwaiting {
+  const { entries, resolvedDecisionIds } = resolveEffectiveOverviewTodos({
+    overviewDecisions: params.overviewDecisions,
+    decisionReceipts: params.decisionReceipts,
+    deferredNotes: params.deferredNotes,
+    suppressedInboxIds: params.suppressedInboxIds,
+    nowMs: params.nowMs,
+    projectFilter: {
+      projectName: params.projectName,
+      projectCwd: params.projectCwd,
+      projectCardPath: params.projectCardPath,
+      explicitAliases: params.explicitAliases,
+    },
+    isReceiptActiveForTodo: params.isReceiptActiveForTodo,
+    expandSubQuestions: params.expandSubQuestions,
+    hasSplitSubQuestions: params.hasSplitSubQuestions,
+  });
+  return {
+    items: entries.map((e) => ({
+      decisionId: e.decisionId,
+      inboxItemId: e.inboxItemId,
+      title: e.title,
+      waitingKind: e.waitingKind,
+      waitingLabel: e.waitingLabel,
+      origin: "overview_md",
+      source: null,
+    })),
+    resolvedDecisionIds,
+  };
 }
 
 /** Convenience wrapper returning only the active overview awaiting items. */

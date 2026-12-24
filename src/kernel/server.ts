@@ -746,7 +746,13 @@ function createObserverRoute(dir:string, options:KernelOptions, origin:()=>strin
               workflows: kb.workflows,
               renewals: kb.renewals,
               readRenewals: () => kb.renewals.list(),
-              getOverview: () => kb.ledger.getOverviewPayload(),
+              getOverview: () => {
+                const localIdentity = {
+                  machineId: machine.machineId,
+                  nodeId: nodes.nodeConfigs().find((n) => n.isLocal)?.nodeId,
+                };
+                return kb.ledger.getOverviewPayload(localIdentity);
+              },
             }
           : {}),
       } as unknown as KernelContext;

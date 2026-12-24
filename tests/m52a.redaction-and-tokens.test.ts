@@ -154,6 +154,10 @@ it("rotates only the revoked local MCP credential and repairs a missing desktop 
 it("retries desktop IPC once on a local 401 and never sends the replacement to a remote origin", async () => {
   const dir = temp();
   const auth = configure(dir).authStore;
+  // [旧预期：任意远端可代理 → 新预期：先配置远端，未登记地址不得发包 → 依据：波次 2 包 2B syn:http Origin 白名单]
+  fs.writeFileSync(path.join(dir, "desktop-nodes.json"), JSON.stringify([
+    { nodeId: "remote", label: "远端", baseUrl: "http://remote.invalid", token: "", isLocal: false },
+  ]));
   const old = readLocalCallerToken(dir, "desktop")!;
   auth.revokeToken(old);
   const fresh = readLocalCallerToken(dir, "desktop")!;
@@ -195,7 +199,10 @@ it("retries desktop IPC once on a local 401 and never sends the replacement to a
     expect(retry.body).toBe("{}");
     expect(new Headers(retry.headers).get("x-idempotency-key")).toBe("example");
     transport.mockClear();
+    await expect(proxy(event, { ...req, url: "http://unknown.invalid/api/example" })).rejects.toThrow("拒绝向未配置的外部地址发起代理请求");
+    expect(transport).not.toHaveBeenCalled();
     expect((await proxy(event, { ...req, url: "http://remote.invalid/api/example" })).status).toBe(401);
+    expect(new Headers(exampleCalls()[0][1].headers).get("authorization")).toBe("Bearer " + old);
     expect(exampleCalls()).toHaveLength(1);
     transport.mockReset().mockImplementation(async () => new Response("{}", { status: 401 }));
     expect((await proxy(event, req)).status).toBe(401);

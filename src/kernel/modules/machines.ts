@@ -357,7 +357,11 @@ async function handleOps(ctx: KernelContext, req: DomainRequest) {
           }),
         },
         async () => {
-          if (parsed.action !== "submit") return executeG4Call(parsed, { dataDir: ctx.dir, runner: ctx.opsDeps?.exec, detailedRunner: ctx.opsDeps?.detailedRunner });
+          if (parsed.action !== "submit") {
+            const result = await executeG4Call(parsed, { dataDir: ctx.dir, runner: ctx.opsDeps?.exec, detailedRunner: ctx.opsDeps?.detailedRunner });
+            if (parsed.action === "cancel") await O.settleG4Cancellation(parsed, result.ok, cloudComputeContext(ctx));
+            return result;
+          }
           const dispatched = await O.dispatchCloudTask({
             ...(parsed.clientId ? { taskId: parsed.clientId } : {}),
             provider: "g4_colab",

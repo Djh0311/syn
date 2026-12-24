@@ -97,7 +97,7 @@ export async function pushSimularDir(dataDir: string, box: string, src: string, 
   const pushDeps = withTimeout(deps, Math.max(deps.timeoutMs ?? 0, 120_000));
   checked(await simular(dataDir, ["exec", "--box", id, "--", "mkdir", "-p", "--", remotePath], pushDeps), "prepare box workdir");
   const remoteShell = bin + " rsh --box " + id;
-  return checked(await execCommandDetailed("rsync", ["-az", "--exclude=.git", "-e", remoteShell, src.replace(/[\\/]+$/, "") + "/", id + ":" + remotePath + "/"], pushDeps), "push box files");
+  return checked(await execCommandDetailed("rsync", ["-rz", "--no-links", "--no-devices", "--no-specials", "--exclude=.git", "-e", remoteShell, src.replace(/[\\/]+$/, "") + "/", id + ":" + remotePath + "/"], pushDeps), "push box files");
 }
 export async function execSimularBox(dataDir: string, box: string, command: string, args: string[] | undefined, deps: CloudAdapterDeps, remoteWorkDir?: string) {
   const id = assertCloudToken(box, "box");
@@ -117,7 +117,7 @@ export async function pullSimularPath(dataDir: string, box: string, remote: stri
   const bin = binOrThrow(resolveSimularBoxBin(dataDir, deps.binPaths), "simular-box");
   const remoteShell = bin + " rsh --box " + assertCloudToken(box, "box");
   const pullDeps = withTimeout(deps, Math.max(deps.timeoutMs ?? 0, 120_000));
-  return checked(await execCommandDetailed("rsync", ["-az", "-e", remoteShell, box + ":" + assertCloudPath(remote), local.replace(/[\\/]+$/, "") + "/"], pullDeps), "pull box files");
+  return checked(await execCommandDetailed("rsync", ["-rz", "--no-links", "--no-devices", "--no-specials", "-e", remoteShell, box + ":" + assertCloudPath(remote), local.replace(/[\\/]+$/, "") + "/"], pullDeps), "pull box files");
 }
 export async function sleepSimularBox(dataDir: string, box: string, deps: CloudAdapterDeps) { return checked(await simular(dataDir, ["sleep", assertCloudToken(box, "box")], deps), "sleep box"); }
 

@@ -154,10 +154,10 @@ interface DoctorDeps {
   kernelUrl: string;
   machine?: P.MachineDescriptor;
   entries?: Array<Pick<P.AcpEntryDescriptor, "label" | "authState"> & { id?: string }>;
-  nodes?: Pick<P.KernelNodeStatus, "label" | "online" | "version" | "lastProbedAt">[];
-  remoteNodes?: { label: string; baseUrl: string; token?: string }[];
+  nodes?: (Pick<P.KernelNodeStatus, "label" | "online" | "version" | "lastProbedAt"> & { nodeId?: string; baseUrl?: string })[];
+  remoteNodes?: { nodeId?: string; label: string; baseUrl: string; token?: string }[];
   inspectBridge?: () => Pick<ReturnType<typeof inspectWindowsBridge>, "version" | "logonType"> | undefined;
-  bridgeEndpoints?: (string | { label: string; baseUrl: string; token?: string })[];
+  bridgeEndpoints?: (string | { nodeId?: string; label: string; baseUrl: string; token?: string })[];
   kernelMode?: string;
   gatewayUrl?: string;
   mcpUrl?: string;
@@ -367,9 +367,9 @@ export async function runDoctorChecks(d: DoctorDeps): Promise<P.DoctorReport> {
       d.nodeTableUnobserved ? "1" : "0",
       (d.entries ?? []).map((e) => `${e.label}:${e.authState ?? ""}`).join(","),
       (d.modules ?? []).map((m) => `${m.id}:${m.status}:${m.degradedReason ?? ""}`).join(","),
-      (d.nodes ?? []).map((n) => `${n.label}:${n.online}:${n.version ?? ""}`).join(","),
-      (d.remoteNodes ?? []).map((n) => `${n.label}:${n.baseUrl}`).join(","),
-      (d.bridgeEndpoints ?? []).map((n) => (typeof n === "string" ? n : `${n.label}:${n.baseUrl}`)).join(","),
+      (d.nodes ?? []).map((n) => `${n.nodeId}:${n.online}:${n.version ?? ""}`).join(","),
+      (d.remoteNodes ?? []).map((n) => `${n.nodeId}:${n.baseUrl}`).join(","),
+      (d.bridgeEndpoints ?? []).map((n) => (typeof n === "string" ? n : `${n.nodeId}:${n.baseUrl}`)).join(","),
       statSignature(path.join(dataRoot, "settings.json")),
       statSignature(path.join(dataRoot, "kernel.sqlite")),
       statSignature(path.join(dataRoot, "kernel.sqlite-wal")),
@@ -647,12 +647,18 @@ async function runDoctorChecksUncached(d: DoctorDeps): Promise<P.DoctorReport> {
     try { return !/^(?:localhost|127(?:\.\d+){3}|\[::1\])$/i.test(new URL(node.baseUrl).hostname); }
     catch { return true; }
   })];
-  const cachedNodesByLabel = new Map(
+  const nodeIdFor = (endpoint: { nodeId?: string; baseUrl: string }) => {
+    if (endpoint.nodeId) return endpoint.nodeId;
+    const matches = d.nodes?.filter(n => n.baseUrl === endpoint.baseUrl);
+    return matches?.length === 1 ? matches[0].nodeId : undefined;
+  };
+  const cachedNodesById = new Map(
     (d.nodes ?? [])
       .filter((n) => n.lastProbedAt && Number.isFinite(Date.parse(n.lastProbedAt)) && Date.now() - Date.parse(n.lastProbedAt) < DOCTOR_CACHE_TTL_MS)
-      .map((n) => [n.label, n]),
+      .filter(n => n.nodeId).map((n) => [n.nodeId, n]),
   );
   type BridgeProbeResult = {
+    nodeId?: string;
     label: string;
     ok: boolean;
     version?: string;
@@ -664,26 +670,27 @@ async function runDoctorChecksUncached(d: DoctorDeps): Promise<P.DoctorReport> {
   };
   const bridges: BridgeProbeResult[] = await Promise.all(endpoints.map(async (endpoint): Promise<BridgeProbeResult> => {
     const baseUrl = typeof endpoint === "string" ? endpoint : endpoint.baseUrl;
+    const nodeId = typeof endpoint === "string" ? undefined : nodeIdFor(endpoint);
     const token = typeof endpoint === "string" ? undefined : endpoint.token;
     let label = typeof endpoint === "string" ? "无效的桥端点地址" : endpoint.label;
     if (typeof endpoint === "string") {
       try { label = doctorOrigin(endpoint); } catch { /* Never display an unsafe URL. */ }
     }
     if (!isForce && (!isLoopbackEndpoint(baseUrl) || d.fast === true)) {
-      const cacheKey = `${path.resolve(d.dataDir)}:${baseUrl}`;
+      const cacheKey = `${path.resolve(d.dataDir)}:${nodeId ?? ""}:${baseUrl}`;
       const existingMeta = remoteProbeCache.inspect(cacheKey);
       if (existingMeta?.hasValue && existingMeta.value && existingMeta.storedAt !== undefined) {
         return {
-          ...existingMeta.value,
+          ...existingMeta.value, nodeId, label,
           observedAt: new Date(existingMeta.storedAt).toISOString(),
           stale: Boolean(existingMeta.isStale),
           ...(existingMeta.isStale && existingMeta.lastError ? { error: existingMeta.lastError.message } : {}),
         };
       }
-      const warmNode = cachedNodesByLabel.get(label);
+      const warmNode = nodeId && cachedNodesById.get(nodeId);
       if (isFast && warmNode) {
         return {
-          label,
+          label, nodeId,
           ok: warmNode.online === true,
           version: warmNode.version ?? undefined,
           observedAt: warmNode.lastProbedAt ?? undefined,
@@ -707,7 +714,7 @@ async function runDoctorChecksUncached(d: DoctorDeps): Promise<P.DoctorReport> {
         { force: isForce },
       );
       return {
-        ...loaded.value,
+        ...loaded.value, nodeId, label,
         observedAt: new Date(loaded.storedAt).toISOString(),
         stale: Boolean(loaded.isStale),
         ...(loaded.isStale && loaded.lastError ? { error: loaded.lastError.message } : {}),
@@ -716,7 +723,7 @@ async function runDoctorChecksUncached(d: DoctorDeps): Promise<P.DoctorReport> {
     const { body, statusCode, error } = await probe(baseUrl, "/api/health", token);
     const health = P.KernelHealth.safeParse(body).data;
     return {
-      label,
+      label, nodeId,
       ok: health?.ok === true,
       version: health?.version,
       observedAt: new Date().toISOString(),
@@ -754,11 +761,16 @@ async function runDoctorChecksUncached(d: DoctorDeps): Promise<P.DoctorReport> {
         const bridgeMs = Date.parse(bridgeObservedAt);
         return Number.isFinite(bridgeMs) && bridgeMs >= nodeMs;
       };
+      const liveBridgeById = new Map<string, BridgeProbeResult>();
       const liveBridgeByLabel = new Map<string, BridgeProbeResult>();
       for (const b of bridges) {
-        if (b.ok && b.version && !b.stale && !b.fromWarmCache) liveBridgeByLabel.set(b.label, b);
+        if (b.ok && b.version && !b.stale && !b.fromWarmCache) {
+          if (b.nodeId) liveBridgeById.set(b.nodeId, b);
+          if (b.label) liveBridgeByLabel.set(b.label, b);
+        }
       }
-      const remoteNodeLabels = new Set((d.remoteNodes ?? []).map((n) => n.label));
+      const remoteNodeIds = new Set((d.remoteNodes ?? []).map(nodeIdFor));
+      const coveredNodeIds = new Set<string>();
       const coveredNodeLabels = new Set<string>();
       const mergedNodes: Array<{
         label: string;
@@ -769,15 +781,16 @@ async function runDoctorChecksUncached(d: DoctorDeps): Promise<P.DoctorReport> {
       }> = (d.nodes ?? [])
         .filter((n) => n.online)
         .map((n) => {
-          coveredNodeLabels.add(n.label);
-          const live = liveBridgeByLabel.get(n.label);
+          if (n.nodeId) coveredNodeIds.add(n.nodeId);
+          else if (n.label) coveredNodeLabels.add(n.label);
+          const live = n.nodeId ? liveBridgeById.get(n.nodeId) : liveBridgeByLabel.get(n.label);
           return live?.ok && live.version && !live.stale && isFreshBridgeOverride(live.observedAt, n.lastProbedAt)
             ? { label: n.label, online: n.online, version: live.version, source: "live_health" as const, observedAt: live.observedAt ?? n.lastProbedAt ?? undefined }
             : { label: n.label, online: n.online, version: n.version, source: "cached_probe" as const, observedAt: n.lastProbedAt ?? undefined };
         });
-      for (const [label, live] of liveBridgeByLabel) {
-        if (!coveredNodeLabels.has(label) && remoteNodeLabels.has(label)) {
-          mergedNodes.push({ label, online: true, version: live.version, source: "live_health" as const, observedAt: live.observedAt });
+      for (const [nodeId, live] of liveBridgeById) {
+        if (!coveredNodeIds.has(nodeId) && !coveredNodeLabels.has(live.label) && remoteNodeIds.has(nodeId)) {
+          mergedNodes.push({ label: live.label, online: true, version: live.version, source: "live_health" as const, observedAt: live.observedAt });
         }
       }
       const comparison = detectVersionMismatch({
@@ -796,7 +809,7 @@ async function runDoctorChecksUncached(d: DoctorDeps): Promise<P.DoctorReport> {
       }
       const details = [comparison.summary];
       if (missing.size) details.push("版本目录缺失：" + [...missing].join("、"));
-      const unresolvedNodeTable = Boolean(d.nodeTableUnobserved && liveBridgeByLabel.size === 0);
+      const unresolvedNodeTable = Boolean(d.nodeTableUnobserved && liveBridgeById.size === 0);
       if (unresolvedNodeTable) details.push("已保存机器表，本次启动后尚未取得节点在线版本");
       const severity = missing.size ? "fail" : !comparison.consistent || unresolvedNodeTable ? "warn" : "ok";
       checks[versionCheckIndex] = {

@@ -12,7 +12,8 @@ import { readLocalCallerToken } from "../src/kernel/authStore";
 import { RemoteKernelClient } from "../src/shared/remoteClient";
 import { liveFeed, resolveSessionAccount } from "../src/adapters/legacy-magpie/liveFeed";
 import { probeClaudeAuth, probeClaudeUsageQuota } from "../src/kernel/claudeAdapter";
-import { recordTurn, ledgerRows, ledgerReport } from "../src/kernel/usage/turnLedger";
+import { recordTurn, ledgerReport } from "../src/kernel/usage/turnLedger";
+import { readRequestLedger } from "../src/kernel/usage/requestLedger";
 import { agyMetering } from "../src/kernel/usage/agyMetering";
 import { LennyAutoResume } from "../src/kernel/lennyAutoResume";
 import { DEFAULT_LENNY_AUTO_RESUME, resolveLennyAutoResume, QuotaAccount } from "../src/shared/protocol";
@@ -424,7 +425,8 @@ test("live feed projects metadata and ledger preserves unknown cost and price sn
   const renewed = await f.client.getRenewals();
   expect(renewed).toMatchObject(renewalStable);
   expect(renewed.kbSync?.paths ?? renewalSync?.paths).toContain("续费与成本台账.md");
-  expect(ledgerReport(ledgerRows(f.dataDir)).ledger.measuredTurns).toBe(1);
+  // [旧预期：ledgerRows(f.dataDir) → 新预期：readRequestLedger(f.dataDir).rows → 依据：波次 2 包 2B 物理删旧]
+  expect(ledgerReport(readRequestLedger(f.dataDir).rows).ledger.measuredTurns).toBe(1);
 });
 test("AGY metering uses per-event dated rates, reports unknown or weighted extrapolation", () => {
   const dir = temp(),
@@ -724,7 +726,8 @@ require("readline").createInterface({input:process.stdin}).on("line",line=>{
       turnUsage: { account: hasRoute ? "two" : null, retryCount: 1, failoverFrom: "one", totalTokens: 150 },
     });
     expect(JSON.stringify(reply)).not.toMatch(/private-prompt|private-cookie/);
-    expect(ledgerRows(f.dataDir)).toHaveLength(3);
+    // [旧预期：ledgerRows(f.dataDir) → 新预期：readRequestLedger(f.dataDir).rows → 依据：波次 2 包 2B 物理删旧]
+    expect(readRequestLedger(f.dataDir).rows).toHaveLength(3);
     expect(settlements).toEqual(["ok", "ok"]);
     expect(reply.items.some((i) => i.type === "assistant" && i.text === "queued done")).toBe(true);
   },
@@ -1347,11 +1350,12 @@ out({type:"result",is_error:fs.existsSync(path.join(__dirname,"fail")),result:"f
   await f.message(threadId, "warm");
   await f.done(threadId);
   await f.client.compactThread(threadId);
-  expect(ledgerRows(f.dataDir)).toHaveLength(3);
+  // [旧预期：ledgerRows(f.dataDir) → 新预期：readRequestLedger(f.dataDir).rows → 依据：波次 2 包 2B 物理删旧]
+  expect(readRequestLedger(f.dataDir).rows).toHaveLength(3);
   fs.writeFileSync(join(root, "fail"), "1");
   await f.message(threadId, "fail");
   await expect
-    .poll(() => ledgerRows(f.dataDir).find((r) => r.status === "error"), { timeout: 10_000 })
+    .poll(() => readRequestLedger(f.dataDir).rows.find((r) => r.status === "error"), { timeout: 10_000 })
     .toMatchObject({ inputTokens: 9, outputTokens: 7 });
 });
 

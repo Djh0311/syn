@@ -55,6 +55,7 @@ const thread = z.object({ threadId: id });
 const project = z.object({ projectId: id });
 const schedule = z.object({ scheduleId: id });
 const toolId = z.object({ toolId: id });
+const toolboxTarget = z.object({ toolId: id.optional(), name: id.optional() });
 const message = z
   .object(P.SendMessageRequest.shape)
   .omit({ creationSource: true })
@@ -149,7 +150,7 @@ defineSpec("gateway_account_login", P.GatewayAccountInputs.login);
 defineSpec("gateway_account_import", P.GatewayAccountInputs.import);
 defineSpec("gateway_account_reset_quota", P.GatewayAccountInputs["reset-quota"]);
 defineSpec("gateway_quota_refresh", P.GatewayAccountInputs.refresh);
-defineSpec("gateway_accounts_list", empty);
+defineSpec("gateway_accounts_list", z.object({ provider: z.string().optional() }));
 defineSpec("gateway_live_feed", empty);
 defineSpec("cancel_auto_resume", thread);
 defineSpec("gateway_login_status", z.object({ sessionId: z.uuid() }));
@@ -194,7 +195,15 @@ defineSpec("fork_thread", thread.extend(P.ForkThreadRequest.shape));
 defineSpec("compact_thread", thread);
 defineSpec("handoff_thread", P.HandoffRequest.extend(thread.shape));
 defineSpec("list_threads", project.partial());
-defineSpec("read_thread", thread);
+export const readThreadInputSchema = thread.extend({
+    itemId: id.optional(),
+    around: z.number().int().min(0).max(30).optional(),
+    userOnly: z.boolean().optional(),
+    tail: z.number().int().positive().optional(),
+    beforeItemId: id.optional(),
+    maxChars: z.number().int().positive().optional(),
+});
+defineSpec("read_thread", readThreadInputSchema);
 defineSpec("create_thread", P.CreateThreadRequest);
 defineSpec("spawn_subagent", SpawnSubagentRequest, {
   moduleId: "conversations", permission: "normal", mutating: true,
@@ -225,11 +234,11 @@ defineSpec("delete_schedule", schedule);
 defineSpec("list_tools", empty);
 defineSpec("create_tool", P.CreateToolRequest);
 defineSpec("update_tool", P.UpdateToolRequest.extend(toolId.shape));
-defineSpec("start_tool", toolId);
-defineSpec("stop_tool", toolId);
-defineSpec("run_tool", toolId);
+defineSpec("start_tool", toolboxTarget);
+defineSpec("stop_tool", toolboxTarget);
+defineSpec("run_tool", toolboxTarget);
 defineSpec("delete_tool", toolId);
-defineSpec("read_tool_logs", toolId);
+defineSpec("read_tool_logs", toolboxTarget);
 defineSpec("list_bots", empty);
 defineSpec(
   "send_bot_message",
@@ -238,6 +247,9 @@ defineSpec(
     text: z.string(),
     attachments: P.MessageAttachments.optional(),
     requestId: z.uuid().optional().default(() => randomUUID()),
+    createdBy: z.string().optional(),
+    delivery: P.BotMessageDeliveryMode.optional(),
+    expectedThreadId: id.optional(),
   }),
 );
 defineSpec("notify_user", P.CreateNotificationRequest);

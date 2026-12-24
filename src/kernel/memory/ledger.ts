@@ -1,20 +1,25 @@
 import { readFleetDevices } from "../ops/scanParser";
+import type { LocalNodeIdentity } from "../../shared/nodeIdentity";
 import { LedgerItem, type OverviewPayload } from "../../shared/protocol";
-import { httpError } from "../db";
 import { resolveUserEnvConfig } from "../userEnvConfig";
 import {
+  cleanDecisionClause,
+  expandOverviewItemWithCompanionSubQuestions,
   isDecisionReceiptActiveForTodo,
   localDay,
-  readMorningDecisionReceipts,
+  readLatestFinalizedCompanion,
+  readMorningDecisionsLedgerDoc,
   splitAwaiting,
 } from "./decisionCoordinator";
-import { DEPRECATED_LEDGER_MESSAGE, hashContent, MarkdownStore } from "./markdownStore";
+import { hashContent, MarkdownStore } from "./markdownStore";
+import { withFinalizedAcceptanceTodos } from "./ledgerAcceptanceProjection";
 import {
   PROJECT_CARD_DECISIONS_HEADING_RE,
   computeStableLedgerId,
   extractExplicitDecisionTag,
-  findReceiptForOverviewLedgerItem,
   parseOverviewAwaitingEntries,
+  resolveEffectiveOverviewTodos,
+  type ResolvedEffectiveOverviewTodos,
 } from "./overviewDecisions";
 
 export { localDay, splitAwaiting };
@@ -445,10 +450,6 @@ function parseClosedDecisionsFromKb(
   return closed;
 }
 
-function rejectDeprecatedLedger(): never {
-  throw httpError(410, DEPRECATED_LEDGER_MESSAGE);
-}
-
 export class LedgerStore {
   constructor(
     readonly store: MarkdownStore,
@@ -459,46 +460,109 @@ export class LedgerStore {
   syncFromOverviewMarkdown(): OverviewPayload {
     return this.getOverviewPayload();
   }
-  getOverviewPayload(): OverviewPayload {
+  resolveOverviewDecisionState(opts?: {
+    suppressedInboxIds?: ReadonlySet<string>;
+    nowMs?: number;
+    localIdentity?: LocalNodeIdentity;
+    overviewContent?: string;
+    overviewUpdatedAt?: string;
+  }): ResolvedEffectiveOverviewTodos {
+    const overviewDoc =
+      opts?.overviewContent !== undefined
+        ? null
+        : this.store.readOptional("总览.md") === null
+          ? null
+          : this.store.readDoc("总览.md");
+    const overviewContent = opts?.overviewContent ?? overviewDoc?.content ?? "";
+    const overviewUpdatedAt = opts?.overviewUpdatedAt ?? overviewDoc?.updatedAt ?? new Date(0).toISOString();
+    const ledgerDoc = readMorningDecisionsLedgerDoc(this.store);
+    const decisionReceipts = ledgerDoc.receipts;
+    const deferredNotes = ledgerDoc.deferredNotes;
+    const canExpandSubs = typeof this.store.listShelves === "function" && typeof this.store.kbDir === "string";
+    const latestCompanion = canExpandSubs ? readLatestFinalizedCompanion(this.store) : null;
+
+    const rawCandidates: LedgerItem[] = [];
+    for (const entry of parseOverviewAwaitingEntries(overviewContent)) {
+      if (rawCandidates.some((d) => d.itemId === entry.decisionId)) continue;
+      rawCandidates.push(
+        LedgerItem.parse({
+          itemId: entry.decisionId,
+          number: rawCandidates.length + 1,
+          title: entry.cleanText,
+          detail: entry.cleanText,
+          projectName: entry.projectName,
+          category: "awaiting_user",
+          decisionStatus: "discussing",
+          deliveryStatus: "not_started",
+          overviewStatus: "unhandled",
+          originAuthor: "user",
+          authorEvidence: { verified: true, note: "总览.md · 等他定" },
+          sources: [
+            {
+              threadId: "总览.md",
+              role: "overview_md",
+              author: "user",
+              createdAt: overviewUpdatedAt,
+              quote: entry.cleanText,
+              coverageStatus: "full",
+            },
+          ],
+          deliveryEvidence: { artifacts: [], rejectionNotes: [] },
+          createdAt: overviewUpdatedAt,
+          updatedAt: overviewUpdatedAt,
+        }),
+      );
+    }
+
+    return resolveEffectiveOverviewTodos({
+      overviewDecisions: withFinalizedAcceptanceTodos(
+        rawCandidates,
+        latestCompanion,
+        decisionReceipts,
+        opts?.localIdentity,
+      ),
+      decisionReceipts,
+      deferredNotes,
+      suppressedInboxIds: opts?.suppressedInboxIds,
+      nowMs: opts?.nowMs,
+      isReceiptActiveForTodo: (ledgerItem, receipt, isAcceptance) =>
+        isDecisionReceiptActiveForTodo(ledgerItem, receipt, isAcceptance, latestCompanion),
+      hasSplitSubQuestions: latestCompanion
+        ? (ledgerItem) => {
+            const matching = latestCompanion.featuredDecisions.filter((d) => {
+              const clause = cleanDecisionClause(d.subQuestionClause ?? "");
+              if (!clause) return false;
+              return (
+                d.overviewDecisionId === ledgerItem.itemId ||
+                (d.locator.projectName === ledgerItem.projectName && ledgerItem.title.includes(clause))
+              );
+            });
+            return matching.length >= 2;
+          }
+        : undefined,
+      expandSubQuestions: canExpandSubs
+        ? (ledgerItem) =>
+            expandOverviewItemWithCompanionSubQuestions(this.store, ledgerItem, {
+              latestCompanion,
+              allReceipts: decisionReceipts,
+            })
+        : undefined,
+    });
+  }
+  getOverviewPayload(localIdentity?: LocalNodeIdentity): OverviewPayload {
     const overviewDoc = this.store.readOptional("总览.md") === null ? null : this.store.readDoc("总览.md");
     const overviewContent = overviewDoc?.content ?? "";
     const overviewUpdatedAt = overviewDoc?.updatedAt ?? new Date(0).toISOString();
     const projectCards = cards(overviewContent);
-    const decisionReceipts = readMorningDecisionReceipts(this.store);
-
-    const decisions: LedgerItem[] = [];
-    for (const entry of parseOverviewAwaitingEntries(overviewContent)) {
-      if (decisions.some((d) => d.itemId === entry.decisionId)) continue;
-      const candidate = LedgerItem.parse({
-        itemId: entry.decisionId,
-        number: decisions.length + 1,
-        title: entry.cleanText,
-        detail: entry.cleanText,
-        projectName: entry.projectName,
-        category: "awaiting_user",
-        decisionStatus: "discussing",
-        deliveryStatus: "not_started",
-        overviewStatus: "unhandled",
-        originAuthor: "user",
-        authorEvidence: { verified: true, note: "总览.md · 等他定" },
-        sources: [
-          {
-            threadId: "总览.md",
-            role: "overview_md",
-            author: "user",
-            createdAt: overviewUpdatedAt,
-            quote: entry.cleanText,
-            coverageStatus: "full",
-          },
-        ],
-        deliveryEvidence: { artifacts: [], rejectionNotes: [] },
-        createdAt: overviewUpdatedAt,
-        updatedAt: overviewUpdatedAt,
-      });
-      const receipt = findReceiptForOverviewLedgerItem(candidate, decisionReceipts);
-      if (isDecisionReceiptActiveForTodo(candidate, receipt, false)) continue;
-      decisions.push(candidate);
-    }
+    const { entries: effective } = this.resolveOverviewDecisionState({
+      localIdentity,
+      overviewContent,
+      overviewUpdatedAt,
+    });
+    const decisions: LedgerItem[] = effective.map((e, idx) => ({
+      ...e.ledgerItem,
+      number: idx + 1,
+    }));
 
     const pendingIdeas = parseIdeasFromKb(this.store, decisions.length + 1);
     const closedItems = parseClosedDecisionsFromKb(
@@ -526,20 +590,5 @@ export class LedgerStore {
       projects: projectCards,
       recentActivity: activitySections(this.store.readOptional("最近动态.md") ?? ""),
     };
-  }
-  upsertExtractedItem(_input: ExtractedItem): LedgerItem {
-    return rejectDeprecatedLedger();
-  }
-  decideItem(_id: string, _input: { decisionText: string; close?: boolean }): LedgerItem {
-    return rejectDeprecatedLedger();
-  }
-  deferItem(_id: string, _v: { remindAt?: string | null; reason?: string }): LedgerItem {
-    return rejectDeprecatedLedger();
-  }
-  dismissItem(_id: string, _opts: { reason: string }): LedgerItem {
-    return rejectDeprecatedLedger();
-  }
-  adoptIdea(_id: string): LedgerItem {
-    return rejectDeprecatedLedger();
   }
 }

@@ -105,7 +105,7 @@ export interface UpgradeResumePayload {
 export interface UpgradeResumeRecord extends UpgradeResumePayload { savedAt: number }
 
 export const UPGRADE_RESUME_STORAGE_KEY = "syn-ui:upgrade-resume";
-export const UPGRADE_RESUME_TTL_MS = 24 * 60 * 60_000;
+export const UPGRADE_RESUME_TTL_MS = 48 * 60 * 60_000;
 
 function safeLocalStorage(): Storage | undefined {
   try { return globalThis.localStorage ?? undefined; } catch { return undefined; }
@@ -345,14 +345,17 @@ export async function tryRestoreUpgradeResume(options?: { waitOnlineTimeoutMs?: 
         const job = findJobInStatusResponse(status, resume.jobId);
         if (job?.targetVersion === resume.targetVersion) latestJob = job;
         else if (!latestJob) missing++;
-        if (latestJob && latestJob.status !== "pending" && latestJob.status !== "running") break;
+        if (latestJob && latestJob.status !== "pending" && latestJob.status !== "running" && latestJob.status !== "queued_wait_idle") break;
       } catch (err) {
         missing = 0;
         console.warn("[upgradeResume] loadFleetUpgradeStatus failed:", err);
       }
-      if (i + 1 < maxPolls) await new Promise((r) => setTimeout(r, pollMs));
+      if (latestJob?.status === "queued_wait_idle" && options?.maxPolls === undefined && Date.now() - resume.savedAt < UPGRADE_RESUME_TTL_MS) {
+        i = -1;
+        await new Promise(r => setTimeout(r, options?.pollIntervalMs ?? 15_000));
+      } else if (i + 1 < maxPolls) await new Promise((r) => setTimeout(r, pollMs));
     }
-    if (latestJob && current() && latestJob.status !== "pending" && latestJob.status !== "running") {
+    if (latestJob && current() && latestJob.status !== "pending" && latestJob.status !== "running" && latestJob.status !== "queued_wait_idle") {
       const summary = summarizeFleetJobHealth(latestJob);
       if (latestJob.status === "succeeded") toast.success(`双机已升级至 ${latestJob.targetVersion}：${summary}`, { duration: 7000 });
       else if (latestJob.status === "rolled_back" || latestJob.targets.some(t => t.rolledBack)) toast.warning(`双机升级已触发自动回滚：${summary}`, { duration: 8000 });

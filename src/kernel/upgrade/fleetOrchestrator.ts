@@ -30,7 +30,7 @@ import { httpError } from "../db";
 import { expectDesktopReceipt, expireUnclaimedDesktop, recordDesktopReceipt } from "./desktopReceipt";
 import type { runDoctorChecks } from "../doctor";
 import {
-  discoverHighestStagedVersion,
+  activeUpgrade, discoverHighestStagedVersion,
   mergeFleetJobTarget,
   readFleetJobStore,
   reconcileFleetJobStatus,
@@ -342,23 +342,23 @@ async function buildFleetPlan(deps: FleetOrchestratorDeps, input: FleetUpgradePl
 }
 
 async function reconcileActiveJobStatus(deps: FleetOrchestratorDeps, job: FleetUpgradeJob, updaterPid?: number): Promise<FleetUpgradeJob> {
-  if (job.status !== "running") return job;
+  if (!activeUpgrade(job.status)) return job;
   const now = deps.now?.() ?? new Date();
   job = expireUnclaimedDesktop(deps.dir, job, now);
-  if (job.status !== "running") return job;
+  if (!activeUpgrade(job.status)) return job;
   const nowIso = now.toISOString();
   const verifiedTargets = new Map<string, VerifiedTarget>();
   let unclaimedLocalId: string | undefined;
   let updatedTargets = job.targets;
 
-  if (job.targets.some((t) => t.status === "pending" || t.status === "running")) {
+  if (job.targets.some((t) => activeUpgrade(t.status))) {
     try {
       const configs = deps.nodeConfigs();
       const snapshot = await deps.nodeStatus(configs);
       const byId = new Map(snapshot.nodes.map((n) => [n.nodeId, n]));
       const hasHandoffId = job.jobId.startsWith("fleet-") && z.uuid().safeParse(job.jobId.slice("fleet-".length)).success;
       updatedTargets = await Promise.all(job.targets.map(async t => {
-        if (t.status !== "pending" && t.status !== "running") return t;
+        if (!activeUpgrade(t.status)) return t;
         if (t.platform === "win32" && job.desktopReceiptHash) return t;
         const live = byId.get(t.nodeId);
         if (!live?.online) return t;
@@ -372,7 +372,7 @@ async function reconcileActiveJobStatus(deps: FleetOrchestratorDeps, job: FleetU
             return { ...t, ...failure };
           };
           if (live.isLocal) {
-            // The temporary switch guard is unusable after five minutes.
+            // Only unclaimed jobs expire after five minutes.
             // Recheck ownership under the job lock before closing an offer.
             if (!updaterPid && now.getTime() - Date.parse(job.startedAt) >= 5 * 60_000) {
               unclaimedLocalId = t.nodeId;
@@ -406,6 +406,14 @@ async function reconcileActiveJobStatus(deps: FleetOrchestratorDeps, job: FleetU
             console.warn("[fleet-upgrade] 暂未取得远端升级结果，稍后再核对", t.nodeId);
             return t;
           }
+          if (receipt?.jobId === job.jobId && receipt.targetVersion === job.targetVersion &&
+              (receipt.status === "queued_wait_idle" || (t.status === "queued_wait_idle" && receipt.status === "running"))) {
+            if (receipt.status !== t.status) verifiedTargets.set(t.nodeId, {
+              status: receipt.status, activeVersion: live.version ?? null, rolledBack: false,
+              detail: receipt.status === "queued_wait_idle" ? "等待远端空闲" : "远端正在切换",
+            });
+            return t;
+          }
           if (receipt?.jobId !== job.jobId || receipt.targetVersion !== job.targetVersion ||
               !["failed", "rolled_back", "succeeded"].includes(receipt.status)) return t;
           if (receipt.status === "succeeded" && live.version !== job.targetVersion) return t;
@@ -427,7 +435,7 @@ async function reconcileActiveJobStatus(deps: FleetOrchestratorDeps, job: FleetU
   }
 
   let doctorReport: { ok: boolean; summary: string } | undefined;
-  const hasActive = updatedTargets.some((t) => t.status === "pending" || t.status === "running");
+  const hasActive = updatedTargets.some((t) => activeUpgrade(t.status));
   const allSucceeded = !hasActive && updatedTargets.every((t) => t.status === "succeeded");
   if (allSucceeded && deps.runDoctor) {
     const baseUrl = deps.getBaseUrl().replace("://0.0.0.0:", "://127.0.0.1:").replace("://[::]:", "://[::1]:");
@@ -597,7 +605,7 @@ export function registerFleetUpgradeCapabilities(deps: FleetOrchestratorDeps): v
       throw httpError(409, `升级计划摘要不匹配（期望 ${plan.planDigest}，收到 ${input.planDigest}），拒绝执行`);
     }
     const currentStore = readFleetJobStore(deps.dir, true);
-    if (!input.dryRun && currentStore.activeJob?.status === "running") {
+    if (!input.dryRun && activeUpgrade(currentStore.activeJob?.status)) {
       throw httpError(409, `已有双机升级作业正在执行 (${currentStore.activeJob.jobId})`);
     }
 
@@ -624,18 +632,26 @@ export function registerFleetUpgradeCapabilities(deps: FleetOrchestratorDeps): v
 
     if (input.desktopReceiptId && !desktopHandoff?.packageDir)
       throw httpError(409, "没有找到本次 Windows 升级包，已延后切换");
-    if (plan.targets.some(t => t.isLocal && t.platform !== "win32")) deps.switchGuard?.check();
+    const allowWaitIdle = input.waitIdleTimeoutMs !== undefined;
+    let waiting = false;
+    if (plan.targets.some(t => t.isLocal && t.platform !== "win32")) {
+      try { deps.switchGuard?.check(); }
+      catch (error) {
+        if (!allowWaitIdle || (error as { status?: number }).status !== 409) throw error;
+        waiting = true;
+      }
+    }
     const desktopOnly = plan.targets.every(t => t.platform === "win32");
     stages = desktopOnly
       ? updateStageList(stages, "backend", "succeeded", nowIso, "仅更新 Windows 桌面，无需切换后台")
-      : updateStageList(stages, "backend", "running", nowIso, "正在拉起独立更新器");
+      : updateStageList(stages, "backend", waiting ? "queued_wait_idle" : "running", nowIso, waiting ? "等待内核空闲" : "正在拉起独立更新器");
     if (desktopHandoff?.required) stages = updateStageList(stages, "desktop", "pending", nowIso, "等待桌面端换包垫片接力");
     const initialJob: FleetUpgradeJob = {
       jobId, planDigest: plan.planDigest, targetVersion: input.targetVersion, previousVersion: plan.currentVersion,
-      status: "running", currentStage: desktopOnly ? "desktop" : "backend", startedAt: nowIso, updatedAt: nowIso, stages,
+      status: waiting && !desktopHandoff ? "queued_wait_idle" : "running", currentStage: desktopOnly ? "desktop" : "backend", startedAt: nowIso, updatedAt: nowIso, stages,
       targets: plan.targets.map((t) => ({
         nodeId: t.nodeId, label: t.label, platform: t.platform, strategy: t.strategy,
-        status: t.platform === "win32" ? "pending" : "running",
+        status: t.platform === "win32" ? "pending" : waiting && t.isLocal ? "queued_wait_idle" : "running",
         previousVersion: t.currentVersion, activeVersion: t.currentVersion, rolledBack: false,
         detail: t.platform === "win32" ? "等待 Windows 桌面端静默换包垫片接力" : "等待独立更新器启动",
       })),
@@ -682,7 +698,8 @@ export function registerFleetUpgradeCapabilities(deps: FleetOrchestratorDeps): v
         if (deps.switchGuard) {
           if (!fs.readFileSync(updaterScriptPath, "utf8").includes("switchGuardSocket"))
             throw Error("更新器不支持在切换前复核，升级已延后");
-          guard = await deps.switchGuard.prepare();
+          guard = await deps.switchGuard.prepare(input.waitIdleTimeoutMs, allowWaitIdle);
+          spec.waitIdleTimeoutMs = input.waitIdleTimeoutMs;
           spec.switchGuardSocket = guard.socketPath;
         }
         writeJsonAtomic(jobFile, spec);
@@ -761,7 +778,7 @@ export function registerFleetUpgradeCapabilities(deps: FleetOrchestratorDeps): v
                 throw new Error("远端不支持切换前复核在途工作，升级已延后。请等远端空闲后单独升级该设备");
               }
               const remoteExecInput: Record<string, unknown> = {
-                handoffId, targetVersion: plan.targetVersion,
+                handoffId, targetVersion: plan.targetVersion, waitIdleTimeoutMs: input.waitIdleTimeoutMs,
                 planDigest: remotePlan.planDigest,
                 targetNodes: ["local"],
                 ...(remoteMacSource ? { macAppSourcePath: remoteMacSource } : {}),

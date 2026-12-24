@@ -10,7 +10,7 @@ import { redactSecrets } from "../../shared/redaction";
 import type { AcpEngine } from "../acpEngine";
 import type { Entry } from "../acpEntries";
 import type { AuditStore } from "../auditStore";
-import { isReadOnlyMachine, isRenewalSyncOwner, loadRuntimeSettings } from "../config";
+import { isReadOnlyMachine, isRenewalSyncOwner, loadKernelNodes, loadRuntimeSettings } from "../config";
 import { httpError, now, type IndexDb } from "../db";
 import type { EventBus } from "../eventBus";
 import type { JobQueue } from "../jobQueue";
@@ -41,6 +41,7 @@ export interface KnowledgeDomainDeps {
   kbDir?: string;
   extraReadOnlyShelves?: ReadOnlyShelf[];
   machine: P.MachineDescriptor;
+  nodeConfigs?: () => P.MachineNodeConfig[];
   bus: EventBus;
   host: Pick<ModuleHost<unknown>, "listModuleStates">;
   audit: AuditStore;
@@ -82,7 +83,7 @@ export interface KnowledgeDomain {
   >;
   readonly memoryRequester: AsyncLocalStorage<{ caller: string; tokenId?: string }>;
   initializeMarkdown(): void;
-  initializeMemory(): void;
+  initializeMemory(nodeConfigs?: KnowledgeDomainDeps["nodeConfigs"]): void;
   ensureKbMirrorFresh(opts?: { waitBudgetMs?: number; force?: boolean }): Promise<unknown>;
   publishMemory(reason: string, overview?: boolean): void;
   readRenewals(): P.RenewalsPayload;
@@ -300,7 +301,9 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
     },
   };
 
-  function initializeMemory() {
+  let nodeConfigs = deps.nodeConfigs ?? (() => loadKernelNodes(dir, true));
+  function initializeMemory(getNodes?: KnowledgeDomainDeps["nodeConfigs"]) {
+    if (getNodes) nodeConfigs = getNodes;
     initializeMarkdown();
     ledger ??= new LedgerStore(memory, dir);
     distiller ??= new DistillationPipeline(memory, ledger, runner, {
@@ -397,9 +400,12 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
     }
   }
   function getOverview(): P.OverviewPayload {
+    const localIdentity = { machineId: machine.machineId, nodeId: nodeConfigs()?.find((n) => n.isLocal)?.nodeId };
     const rev = readModelIndex?.getRevision("overview") ?? 0;
     const key = [
       String(rev),
+      localIdentity.machineId,
+      localIdentity.nodeId ?? "",
       healthy("workflows") ? "1" : "0",
       memory?.getSyncStatus().checkedAt ?? "",
       fileStampForOverview("续费与成本台账.md"),
@@ -412,7 +418,7 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
       return overviewCache.value;
     }
     const computeOverview = (): P.OverviewPayload => {
-      const overview = ledger.getOverviewPayload();
+      const overview = ledger.getOverviewPayload(localIdentity);
       try {
         if (!healthy("workflows")) return overview;
         const {

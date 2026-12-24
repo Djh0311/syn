@@ -1,3 +1,4 @@
+import { resolveToolboxId } from "../toolboxTarget";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import type http from "node:http";
@@ -134,10 +135,7 @@ export function registerRouterCapabilities(deps: RouterCapabilityRegistrationDep
       moduleId: toolMeta.moduleId ?? resolveCapabilityModuleId(id),
       title: id,
       description: tool.description ?? id,
-      inputSchema:
-        id === "gateway_accounts_list"
-          ? (z.object({ provider: z.string().optional() }) as unknown as typeof tool.schema)
-          : tool.schema.omit({ node: true }),
+      inputSchema: tool.schema.omit({ node: true }),
       mutating: typeof toolMeta.mutating === "boolean" ? toolMeta.mutating : inferCapabilityMutating(id),
       ...(mixedOpsCapability
         ? { isMutating: (input: Record<string, unknown>) => !isReadOnlyOpsCapabilityCall(id, input, true) }
@@ -151,6 +149,10 @@ export function registerRouterCapabilities(deps: RouterCapabilityRegistrationDep
           !(id === "gateway_quota_refresh" && (input.provider === "claude" || input.provider === "claude-team") && !input.account)
         ) {
           guardAccount(String(input.agent ?? input.provider), String(input.email ?? input.account ?? ""));
+        }
+        if (["run_tool", "start_tool", "stop_tool", "read_tool_logs"].includes(id)) {
+          input.toolId = await resolveToolboxId(input, () => db.tools());
+          delete input.name;
         }
         const saved = ["update_tool", "run_tool", "start_tool"].includes(id)
           ? db.tool(z.string().parse(input.toolId))
@@ -337,6 +339,8 @@ export function registerRouterCapabilities(deps: RouterCapabilityRegistrationDep
         if ((input.updateServiceFiles || input.updateWindowsBridge) && dir !== path.resolve(defaultDataDir())) {
           throw httpError(400, "服务文件仅允许默认数据目录修改");
         }
+        // router.invoke already holds one write slot for this mutating capability.
+        const releaseSwitch = ctx.switchGuard.acquire(1);
         const settings = { ...input, dataDir: dir };
         let result;
         try {
@@ -347,6 +351,8 @@ export function registerRouterCapabilities(deps: RouterCapabilityRegistrationDep
         } catch (e) {
           if (e instanceof Error && e.message.startsWith("拒绝切换")) throw httpError(409, e.message);
           throw e;
+        } finally {
+          releaseSwitch();
         }
         const transition = result.state.history.at(-1)!;
         const versions = {

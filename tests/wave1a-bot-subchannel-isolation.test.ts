@@ -32,7 +32,8 @@ import { kernelSnapshot } from "../src/kernel/modules/core";
 import { handle as handleConversations } from "../src/kernel/modules/conversations";
 import notificationsDomain from "../src/kernel/modules/notifications";
 import { dispatchTurn } from "../src/kernel/agent/turnRunner";
-import { ledgerRows, recordTurn } from "../src/kernel/usage/turnLedger";
+import { recordTurn } from "../src/kernel/usage/turnLedger";
+import { readRequestLedger } from "../src/kernel/usage/requestLedger";
 import type { AcpEntryDescriptor, ThreadRecord } from "../src/shared/protocol";
 import type { EngineHost } from "../src/kernel/agent/types";
 
@@ -574,7 +575,8 @@ describe("Wave 1A: Bot subchannel base, per-thread locking, ledger tags & zero-l
     );
     expect(fallbackRecord.account).toBe("room-acct@example.test");
 
-    const loaded = ledgerRows(dir);
+    // [旧预期：ledgerRows(dir) → 新预期：readRequestLedger(dir).rows → 依据：波次 2 包 2B 物理删旧]
+    const loaded = readRequestLedger(dir).rows;
     expect(loaded).toHaveLength(2);
     expect(loaded.find((r) => r.id === "run-room-1")?.roundId).toBe("round-7");
     expect(loaded.find((r) => r.id === "run-room-2")?.account).toBe("room-acct@example.test");

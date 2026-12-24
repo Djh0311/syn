@@ -391,32 +391,4 @@ export class RemoteKernelKnowledgeClient extends RemoteKernelSessionClient {
   refreshOverview(signal?: AbortSignal) {
     return this.request(`/api/overview/refresh`, z.union([M3.OverviewPayload.extend(memoryJobResult), pendingMemoryJob]), { signal, method: "POST" });
   }
-
-  decideItem(itemId: string, body: z.infer<typeof M3.DecideItemRequest>, signal?: AbortSignal) {
-    return this.request(`/api/overview/items/${encodeURIComponent(itemId)}/decide`, M3.LedgerItem, { signal, method: "POST", body: JSON.stringify(M3.DecideItemRequest.parse(body)) });
-  }
-
-  dispatchItem(itemId: string, body: z.infer<typeof M3.DispatchItemRequest>, signal?: AbortSignal) {
-    return this.request(`/api/overview/items/${encodeURIComponent(itemId)}/dispatch`, M3.LedgerItem, { signal, method: "POST", body: JSON.stringify(M3.DispatchItemRequest.parse(body)) });
-  }
-
-  acceptItem(itemId: string, body: z.infer<typeof M3.AcceptItemRequest>, signal?: AbortSignal) {
-    return this.request(`/api/overview/items/${encodeURIComponent(itemId)}/accept`, M3.LedgerItem, { signal, method: "POST", body: JSON.stringify(M3.AcceptItemRequest.parse(body)) });
-  }
-
-  rejectItem(itemId: string, body: z.infer<typeof M3.RejectItemRequest>, signal?: AbortSignal) {
-    return this.request(`/api/overview/items/${encodeURIComponent(itemId)}/reject`, M3.LedgerItem, { signal, method: "POST", body: JSON.stringify(M3.RejectItemRequest.parse(body)) });
-  }
-
-  deferItem(itemId: string, body: z.infer<typeof M3.DeferItemRequest>, signal?: AbortSignal) {
-    return this.request(`/api/overview/items/${encodeURIComponent(itemId)}/defer`, M3.LedgerItem, { signal, method: "POST", body: JSON.stringify(M3.DeferItemRequest.parse(body)) });
-  }
-
-  dismissItem(itemId: string, body: z.infer<typeof M3.DismissItemRequest>, signal?: AbortSignal) {
-    return this.request(`/api/overview/items/${encodeURIComponent(itemId)}/dismiss`, M3.LedgerItem, { signal, method: "POST", body: JSON.stringify(M3.DismissItemRequest.parse(body)) });
-  }
-
-  adoptItem(itemId: string, signal?: AbortSignal) {
-    return this.request(`/api/overview/items/${encodeURIComponent(itemId)}/adopt`, M3.LedgerItem, { signal, method: "POST" });
-  }
 }

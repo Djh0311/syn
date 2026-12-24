@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { isSensitivePathSegment } from "../shared/sensitivePaths";
 import { redactSecrets } from '../shared/redaction';
 import { isReadOnlyMachine } from './config';
 import { httpError } from './db';
@@ -32,9 +33,8 @@ type KernelThreadMeta = { title?: string; cwd?: string; model?: string; updatedA
 const CURRENT_SCHEMA_VERSION = '2';
 const safe = (text: string) => redactSecrets(text);
 export const forbiddenHistoryName = (name: string) =>
-  /^(?:auth\.json|logins\.json|plugin-auth\.json|oauth[-_.]?tokens?\.json|\.env.*|id_(?:rsa|ed25519|ecdsa).*|state\.sqlite.*)$|\.(?:env|pem|key|p12)$/i.test(
-    name,
-  );
+  isSensitivePathSegment(name, { projectScoped: false }) ||
+  /^(?:oauth[-_.]?tokens?\.json|state\.sqlite.*)$|\.env$/i.test(name);
 export function mayResume(source: HistorySource) { return source === 'syn' || source === 'claude'; }
 export function assertResume(source: HistorySource) { if (!mayResume(source)) throw httpError(409, '此外部历史只支持带摘要新开'); }
 export function historySummary(row: HistoryRecord) { return safe(`历史上下文（仅供参考）：\n${row.title}\n${row.body.slice(-12000)}`); }

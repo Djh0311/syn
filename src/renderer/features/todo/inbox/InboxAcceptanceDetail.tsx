@@ -25,23 +25,32 @@ export function InboxAcceptanceDetail({
   async function submit(kind: "accept" | "reject") {
     setActionError("");
     const feedbackText = feedback.trim();
-    const response = await (morningAcceptance
-      ? wb.decideMorningItem(item.nodeId, {
-          source: "companion",
-          decisionId: morningAcceptance.decisionId,
-          reportDate: morningAcceptance.reportDate,
-          artifactVersion: morningAcceptance.artifactVersion,
-          kind: kind === "accept" ? "accept_artifact" : "reject_artifact",
-          decision: kind === "accept"
-            ? `验收通过${note.trim() ? `：${note.trim()}` : ""}`
-            : `驳回：${feedbackText}`,
-        })
-      : kind === "accept"
-        ? wb.acceptOverviewItem(item.nodeId, ledgerItem.itemId, note.trim() ? { note: note.trim() } : {})
-        : wb.rejectOverviewItem(item.nodeId, ledgerItem.itemId, {
-            feedback: feedbackText,
-            ...(evidence.dispatchedThreadId ? { threadId: evidence.dispatchedThreadId } : {}),
-          }));
+    const response = await wb.decideMorningItem(
+      item.nodeId,
+      morningAcceptance
+        ? {
+            source: "companion",
+            decisionId: morningAcceptance.decisionId,
+            reportDate: morningAcceptance.reportDate,
+            artifactVersion: morningAcceptance.artifactVersion,
+            kind: kind === "accept" ? "accept_artifact" : "reject_artifact",
+            decision: kind === "accept"
+              ? `验收通过${note.trim() ? `：${note.trim()}` : ""}`
+              : `驳回：${feedbackText}`,
+          }
+        : {
+            source: "overview_md",
+            decisionId: ledgerItem.itemId,
+            projectName: ledgerItem.projectName,
+            kind: kind === "accept" ? "accept_artifact" : "reject_artifact",
+            decision: kind === "accept"
+              ? `验收通过${note.trim() ? `：${note.trim()}` : ""}`
+              : `驳回：${feedbackText}`,
+            ...(evidence.artifacts[0] ? { artifactRelPath: evidence.artifacts[0] } : {}),
+            ...(kind === "reject" && feedbackText ? { reason: feedbackText } : {}),
+            ...(evidence.dispatchedThreadId ? { targetThreadId: evidence.dispatchedThreadId } : {}),
+          },
+    );
     const result = response && "decisionId" in response ? response : undefined;
     const delivery = result?.decisionReceipt?.threadDelivery;
     const returnFailed = Boolean(

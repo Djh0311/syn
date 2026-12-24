@@ -342,6 +342,77 @@ console.log(JSON.stringify({ ok: true, restoredVersion: backup.version, backupId
 `;
 }
 
+// Both PowerShell entry points must serialize the entire stale check and
+// replacement. The file remains the long-lived lock during the upgrade.
+function withDesktopLockMutex(body: string): string {
+  return `$LockMutex = [System.Threading.Mutex]::new($false, 'Global\\SynV2.DesktopUpgrade.Lock')
+$MutexHeld = $false
+try {
+  try {
+    $MutexHeld = $LockMutex.WaitOne(15000)
+  } catch [System.Threading.AbandonedMutexException] {
+    $MutexHeld = $true
+  }
+  if (-not $MutexHeld) { throw "Timed out waiting for desktop-upgrade.lock" }
+${body}
+} finally {
+  try {
+    if ($MutexHeld) { $LockMutex.ReleaseMutex() }
+  } finally {
+    $LockMutex.Dispose()
+  }
+}`;
+}
+
+export const acquireDesktopLockPs1 = `if ([string]::IsNullOrWhiteSpace($LockDir)) { $LockDir = $RecoveryDir }
+[System.IO.Directory]::CreateDirectory($LockDir) | Out-Null
+$LockPath = Join-Path $LockDir "desktop-upgrade.lock"
+$LockToken = [System.Guid]::NewGuid().ToString("N")
+$LockAcquired = $false
+${withDesktopLockMutex(`  for ($lockAttempt = 0; $lockAttempt -lt 2; $lockAttempt++) {
+    try {
+      $LockPayload = (@{ pid = $PID; lockToken = $LockToken; acquiredAt = [DateTime]::UtcNow.ToString("o") } | ConvertTo-Json -Compress) + [Environment]::NewLine
+      $LockStream = [System.IO.File]::Open($LockPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+      try {
+        $Bytes = [System.Text.Encoding]::UTF8.GetBytes($LockPayload)
+        $LockStream.Write($Bytes, 0, $Bytes.Length)
+      } finally {
+        $LockStream.Close()
+      }
+      $LockAcquired = $true
+      break
+    } catch {
+      $LockStale = $false
+      if (Test-Path -LiteralPath $LockPath) {
+        try {
+          $ExistingLock = Get-Content -LiteralPath $LockPath -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($ExistingLock.pid) {
+            $Proc = Get-Process -Id ([int]$ExistingLock.pid) -ErrorAction SilentlyContinue
+            if ($null -eq $Proc) { $LockStale = $true }
+          } else {
+            $LockStale = ((Get-Date) - (Get-Item -LiteralPath $LockPath).LastWriteTime).TotalMilliseconds -gt 5000
+          }
+        } catch {
+          $LockStale = ((Get-Date) - (Get-Item -LiteralPath $LockPath).LastWriteTime).TotalMilliseconds -gt 5000
+        }
+      } else {
+        $LockStale = $true
+      }
+      if ($LockStale -and $lockAttempt -eq 0) {
+        Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue
+        continue
+      }
+      throw "Another desktop upgrade/recovery operation holds desktop-upgrade.lock: $LockPath"
+    }
+  }`)}
+`;
+export const releaseDesktopLockPs1 = withDesktopLockMutex(`  if ($LockAcquired -and (Test-Path -LiteralPath $LockPath)) {
+    try {
+      $CurLock = Get-Content -LiteralPath $LockPath -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ($CurLock.lockToken -eq $LockToken) { Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue }
+    } catch { Write-Warning "Unable to release desktop lock: $_" }
+  }`);
+
 /**
  * B2 / N6: Generates a pure Windows PowerShell recovery script (`desktop-recovery.ps1`)
  * that runs completely outside `installDir` (via `powershell.exe`), requiring ZERO Node.js
@@ -419,45 +490,37 @@ if ($WaitPid -gt 0) {
   Start-Sleep -Milliseconds 350
 }
 
-$LockPath = Join-Path $RecoveryDir "desktop-upgrade.lock"
-$LockToken = [System.Guid]::NewGuid().ToString("N")
-$LockAcquired = $false
-for ($lockAttempt = 0; $lockAttempt -lt 2; $lockAttempt++) {
+$LockDir = $RecoveryDir
+$ResolvedLockInstall = ""
+if ($InstallDir) {
+  $ResolvedLockInstall = [System.IO.Path]::GetFullPath($InstallDir)
+} elseif (Test-Path -LiteralPath $StatePath) {
   try {
-    $LockPayload = (@{ pid = $PID; lockToken = $LockToken; acquiredAt = [DateTime]::UtcNow.ToString("o") } | ConvertTo-Json -Compress) + [Environment]::NewLine
-    $LockStream = [System.IO.File]::Open($LockPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-    try {
-      $Bytes = [System.Text.Encoding]::UTF8.GetBytes($LockPayload)
-      $LockStream.Write($Bytes, 0, $Bytes.Length)
-    } finally {
-      $LockStream.Close()
+    $PeekState = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $PeekBackup = $PeekState.backups | Where-Object { $_.backupId -eq $PeekState.lastGoodBackupId -and $_.rollbackEligible } | Select-Object -First 1
+    if ($null -eq $PeekBackup) {
+      $PeekBackup = @($PeekState.backups | Where-Object { $_.rollbackEligible }) | Select-Object -Last 1
     }
-    $LockAcquired = $true
-    break
-  } catch {
-    $LockStale = $false
-    if (Test-Path -LiteralPath $LockPath) {
-      try {
-        $ExistingLock = Get-Content -LiteralPath $LockPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($ExistingLock.pid) {
-          $Proc = Get-Process -Id ([int]$ExistingLock.pid) -ErrorAction SilentlyContinue
-          if ($null -eq $Proc) { $LockStale = $true }
-        } else {
-          $LockStale = ((Get-Date) - (Get-Item -LiteralPath $LockPath).LastWriteTime).TotalMilliseconds -gt 5000
-        }
-      } catch {
-        $LockStale = ((Get-Date) - (Get-Item -LiteralPath $LockPath).LastWriteTime).TotalMilliseconds -gt 5000
-      }
-    } else {
-      $LockStale = $true
+    if ($null -ne $PeekBackup -and -not [string]::IsNullOrWhiteSpace($PeekBackup.installDir)) {
+      $ResolvedLockInstall = Resolve-PortablePath $RecoveryDir ($PeekBackup.installDir)
+    } elseif (-not [string]::IsNullOrWhiteSpace($PeekState.installDir)) {
+      $ResolvedLockInstall = Resolve-PortablePath $RecoveryDir ($PeekState.installDir)
     }
-    if ($LockStale -and $lockAttempt -eq 0) {
-      try { Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue } catch {}
-      continue
+  } catch {}
+}
+if (-not [string]::IsNullOrWhiteSpace($ResolvedLockInstall)) {
+  $IsForbiddenLockTarget = (Test-Path -LiteralPath (Join-Path $ResolvedLockInstall ".git")) -or ((Test-Path -LiteralPath (Join-Path $ResolvedLockInstall "src\\main\\main.ts")) -and (Test-Path -LiteralPath (Join-Path $ResolvedLockInstall "package.json")))
+  $LockTargetOk = (-not $IsForbiddenLockTarget) -and (Test-Path -LiteralPath $ResolvedLockInstall -PathType Container) -and -not ((Get-Item -LiteralPath $ResolvedLockInstall -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+  if ($LockTargetOk) {
+    $CandidateLockDir = Join-Path $ResolvedLockInstall ".syn-recovery"
+    if ((Test-Path -LiteralPath $CandidateLockDir) -and ((Get-Item -LiteralPath $CandidateLockDir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+      throw "Recovery directory must not be a symlink/junction: $CandidateLockDir"
     }
-    throw "Another desktop upgrade/recovery operation holds desktop-upgrade.lock: $LockPath"
+    $LockDir = $CandidateLockDir
   }
 }
+
+${acquireDesktopLockPs1}
 
 try {
 $State = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -642,16 +705,12 @@ foreach ($Guard in @($BootGuardPath, (Join-Path $RecoveryDir "desktop-boot-guard
   }
 }
 
+$Relaunch = $Relaunch -and ((Get-Process -Id $PID).SessionId -gt 0)
 if ($Relaunch -and (Test-Path -LiteralPath $TargetExe)) {
   Start-Process -FilePath $TargetExe -WorkingDirectory $TargetInstall
 }
 } finally {
-  if ($LockAcquired -and (Test-Path -LiteralPath $LockPath)) {
-    try {
-      $CurLock = Get-Content -LiteralPath $LockPath -Raw -Encoding UTF8 | ConvertFrom-Json
-      if ($CurLock.lockToken -eq $LockToken) { Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue }
-    } catch {}
-  }
+${releaseDesktopLockPs1}
 }
 Write-Output (@{ ok = $true; restoredVersion = $Backup.version; backupId = $Backup.backupId; installDir = $TargetInstall; relaunched = [bool]$Relaunch } | ConvertTo-Json -Compress)
 `;

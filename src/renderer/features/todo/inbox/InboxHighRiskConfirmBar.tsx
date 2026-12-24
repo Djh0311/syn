@@ -1,3 +1,4 @@
+import type { KbSyncPublishResult } from "../../../../shared/protocol";
 import { ShieldAlert } from "lucide-react";
 import { Btn } from "../../../ui";
 
@@ -10,7 +11,7 @@ export interface InboxHighRiskConfirmBarProps {
 }
 
 export async function submitInboxDecisionWithGuard<
-  T extends { kbSync?: { status?: string; detail?: string }; auditId?: string } | undefined,
+  T extends { kbSync?: KbSyncPublishResult; auditId?: string } | undefined,
 >(params: {
   text: string;
   highRiskConfirmed: boolean;

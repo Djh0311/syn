@@ -10,6 +10,7 @@ import { backupStagePath, defaultDataDir, isReadOnlyMachine } from "./config";
 import { withBoundedFileLock } from "../infra/gateway/moduleStorage";
 import { prefs as gatewayPreferences } from "../infra/gateway/preferences";
 import { MachineNodeConfig } from "../shared/protocol";
+import { isSensitivePathSegment } from "../shared/sensitivePaths";
 import { getAppVersion } from "../shared/serviceUnit";
 
 const dbName = "kernel.sqlite";
@@ -23,10 +24,14 @@ const trees = new Set(["threads", "modules", "bots", "kb", "kb-sandbox"]);
 const sidecars = ["-wal", "-shm", "-journal"].map(suffix => dbName + suffix);
 const legacyMcpSeal = "modules/mcp/mcp-seal.json";
 const renewalOwnershipFile = /^(?:renewal-ownership|agy-native-refresh)\.json$/i;
-const excluded = /^(?:renewal-ownership\.json|agy-native-refresh\.json(?:\.lock)?|auth\.(?:json|seal)(?:\..*)?|mcp-seal(?:\..*)?|kernel\.lock|instance\.lock(?:-.*)?|usage\.jsonl|vault\.json|keystore|logs|versions|bin|backup|db-snapshots|\.env.*)$|\.env$|oauth|secret|credential|token|\.(?:pem|key)$|\.sqlite-(?:wal|shm|journal)$/i;
+const backupRuntimeExcluded = /^(?:renewal-ownership\.json|agy-native-refresh\.json(?:\.lock)?|auth\.(?:json\.|seal)|mcp-seal(?:\..*)?|kernel\.lock|instance\.lock(?:-.*)?|usage\.jsonl|vault\.json|keystore|logs|versions|bin|backup|db-snapshots)$|\.env$|oauth|secret|credential|token|\.sqlite-(?:wal|shm|journal)$/i;
+export function isBackupExcludedSegment(name: string): boolean {
+  if (name === dbName) return false;
+  return isSensitivePathSegment(name, { projectScoped: false }) || backupRuntimeExcluded.test(name);
+}
 function safePart(name: string) {
   return name !== "." && name !== ".." && !!name && !/[\\/:\x00-\x1f]/.test(name) &&
-    !/[. ]$/.test(name) && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name) && !excluded.test(name);
+    !/[. ]$/.test(name) && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name) && !isBackupExcludedSegment(name);
 }
 const excludedTree = /^(?:modules\/conversations\/worktrees|modules\/session-history|claude-mcp-[^/]*)(?:\/|$)/i;
 function managed(key: string) {

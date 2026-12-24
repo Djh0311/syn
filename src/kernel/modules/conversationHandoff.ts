@@ -1,4 +1,3 @@
-import { minPermissionMode } from "../conversationMeta";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -595,13 +594,12 @@ async function executeForkOrHandoff(params: {
   }
 
   const source = engine.meta.thread(thread);
-  const ceiling = source.effectivePermissionMode;
-  const effectivePermissionMode = minPermissionMode(options.permissionMode ?? ceiling, ceiling);
+  const effectivePermissionMode =
+    options.permissionMode !== undefined ? (options.permissionMode ?? null) : source.permissionMode;
   const baseHandoffMeta =
     action === "handoff"
       ? {
           ...options,
-          permissionMode: effectivePermissionMode,
           note,
           fromThreadId: id,
           fromTitle: safeTitle,

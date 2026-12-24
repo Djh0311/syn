@@ -148,15 +148,26 @@ describe("Phase 1 · Astra Incremental Re-Verification Fixes (All 10 PARTIAL Fin
       nodeStatus: async () => ({ localNodeId: "local", nodes: [] }),
     };
 
-    // 1) Morning custom input (`kind: "decide"`) with "同意" on high-risk card -> 409, 0 approval calls, 0 最近动态 writes
+    // 1) Explicit high-risk button (`opt-allow` with `resolution: "confirmed"`) still triggers 409 with 0 approval calls & 0 最近动态 writes
     await expect(
       handleMemoryModule(
         fakeCtx as never,
-        makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-hr-auth", kind: "decide", decision: "同意" }),
+        makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-hr-auth", optionId: "opt-allow", kind: "authorize_once", resolution: "confirmed", decision: "仅允许本次推送" }),
       ),
     ).rejects.toMatchObject({ status: 409 });
     expect(resolvedCalls).toHaveLength(0);
     expect(store.readOptional("最近动态.md")).toBeNull();
+
+    // [旧预期：自由文本 "同意" 在高风险卡上猜 confirmed 并抛 409、0 写入 → 新预期：自由文本 "同意" 保守 deferred，0 次审批调用，最近动态记录暂缓而非 "定了" → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
+    const agreeFreeRes = await handleMemoryModule(
+      fakeCtx as never,
+      makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-hr-auth", kind: "decide", decision: "同意" }),
+    );
+    expect(agreeFreeRes.decisionReceipt?.status).toBe("deferred");
+    expect(agreeFreeRes.decisionReceipt?.userVerbatim).toBe("同意");
+    expect(resolvedCalls).toHaveLength(0);
+    expect(store.readOptional("最近动态.md") ?? "").toContain("同意");
+    expect(store.readOptional("最近动态.md") ?? "").not.toContain("定了");
 
     // 2) Morning custom input (`kind: "decide"`) with "稍后再说" -> deferred progress, 0 approval calls, 最近动态 records progress (never "定了")
     const deferRes = await handleMemoryModule(
@@ -170,14 +181,22 @@ describe("Phase 1 · Astra Incremental Re-Verification Fixes (All 10 PARTIAL Fin
     expect(recentAfterDefer).toContain("稍后再说");
     expect(recentAfterDefer).not.toContain("定了");
 
-    // 3) Free-text "不同意推送" on normal authorize_once -> calls `reject_once` ("deny"), receipt is `decided`, 0 new 最近动态 writes
-    const rejectRes = await handleMemoryModule(
+    // [旧预期：自由文本 "不同意推送" 触发 reject_once 且 status="decided"、不写最近动态 → 新预期：非字面精确拒绝词保守 deferred 且 0 次调用；字面精确拒绝 "不同意" 才触发 reject_once ("deny") 且 status="decided" → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
+    const nonLiteralRejectRes = await handleMemoryModule(
       fakeCtx as never,
       makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-normal-auth", kind: "decide", decision: "不同意推送" }),
     );
+    expect(nonLiteralRejectRes.decisionReceipt?.status).toBe("deferred");
+    expect(resolvedCalls).toHaveLength(0);
+    const recentAfterNonLiteralReject = store.readOptional("最近动态.md") ?? "";
+
+    const rejectRes = await handleMemoryModule(
+      fakeCtx as never,
+      makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-normal-auth", kind: "decide", decision: "不同意" }),
+    );
     expect(resolvedCalls).toEqual([{ threadId: "t-auth-n", approvalId: "A-2", answer: { optionId: "deny" } }]);
     expect(rejectRes.decisionReceipt?.status).toBe("decided");
-    expect(store.readOptional("最近动态.md")).toBe(recentAfterDefer);
+    expect(store.readOptional("最近动态.md")).toBe(recentAfterNonLiteralReject);
   });
 
   it("P0-02: never approves a sole pending approval without approvalId and never cross-delivers an approval card to a pending question", async () => {

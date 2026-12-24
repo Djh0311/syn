@@ -1,4 +1,7 @@
+import { isLocalNodeRef } from "../../shared/nodeIdentity";
+import { resolveTrustedInboundSource } from "../agent/userOriginPolicy";
 import { MorningService, listDistillMaterials } from "../memory/morningReport";
+import { resolveArtifactWorkspaceRoots } from "../memory/decisionHelpers";
 import {
   buildDeliveryHints,
   deliverDecisionToWaitingThread,
@@ -11,7 +14,7 @@ import {
   MorningOrchestrateRequestSchema,
 } from "../memory/morningOrchestrator";
 import { buildDistillDigest, normalizeTargetRelPath, resolveDistillMaterialItem } from "../memory/distillApply";
-import { DEPRECATED_LEDGER_MESSAGE, hashContent } from "../memory/markdownStore";
+import { hashContent } from "../memory/markdownStore";
 import { assertKbDirectWriteAllowed } from "../../infra/gateway/redlineGate";
 import { splitLegacyModelEffort } from "../../shared/modelIdentity";
 import { assertEntryModelEnabled, isEntryModelDisabled } from "../gateway/modelEnablementGuard";
@@ -52,30 +55,61 @@ function enqueueClipAppend<T>(key: object, task: () => Promise<T>): Promise<T> {
 function createProjectWorkspaceResolver(
   db: KernelContext["db"],
   localMachineId: string,
+  localNodeId?: string,
+  engine?: KernelContext["engine"],
 ) {
-  return (locator: { projectId?: string; projectName?: string; nodeId?: string }): string | undefined => {
-    if (locator.nodeId && locator.nodeId !== localMachineId) return undefined;
+  const localIdentity = { machineId: localMachineId, nodeId: localNodeId };
+  const isLocal = (ref?: string | null) => !ref || isLocalNodeRef(ref, localIdentity);
+  return (locator: {
+    projectId?: string;
+    projectName?: string;
+    nodeId?: string;
+    threadId?: string;
+    artifactRelPath?: string;
+  }): string | undefined => {
+    if (locator.nodeId && !isLocalNodeRef(locator.nodeId, localIdentity)) return undefined;
     try {
       const projects = typeof db?.projects === "function" ? db.projects() : [];
+      let matchedProject: { projectId: string; cwd: string; machineId?: string | null } | undefined;
       if (locator.projectId) {
-        const byId = projects.find((p) => p.projectId === locator.projectId && (!p.machineId || p.machineId === localMachineId));
-        if (byId) return byId.cwd;
-        if (typeof db?.project === "function") {
+        matchedProject = projects.find((p) => p.projectId === locator.projectId && isLocal(p.machineId));
+        if (!matchedProject && typeof db?.project === "function") {
           const proj = db.project(locator.projectId);
-          if (proj && (!proj.machineId || proj.machineId === localMachineId)) return proj.cwd;
+          if (proj && isLocal(proj.machineId)) matchedProject = proj;
+        }
+      }
+      if (!matchedProject && locator.threadId && typeof db?.threads === "function") {
+        const foundThread = db.threads().find((t) => t.threadId === locator.threadId);
+        if (foundThread) {
+          matchedProject = projects.find((p) => p.projectId === foundThread.projectId && isLocal(p.machineId));
         }
       }
       const needle = locator.projectName?.trim().toLowerCase();
-      if (needle) {
+      if (!matchedProject && needle) {
         const matches = projects.filter(
-          (p) => !p.isSystem && (!p.machineId || p.machineId === localMachineId) && p.name.trim().toLowerCase() === needle,
+          (p) => !p.isSystem && isLocal(p.machineId) && p.name.trim().toLowerCase() === needle,
         );
-        if (matches.length === 1) return matches[0]!.cwd;
+        if (matches.length === 1) matchedProject = matches[0];
       }
+      if (!matchedProject) return undefined;
+      const worktree = locator.threadId
+        ? engine?.meta?.read?.()?.threads?.[locator.threadId]?.worktree
+        : undefined;
+      const candidateRoots = resolveArtifactWorkspaceRoots(matchedProject.cwd, worktree);
+      const rel = locator.artifactRelPath?.trim();
+      if (rel) {
+        for (const root of candidateRoots) {
+          const normRoot = path.resolve(root);
+          const abs = path.resolve(normRoot, rel);
+          if ((abs === normRoot || abs.startsWith(normRoot + path.sep)) && fs.existsSync(abs)) {
+            return root;
+          }
+        }
+      }
+      return candidateRoots[0];
     } catch {
       return undefined;
     }
-    return undefined;
   };
 }
 
@@ -134,7 +168,8 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
   if(url.pathname==="/api/memory/distill/materials" && method==="GET")
     return listDistillMaterials(memory,P.MaterialQuery.parse(Object.fromEntries(url.searchParams)));
   if(section==="overview" && id==="morning-report" && !sub) {
-    const morning=new MorningService(memory,ledger,createProjectWorkspaceResolver(db, ctx.machine.machineId));
+    const localNodeId = ctx.nodeConfigs?.().find((n) => n.isLocal)?.nodeId;
+    const morning=new MorningService(memory,ledger,createProjectWorkspaceResolver(db, ctx.machine.machineId, localNodeId, ctx.engine));
     if(!action && method==="GET") {
       await ctx
         .ensureKbMirrorFresh?.({ waitBudgetMs: 1200 })
@@ -152,7 +187,11 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     }
     if (action === "decide" && method === "POST") {
       const parsed = P.MorningDecideRequest.parse(data);
-      const out = morning.decide(parsed);
+      const callerCanAuthorize = Boolean(
+        req.auth?.caller &&
+          resolveTrustedInboundSource({ caller: req.auth.caller, headers: req.headers }).canAuthorize === true,
+      );
+      const out = morning.decide(parsed, undefined, { callerCanAuthorize });
       if (!out.alreadyDecided) {
         const flushed = await ctx.memory?.flushPending?.();
         if (flushed?.status === "failed") {
@@ -163,7 +202,13 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
           const targetThreadId =
             hints.matchedCompanion?.locator.threadId ?? out.decisionReceipt.sourceThreadId ?? parsed.targetThreadId;
           if (targetThreadId) {
-            const delivery = await deliverDecisionToWaitingThread(ctx, parsed, out.decisionReceipt, hints);
+            if (hints.isAuthorizeOnce && !callerCanAuthorize &&
+                (hints.effectiveResolution === "confirmed" || hints.effectiveResolution === "rejected")) {
+              throw httpError(403, "请由本人在桌面端审批");
+            }
+            const delivery = await deliverDecisionToWaitingThread(ctx, parsed, out.decisionReceipt, hints, {
+              callerCanAuthorize,
+            });
             const updatedReceipt = updateReceiptThreadDelivery(
               memory,
               out.decisionId,
@@ -218,7 +263,17 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
               savedReceipt.sourceApprovalId.trim() === hints.targetApprovalId.trim(),
           );
         if (targetThreadId && allowApprovalRedelivery) {
-          const delivery = await deliverDecisionToWaitingThread(ctx, deliveryInput, savedReceipt, hints);
+          const isApprovalRedelivery =
+            hints.isAuthorizeOnce &&
+            (hints.effectiveResolution === "confirmed" ||
+              hints.effectiveResolution === "rejected" ||
+              savedReceipt.status === "authorized_once");
+          if (isApprovalRedelivery && !callerCanAuthorize) {
+            throw httpError(403, "请由本人在桌面端审批");
+          }
+          const delivery = await deliverDecisionToWaitingThread(ctx, deliveryInput, savedReceipt, hints, {
+            callerCanAuthorize,
+          });
           const updatedReceipt = updateReceiptThreadDelivery(
             memory,
             savedReceipt.decisionId,
@@ -544,12 +599,6 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       req.res?.setHeader("X-Syn-Job-Id", jobId);
       return {started, running};
     }
-    if (id === "items" && action && method === "POST") {
-      if (["decide", "dispatch", "accept", "reject", "defer", "dismiss", "adopt"].includes(sub)) {
-        throw httpError(410, DEPRECATED_LEDGER_MESSAGE);
-      }
-      throw httpError(404, "Not found");
-    }
   }
   throw httpError(404, "Not found");
 }
@@ -679,7 +728,8 @@ export function createContextFreeAcpRunner(
 }
 
 function init(ctx: KernelContext) {
-  ctx.initializeMemory();
+  // Before listen(), the node service cannot yet derive a local ID from the bound port.
+  ctx.initializeMemory(() => ctx.baseUrl === "" ? [] : ctx.nodeConfigs());
   const id = "memory";
   const { jobs, distill, refreshOverview, runMemoryJob } = ctx;
   // v0.2.7: retired thread.archived -> memory.distill auto-distill; v0.2.9 B1.4: retired 12k-char blind pendingConfirmation extraction.

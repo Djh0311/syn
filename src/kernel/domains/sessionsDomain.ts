@@ -1,3 +1,4 @@
+import { reconcileInterruptedQueues } from "../agent/queueJournal";
 import { isReadOnlyToolKind } from "../agent/types";
 import { hasPureLaborWorkspace } from "../agent/pureLaborReviewStore";
 import { ConversationMeta, isPermissionModeExceeding } from "../conversationMeta";
@@ -269,7 +270,10 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
   const store = new TranscriptStore(dir, {
     resolveCwd: id => effectiveThreadCwd(db.project(db.thread(id).projectId).cwd, new ConversationMeta(dir).requireReadable().threads[id]?.worktree),
   });
-  if (!isReadOnlyMachine(dir)) db.recoverInterruptedThreads(store);
+  if (!isReadOnlyMachine(dir)) {
+    db.recoverInterruptedThreads(store);
+    reconcileInterruptedQueues(dir, db, store);
+  }
 
   const emitOpeningDocsRefresh = (id: string) => {
     try {

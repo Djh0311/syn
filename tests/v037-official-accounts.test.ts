@@ -6,7 +6,8 @@ import { fixture } from "./kernelFixture";
 import { detectOmpBinary, type Entry } from "../src/kernel/acpEntries";
 import { parseOpenCodeAccounts } from "../src/kernel/agent/officialAccountCli";
 import { OfficialAccountList, type OfficialEntryId } from "../src/shared/contracts/officialAccounts";
-import { ledgerRows, ledgerReport } from "../src/kernel/usage/turnLedger";
+import { ledgerReport } from "../src/kernel/usage/turnLedger";
+import { readRequestLedger } from "../src/kernel/usage/requestLedger";
 
 // Synthetic CLI with two opaque stored identities, no credentials or external requests.
 // Use the real capability RPCs, ACP subprocess, thread metadata and usage ledger.
@@ -122,7 +123,8 @@ it("OpenCode verifies provider activation, keeps two conversations, and bills th
   const later = await send(a, "continue");
   expect(later.items.some(i=>i.type==="assistant" && i.text.includes("answer from cred_a"))).toBe(true);
   expect(observed().map(row=>row.who)).toEqual(["cred_a","cred_a","cred_b","cred_b"]);
-  const rows = ledgerRows(f.dataDir);
+  // [旧预期：ledgerRows(f.dataDir) → 新预期：readRequestLedger(f.dataDir).rows → 依据：波次 2 包 2B 物理删旧]
+  const rows = readRequestLedger(f.dataDir).rows;
   expect(rows).toHaveLength(4);
   expect(rows[0]).toMatchObject({ entryId: "opencode", account: two.id, inputTokens:10, cacheReadTokens:20, cacheWriteTokens:10, outputTokens:20, reasoningTokens:8, totalTokens:60 });
   expect(ledgerReport(rows).ledger.entryAccounts).toEqual(expect.arrayContaining([
@@ -175,7 +177,8 @@ it("OMP keeps each profile across restart, changes the new-chat default, and boo
   await send(a,"continue");
   expect(observed().map(row=>row.who)).toEqual(["main","work","main","work"]);
   expect(observed().at(-1).text).toContain("initial message");
-  const rows = ledgerRows(f.dataDir);
+  // [旧预期：ledgerRows(f.dataDir) → 新预期：readRequestLedger(f.dataDir).rows → 依据：波次 2 包 2B 物理删旧]
+  const rows = readRequestLedger(f.dataDir).rows;
   expect(rows[0]).toMatchObject({entryId:"omp",totalTokens:50,cacheReadTokens:20,cacheWriteTokens:0});
   expect(new Set(rows.map(r=>r.account)).size).toBe(2);
   expect((await list(b)).items.find(i=>i.active)?.id).toBe(work.id);

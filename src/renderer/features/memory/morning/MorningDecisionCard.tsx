@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import type { z } from "zod";
+import { matchesNodeIdentity } from "../../../../shared/nodeIdentity";
 import type {
   MorningArtifactMutation,
   MorningCompanionDecision,
@@ -48,6 +49,20 @@ export interface MorningDecisionCardProps {
   draftValue: string;
   onDraftChange: (value: string) => void;
   onBeforeJump?: () => void;
+}
+
+function resolveFrontendNodeId(
+  nodes: Record<string, wb.NodeView>,
+  ref: string | undefined,
+  fallbackNodeId: string,
+): string {
+  const target = ref?.trim();
+  if (!target) return fallbackNodeId;
+  if (nodes[target]) return target;
+  const matched = Object.values(nodes).find((entry) =>
+    matchesNodeIdentity(entry.config, entry.probe ?? (entry.health?.machine?.machineId ? { nodeId: entry.config.nodeId, machineId: entry.health.machine.machineId } : undefined), target),
+  );
+  return matched?.config.nodeId ?? target;
 }
 
 export function MorningDecisionCard({
@@ -225,10 +240,11 @@ export function MorningDecisionCard({
   };
 
   const navigateToOriginalThread = () => {
-    const targetNodeId = locator.nodeId ?? reportNodeId;
+    const nodes = wb.useWorkbench.getState().nodes;
+    const targetNodeId = resolveFrontendNodeId(nodes, locator.nodeId, reportNodeId);
     const threadId = locator.threadId;
     if (!threadId) return;
-    const nodeEntry = wb.useWorkbench.getState().nodes[targetNodeId];
+    const nodeEntry = nodes[targetNodeId];
     if (nodeEntry && nodeEntry.status !== "online") {
       toast.error("原对话所在机器目前离线，连上后可直达原问题");
       return;
@@ -265,8 +281,9 @@ export function MorningDecisionCard({
       showUncertain("该项目出处存在待核对证据，请先确认依据，不会自动猜测列表第一项。");
       return;
     }
-    const targetNodeId = locator.nodeId ?? reportNodeId;
-    const resolved = resolveTargetProject(wb.useWorkbench.getState().nodes, targetNodeId, locator);
+    const nodes = wb.useWorkbench.getState().nodes;
+    const targetNodeId = resolveFrontendNodeId(nodes, locator.nodeId, reportNodeId);
+    const resolved = resolveTargetProject(nodes, targetNodeId, locator);
     if (resolved.status !== "matched") {
       showUncertain(
         resolved.status === "offline"
@@ -297,8 +314,9 @@ export function MorningDecisionCard({
       showUncertain(!relPath ? "未指定成品相对路径，请先核对可确认依据。" : "成品出处存在待核对证据，请先确认依据，不会自动猜测项目。");
       return;
     }
-    const targetNodeId = locator.nodeId ?? reportNodeId;
-    const resolved = resolveTargetProject(wb.useWorkbench.getState().nodes, targetNodeId, locator);
+    const nodes = wb.useWorkbench.getState().nodes;
+    const targetNodeId = resolveFrontendNodeId(nodes, locator.nodeId, reportNodeId);
+    const resolved = resolveTargetProject(nodes, targetNodeId, locator);
     if (resolved.status === "matched") {
       onBeforeJump?.();
       setReturnContext(
@@ -591,37 +609,58 @@ export function MorningDecisionCard({
               ev.preventDefault();
               const text = draftValue.trim();
               if (isArtifactCategory) {
-                if (isArtifactMutated) return;
-                if (!text && decision.options.length > 0) return;
-                const acceptText = text || `验收通过${locator.artifactVersion ? `（${locator.artifactVersion}）` : ""}`;
+                if (!text) return;
+                // Enter on artifact feedback input saves a deferred comment, never accept_artifact.
                 void submitDecisionPayload(
                   {
-                    kind: "accept_artifact",
-                    decision: acceptText,
-                    userVerbatim: text || "验收通过",
-                    artifactRelPath: locator.artifactRelPath,
-                    artifactVersion: locator.artifactVersion,
+                    kind: "decide",
+                    resolution: "deferred",
+                    decision: text,
+                    userVerbatim: text,
                   },
-                  { clearDraft: Boolean(text) },
+                  { clearDraft: true },
                 );
                 return;
               }
               if (!text) return;
               const isAuthCard = decision.category === "authorize_once";
               void submitDecisionPayload(
-                { kind: amending ? "amend" : (isAuthCard ? "authorize_once" : "decide"), decision: text, userVerbatim: text },
+                {
+                  kind: amending ? "amend" : (isAuthCard ? "authorize_once" : "decide"),
+                  ...(isAuthCard ? { resolution: "deferred" as const } : {}),
+                  decision: text,
+                  userVerbatim: text,
+                },
                 { clearDraft: true },
               );
             }}
           >
             {isArtifactCategory && decision.options.length === 0 && !amending && (
               <Btn
-                type="submit"
+                type="button"
                 size="xs"
                 variant="solid"
                 data-testid="morning-artifact-accept-btn"
                 loading={submitting}
                 disabled={submitting || isArtifactMutated}
+                onClick={() => {
+                  if (submitting || isArtifactMutated) return;
+                  const text = draftValue.trim();
+                  const acceptText = text
+                    ? `验收通过：${text}`
+                    : `验收通过${locator.artifactVersion ? `（${locator.artifactVersion}）` : ""}`;
+                  void submitDecisionPayload(
+                    {
+                      kind: "accept_artifact",
+                      resolution: "confirmed",
+                      decision: acceptText,
+                      userVerbatim: text || "验收通过",
+                      artifactRelPath: locator.artifactRelPath,
+                      artifactVersion: locator.artifactVersion,
+                    },
+                    { clearDraft: Boolean(text) },
+                  );
+                }}
               >
                 {draftValue.trim() ? "附说明通过" : "验收通过"}
               </Btn>
@@ -655,6 +694,7 @@ export function MorningDecisionCard({
                     void submitDecisionPayload(
                       {
                         kind: "reject_artifact",
+                        resolution: "rejected",
                         decision: text,
                         userVerbatim: text,
                         reason: text,
@@ -669,12 +709,27 @@ export function MorningDecisionCard({
                 </Btn>
                 {decision.options.length > 0 && (
                   <Btn
-                    type="submit"
+                    type="button"
                     size="xs"
                     variant="solid"
                     data-testid="morning-artifact-accept-btn"
                     loading={submitting}
                     disabled={submitting || !draftValue.trim() || isArtifactMutated}
+                    onClick={() => {
+                      const text = draftValue.trim();
+                      if (!text || submitting || isArtifactMutated) return;
+                      void submitDecisionPayload(
+                        {
+                          kind: "accept_artifact",
+                          resolution: "confirmed",
+                          decision: `验收通过：${text}`,
+                          userVerbatim: text,
+                          artifactRelPath: locator.artifactRelPath,
+                          artifactVersion: locator.artifactVersion,
+                        },
+                        { clearDraft: true },
+                      );
+                    }}
                   >
                     按说明通过
                   </Btn>
@@ -712,7 +767,7 @@ export function MorningDecisionCard({
                   loading={submitting}
                   disabled={!draftValue.trim()}
                 >
-                  {amending ? "改口仅允许本次" : "以此说明仅允许本次"}
+                  {amending ? "存为改口备注（待确认）" : "存为备注（待确认）"}
                 </Btn>
               </>
             ) : (

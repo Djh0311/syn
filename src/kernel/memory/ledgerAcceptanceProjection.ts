@@ -1,3 +1,4 @@
+import { isLocalNodeRef, type LocalNodeIdentity } from "../../shared/nodeIdentity";
 import { LedgerItem, type MorningAcceptanceBinding, type MorningCompanion, type MorningDecisionReceipt } from "../../shared/protocol";
 import { artifactIdentityConflicts } from "./artifactDecisionReceipts";
 import { isOverviewAcceptanceLedgerItem } from "./overviewDecisions";
@@ -5,11 +6,19 @@ import { compareArtifactVersions } from "./decisionHelpers";
 
 export type AcceptanceLinkedLedgerItem = LedgerItem & { morningAcceptance?: MorningAcceptanceBinding };
 
+function sameNodeIdentity(a?: string | null, b?: string | null, local?: LocalNodeIdentity): boolean {
+  if (!a || !b) return true;
+  if (a === b) return true;
+  if (local && isLocalNodeRef(a, local) && isLocalNodeRef(b, local)) return true;
+  return false;
+}
+
 /** Project a new finalized artifact version back onto its explicitly linked, previously signed parent. */
 export function withFinalizedAcceptanceTodos(
   overview: LedgerItem[],
   companion: MorningCompanion | null,
   receipts: Record<string, MorningDecisionReceipt>,
+  localIdentity?: LocalNodeIdentity,
 ): AcceptanceLinkedLedgerItem[] {
   if (!companion || !Number.isFinite(Date.parse(companion.finalizedAt))) return overview;
   const history = Object.values(receipts);
@@ -32,8 +41,11 @@ export function withFinalizedAcceptanceTodos(
           receipt.subQuestionId || receipt.subQuestionClause ||
           receipt.projectName?.trim() !== card.locator.projectName.trim() ||
           receipt.artifactRelPath?.trim() !== artifactPath || !receipt.artifactVersion?.trim()) return false;
-      // Content hashes may change between versions; project, node, path and scope must still agree.
-      if (artifactIdentityConflicts(card, { ...receipt, artifactSha256: undefined })) return false;
+      // Content hashes may change between versions; project, node (same local identity), path and scope must still agree.
+      const normalizedReceipt = sameNodeIdentity(card.locator.nodeId, receipt.sourceNodeId, localIdentity)
+        ? { ...receipt, sourceNodeId: card.locator.nodeId, artifactSha256: undefined }
+        : { ...receipt, artifactSha256: undefined };
+      if (artifactIdentityConflicts(card, normalizedReceipt)) return false;
       const order = compareArtifactVersions(version, receipt.artifactVersion);
       return order === 1 || (order === null && version !== receipt.artifactVersion.trim());
     });
@@ -43,7 +55,7 @@ export function withFinalizedAcceptanceTodos(
     if (!prior && (!existing || !isOverviewAcceptanceLedgerItem(existing))) continue;
     if (existing && existing.projectName !== card.locator.projectName) continue;
     if (existing?.projectId && card.locator.projectId && existing.projectId !== card.locator.projectId) continue;
-    if (existing?.nodeId && card.locator.nodeId && existing.nodeId !== card.locator.nodeId) continue;
+    if (!sameNodeIdentity(existing?.nodeId, card.locator.nodeId, localIdentity)) continue;
     const knownArtifactPaths = existing?.deliveryEvidence.artifacts.map((path) => path.trim()).filter(Boolean) ?? [];
     if (knownArtifactPaths.length && !knownArtifactPaths.includes(artifactPath)) continue;
     const morningAcceptance = { decisionId, reportDate: companion.date, artifactVersion: version };

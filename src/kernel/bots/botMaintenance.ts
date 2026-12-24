@@ -622,6 +622,10 @@ export async function runIdleSweepCycle(opts: {
         if (canWrite()) patchBot(bot.botId, { status: "error", lastError: String(error) });
       } finally {
         queues.delete(bot.botId);
+        const latest = findBot(bot.botId);
+        if (latest?.status === "maintaining") {
+          patchBot(bot.botId, { status: latest.activeThreadId && isThreadBusy(latest.activeThreadId) ? "running" : "idle" });
+        }
       }
     });
     const settledDeliveries = await Promise.allSettled(deliveries.values());

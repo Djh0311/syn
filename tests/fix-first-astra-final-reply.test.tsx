@@ -197,7 +197,7 @@ describe("Astra R2 Final Regressions · Item 2 Reply Judgment, Legacy 28-Field C
       expect(btnEnv.resolvedCalls).toHaveLength(0);
     }
 
-    // Positive control button "允许发送需求文档" -> confirmed & allows once
+    // [旧预期：无 resolution 字段的按钮 "允许发送需求文档" 直接 authorized_once 并调 resolve → 新预期：无显式 resolution 的按钮保守 deferred 且 0 次调用；显式带 resolution: "confirmed" 的按钮才 authorized_once → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
     const okEnv = makeAuthEnv("r3-1-ok-");
     const okRes = await handleMemoryModule(
       okEnv.ctx as never,
@@ -210,8 +210,27 @@ describe("Astra R2 Final Regressions · Item 2 Reply Judgment, Legacy 28-Field C
         decision: "允许发送需求文档",
       }),
     );
-    expect(okRes.decisionReceipt?.status).toBe("authorized_once");
-    expect(okEnv.resolvedCalls).toEqual([{ threadId: "t-1", approvalId: "APP-1", answer: { optionId: "1" } }]);
+    expect(okRes.decisionReceipt?.status).toBe("deferred");
+    expect(okEnv.resolvedCalls).toHaveLength(0);
+
+    // Explicit structured resolution: "confirmed" button authorizes once
+    const confirmedEnv = makeAuthEnv("r3-1-ok-confirmed-", [
+      { optionId: "opt-send-doc-confirmed", label: "允许发送需求文档", decisionText: "允许发送需求文档", kind: "authorize_once", resolution: "confirmed" },
+    ]);
+    const confirmedRes = await handleMemoryModule(
+      confirmedEnv.ctx as never,
+      makeMemoryReq({
+        source: "companion",
+        reportDate: DAY,
+        decisionId: "dec-auth-final",
+        optionId: "opt-send-doc-confirmed",
+        kind: "authorize_once",
+        resolution: "confirmed",
+        decision: "允许发送需求文档",
+      }),
+    );
+    expect(confirmedRes.decisionReceipt?.status).toBe("authorized_once");
+    expect(confirmedEnv.resolvedCalls).toEqual([{ threadId: "t-1", approvalId: "APP-1", answer: { optionId: "1" } }]);
   });
 
   it("#2: same decisionId + SAME threadId with changed approvalId (APP-A -> APP-B) and legacy 28-field undelivered receipt executes 0 allow calls on APP-B when rejecting; 0.3.8 writeback preserves real sourceItemId + sourceApprovalId", async () => {

@@ -49,6 +49,7 @@ import {
 import { withFinalizedAcceptanceTodos } from "../memory/ledgerAcceptanceProjection";
 import {
   resolveKbProjectCardAliases,
+  projectOverviewAwaitingFromResolved,
   resolveProjectOverviewAwaitingState,
 } from "../memory/overviewDecisions";
 import { getProjectGitStatus } from "../projectFileSearch";
@@ -154,7 +155,29 @@ function collectProjectPlanOptions(
   project: P.ProjectRecord,
 ): ResolveProjectHarnessPlanOptions {
   try {
-    if (ctx.healthy?.("memory") === false || !ctx.getOverview) return {};
+    if (ctx.healthy?.("memory") === false) return {};
+    const explicitAliases = ctx.memory
+      ? resolveKbProjectCardAliases(ctx.memory, project.name, project.cwd)
+      : [];
+    const suppressedInboxIds = new AlertStateStore(ctx.dir).suppressedIds();
+    const localNodeId = ctx.nodeConfigs?.().find((n) => n.isLocal)?.nodeId;
+    const localIdentity = { machineId: ctx.machine.machineId, nodeId: localNodeId };
+    const projectFilter = {
+      projectName: project.name,
+      projectCwd: project.cwd,
+      explicitAliases,
+    };
+
+    if (typeof ctx.ledger?.resolveOverviewDecisionState === "function") {
+      const resolved = ctx.ledger.resolveOverviewDecisionState({
+        suppressedInboxIds,
+        localIdentity,
+      });
+      const { items, resolvedDecisionIds } = projectOverviewAwaitingFromResolved(resolved, projectFilter);
+      return { overviewAwaiting: items, resolvedDecisionIds };
+    }
+
+    if (!ctx.getOverview) return {};
     const overview = ctx.getOverview();
     const ledgerDoc = ctx.memory ? readMorningDecisionsLedgerDoc(ctx.memory) : null;
     const decisionReceipts = ledgerDoc?.receipts ?? {};
@@ -165,16 +188,15 @@ function collectProjectPlanOptions(
         typeof ctx.memory.kbDir === "string",
     );
     const latestCompanion = canExpandSubs ? readLatestFinalizedCompanion(ctx.memory!) : null;
-    const explicitAliases = ctx.memory
-      ? resolveKbProjectCardAliases(ctx.memory, project.name, project.cwd)
-      : [];
-    const suppressedInboxIds = new AlertStateStore(ctx.dir).suppressedIds();
 
     const { items, resolvedDecisionIds } = resolveProjectOverviewAwaitingState({
-      projectName: project.name,
-      projectCwd: project.cwd,
-      explicitAliases,
-      overviewDecisions: withFinalizedAcceptanceTodos(overview.decisions ?? [], latestCompanion, decisionReceipts),
+      ...projectFilter,
+      overviewDecisions: withFinalizedAcceptanceTodos(
+        overview.decisions ?? [],
+        latestCompanion,
+        decisionReceipts,
+        localIdentity,
+      ),
       decisionReceipts,
       deferredNotes,
       suppressedInboxIds,

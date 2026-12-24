@@ -3,7 +3,14 @@ import { z } from "zod";
 export const FleetUpgradeStage = z.enum(["prepare", "authorize", "backend", "desktop", "verify"]);
 export type FleetUpgradeStage = z.infer<typeof FleetUpgradeStage>;
 
-export const FleetUpgradeStatus = z.enum(["pending", "running", "succeeded", "rolled_back", "failed"]);
+export const FleetUpgradeStatus = z.enum([
+  "pending",
+  "queued_wait_idle",
+  "running",
+  "succeeded",
+  "rolled_back",
+  "failed",
+]);
 export type FleetUpgradeStatus = z.infer<typeof FleetUpgradeStatus>;
 
 export const FleetUpgradeTargetPlatform = z.enum(["wsl", "win32", "darwin", "linux"]);
@@ -115,6 +122,7 @@ export type FleetUpgradePlan = z.infer<typeof FleetUpgradePlan>;
 
 export const FleetUpgradeJob = z.object({
   desktopReceiptHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  desktopClaimReadyAt: z.string().optional(),
   jobId: z.string().min(1),
   planDigest: z.string().regex(/^[a-f0-9]{64}$/),
   targetVersion: z.string().min(1),
@@ -158,6 +166,7 @@ export const FleetUpgradeExecuteRequest = z.object({
   winDeltaPackageDir: z.string().min(1).optional(),
   macAppSourcePath: z.string().min(1).optional(),
   wslCandidateDir: z.string().min(1).optional(),
+  waitIdleTimeoutMs: z.number().int().positive().optional(),
   dryRun: z.boolean().optional(),
 });
 export type FleetUpgradeExecuteRequest = z.infer<typeof FleetUpgradeExecuteRequest>;

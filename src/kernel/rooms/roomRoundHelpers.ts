@@ -491,7 +491,7 @@ export function resolveRoundRetryTargets(params: {
 
   if (memberId) {
     const member = room.members.find((m) => m.memberId === memberId);
-    if (!member) throw httpError(404, `未找到成员：${memberId}`);
+    if (!member || member.enabled === false) throw httpError(404, `成员不存在或已停用：${memberId}`);
     if (activeSeatIds.has(member.memberId)) throw httpError(409, "该席位仍在作答中");
     const prevReply = latestReplyByMember.get(member.memberId);
     if (prevReply) {

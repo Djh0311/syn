@@ -733,17 +733,22 @@ describe("UnifiedInboxPane", () => {
 
   it("原地拍板、验收与续费在 kbSync 失败时通过 toastKbWriteOutcome 提示同步失败", async () => {
     const toastError = vi.spyOn(toast, "error");
-    vi.spyOn(wb, "decideMorningItem").mockResolvedValue({
-      decisionId: "ledger-1",
-      changeId: "c1",
-      auditId: "a1",
-      receipt: {},
-      kbSync: { status: "failed", detail: "git push rejected" },
-    } as never);
-    vi.spyOn(wb, "acceptOverviewItem").mockResolvedValue({
-      ...ledger(),
-      kbSync: { status: "failed", detail: "accept push failed" },
-    } as never);
+    // [旧预期：vi.spyOn(wb, "acceptOverviewItem") → 新预期：acceptOverviewItem 已物理删除，验收统一走 decideMorningItem → 依据：波次 2 包 2B 物理删旧]
+    vi.spyOn(wb, "decideMorningItem")
+      .mockResolvedValueOnce({
+        decisionId: "ledger-1",
+        changeId: "c1",
+        auditId: "a1",
+        receipt: {},
+        kbSync: { status: "failed", detail: "git push rejected" },
+      } as never)
+      .mockResolvedValueOnce({
+        decisionId: "accept-1",
+        changeId: "c2",
+        auditId: "a2",
+        receipt: {},
+        kbSync: { status: "failed", detail: "accept push failed" },
+      } as never);
     vi.spyOn(wb, "markRenewalRenewed").mockResolvedValue({
       items: [],
       kbSync: { status: "failed", detail: "renewal push failed" },
@@ -778,7 +783,7 @@ describe("UnifiedInboxPane", () => {
 
     await click(view.el.querySelector('[data-inbox-row^="overview-acceptance:"]'));
     await click(buttonIn(view.el, "验收通过"));
-    expect(toastError).toHaveBeenCalledWith(expect.stringContaining("accept push failed"), expect.anything());
+    expect(view.el.querySelector('[role="alert"]')?.textContent).toContain("accept push failed");
 
     await click(view.el.querySelector('[data-inbox-row^="renewal:"]'));
     await click(buttonIn(view.el, "标记已续费"));
@@ -956,8 +961,8 @@ describe("UnifiedInboxPane", () => {
   });
 
   it("原地拍板总览事项与验收事项", async () => {
+    // [旧预期：验收走已删 wb.acceptOverviewItem → 新预期：统一走 wb.decideMorningItem(kind: "accept_artifact") → 依据：波次 2 包 2B 物理删旧]
     const decideMorning = vi.spyOn(wb, "decideMorningItem").mockResolvedValue({ decisionId: "ledger-1", changeId: "change", auditId: "audit", receipt: {} } as never);
-    const accept = vi.spyOn(wb, "acceptOverviewItem").mockResolvedValue(ledger());
     const view = mount();
     await view.render(
       h(UnifiedInboxPane, {
@@ -985,7 +990,13 @@ describe("UnifiedInboxPane", () => {
     expect(decideMorning).toHaveBeenCalledWith("node-1", { source: "overview_md", decisionId: "ledger-1", projectName: "Syn", decision: "确认方向" });
     await click(view.el.querySelector('[data-inbox-row^="overview-acceptance:"]'));
     await click(buttonIn(view.el, "验收通过"));
-    expect(accept).toHaveBeenCalledWith("node-1", "accept-1", {});
+    expect(decideMorning).toHaveBeenNthCalledWith(2, "node-1", expect.objectContaining({
+      source: "overview_md",
+      decisionId: "accept-1",
+      projectName: "Syn",
+      kind: "accept_artifact",
+      decision: "验收通过",
+    }));
   });
 
   it("带晨报验收字段的总览验收卡通过与驳回均提交 companion 决定", async () => {
@@ -995,8 +1006,9 @@ describe("UnifiedInboxPane", () => {
       auditId: "audit",
       receipt: {},
     } as never);
-    const acceptLegacy = vi.spyOn(wb, "acceptOverviewItem").mockResolvedValue(ledger());
-    const rejectLegacy = vi.spyOn(wb, "rejectOverviewItem").mockResolvedValue(ledger());
+    // [旧预期：spy acceptOverviewItem/rejectOverviewItem 断言未被调用 → 新预期：两个废弃 410 包装已物理删除 → 依据：波次 2 包 2B 物理删旧]
+    expect("acceptOverviewItem" in wb).toBe(false);
+    expect("rejectOverviewItem" in wb).toBe(false);
     const morningAcceptance = {
       decisionId: "dec-final-cut-v2",
       reportDate: "2026-12-17",
@@ -1057,8 +1069,6 @@ describe("UnifiedInboxPane", () => {
       kind: "reject_artifact",
       ...morningAcceptance,
     }));
-    expect(acceptLegacy).not.toHaveBeenCalled();
-    expect(rejectLegacy).not.toHaveBeenCalled();
   });
 
   it("运维事项可原地重新扫描", async () => {

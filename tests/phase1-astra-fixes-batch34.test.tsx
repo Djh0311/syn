@@ -314,9 +314,18 @@ describe("Phase 1 Astra Batch 3 & 4 adjudication fixes", () => {
       nodeStatus: async () => ({ localNodeId: "local", nodes: [] }),
     };
 
-    const resA = await handleMemoryModule(
+    // [旧预期：自由文本 "允许" 进入投递流程并返回 threadDelivery.skippedReason="not_waiting" → 新预期：自由文本 "允许" 保守 deferred 不触发投递（threadDelivery 为 undefined）；显式点击带 resolution: "confirmed" 的 opt-a 仍被拦截为 not_waiting 且 resolveSpy 0 次调用 → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
+    const resAFree = await handleMemoryModule(
       fakeCtx as never,
       makeFakeReq({ source: "companion", reportDate, decisionId: "dec-old-approval", kind: "authorize_once", decision: "允许" }),
+    );
+    expect(resolveSpy).not.toHaveBeenCalled();
+    expect(resAFree.decisionReceipt?.status).toBe("deferred");
+    expect(resAFree.decisionReceipt?.threadDelivery).toBeUndefined();
+
+    const resA = await handleMemoryModule(
+      fakeCtx as never,
+      makeFakeReq({ source: "companion", reportDate, decisionId: "dec-old-approval", optionId: "opt-a", kind: "authorize_once", resolution: "confirmed", decision: "允许" }),
     );
     expect(resolveSpy).not.toHaveBeenCalled();
     expect(resA.decisionReceipt?.threadDelivery).toMatchObject({ attempted: false, delivered: false, skippedReason: "not_waiting" });

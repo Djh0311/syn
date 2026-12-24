@@ -12,10 +12,11 @@ import {
   resolveCapabilityModuleId,
 } from "../shared/capabilitySummaries";
 import {
-  SHARED_CAPABILITY_SPEC_MAP,
+  SHARED_CAPABILITY_SPEC_MAP, readThreadInputSchema,
   SHARED_GATEWAY_CONTROL_TOOLS,
 } from "../shared/capabilitySpecs";
 import { describeMcpService, tokenizeCatalogQuery } from "./mcpServiceSummaries";
+import { resolveToolboxId, type ToolboxTarget } from "./toolboxTarget";
 import type { UserEnvRemoteServices } from "./userEnvConfig";
 import { invokeRemoteTool, queryRemoteTools } from "./remoteTools";
 import type { InvokeRemoteToolRequest, QueryRemoteToolsRequest } from "../shared/contracts/remoteTools";
@@ -961,15 +962,6 @@ bindHandler<{ threadId: string } & z.infer<typeof P.HandoffRequest>>(
 bindHandler<{ projectId?: string }>("list_threads", async ({ client }, { projectId }) =>
   (await client.snapshot()).threads.filter((t) => !projectId || projectId === t.projectId),
 );
-const readThreadInputSchema = z.object({
-  threadId: z.string().min(1),
-  itemId: z.string().min(1).optional(),
-  around: z.number().int().min(0).max(30).optional(),
-  userOnly: z.boolean().optional(),
-  tail: z.number().int().positive().optional(),
-  beforeItemId: z.string().min(1).optional(),
-  maxChars: z.number().int().positive().optional(),
-});
 bindHandler<z.infer<typeof readThreadInputSchema>>(
   "read_thread",
   ({ client }, a) => {
@@ -997,7 +989,6 @@ bindHandler<z.infer<typeof readThreadInputSchema>>(
     );
   },
   {
-    schema: readThreadInputSchema,
     description:
       "读取对话详情与消息记录；支持 tail + beforeItemId 分页、maxChars 单条限长、itemId + around 邻近回读，或 userOnly=true 提取全部完整用户原话",
   },
@@ -1070,30 +1061,17 @@ for (const [name, method] of [
   ["delete_tool", "deleteTool"],
   ["read_tool_logs", "readToolLogs"],
 ] as const) {
-  bindHandler<{ toolId: string }>(name, ({ client }, a) => client[method](a.toolId));
+  bindHandler<ToolboxTarget>(name, async ({ client }, a) => {
+    const id = name === "delete_tool" ? z.string().parse(a.toolId)
+      : await resolveToolboxId(a, () => client.listTools());
+    return client[method](id);
+  });
 }
 bindHandler("list_bots", ({ client }) => client.listBots());
-bindHandler<{
-  botId: string;
-  text: string;
-  attachments?: z.infer<typeof P.MessageAttachments>;
-  requestId?: string;
-  createdBy?: string;
-}>(
+bindHandler<Omit<P.SendBotMessageRequest, "creationSource" | "requestId"> & { botId: string; requestId?: string }>(
   "send_bot_message",
-  ({ client, source }, { botId, text, attachments, requestId = randomUUID(), createdBy }) =>
-    client.sendBotMessage(botId, {
-      text,
-      attachments,
-      requestId,
-      creationSource: source,
-      ...(createdBy ? { createdBy } : {}),
-    }),
-  {
-    schema: SHARED_CAPABILITY_SPEC_MAP.get("send_bot_message")!.schema.extend({
-      createdBy: z.string().optional(),
-    }),
-  },
+  ({ client, source }, { botId, requestId = randomUUID(), ...req }) =>
+    client.sendBotMessage(botId, { ...req, requestId, creationSource: source }),
 );
 bindHandler<P.CreateNotificationRequest>("notify_user", ({ client }, req) => client.createNotification(req));
 bindHandler<P.OpenFilePreviewRequest>("open_file_preview", ({ client }, req) => client.openFilePreview(req));

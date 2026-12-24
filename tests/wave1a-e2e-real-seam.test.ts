@@ -8,7 +8,7 @@ import type { Entry } from "../src/kernel/acpEntries";
 import { GatewayService } from "../src/kernel/gateway/gatewayService";
 import { PROJECT_ASSISTANT_RECIPE_MARKER } from "../src/kernel/memory/projectAssistantFleet";
 import { startKernel } from "../src/kernel/server";
-import { ledgerRows } from "../src/kernel/usage/turnLedger";
+import { readRequestLedger } from "../src/kernel/usage/requestLedger";
 import {
   DiscussionRoomSchema,
   ExportRoomConclusionResponseSchema,
@@ -252,7 +252,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     expect(r2Reply?.content).toContain("|mem=SECRET-ANCHOR-991");
 
     // Verify TurnUsageRecord on disk has room ledger attribution tags
-    const usageRecords = ledgerRows(dir).filter((u) => u.roomId === room.roomId);
+    // [旧预期：ledgerRows(dir) → 新预期：readRequestLedger(dir).rows → 依据：波次 2 包 2B 物理删旧]
+    const usageRecords = readRequestLedger(dir).rows.filter((u) => u.roomId === room.roomId);
     expect(usageRecords.length).toBeGreaterThanOrEqual(3);
     expect(usageRecords.some((u) => u.roundId === r1.roundId && u.memberId === "m1" && u.retryRelation === "initial")).toBe(
       true,

@@ -168,7 +168,7 @@ it("Item #6: project assistant with useWorktree=true syncs first-turn uploaded a
   ).rejects.toMatchObject({ status: expect.any(Number) });
 });
 
-it("Astra 6.3: project assistant continues sending new attachments in the same process after worktree merge+cleanup, and overwrites mismatched same-path worktree decoy bytes", async () => {
+it("Astra 6.3: project assistant continues sending new attachments in the same process after worktree merge+cleanup, and preserves conflicting same-path worktree bytes", async () => {
   const f = await fixture();
   const repoCwd = path.join(f.root, "wt-astra63-repo");
   fs.mkdirSync(repoCwd, { recursive: true });
@@ -225,7 +225,7 @@ it("Astra 6.3: project assistant continues sending new attachments in the same p
   const wtRoot = activeThread.worktree!.path;
 
   // Part B (6.3 ②): Pre-seed a same-relPath decoy with DIFFERENT bytes inside the active worktree,
-  // then send real main-repo attachment -> worktree copy MUST be overwritten with real main bytes!
+  // [旧预期：主仓同名附件静默覆盖 → 新预期：返回 409，磁盘和线程读取均保留工作副本原字节 → 依据：波次 2 包 2A 附件同步冲突保护]
   const realOverwriteBytes = makePng("REAL-MAIN-BYTES-OVERWRITE");
   const fakeDecoyBytes = makePng("FAKE-WORKTREE-DECOY-BYTES");
   const attOverwrite = await f.client.uploadAttachment(project.projectId, {
@@ -238,18 +238,18 @@ it("Astra 6.3: project assistant continues sending new attachments in the same p
   fs.writeFileSync(wtDecoyPath, fakeDecoyBytes);
   expect(sha(fs.readFileSync(wtDecoyPath))).toBe(sha(fakeDecoyBytes));
 
-  await f.client.sendBotMessage(bot.botId, {
+  await expect(f.client.sendBotMessage(bot.botId, {
     text: "plain",
     attachments: [{ relPath: attOverwrite.relPath, name: "same-path.png", mimeType: "image/png", sizeBytes: attOverwrite.sizeBytes }],
     requestId: randomUUID(),
-  });
-  await f.done(turn1.thread.threadId);
-  expect(sha(fs.readFileSync(wtDecoyPath))).toBe(sha(realOverwriteBytes));
+  })).rejects.toMatchObject({ status: 409, message: expect.stringContaining("工作副本附件已修改，已保留原文件") });
+  expect(sha(fs.readFileSync(wtDecoyPath))).toBe(sha(fakeDecoyBytes));
   const rawOverwrite = await f.client.getFileRaw(project.projectId, attOverwrite.relPath, undefined, turn1.thread.threadId);
-  expect(sha(Buffer.from(rawOverwrite.data))).toBe(sha(realOverwriteBytes));
+  expect(sha(Buffer.from(rawOverwrite.data))).toBe(sha(fakeDecoyBytes));
 
-  // Part C (6.3 ①): Real merge + cleanup of the worktree -> WITHOUT restarting kernel process,
-  // send new attachment B to the same project assistant -> must succeed & getFileRaw matches byte-for-byte!
+  // Part C (6.3 ①): Remove Part B's intentional conflicting decoy so clean merge + cleanup can remove the worktree,
+  // then WITHOUT restarting kernel process, send new attachment B -> must succeed & getFileRaw matches byte-for-byte!
+  fs.unlinkSync(wtDecoyPath);
   const mergeRes = await f.client.mergeThreadWorktree(turn1.thread.threadId, true);
   expect(mergeRes.ok).toBe(true);
   expect(fs.existsSync(wtRoot)).toBe(false);

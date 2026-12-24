@@ -248,3 +248,32 @@ export const L4_EMPTY_TRY_CATCH_FILE_CEILINGS = new Map([
   ["renderer/widgets/htmlPreviewLink.ts", 1],
   ["renderer/widgets/opsHumanize.ts", 1],
 ]);
+
+// The promise returned by finally can reject independently of the original.
+// Only a downstream handler counts. Existing sites may only decrease.
+export const VOID_FINALLY_FILE_CEILINGS = new Map([
+  ["account-gateway/pluginHost.ts", 1],
+  ["kernel/agent/sessionLifecycle.ts", 1],
+  ["kernel/agent/workspaceAttribution.ts", 1],
+  ["kernel/harness/projectVerifyStore.ts", 1],
+  ["kernel/server.ts", 1],
+  ["kernel/toolbox.ts", 1],
+  ["main/browser/cdpDriver.ts", 1],
+  ["main/browser/taskScheduler.ts", 1],
+  ["main/main.ts", 1],
+  ["renderer/SpotlightApp.tsx", 1],
+  ["renderer/features/capabilities/HarnessResourceModals.tsx", 1],
+  ["renderer/features/chat/BotDraftChatView.tsx", 3],
+  ["renderer/features/ops/OpsSchedulesLogsTab.tsx", 1],
+  ["renderer/features/settings/FeishuEventsSettings.tsx", 1],
+  ["renderer/features/usage/AccountManagerPanel.tsx", 1],
+  ["renderer/features/usage/LiveRoutingFeed.tsx", 1],
+  ["renderer/features/usage/UsageRequestDetails.tsx", 1],
+  ["renderer/store/roomsStore.ts", 1],
+  ["renderer/traySync.ts", 1],
+  ["renderer/widgets/AppShell/Sidebar.tsx", 1],
+  ["renderer/widgets/AppShell/SubagentDrawerView.tsx", 3],
+  ["renderer/widgets/AppShell/ThreadAccountSwitchRow.tsx", 1],
+  ["renderer/widgets/FileDrawerContextMenu.tsx", 1],
+  ["renderer/widgets/ProjectHarnessSetupSection.tsx", 1],
+]);

@@ -1,9 +1,10 @@
+import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-const ROOT_CONFIG_FILES = ["package.json", "index.html", "vite.config.ts", "tsdown.config.ts"];
+const ROOT_CONFIG_FILES = ["pnpm-lock.yaml", "package.json", "index.html", "vite.config.ts", "tsdown.config.ts"];
 const IGNORED_DIRS = new Set(["node_modules", "dist", ".git", ".m1-tmp", "__pycache__"]);
 
 export function walkFilesSorted(root, base = root, out = []) {
@@ -34,6 +35,7 @@ export function computeSourceTreeSha256(repoRoot) {
   const root = path.resolve(repoRoot);
   const files = [
     ...walkFilesSorted(path.join(root, "src"), root),
+    ...walkFilesSorted(path.join(root, "build"), root),
     ...walkFilesSorted(path.join(root, "scripts"), root),
     ...ROOT_CONFIG_FILES.filter((rel) => fs.existsSync(path.join(root, rel))),
   ].sort();
@@ -76,6 +78,6 @@ export function readBuildStamp(repoRoot) {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   writeBuildStamp(path.resolve(process.argv[2] ?? "."));
 }

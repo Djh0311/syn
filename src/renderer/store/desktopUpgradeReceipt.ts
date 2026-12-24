@@ -12,14 +12,27 @@ async function report({ nodeId, jobId, receiptId }: DesktopClaim, event: "claim"
   if (event !== "claim") localStorage.removeItem(key(nodeId, jobId));
 }
 
-export async function claimWindowsDesktop(claim: DesktopClaim, job: FleetUpgradeJob, open: () => boolean) {
+export async function claimWindowsDesktop(
+  claim: DesktopClaim,
+  job: FleetUpgradeJob,
+  open: () => boolean,
+  opts?: { waitIdleTimeoutMs?: number },
+) {
   // A running WSL kernel may be temporarily unable to accept writes.
   // Look up this job until the backends have restarted. Never repeat the switch.
-  const deadline = Date.now() + 5 * 60_000;
+  const claimWaitMs = 5 * 60_000;
+  let backendDeadline = Date.now() + claimWaitMs;
+  const hasWaitIdleCap =
+    typeof opts?.waitIdleTimeoutMs === "number" &&
+    Number.isFinite(opts.waitIdleTimeoutMs) &&
+    opts.waitIdleTimeoutMs > 0;
+  const totalDeadline = hasWaitIdleCap ? Date.now() + opts!.waitIdleTimeoutMs! + claimWaitMs : backendDeadline;
   while (job.targets.some(t => t.platform !== "win32" && t.status !== "succeeded")) {
     if (job.targets.some(t => t.status === "failed" || t.status === "rolled_back"))
       throw Error("后台升级未完成，已保留当前桌面");
-    if (!open() || Date.now() >= deadline) throw Error("后台尚未确认恢复，已延后桌面换包");
+    const waitingIdle = job.targets.some(t => t.platform !== "win32" && t.status === "queued_wait_idle");
+    if (!open() || Date.now() >= totalDeadline || (!waitingIdle && Date.now() >= backendDeadline))
+      throw Error("后台尚未确认恢复，已延后桌面换包");
     let lookup: FleetUpgradeStatusResponse;
     try {
       const response = await api.invokeCapability(claim.nodeId, "fleet_upgrade_status", { jobId: claim.jobId });
@@ -29,10 +42,22 @@ export async function claimWindowsDesktop(claim: DesktopClaim, job: FleetUpgrade
       continue;
     }
     const next = lookup.activeJob;
-    if (!next || next.jobId !== claim.jobId || next.status !== "running" || next.targetVersion !== job.targetVersion)
+    if (
+      !next ||
+      next.jobId !== claim.jobId ||
+      (next.status !== "running" && next.status !== "queued_wait_idle") ||
+      next.targetVersion !== job.targetVersion
+    )
       throw Error("本次升级已结束或失效，已保留当前桌面");
     job = next;
-    if (job.targets.some(t => t.platform !== "win32" && (t.status === "pending" || t.status === "running")))
+    if (job.targets.some(t => t.platform !== "win32" && t.status === "queued_wait_idle")) {
+      backendDeadline = Math.min(totalDeadline, Date.now() + claimWaitMs);
+    }
+    if (
+      job.targets.some(
+        t => t.platform !== "win32" && (t.status === "pending" || t.status === "running" || t.status === "queued_wait_idle"),
+      )
+    )
       await new Promise(resolve => setTimeout(resolve, 1000));
   }
   if (!open()) throw Error("已离开升级页面，保留当前桌面");

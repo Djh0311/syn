@@ -156,12 +156,16 @@ export function useCachedNodeRead<T>(
   maxAgeMs = Math.max(ttlMs * 5, DEFAULT_RESOURCE_MAX_AGE_MS),
 ): CachedNodeReadResult<T> | undefined {
   const invalidationTick = useModuleInvalidation(nodeId, moduleId);
-  const effectiveRevision = `${String(revision)}#${invalidationTick}`;
+  const connectionGeneration = useWorkbench((s) => (nodeId ? s.nodes[nodeId]?.connectionGeneration : undefined));
+  const effectiveRevision =
+    connectionGeneration !== undefined
+      ? `${String(revision)}#${invalidationTick}@g${connectionGeneration}`
+      : `${String(revision)}#${invalidationTick}`;
   const fullKey = nodeId ? `${moduleId}:${nodeId}:${effectiveRevision}` : "";
 
   const readInitial = (): CachedNodeReadResult<T> | undefined => {
     if (!nodeId) return undefined;
-    const mem = readResource<T>(nodeId, moduleId, effectiveRevision);
+    const mem = readResource<T>(nodeId, moduleId, effectiveRevision, "", connectionGeneration);
     if (mem) {
       return {
         key: nodeId,
@@ -173,7 +177,7 @@ export function useCachedNodeRead<T>(
     }
     const persisted = readPersistedCache<T>(fullKey, maxAgeMs, effectiveRevision);
     if (persisted) {
-      writeResource(nodeId, moduleId, effectiveRevision, persisted.data, "", persisted.fetchedAt);
+      writeResource(nodeId, moduleId, effectiveRevision, persisted.data, "", persisted.fetchedAt, connectionGeneration);
       return {
         key: nodeId,
         data: persisted.data,
@@ -189,7 +193,9 @@ export function useCachedNodeRead<T>(
 
   useEffect(() => {
     if (!nodeId || !fullKey) return;
-    const cached = readResource<T>(nodeId, moduleId, effectiveRevision);
+    const isSameGeneration = () =>
+      useWorkbench.getState().nodes[nodeId]?.connectionGeneration === connectionGeneration;
+    const cached = readResource<T>(nodeId, moduleId, effectiveRevision, "", connectionGeneration);
     let effectiveFetchedAt = cached?.fetchedAt;
     if (cached) {
       const stale = !isResourceFresh({ fetchedAt: cached.fetchedAt }, ttlMs);
@@ -206,7 +212,7 @@ export function useCachedNodeRead<T>(
       const persisted = readPersistedCache<T>(fullKey, maxAgeMs, effectiveRevision);
       if (persisted) {
         effectiveFetchedAt = persisted.fetchedAt;
-        writeResource(nodeId, moduleId, effectiveRevision, persisted.data, "", persisted.fetchedAt);
+        writeResource(nodeId, moduleId, effectiveRevision, persisted.data, "", persisted.fetchedAt, connectionGeneration);
         setResult({
           key: nodeId,
           data: persisted.data,
@@ -216,9 +222,9 @@ export function useCachedNodeRead<T>(
         });
       } else {
         setResult((prev) =>
-          prev?.key === nodeId && prev.data !== undefined
+          prev?.key === nodeId && prev.data !== undefined && prev.revision?.endsWith(`@g${connectionGeneration}`) === (connectionGeneration !== undefined)
             ? { ...prev, stale: true }
-            : prev?.key === nodeId
+            : prev?.key === nodeId && connectionGeneration === undefined
               ? prev
               : undefined,
         );
@@ -232,17 +238,17 @@ export function useCachedNodeRead<T>(
     Promise.resolve()
       .then(() => read(abort.signal))
       .then((data) => {
-        if (abort.signal.aborted) return;
+        if (abort.signal.aborted || !isSameGeneration()) return;
         const now = Date.now();
-        writeResource(nodeId, moduleId, effectiveRevision, data, "", now);
+        writeResource(nodeId, moduleId, effectiveRevision, data, "", now, connectionGeneration);
         writePersistedCache(moduleId, nodeId, fullKey, data, now, effectiveRevision);
         setResult({ key: nodeId, data, fetchedAt: now, stale: false, revision: effectiveRevision });
       })
       .catch((error) => {
-        if (abort.signal.aborted) return;
+        if (abort.signal.aborted || !isSameGeneration()) return;
         const msg = errorLabel(error);
         setResult((prev) => {
-          if (prev?.key === nodeId && prev.data !== undefined) {
+          if (prev?.key === nodeId && prev.data !== undefined && prev.revision?.includes(`@g${connectionGeneration}`) === (connectionGeneration !== undefined)) {
             return {
               key: nodeId,
               data: prev.data,
@@ -256,11 +262,12 @@ export function useCachedNodeRead<T>(
         });
       });
     return () => abort.abort();
-  }, [fullKey, nodeId, moduleId, effectiveRevision, read, ttlMs, maxAgeMs]);
+  }, [fullKey, nodeId, moduleId, effectiveRevision, connectionGeneration, read, ttlMs, maxAgeMs]);
 
   if (!nodeId) return undefined;
-  if (result?.key === nodeId) return result;
-  const fallbackCached = readResource<T>(nodeId, moduleId, effectiveRevision);
+  if (result?.key === nodeId && result.revision === effectiveRevision) return result;
+  if (result?.key === nodeId && (connectionGeneration === undefined || result.revision?.endsWith(`@g${connectionGeneration}`))) return result;
+  const fallbackCached = readResource<T>(nodeId, moduleId, effectiveRevision, "", connectionGeneration);
   return fallbackCached
     ? {
         key: nodeId,

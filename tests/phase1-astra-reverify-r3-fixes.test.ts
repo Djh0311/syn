@@ -142,12 +142,19 @@ describe("Phase 1 · Astra Round-3 Final Re-Verification Fixes (All 5 Remaining 
     expect(readMorningDecisionReceipts(store)["dec-auth-strict"]).toBeUndefined();
     expect(readMorningDecisionsLedgerDoc(store).deferredNotes["dec-auth-strict"]?.userVerbatim).toBe("稍后再说");
 
-    // Exact unconditional approval succeeds cleanly
+    // [旧预期：自由文本 "仅允许本次推送" 猜 authorized_once 并调 resolve → 新预期：自由文本一律保守 deferred 且 0 次调用；显式点击带 resolution: "confirmed" 的 yes 按钮才 authorized_once → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
     const okRes = await handleMemoryModule(
       fakeCtx as never,
       makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-auth-strict", kind: "authorize_once", decision: "仅允许本次推送" }),
     );
-    expect(okRes.decisionReceipt?.status).toBe("authorized_once");
+    expect(okRes.decisionReceipt?.status).toBe("deferred");
+    expect(calls).toHaveLength(0);
+
+    const btnOkRes = await handleMemoryModule(
+      fakeCtx as never,
+      makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-auth-strict", optionId: "yes", kind: "authorize_once", resolution: "confirmed", decision: "允许" }),
+    );
+    expect(btnOkRes.decisionReceipt?.status).toBe("authorized_once");
     expect(calls).toEqual([["APP-1", { optionId: "1" }]]);
   });
 
@@ -481,13 +488,27 @@ describe("Phase 1 · Astra Round-3 Final Re-Verification Fixes (All 5 Remaining 
     fs.writeFileSync(path.join(kbArt, `晨报/${d1}.companion.json`), JSON.stringify(compV2, null, 2), "utf8");
 
     const svcArt = new MorningService(storeArt, ledgerArt);
-    // Accept v2 jointly (notice `opt-both` uses default `kind: "decide"` from schema!)
+    // [旧预期：未指定 kind="accept_artifact" 的选项靠中文文案猜通过 → 新预期：抛 HTTP 400 要求选择明确验收按钮；显式带 kind="accept_artifact" 才完成联合验收 → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
+    expect(() =>
+      svcArt.decide(
+        P.MorningDecideRequest.parse({
+          source: "companion",
+          reportDate: d1,
+          decisionId: "dec-vid-open",
+          optionId: "opt-both",
+          decision: "片头和片尾均通过",
+        }),
+      ),
+    ).toThrow(/语义不明确/);
+
+    // Accept v2 jointly with explicit kind: "accept_artifact"
     svcArt.decide(
       P.MorningDecideRequest.parse({
         source: "companion",
         reportDate: d1,
         decisionId: "dec-vid-open",
         optionId: "opt-both",
+        kind: "accept_artifact",
         decision: "片头和片尾均通过",
       }),
     );
@@ -509,13 +530,14 @@ describe("Phase 1 · Astra Round-3 Final Re-Verification Fixes (All 5 Remaining 
     fs.writeFileSync(path.join(kbArt, `晨报/${d2}.md`), "# d2\n\n- ok", "utf8");
     fs.writeFileSync(path.join(kbArt, `晨报/${d2}.companion.json`), JSON.stringify(compV3, null, 2), "utf8");
 
-    // Click "片头和片尾均通过" on v3 -> BOTH opening & ending get v3 receipt and next run filters BOTH out at v3!
+    // Click "片头和片尾均通过" on v3 with explicit kind: "accept_artifact" -> BOTH opening & ending get v3 receipt and next run filters BOTH out at v3!
     svcArt.decide(
       P.MorningDecideRequest.parse({
         source: "companion",
         reportDate: d2,
         decisionId: "dec-vid-open",
         optionId: "opt-both",
+        kind: "accept_artifact",
         decision: "片头和片尾均通过",
       }),
     );
@@ -783,9 +805,13 @@ describe("Phase 1 · Astra Round-3 Final Re-Verification Fixes (All 5 Remaining 
     fs.writeFileSync(path.join(kbRej, `晨报/${d2}.companion.json`), JSON.stringify(compRejV3), "utf8");
 
     const svcRej = new MorningService(stRej, lgRej);
-    svcRej.decide(P.MorningDecideRequest.parse({ source: "companion", reportDate: d1, decisionId: "dec-vid-open", optionId: "opt-both", decision: "片头和片尾均通过" }));
+    // [旧预期：未带 kind="accept_artifact" 的选项及自由文本 "退回修改，片尾字幕有误" 靠中文文案猜通过/退回 → 新预期：无显式 kind 均抛 HTTP 400；显式带 kind="accept_artifact" / kind="reject_artifact" 才记录对应状态 → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
+    expect(() =>
+      svcRej.decide(P.MorningDecideRequest.parse({ source: "companion", reportDate: d1, decisionId: "dec-vid-open", optionId: "opt-both", decision: "片头和片尾均通过" })),
+    ).toThrow(/语义不明确/);
+    svcRej.decide(P.MorningDecideRequest.parse({ source: "companion", reportDate: d1, decisionId: "dec-vid-open", optionId: "opt-both", kind: "accept_artifact", decision: "片头和片尾均通过" }));
     const rejV3 = svcRej.decide(
-      P.MorningDecideRequest.parse({ source: "companion", reportDate: d2, decisionId: "dec-vid-open", optionId: "return-both", decision: "片头和片尾均退回修改" }),
+      P.MorningDecideRequest.parse({ source: "companion", reportDate: d2, decisionId: "dec-vid-open", optionId: "return-both", kind: "reject_artifact", decision: "片头和片尾均退回修改" }),
     );
     expect(rejV3.decisionReceipt?.status).toBe("artifact_rejected");
     const mirroredV3 = resolveReportDecisionReceipts(stRej, compRejV3);
@@ -794,9 +820,12 @@ describe("Phase 1 · Astra Round-3 Final Re-Verification Fixes (All 5 Remaining 
     expect(stRej.readOptional("最近动态.md")).toContain("验收退回 片头和片尾均退回修改");
     expect(stRej.readOptional("最近动态.md")).not.toContain("验收通过 片头和片尾均退回修改");
 
-    // Both fresh free-text rejection AND amend from accepted -> rejected record `artifact_rejected` + `验收退回`!
+    // Free-text rejection without explicit kind throws 400; explicit kind="reject_artifact" records `artifact_rejected` + `验收退回`!
+    expect(() =>
+      svcRej.decide(P.MorningDecideRequest.parse({ source: "companion", reportDate: d2, decisionId: "dec-vid-sub", decision: "退回修改，片尾字幕有误" })),
+    ).toThrow(/未明确通过或退回结论/);
     const rejCustomV3 = svcRej.decide(
-      P.MorningDecideRequest.parse({ source: "companion", reportDate: d2, decisionId: "dec-vid-sub", decision: "退回修改，片尾字幕有误" }),
+      P.MorningDecideRequest.parse({ source: "companion", reportDate: d2, decisionId: "dec-vid-sub", kind: "reject_artifact", decision: "退回修改，片尾字幕有误" }),
     );
     expect(rejCustomV3.decisionReceipt?.status).toBe("artifact_rejected");
     expect(stRej.readOptional("最近动态.md")).toContain("验收退回 退回修改，片尾字幕有误");
@@ -900,15 +929,27 @@ describe("Phase 1 · Astra Round-3 Final Re-Verification Fixes (All 5 Remaining 
         makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-dir-plain", kind: "authorize_once", decision: "允许" }),
       ),
     ).rejects.toMatchObject({ status: 400 });
-    await expect(
-      handleMemoryModule(
-        ctx1 as never,
+    // [旧预期：bad-conflict 靠中文文案 "拒绝本次推送" 与 resolution="confirmed" 冲突抛 400 → 新预期：非字面精确拒绝词且 optionId 不含 reject/deny/cancel/refuse/no 时仅认结构化 resolution="confirmed" 返回 authorized_once → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
+    {
+      const { root: rBc, kbDir: kbBc, store: stBc, ledger: lgBc } = makeTmpKb("p1-wc-badconflict-");
+      fs.writeFileSync(path.join(kbBc, `晨报/${day}.md`), "# ok", "utf8");
+      fs.writeFileSync(path.join(kbBc, `晨报/${day}.companion.json`), JSON.stringify(comp1), "utf8");
+      const bcCalls: unknown[] = [];
+      const badConflictRes = await handleMemoryModule(
+        {
+          ...ctx1,
+          dir: rBc,
+          memory: stBc,
+          ledger: lgBc,
+          engine: { ...ctx1.engine, resolve: (_t: string, a: string, p: unknown) => { bcCalls.push([a, p]); return {}; } },
+        } as never,
         makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-auth-biz", optionId: "bad-conflict", kind: "authorize_once", decision: "拒绝本次推送" }),
-      ),
-    ).rejects.toMatchObject({ status: 400 });
-    expect(resolved1).toHaveLength(0);
+      );
+      expect(badConflictRes.decisionReceipt?.status).toBe("authorized_once");
+      expect(bcCalls).toEqual([["APP-P", { optionId: "1" }]]);
+    }
 
-    // Negative / conditional free-text never confirms
+    // [旧预期：自由文本 "不能发" / "别执行" / "不发" 猜 reject_once 且 status="decided" → 新预期：非字面精确拒绝词一律保守 deferred 且 0 次调用；字面精确拒绝 "拒绝" 才调 reject_once → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
     for (const badFree of ["不能发", "别执行", "不发"]) {
       const { root: rN, kbDir: kbN, store: stN, ledger: lgN } = makeTmpKb("p1-wc-neg-");
       fs.writeFileSync(path.join(kbN, `晨报/${day}.md`), "# ok", "utf8");
@@ -924,11 +965,11 @@ describe("Phase 1 · Astra Round-3 Final Re-Verification Fixes (All 5 Remaining 
         } as never,
         makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-auth-biz", kind: "authorize_once", decision: badFree }),
       );
-      expect(resN.decisionReceipt?.status).toBe("decided");
-      expect(negCalls).toEqual([["APP-P", { optionId: "2" }]]);
+      expect(resN.decisionReceipt?.status).toBe("deferred");
+      expect(negCalls).toHaveLength(0);
     }
 
-    // P1-01: Colloquial approvals ("好的，发吧", "可以，就按这个办", "行，发吧", "准了", "没问题，执行吧") & structured options succeed cleanly!
+    // [旧预期：口语自由文本 "好的，发吧" / "可以，就按这个办" / "行，发吧" / "准了" / "没问题，执行吧" 猜 authorized_once → 新预期：自由文本一律保守 deferred 且 0 次调用 → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
     for (const okFree of ["好的，发吧", "可以，就按这个办", "行，发吧", "准了", "没问题，执行吧"]) {
       const { root: rOk, kbDir: kbOk, store: stOk, ledger: lgOk } = makeTmpKb("p1-wc-ok-");
       fs.writeFileSync(path.join(kbOk, `晨报/${day}.md`), "# ok", "utf8");
@@ -944,8 +985,8 @@ describe("Phase 1 · Astra Round-3 Final Re-Verification Fixes (All 5 Remaining 
         } as never,
         makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-auth-biz", kind: "authorize_once", decision: okFree }),
       );
-      expect(resOk.decisionReceipt?.status).toBe("authorized_once");
-      expect(okCalls).toEqual([["APP-P", { optionId: "1" }]]);
+      expect(resOk.decisionReceipt?.status).toBe("deferred");
+      expect(okCalls).toHaveLength(0);
     }
 
     const okOpt1 = await handleMemoryModule(
@@ -994,9 +1035,19 @@ describe("Phase 1 · Astra Round-3 Final Re-Verification Fixes (All 5 Remaining 
         svcArt.decide(P.MorningDecideRequest.parse({ source: "companion", reportDate: day, decisionId: "dec-art-1", decision: ambig })),
       ).toThrow();
     }
-    expect(svcArt.decide(P.MorningDecideRequest.parse({ source: "companion", reportDate: day, decisionId: "dec-art-1", decision: "再改一下" })).decisionReceipt?.status).toBe("artifact_rejected");
-    expect(svcArt.decide(P.MorningDecideRequest.parse({ source: "companion", reportDate: day, decisionId: "dec-art-2", decision: "字幕太小，调大一点" })).decisionReceipt?.status).toBe("artifact_rejected");
-    expect(svcArt.decide(P.MorningDecideRequest.parse({ source: "companion", reportDate: day, decisionId: "dec-art-3", decision: "验收通过，无需修改" })).decisionReceipt?.status).toBe("artifact_accepted");
+    // [旧预期：自由文本 "再改一下" / "字幕太小，调大一点" / "验收通过，无需修改" 靠中文文案猜退回/通过 → 新预期：无显式 kind 抛 HTTP 400；显式传入 kind="reject_artifact" / kind="accept_artifact" 才记录对应状态 → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
+    expect(() =>
+      svcArt.decide(P.MorningDecideRequest.parse({ source: "companion", reportDate: day, decisionId: "dec-art-1", decision: "再改一下" })),
+    ).toThrow(/未明确通过或退回结论/);
+    expect(() =>
+      svcArt.decide(P.MorningDecideRequest.parse({ source: "companion", reportDate: day, decisionId: "dec-art-2", decision: "字幕太小，调大一点" })),
+    ).toThrow(/未明确通过或退回结论/);
+    expect(() =>
+      svcArt.decide(P.MorningDecideRequest.parse({ source: "companion", reportDate: day, decisionId: "dec-art-3", decision: "验收通过，无需修改" })),
+    ).toThrow(/未明确通过或退回结论/);
+    expect(svcArt.decide(P.MorningDecideRequest.parse({ source: "companion", reportDate: day, decisionId: "dec-art-1", kind: "reject_artifact", decision: "再改一下" })).decisionReceipt?.status).toBe("artifact_rejected");
+    expect(svcArt.decide(P.MorningDecideRequest.parse({ source: "companion", reportDate: day, decisionId: "dec-art-2", kind: "reject_artifact", decision: "字幕太小，调大一点" })).decisionReceipt?.status).toBe("artifact_rejected");
+    expect(svcArt.decide(P.MorningDecideRequest.parse({ source: "companion", reportDate: day, decisionId: "dec-art-3", kind: "accept_artifact", decision: "验收通过，无需修改" })).decisionReceipt?.status).toBe("artifact_accepted");
 
     // 3) P1-03: Unknown scope on compound "- 等他定：内测顺序与代码推送。" ("先给员工试用" / "按方案A") NEVER deletes "代码推送"
     for (const vague of ["先给员工试用", "按方案A"]) {

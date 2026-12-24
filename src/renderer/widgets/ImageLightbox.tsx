@@ -17,6 +17,8 @@ import type { SaveImageResult } from "../../shared/contracts/desktopBridge";
 import { cn, useLeftTitlebarInset, useTitlebarInset } from "../ui";
 
 export type GalleryImage = {
+  /** Stable identifier so async list prepends never shift the active lightbox image or resolved path. */
+  id?: string;
   src: string;
   itemId?: string;
   /** Optional lazy source; its owner keeps object URLs alive until the gallery closes. */
@@ -89,17 +91,34 @@ async function toCopyableImageDataUrl(originalSrc: string, dataUrl: string): Pro
 export interface ImageLightboxProps {
   images: GalleryImage[];
   initialIndex?: number;
+  initialImageId?: string;
   close(): void;
   onJumpToMessage?: (item: GalleryImage) => void;
+}
+
+function galleryImageKey(item: GalleryImage | undefined, fallbackIndex: number): string {
+  if (!item) return `idx:${fallbackIndex}`;
+  return item.id ?? (item.itemId ? `${item.itemId}:${item.name ?? item.src}` : item.src || `idx:${fallbackIndex}`);
 }
 
 export function ImageLightbox({
   images,
   initialIndex = 0,
+  initialImageId,
   close,
   onJumpToMessage,
 }: ImageLightboxProps) {
-  const [index, setIndex] = useState(Math.min(initialIndex, images.length - 1));
+  const resolveInitialKey = () => {
+    if (initialImageId) return initialImageId;
+    const clamped = Math.max(0, Math.min(initialIndex, images.length - 1));
+    return galleryImageKey(images[clamped], clamped);
+  };
+  const [activeKey, setActiveKey] = useState<string>(resolveInitialKey);
+  const index = (() => {
+    const found = images.findIndex((item, idx) => galleryImageKey(item, idx) === activeKey);
+    if (found >= 0) return found;
+    return Math.max(0, Math.min(initialIndex, images.length - 1));
+  })();
   const [zoom, setZoom] = useState<"fit" | number>("fit");
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const panel = useRef<HTMLDivElement>(null);
@@ -110,14 +129,22 @@ export function ImageLightbox({
   );
   const closeRef = useRef(close);
   closeRef.current = close;
+  const moveRef = useRef<(delta: number) => void>(() => {});
   const titlebarInset = useTitlebarInset();
   const leftInset = useLeftTitlebarInset();
 
   function move(delta: number) {
-    setIndex((i) => (i + delta + images.length) % images.length);
+    if (!images.length) return;
+    setActiveKey((prevKey) => {
+      const cur = images.findIndex((item, idx) => galleryImageKey(item, idx) === prevKey);
+      const base = cur >= 0 ? cur : Math.max(0, Math.min(initialIndex, images.length - 1));
+      const nextIdx = (base + delta + images.length) % images.length;
+      return galleryImageKey(images[nextIdx], nextIdx);
+    });
     setZoom("fit");
     setPan({ x: 0, y: 0 });
   }
+  moveRef.current = move;
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -130,11 +157,11 @@ export function ImageLightbox({
       }
       if (e.key === "ArrowLeft") {
         e.preventDefault();
-        move(-1);
+        moveRef.current(-1);
       }
       if (e.key === "ArrowRight") {
         e.preventDefault();
-        move(1);
+        moveRef.current(1);
       }
       if (e.key === "Tab") {
         const buttons = Array.from(panel.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
@@ -151,31 +178,33 @@ export function ImageLightbox({
   }, [images.length]);
 
   const requestedImage = images[index];
-  const [loadedImages, setLoadedImages] = useState(() => new Map<GalleryImage, GalleryImage>());
+  const requestedKey = galleryImageKey(requestedImage, index);
+  const [loadedImages, setLoadedImages] = useState(() => new Map<string, GalleryImage>());
   const [loadError, setLoadError] = useState("");
   const [retry, setRetry] = useState(0);
-  const image = loadedImages.get(requestedImage) ?? requestedImage;
+  const image = loadedImages.get(requestedKey) ?? requestedImage;
   const imageReady = Boolean(image && safeImageSource(image.src));
   useEffect(() => {
     setLoadError("");
-    if (!requestedImage?.load || loadedImages.has(requestedImage)) return;
+    if (!requestedImage?.load || loadedImages.has(requestedKey)) return;
     let active = true;
     void requestedImage.load().then(value => {
       if (!safeImageSource(value.src)) throw Error("不安全的图片地址");
-      if (active) setLoadedImages(previous => new Map(previous).set(requestedImage, value));
+      if (active) setLoadedImages(previous => new Map(previous).set(requestedKey, value));
     }).catch(error => {
       if (active) setLoadError(error instanceof Error ? error.message : "图片加载失败");
     });
     return () => { active = false; };
-  }, [requestedImage, loadedImages, retry]);
-  const [resolvedPaths, setResolvedPaths] = useState<Record<number, { absPath?: string; localRevealPath?: string }>>({});
+  }, [requestedImage, requestedKey, loadedImages, retry]);
+  const [resolvedPaths, setResolvedPaths] = useState<Record<string, { absPath?: string; localRevealPath?: string }>>({});
   useEffect(() => {
     const cur = images[index];
-    if (!cur || cur.absPath || !cur.resolveAbsPath || resolvedPaths[index]) return;
+    const key = galleryImageKey(cur, index);
+    if (!cur || cur.absPath || !cur.resolveAbsPath || resolvedPaths[key]) return;
     let active = true;
     void cur.resolveAbsPath().then(
       (res) => {
-        if (active && res) setResolvedPaths((prev) => ({ ...prev, [index]: res }));
+        if (active && res) setResolvedPaths((prev) => ({ ...prev, [key]: res }));
       },
       () => {
         /* ignore lazy absPath lookup error */
@@ -186,8 +215,8 @@ export function ImageLightbox({
 
   if (!image || (!imageReady && !requestedImage.load)) return null;
 
-  const effectiveAbsPath = image.absPath ?? resolvedPaths[index]?.absPath;
-  const effectiveLocalRevealPath = image.localRevealPath ?? resolvedPaths[index]?.localRevealPath;
+  const effectiveAbsPath = image.absPath ?? resolvedPaths[requestedKey]?.absPath;
+  const effectiveLocalRevealPath = image.localRevealPath ?? resolvedPaths[requestedKey]?.localRevealPath;
   const isMacPlatform = (window.synDesktop?.platform ?? document.documentElement.dataset.platform) === "darwin";
   const revealLabel = isMacPlatform ? "在访达显示" : "在文件夹显示";
   const sourceLabel = image.sourceMachineLabel || "来源设备";
@@ -221,7 +250,7 @@ export function ImageLightbox({
           try {
             const fetched = await image.resolveAbsPath();
             if (fetched) {
-              setResolvedPaths((prev) => ({ ...prev, [index]: fetched }));
+              setResolvedPaths((prev) => ({ ...prev, [requestedKey]: fetched }));
               localTarget = fetched.localRevealPath;
               absTarget = fetched.absPath;
             }
@@ -248,7 +277,7 @@ export function ImageLightbox({
           try {
             const fetched = await image.resolveAbsPath();
             if (fetched) {
-              setResolvedPaths((prev) => ({ ...prev, [index]: fetched }));
+              setResolvedPaths((prev) => ({ ...prev, [requestedKey]: fetched }));
               absTarget = fetched.absPath;
             }
           } catch (err) {
@@ -262,6 +291,13 @@ export function ImageLightbox({
         await navigator.clipboard.writeText(absTarget);
         toast.success(`已复制源路径（来自 ${sourceLabel}）`);
         return;
+      }
+      if (kind === "copy" || kind === "save") {
+        const isSvg = image.blob?.type === "image/svg+xml" || /\.svg$/i.test(image.name ?? "");
+        if (isSvg) {
+          toast.error("SVG 矢量图暂不支持按位图复制或保存，请通过文件抽屉下载原文件");
+          return;
+        }
       }
       const data = await imageData(image);
       if (kind === "copy") {

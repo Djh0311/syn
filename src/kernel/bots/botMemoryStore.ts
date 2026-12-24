@@ -18,13 +18,12 @@ import {
 } from "../../shared/contracts/botMemory";
 import { ROOM_BOT_MEMORY_BLOCK_MAX_BYTES } from "../../shared/contracts/rooms";
 import type { CapabilityDefinition } from "../capabilityRegistry";
+import { isBackupExcludedSegment } from "../backup";
 import { httpError } from "../db";
 import { localDay } from "../memory/ledger";
 import type { ApprovedRoomConclusionWriteInput, RoomBotMemoryWriter } from "../rooms/roomSubchannelTypes";
 
 const BOT_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
-const BACKUP_EXCLUDED_RE =
-  /^(?:renewal-ownership\.json|agy-native-refresh\.json(?:\.lock)?|auth\.(?:json|seal)(?:\..*)?|mcp-seal(?:\..*)?|kernel\.lock|instance\.lock(?:-.*)?|usage\.jsonl|vault\.json|keystore|logs|versions|bin|backup|db-snapshots|\.env.*)$|\.env$|oauth|secret|credential|token|\.(?:pem|key)$|\.sqlite-(?:wal|shm|journal)$/i;
 const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 const DONE_ARCHIVE_RE = /^done-archive-\d{8}-\d{6}(?:-\d{2})?\.md$/;
 const MAX_DONE_ARCHIVE_FILES = 10;
@@ -151,7 +150,7 @@ function isSafeBotId(botId: string): boolean {
   return (
     typeof botId === "string" &&
     BOT_ID_RE.test(botId) &&
-    !BACKUP_EXCLUDED_RE.test(botId) &&
+    !isBackupExcludedSegment(botId) &&
     !WINDOWS_RESERVED_RE.test(botId)
   );
 }

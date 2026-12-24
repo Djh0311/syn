@@ -230,15 +230,21 @@ describe("Fix-First Item 2 · Morning & Overview Reply Classification, Deferred 
       }
       if (errStatus !== undefined) {
         expect(errStatus).toBe(400);
+        expect(resolvedCalls).toHaveLength(0);
+        expect(store.readOptional("总览.md")).toContain(`- 等他定：${overviewItem}。`);
+      } else if ("resolution" in btn && btn.resolution === "confirmed") {
+        // [旧预期：#3 confirmed-after-tests 与 #9 mismatch-label-conf 靠中文条件句正则拦截为 deferred 且 0 次调用 → 新预期：显式带 resolution: "confirmed" 的按钮按结构化字段放行 authorized_once → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
+        expect(res?.decisionReceipt?.status).toBe("authorized_once");
+        expect(resolvedCalls).toEqual([["t-p01", "APP-P", { optionId: "1" }]]);
       } else {
         expect(res?.decisionReceipt?.status).toBe("deferred");
+        expect(res?.decisionReceipt?.status).not.toBe("authorized_once");
+        expect(resolvedCalls).toHaveLength(0);
+        expect(store.readOptional("总览.md")).toContain(`- 等他定：${overviewItem}。`);
       }
-      expect(res?.decisionReceipt?.status).not.toBe("authorized_once");
-      expect(resolvedCalls).toHaveLength(0);
-      expect(store.readOptional("总览.md")).toContain(`- 等他定：${overviewItem}。`);
     }
 
-    // 14th clean control button "仅允许本次推送" authorizes once cleanly
+    // [旧预期：无 resolution 字段的 "仅允许本次推送" 按钮 authorized_once → 新预期：无显式 resolution 保守 deferred 且 0 次调用；显式 resolution: "confirmed" 按钮才 authorized_once → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
     const cleanEnv = makeAuthorizeCardEnv("ff2-btn14-");
     const okClean = await handleMemoryModule(
       cleanEnv.ctx as never,
@@ -251,11 +257,30 @@ describe("Fix-First Item 2 · Morning & Overview Reply Classification, Deferred 
         decision: "仅允许本次推送",
       }),
     );
-    expect(okClean.decisionReceipt?.status).toBe("authorized_once");
-    expect(cleanEnv.resolvedCalls).toEqual([["t-p01", "APP-P", { optionId: "1" }]]);
+    expect(okClean.decisionReceipt?.status).toBe("deferred");
+    expect(cleanEnv.resolvedCalls).toHaveLength(0);
+
+    const confirmedCleanEnv = makeAuthorizeCardEnv("ff2-btn14-confirmed-", [
+      { optionId: "allow-clean-confirmed", label: "仅允许本次推送", decisionText: "仅允许本次推送", kind: "authorize_once", resolution: "confirmed" },
+    ]);
+    const okConfirmedClean = await handleMemoryModule(
+      confirmedCleanEnv.ctx as never,
+      makeMemoryReq({
+        source: "companion",
+        reportDate: DAY,
+        decisionId: "dec-opt-cond",
+        optionId: "allow-clean-confirmed",
+        kind: "authorize_once",
+        resolution: "confirmed",
+        decision: "仅允许本次推送",
+      }),
+    );
+    expect(okConfirmedClean.decisionReceipt?.status).toBe("authorized_once");
+    expect(confirmedCleanEnv.resolvedCalls).toEqual([["t-p01", "APP-P", { optionId: "1" }]]);
   });
 
   it("2.3 handles short affirmations, explicit rejection, conditional negation -> deferred (not rejected), and explicit deferred button", async () => {
+    // [旧预期：自由文本 "同意" / "好，发吧" 靠中文正则猜 authorized_once 并调 resolve → 新预期：自由文本一律保守 deferred 且 0 次调用 → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
     for (const affirm of ["同意", "好，发吧"]) {
       const env = makeAuthorizeCardEnv("ff2-affirm-");
       const res = await handleMemoryModule(
@@ -268,8 +293,8 @@ describe("Fix-First Item 2 · Morning & Overview Reply Classification, Deferred 
           decision: affirm,
         }),
       );
-      expect(res.decisionReceipt?.status).toBe("authorized_once");
-      expect(env.resolvedCalls).toEqual([["t-p01", "APP-P", { optionId: "1" }]]);
+      expect(res.decisionReceipt?.status).toBe("deferred");
+      expect(env.resolvedCalls).toHaveLength(0);
     }
 
     // Explicit short rejection -> rejected & resolves reject_once
@@ -744,14 +769,32 @@ describe("Fix-First Item 2 · Morning & Overview Reply Classification, Deferred 
       expect(btnEnv.resolvedCalls).toHaveLength(0);
     }
 
-    // Positive controls: clean unconditional approve & explicit reject
+    // [旧预期：无 resolution 字段的 "仅允许本次推送" 按钮 authorized_once → 新预期：无显式 resolution 保守 deferred 且 0 次调用；显式 resolution: "confirmed" 按钮才 authorized_once → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
     const allowEnv = makeAuthorizeCardEnv("ff2-r1-21-allow-");
     const allowRes = await handleMemoryModule(
       allowEnv.ctx as never,
       makeMemoryReq({ source: "companion", reportDate: DAY, decisionId: "dec-opt-cond", optionId: "allow-clean", kind: "authorize_once", decision: "仅允许本次推送" }),
     );
-    expect(allowRes.decisionReceipt?.status).toBe("authorized_once");
-    expect(allowEnv.resolvedCalls).toEqual([["t-p01", "APP-P", { optionId: "1" }]]);
+    expect(allowRes.decisionReceipt?.status).toBe("deferred");
+    expect(allowEnv.resolvedCalls).toHaveLength(0);
+
+    const allowConfirmedEnv = makeAuthorizeCardEnv("ff2-r1-21-allow-confirmed-", [
+      { optionId: "allow-clean-confirmed", label: "仅允许本次推送", decisionText: "仅允许本次推送", kind: "authorize_once", resolution: "confirmed" },
+    ]);
+    const allowConfirmedRes = await handleMemoryModule(
+      allowConfirmedEnv.ctx as never,
+      makeMemoryReq({
+        source: "companion",
+        reportDate: DAY,
+        decisionId: "dec-opt-cond",
+        optionId: "allow-clean-confirmed",
+        kind: "authorize_once",
+        resolution: "confirmed",
+        decision: "仅允许本次推送",
+      }),
+    );
+    expect(allowConfirmedRes.decisionReceipt?.status).toBe("authorized_once");
+    expect(allowConfirmedEnv.resolvedCalls).toEqual([["t-p01", "APP-P", { optionId: "1" }]]);
 
     const denyEnv = makeAuthorizeCardEnv("ff2-r1-21-deny-");
     const denyRes = await handleMemoryModule(

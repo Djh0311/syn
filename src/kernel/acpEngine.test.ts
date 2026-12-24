@@ -9,7 +9,7 @@ import { EventBus } from "./eventBus";
 import { TranscriptStore } from "./transcriptStore";
 import { Rpc, type RpcData, rpcFailure, controlTimeoutMs } from "./acpRpc";
 import { normalizeModelId } from "./claudeAdapter";
-import { ledgerRows } from "./usage/turnLedger";
+import { readRequestLedger } from "./usage/requestLedger";
 
 it("puts a new turn UUID on every prompt of a reused session and retains call IDs across updates", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "syn-acp-turn-test-"));
@@ -42,7 +42,8 @@ it("puts a new turn UUID on every prompt of a reused session and retains call ID
   expect(prompts).toHaveLength(2);
   expect(new Set(prompts.map(p => p.sessionId)).size).toBe(1);
   expect(new Set(prompts.map(p => p.turnId)).size).toBe(2);
-  const rows = ledgerRows(f.dataDir);
+  // [旧预期：ledgerRows(f.dataDir) → 新预期：readRequestLedger(f.dataDir).rows → 依据：波次 2 包 2B 物理删旧]
+  const rows = readRequestLedger(f.dataDir).rows;
   expect(rows).toHaveLength(2);
   for (const { turnId } of prompts) {
     expect(turnId).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);

@@ -15,7 +15,7 @@ import {
   detectArtifactMutation, findDecisionBulletIndex, guardDecisionFiles, isDeferralOnlyAnswer,
   isExplicitRejectionText, isExplicitReproposal, isReceiptBoundToDifferentInstance, localDay, matchesDecisionBullet,
   oneLineDecisionText, parseMorningDecisionsLedgerRaw, parseMorningDeferredLedgerRaw,
-  removeBulletFromLines, resolveAuthoritativeTargetIdentity, resolveOverviewClauseScope,
+  removeBulletFromLines, resolveArtifactKindDecision, resolveArtifactWorkspaceRoots, resolveAuthoritativeTargetIdentity, resolveOverviewClauseScope,
   serializeMorningDecisionsLedger, serializeMorningDeferredLedger, splitAwaiting,
   splitCompoundOverviewClauses, stripSubQuestionClause,
 } from "./decisionHelpers";
@@ -35,7 +35,7 @@ export {
   detectArtifactMutation, findDecisionBulletIndex, findReceiptForOverviewLedgerItem, guardDecisionFiles,
   isDeferralOnlyAnswer, isExplicitRejectionText, isReceiptBoundToDifferentInstance, localDay, locateOverviewMatch,
   matchesDecisionBullet, oneLineDecisionText, parseMorningDecisionsLedgerRaw, parseMorningDeferredLedgerRaw,
-  removeBulletFromLines, resolveAuthoritativeTargetIdentity, resolveOverviewClauseScope,
+  removeBulletFromLines, resolveArtifactWorkspaceRoots, resolveAuthoritativeTargetIdentity, resolveOverviewClauseScope,
   restoreOverviewAwaitingClause, serializeMorningDecisionsLedger, serializeMorningDeferredLedger, splitAwaiting,
   stripSubQuestionClause,
 };
@@ -615,7 +615,7 @@ function findCrossEntryReceipt(
 export function resolveDecisionMeta(
   store: Pick<MarkdownStore, "readOptional" | "listShelves" | "kbDir"> & Partial<Pick<MarkdownStore, "morningState">>,
   input: z.infer<typeof P.MorningDecideRequest>,
-  opts?: { fromThreadSync?: boolean; resolveWorkspaceDir?: ProjectWorkspaceResolver },
+  opts?: { fromThreadSync?: boolean; callerCanAuthorize?: boolean; resolveWorkspaceDir?: ProjectWorkspaceResolver },
 ): ResolvedDecisionMeta {
   guardDecisionFiles([
     { content: input.decision },
@@ -683,11 +683,12 @@ export function resolveDecisionMeta(
   );
 
   // Determine artifact verdict cleanly without ever defaulting unknown free text to pass.
-  let isArtifactRejectIntent = false;
+  let isArtifactRejectIntent = false; let forceArtifactDefer = false;
   let resolvedArtifactKind: "accept_artifact" | "reject_artifact" | undefined;
   if (!explicitDefer && (input.kind === "accept_artifact" || input.kind === "reject_artifact")) {
-    resolvedArtifactKind = input.kind;
-    isArtifactRejectIntent = input.kind === "reject_artifact";
+    const guarded = resolveArtifactKindDecision(input, Boolean(matchedOption));
+    if (guarded.deferFreeText) forceArtifactDefer = true;
+    else { resolvedArtifactKind = guarded.kind; isArtifactRejectIntent = guarded.kind === "reject_artifact"; }
   } else if (!explicitDefer && (matchedOption?.kind === "accept_artifact" || matchedOption?.kind === "reject_artifact")) {
     resolvedArtifactKind = matchedOption.kind;
     isArtifactRejectIntent = matchedOption.kind === "reject_artifact";
@@ -724,8 +725,8 @@ export function resolveDecisionMeta(
           : resolvedArtifactKind ?? input.kind ?? matchedOption?.kind ?? "decide";
   const isAuthorizeOnce = effectiveKind !== "revoke" && cardIsAuthorizeOnce;
 
-  let isDeferred = explicitDefer;
-  let effectiveResolution: "confirmed" | "rejected" | "deferred" | undefined = explicitDefer ? "deferred" : undefined;
+  let isDeferred = explicitDefer || forceArtifactDefer;
+  let effectiveResolution: "confirmed" | "rejected" | "deferred" | undefined = isDeferred ? "deferred" : undefined;
   if (opts?.fromThreadSync) {
     effectiveResolution = input.resolution;
   } else if (!explicitDefer && isAuthorizeOnce && matchedOption) {
@@ -849,6 +850,8 @@ export function resolveDecisionMeta(
       matchedOption?.requiresHighRiskConfirm ||
       matchedCompanion?.options.some((o) => o.requiresHighRiskConfirm && o.resolution !== "rejected" && o.resolution !== "deferred"),
   );
+  const changesApproval = isAuthorizeOnce && (effectiveResolution === "confirmed" || effectiveResolution === "rejected");
+  if (!idempotentHit && !isDeferred && changesApproval && opts?.callerCanAuthorize === false) throw httpError(403, "请由本人在桌面端审批");
   if (!idempotentHit && !isDeferred && isAuthorizeOnce && requiresHighRiskConfirm && input.highRiskConfirmed !== true && effectiveResolution === "confirmed") {
     throw Object.assign(httpError(409, "该单次授权涉及费用或高风险操作，需先明确确认风险后再提交"), {
       code: "HIGH_RISK_CONFIRM_REQUIRED",
@@ -865,8 +868,7 @@ export function resolveDecisionMeta(
       artifactRelPath, artifactVersion, artifactSha256, artifactMtimeMs,
       finalizedAt: companionCtx?.companion.finalizedAt,
       projectId: matchedCompanion?.locator.projectId,
-      projectName: input.projectName ?? matchedCompanion?.locator.projectName,
-      nodeId: boundIdentity.sourceNodeId,
+      projectName: input.projectName ?? matchedCompanion?.locator.projectName, nodeId: boundIdentity.sourceNodeId, threadId: boundIdentity.sourceThreadId,
       resolveWorkspaceDir: opts?.resolveWorkspaceDir,
     });
     if (mutation.mutated) {

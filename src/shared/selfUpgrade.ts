@@ -795,7 +795,7 @@ async function switchLocked(action: "apply" | "rollback", version: string, optio
   publish([...services.files, shim, {file: path.join(dataDir, "upgrade/state.json"), mode: 0o600, content: JSON.stringify(recovery)}, { file: stateFile, mode: 0o600,
     content: record(state, { action, version, fromVersion, at: now(), ok: true,
       bridgeVersion,fromBridgeVersion,fromBridgeHash:priorBridge?.sha256,wslBridge, ...(services.files.length ? { serviceFiles: true } : {}) }) }], process.platform === "win32" && platform === "win32" && services.files.length ?
-    () => execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive","-InputFormat","None", "-File", services.files[1].file], {stdio:"ignore"}) : priorBridge && nextBridge ?
+    () => execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive","-InputFormat","None", "-File", services.files[1].file], {stdio:"ignore",timeout:30_000}) : priorBridge && nextBridge ?
       () => updateWindowsBridgeFromWsl(priorBridge,nextBridge,restoreBridge ? undefined : source) : undefined);
   return { state, rescueCommand: rescueCommand(dataDir), shimPath, serviceFiles: services.files.map(s => s.file), reloadHint: services.reloadHint };
 }
@@ -1073,7 +1073,7 @@ try {
       Buffer.from(command,"utf16le").toString("base64")],{stdio:"ignore",timeout:8000});
   }
   if (plan.windowsTask && process.platform === "win32")
-    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive","-InputFormat","None", "-File", path.join(data, "upgrade/SynV2Bridge.ps1")], {stdio:"ignore"});
+    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive","-InputFormat","None", "-File", path.join(data, "upgrade/SynV2Bridge.ps1")], {stdio:"ignore",timeout:30_000});
   installed.length = 0;
   if (process.argv.includes("--reload") && plan.units.length) {
     if (plan.platform === "linux") {

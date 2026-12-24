@@ -1,4 +1,5 @@
 import { collectMorningScheduleRisks, filterPreviouslyDeliveredMorningScheduleRisks, mergeMorningScheduleRisks } from "./morningScheduleRisks";
+import { isLocalNodeRef } from "../../shared/nodeIdentity";
 import { readMorningDecisionsLedgerDoc } from "./decisionCoordinator";
 import { morningActivityWindow } from "./morningActivity";
 import { createHash, randomUUID } from "node:crypto";
@@ -18,7 +19,7 @@ import type { IndexDb } from "../db";
 import type { EventBus } from "../eventBus";
 import { readSealedFeishuWebhook } from "../feishuEvents";
 import { openProjectFile } from "../filePreview";
-import { effectiveThreadCwd } from "../gitWorktree";
+import { resolveArtifactWorkspaceRoots } from "./decisionHelpers";
 import { resolveProjectHarnessPlan } from "../harness/projectPlanReader";
 import { sendFeishuText } from "../ops/feishuAlert";
 import { getPeerBridge } from "../peerBridge";
@@ -365,18 +366,19 @@ function buildReplyAnchor(
 }
 
 function enrichArtifactFingerprints(
-  ctx: Pick<MorningOrchestratorContext, "db" | "engine">,
+  ctx: Pick<MorningOrchestratorContext, "db" | "engine" | "machine">,
   companion: MorningCompanion,
   localNodeId: string,
 ): void {
   const projects = ctx.db.projects();
   const byId = new Map(projects.map((p) => [p.projectId, p]));
   const threadMeta = ctx.engine?.meta?.read?.()?.threads;
+  const localIdentity = { machineId: ctx.machine?.machineId, nodeId: localNodeId };
   for (const decision of companion.featuredDecisions) {
     if (decision.category !== "accept_artifact") continue;
     const relPath = decision.locator.artifactRelPath?.trim();
     if (!relPath) continue;
-    if (decision.locator.nodeId && decision.locator.nodeId !== localNodeId) continue;
+    if (decision.locator.nodeId && !isLocalNodeRef(decision.locator.nodeId, localIdentity)) continue;
 
     let project: ProjectRecord | undefined = decision.locator.projectId ? byId.get(decision.locator.projectId) : undefined;
     if (!project && decision.locator.threadId) {
@@ -391,11 +393,8 @@ function enrichArtifactFingerprints(
     decision.locator.nodeId ||= localNodeId;
     decision.locator.projectId ||= project.projectId;
 
-    const candidateRoots: string[] = [];
-    if (decision.locator.threadId && threadMeta?.[decision.locator.threadId]?.worktree) {
-      candidateRoots.push(effectiveThreadCwd(project.cwd, threadMeta[decision.locator.threadId]!.worktree));
-    }
-    if (!candidateRoots.includes(project.cwd)) candidateRoots.push(project.cwd);
+    const worktree = decision.locator.threadId ? threadMeta?.[decision.locator.threadId]?.worktree : undefined;
+    const candidateRoots = resolveArtifactWorkspaceRoots(project.cwd, worktree);
 
     for (const cwd of candidateRoots) {
       const fp = hashWorkspaceFileSha256(cwd, relPath);
@@ -1163,26 +1162,13 @@ export class MorningBriefingOrchestrator {
         return null;
       });
       if (preCommitResult) {
-        persistOrchestrateStatus(this.ctx.dir, {
-          day, status: "finalized", startedAt, finishedAt: new Date(nowMs + Math.max(0, Date.now() - wallStartMs)).toISOString(),
-          attemptCount, autoRetryCount, relPath: preCommitResult.relPath, companionRelPath: preCommitResult.companionRelPath,
-          projectBriefsGenerated, projectBriefsReused, missingSources: preCommitResult.missingSources,
-        });
+        persistOrchestrateStatus(this.ctx.dir, { day, status: "finalized", startedAt, finishedAt: new Date(nowMs + Math.max(0, Date.now() - wallStartMs)).toISOString(), attemptCount, autoRetryCount, relPath: preCommitResult.relPath, companionRelPath: preCommitResult.companionRelPath, projectBriefsGenerated, projectBriefsReused, missingSources: preCommitResult.missingSources });
         return preCommitResult;
       }
       this.ctx.publishMemory?.("morning_briefing_finalized", true);
-      persistOrchestrateStatus(this.ctx.dir, {
-        day, status: "finalized", startedAt, finishedAt: new Date(nowMs + Math.max(0, Date.now() - wallStartMs)).toISOString(),
-        attemptCount, autoRetryCount, relPath: mdRelPath, companionRelPath: compRelPath,
-        projectBriefsGenerated, projectBriefsReused, missingSources: verified.companion.missingSources,
-      });
+      persistOrchestrateStatus(this.ctx.dir, { day, status: "finalized", startedAt, finishedAt: new Date(nowMs + Math.max(0, Date.now() - wallStartMs)).toISOString(), attemptCount, autoRetryCount, relPath: mdRelPath, companionRelPath: compRelPath, projectBriefsGenerated, projectBriefsReused, missingSources: verified.companion.missingSources });
       await this.sendFeishuDigestForDay(day, deps);
-      return {
-        status: "finalized", day, relPath: mdRelPath, companionRelPath: compRelPath, markdown: verified.markdown,
-        companion: verified.companion, modelCalls: projectAssistantCalls + editorCalls, projectAssistantCalls, editorCalls,
-        projectBriefsReused, projectBriefsGenerated, missingSources: verified.companion.missingSources,
-        excludedMasterControlBots: fleet.excludedMasterControlBots, reusedFinalized: false,
-      };
+      return { status: "finalized", day, relPath: mdRelPath, companionRelPath: compRelPath, markdown: verified.markdown, companion: verified.companion, modelCalls: projectAssistantCalls + editorCalls, projectAssistantCalls, editorCalls, projectBriefsReused, projectBriefsGenerated, missingSources: verified.companion.missingSources, excludedMasterControlBots: fleet.excludedMasterControlBots, reusedFinalized: false };
     } catch (err) {
       const message = redactSecrets(err instanceof Error ? err.message : String(err));
       try {

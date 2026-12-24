@@ -115,7 +115,12 @@ export function readRequestLedger(dir: string, now = Date.now(), lookback = 31, 
     const loaded = readCachedDirectRows(file);
     corruptLines += loaded.corruptLines;
     for (const candidate of loaded.rows) {
-      const id = callIdOf(candidate.raw.requestId) ?? candidate.callId;
+      // Distinguish distinct gateway executions even when caller retries reuse the same requestId.
+      const id =
+        callIdOf(candidate.raw.gatewayExecutionId) ??
+        callIdOf(candidate.raw.synCallId) ??
+        callIdOf(candidate.raw.requestId) ??
+        candidate.callId;
       addReceipt(id, candidate);
       if (Array.isArray(candidate.raw.upstreamAttempts)) {
         for (const [index, attempt] of candidate.raw.upstreamAttempts.entries()) {

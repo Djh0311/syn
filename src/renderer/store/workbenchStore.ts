@@ -555,20 +555,6 @@ export const loadOverview = (nodeId: string, ...args: Parameters<RemoteKernelCli
 export const refreshOverviewAsync = (nodeId: string) => client(nodeId).refreshOverviewAsync();
 export const refreshOverview = (nodeId: string, ...args: Parameters<RemoteKernelClient["refreshOverview"]>) =>
   client(nodeId).refreshOverview(...args);
-export const decideOverviewItem = (nodeId: string, ...args: Parameters<RemoteKernelClient["decideItem"]>) =>
-  client(nodeId).decideItem(...args);
-export const dispatchOverviewItem = (nodeId: string, ...args: Parameters<RemoteKernelClient["dispatchItem"]>) =>
-  client(nodeId).dispatchItem(...args);
-export const acceptOverviewItem = (nodeId: string, ...args: Parameters<RemoteKernelClient["acceptItem"]>) =>
-  client(nodeId).acceptItem(...args);
-export const rejectOverviewItem = (nodeId: string, ...args: Parameters<RemoteKernelClient["rejectItem"]>) =>
-  client(nodeId).rejectItem(...args);
-export const deferOverviewItem = (nodeId: string, ...args: Parameters<RemoteKernelClient["deferItem"]>) =>
-  client(nodeId).deferItem(...args);
-export const dismissOverviewItem = (nodeId: string, ...args: Parameters<RemoteKernelClient["dismissItem"]>) =>
-  client(nodeId).dismissItem(...args);
-export const adoptOverviewItem = (nodeId: string, ...args: Parameters<RemoteKernelClient["adoptItem"]>) =>
-  client(nodeId).adoptItem(...args);
 
 export {
   clearQuotaStore,

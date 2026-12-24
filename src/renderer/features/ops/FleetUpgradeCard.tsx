@@ -28,6 +28,7 @@ const STRATEGY_LABEL: Record<FleetUpgradeStrategy, string> = {
 
 const STATUS_DOT: Record<FleetUpgradeStatus | "skipped", string> = {
   pending: "bg-muted-foreground/45",
+  queued_wait_idle: "bg-warn animate-pulse",
   running: "bg-warn animate-pulse",
   succeeded: "bg-ok",
   rolled_back: "bg-warn",
@@ -37,6 +38,7 @@ const STATUS_DOT: Record<FleetUpgradeStatus | "skipped", string> = {
 
 const STATUS_TEXT: Record<FleetUpgradeStatus | "skipped", string> = {
   pending: "等待中",
+  queued_wait_idle: "等待空闲切换",
   running: "进行中",
   succeeded: "已完成",
   rolled_back: "已回滚",
@@ -121,11 +123,13 @@ export function FleetUpgradeCard({
           const nextJob = findJobInStatusResponse(res, targetJobId);
           if (nextJob) {
             setJob(nextJob);
-            if (nextJob.status === "pending" || nextJob.status === "running") {
+            if (nextJob.status === "pending" || nextJob.status === "running" || nextJob.status === "queued_wait_idle") {
               schedulePoll(targetJobId);
             } else {
               notifyTerminalJob(nextJob);
             }
+          } else {
+            schedulePoll(targetJobId);
           }
         } catch (err) {
           if (alive.current) {
@@ -164,7 +168,7 @@ export function FleetUpgradeCard({
         const latest = statusRes.value.activeJob ?? statusRes.value.history[0] ?? null;
         if (latest) {
           setJob(latest);
-          if (latest.status === "pending" || latest.status === "running") {
+          if (latest.status === "pending" || latest.status === "running" || latest.status === "queued_wait_idle") {
             schedulePoll(latest.jobId);
           }
         }
@@ -229,7 +233,7 @@ export function FleetUpgradeCard({
     }
   }
 
-  async function handleExecute() {
+  async function handleExecute(waitForIdle = false) {
     if (!plan || executing || !online) return;
     setExecuting(true);
     setShowInlineConfirm(false);
@@ -282,6 +286,7 @@ export function FleetUpgradeCard({
         {
           targetVersion: plan.targetVersion,
           planDigest: plan.planDigest,
+          ...(waitForIdle ? { waitIdleTimeoutMs: 24 * 60 * 60_000 } : {}),
           ...(handoffId && { handoffId }),
           ...(receiptId && { desktopReceiptId: receiptId }),
           ...(plannedHandoff?.packageDir ? { winDeltaPackageDir: plannedHandoff.packageDir } : {}),
@@ -294,7 +299,7 @@ export function FleetUpgradeCard({
         setJob(res.job);
         const message = res.job.error || "升级未完成，已保留当前窗口";
         setError(message);
-        if (res.job.status === "pending" || res.job.status === "running") {
+        if (res.job.status === "pending" || res.job.status === "running" || res.job.status === "queued_wait_idle") {
           toast.error(message);
           schedulePoll(res.job.jobId);
         } else notifyTerminalJob(res.job);
@@ -314,7 +319,7 @@ export function FleetUpgradeCard({
         });
       }
       setJob(res.job);
-      if (res.job.status === "pending" || res.job.status === "running") schedulePoll(res.job.jobId);
+      if (res.job.status === "pending" || res.job.status === "running" || res.job.status === "queued_wait_idle") schedulePoll(res.job.jobId);
       else notifyTerminalJob(res.job);
 
       if (res.desktopHandoff?.required && isWindowsDesktop()) {
@@ -342,7 +347,12 @@ export function FleetUpgradeCard({
         }
 
         if (claim) {
-          await claimWindowsDesktop(claim, res.job, () => alive.current);
+          await claimWindowsDesktop(
+            claim,
+            res.job,
+            () => alive.current,
+            { waitIdleTimeoutMs: waitForIdle ? 24 * 60 * 60_000 : undefined },
+          );
           if (!alive.current) return failWindowsDesktop(claim);
         }
         const handoff = await triggerWinDesktopHandoff({
@@ -380,7 +390,7 @@ export function FleetUpgradeCard({
 
   if (unsupported && !plan && !job) return null;
 
-  const jobRunning = job?.status === "pending" || job?.status === "running";
+  const jobRunning = job?.status === "pending" || job?.status === "running" || job?.status === "queued_wait_idle";
   const cannotExecute = Boolean(plan && (
     (plan.targets.length > 0 && plan.targets.every(t => !t.ready)) ||
     (plan.desktopHandoff?.receiptRequired && !plan.desktopHandoff.packageDir)
@@ -427,6 +437,17 @@ export function FleetUpgradeCard({
           >
             检查并一键升级
           </Btn>
+          {plan?.targets.some(t => t.platform !== "win32") && (
+            <Btn
+              size="xs"
+              variant="outline"
+              data-testid="fleet-upgrade-wait-idle-btn"
+              disabled={!online || executing || jobRunning || cannotExecute || Boolean(feedStep)}
+              onClick={() => void handleExecute(true)}
+            >
+              等待后台空闲后升级（最多 24 小时）
+            </Btn>
+          )}
           <Btn
             size="xs"
             variant="solid"

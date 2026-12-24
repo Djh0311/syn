@@ -57,6 +57,8 @@ function ImageCard({ image, load, open, jump }: {
   );
 }
 
+const MAX_GALLERY_HISTORY_PAGES = 200;
+
 function GallerySession({
   nodeId,
   projectId,
@@ -73,9 +75,10 @@ function GallerySession({
   close: () => void;
 }) {
   const [filter, setFilter] = useState<"all" | "user" | "assistant">("all");
-  const [initialIndex, setInitialIndex] = useState<number | null>(null);
+  const [activeImageId, setActiveImageId] = useState<string | null>(null);
   const [olderItems, setOlderItems] = useState<TranscriptItem[]>([]);
   const [loadingOlder, setLoadingOlder] = useState(Boolean(initialCursor));
+  const [historyNotice, setHistoryNotice] = useState<string>("");
   const nodes = useWorkbench(s => s.nodes);
   const nodesRef = useRef(nodes);
   nodesRef.current = nodes;
@@ -83,16 +86,25 @@ function GallerySession({
   useEffect(() => {
     if (!initialCursor) {
       setLoadingOlder(false);
+      setHistoryNotice("");
       return;
     }
     const controller = new AbortController();
     setLoadingOlder(true);
+    setHistoryNotice("");
     void (async () => {
       const collected: TranscriptItem[] = [];
       let cursor: string | undefined = initialCursor;
       const seen = new Set<string>();
+      let pages = 0;
+      let truncated = false;
       while (cursor && !seen.has(cursor)) {
         if (controller.signal.aborted) return;
+        if (pages >= MAX_GALLERY_HISTORY_PAGES) {
+          truncated = true;
+          break;
+        }
+        pages++;
         seen.add(cursor);
         // Only paginate same-thread item cursors (bot previous-thread cursors carry a ":" prefix).
         if (cursor.includes(":")) break;
@@ -106,9 +118,16 @@ function GallerySession({
       if (!controller.signal.aborted) {
         setOlderItems(collected);
         setLoadingOlder(false);
+        if (truncated) {
+          setHistoryNotice(`已达历史检索上限（${MAX_GALLERY_HISTORY_PAGES} 页），仅展示已加载图片`);
+        }
       }
-    })().catch(() => {
-      if (!controller.signal.aborted) setLoadingOlder(false);
+    })().catch((err) => {
+      if (!controller.signal.aborted) {
+        console.warn("[ThreadImageGallery] 加载历史图片失败:", err);
+        setLoadingOlder(false);
+        setHistoryNotice("加载更早历史图片失败，已显示当前已加载部分");
+      }
     });
     return () => controller.abort();
   }, [nodeId, threadId, initialCursor]);
@@ -208,17 +227,21 @@ function GallerySession({
     return task;
   }, []);
 
-  const lightboxImages = useMemo<GalleryImage[]>(() => images.map(image => ({
+  const visible = useMemo(
+    () => (filter === "all" ? images : images.filter(image => image.role === filter)),
+    [images, filter],
+  );
+  const lightboxImages = useMemo<GalleryImage[]>(() => visible.map(image => ({
+    id: image.id,
     src: image.kind === "data" ? image.src : "", name: image.name, itemId: image.itemId, load: () => load(image),
-  })), [images, load]);
+  })), [visible, load]);
   const jump = (itemId: string) => {
     const image = images.find(item => item.itemId === itemId);
     if (!image) return;
-    setInitialIndex(null);
+    setActiveImageId(null);
     close();
     requestTranscriptJump({ nodeId: image.nodeId, threadId: image.threadId, itemId: image.itemId, query: "" });
   };
-  const visible = filter === "all" ? images : images.filter(image => image.role === filter);
   return (
     <>
       <Modal open wide title={`当前对话图片 · ${images.length}${loadingOlder ? "（检索历史中…）" : ""}`} onClose={close}>
@@ -228,9 +251,14 @@ function GallerySession({
               <Btn key={value} size="xs" variant={filter === value ? "solid" : "ghost"} pressed={filter === value} onClick={() => setFilter(value)}>{label}</Btn>
             ))}
           </div>
+          {historyNotice && (
+            <p role="alert" className="rounded-md bg-warn/10 px-2.5 py-1.5 text-xs text-warn">
+              {historyNotice}
+            </p>
+          )}
           <div className="@container min-w-0">
             <div className="grid min-w-0 grid-cols-2 gap-2.5 @[440px]:grid-cols-3 @[620px]:grid-cols-4">
-              {visible.map(image => <ImageCard key={image.id} image={image} load={load} open={() => setInitialIndex(images.indexOf(image))} jump={() => jump(image.itemId)} />)}
+              {visible.map(image => <ImageCard key={image.id} image={image} load={load} open={() => setActiveImageId(image.id)} jump={() => jump(image.itemId)} />)}
             </div>
           </div>
           {visible.length === 0 && (
@@ -240,7 +268,7 @@ function GallerySession({
           )}
         </div>
       </Modal>
-      {initialIndex !== null && <ImageLightbox images={lightboxImages} initialIndex={initialIndex} close={() => setInitialIndex(null)} onJumpToMessage={image => { if (image.itemId) jump(image.itemId); }} />}
+      {activeImageId !== null && <ImageLightbox images={lightboxImages} initialImageId={activeImageId} close={() => setActiveImageId(null)} onJumpToMessage={image => { if (image.itemId) jump(image.itemId); }} />}
     </>
   );
 }

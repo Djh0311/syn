@@ -277,7 +277,13 @@ export function OpsDeviceDrawer({
       });
       return;
     }
-    const api = safeGovernanceClient(id);
+    const owner = synNode?.config.nodeId ?? id;
+    const local = synNode?.snapshot?.machine ?? useWorkbench.getState().nodes[owner]?.snapshot?.machine;
+    if (hostId === "mac" && local?.osKind !== "mac") {
+      toast.error("未连接该 Mac 的主控节点，无法读取 launchd 日志");
+      return;
+    }
+    const api = safeGovernanceClient(owner);
     if (!api || typeof api.opsServiceLogs !== "function") {
       toast.error("当前节点连接暂不支持实时日志");
       return;
@@ -286,7 +292,7 @@ export function OpsDeviceDrawer({
     try {
       const res = await api.opsServiceLogs({
         source: hostId === "mac" ? "launchd" : kind,
-        host: hostId === "mac" ? undefined : hostId,
+        host: synNode || hostId === "mac" || d?.transport === "local" ? undefined : hostId,
         target,
         lines: 80,
       });

@@ -655,20 +655,15 @@ describe("Phase 1 1C: modal handoff & auto-send first message", () => {
   });
 
   it("6. forwards >2000 char firstMessage, permissionMode, workflowIds, referencedThreadIds, and attachments end-to-end on backend (including attachment-only handoff & failed auto-send restore)", async () => {
-    // 旧预期：默认 ask 源线程交接传 permissionMode: "bypass" 可提权至 bypass
-    // 新预期：按 B-P0-4 拍板，handoff 以源线程 effectivePermissionMode 为不可突破天花板；
-    //   1) ask 源线程传 bypass 被钳制/拒绝不提权；2) bypass 源线程继续端到端验证全部参数透传。
-    // 依据：Wave 1 B-P0-4
+    // [旧预期 → 新预期 → 依据：本人 2026-12-24 23:01 明确拍板撤销过度防护]
+    // 旧预期：Wave 1 B-P0-4 将 ask 源线程交接传 permissionMode: "bypass" 钳制/拒绝不提权；
+    // 新预期：恢复 askParent 显式传 permissionMode: "bypass" 交接成功并得到 "bypass"。
     const f = await fixture();
     const c = f.client;
     const askParent = await f.thread("mock");
-    const askHanded = await c.handoffThread(askParent.threadId, { agentId: "lenny", permissionMode: "bypass" }).catch((e) => e);
-    if (askHanded instanceof Error) {
-      expect((askHanded as { status?: number }).status).toBe(403);
-    } else {
-      expect(askHanded.permissionMode).not.toBe("bypass");
-      expect(askHanded.effectivePermissionMode).not.toBe("bypass");
-    }
+    const askHanded = await c.handoffThread(askParent.threadId, { agentId: "lenny", permissionMode: "bypass" });
+    expect(askHanded.permissionMode).toBe("bypass");
+    expect(askHanded.effectivePermissionMode).toBe("bypass");
     const bypassProj = await f.project();
     const parent = await c.createThread({ projectId: bypassProj.projectId, entryId: "mock", permissionMode: "bypass" });
     const refThread = await f.thread("mock");

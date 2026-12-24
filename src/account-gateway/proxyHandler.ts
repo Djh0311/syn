@@ -471,7 +471,8 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
     const sessionId = typeof session === "string" && sessionIdPattern.test(session) ? session : undefined;
     const sessionKey = typeof session === "string" && session.length > 0 && session.length <= 512
       ? createHash("sha256").update(session).digest("hex") : undefined;
-    const correlation = { synCallId: callId, callId, requestId, runId, turnId, threadId, sessionId, sessionKey };
+    const gatewayExecutionId = randomUUID();
+    const correlation = { synCallId: callId, gatewayExecutionId, callId, requestId, runId, turnId, threadId, sessionId, sessionKey };
     const logUsage = (record: Row) => deps.logUsage({ ...record, ...correlation });
     res.setHeader("X-Syn-Call-Id", callId);
     res.setHeader("X-Syn-Request-Id", requestId);
@@ -896,12 +897,6 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
         if (liveElig.probeOnly && !engine.circuitBreaker.tryAcquireProbe({ source: choice.source, accountId: targetAccountId, modelId: choice.model, nowMs: attemptNow })) {
           continue;
         }
-        if (attempts) failoverFrom = account ?? provider;
-        attempts++; account = undefined; provider = choice.source; upstreamModel = publicField(choice.model);
-        res.setHeader("X-Syn-Source", encodeURIComponent(provider));
-        res.setHeader("X-Syn-Account", "unknown");
-        res.setHeader("X-Syn-Account-Why", threadAccountSpec ? "thread-account-override" : attempts > 1 ? "failover" : "routing-strategy");
-        if (failoverFrom) res.setHeader("X-Syn-Failover-From", encodeURIComponent(failoverFrom));
         const attemptStart = Date.now(), deadline = new AbortController();
         let timer = setTimeout(() => deadline.abort(), deps.firstChunkMs ?? 300000);
         const signal = AbortSignal.any([abort.signal, deadline.signal]);
@@ -928,6 +923,12 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
             ) continue;
             if (abort.signal.aborted) throw abort.signal.reason;
           }
+          if (attempts) failoverFrom = account ?? provider;
+          attempts++; account = undefined; provider = choice.source; upstreamModel = publicField(choice.model);
+          res.setHeader("X-Syn-Source", encodeURIComponent(provider));
+          res.setHeader("X-Syn-Account", "unknown");
+          res.setHeader("X-Syn-Account-Why", threadAccountSpec ? "thread-account-override" : attempts > 1 ? "failover" : "routing-strategy");
+          if (failoverFrom) res.setHeader("X-Syn-Failover-From", encodeURIComponent(failoverFrom));
           const routeAccount: { account?: string } = {};
           const explicitRequestEffort = isExplicitRequestEffort({
             requested,

@@ -320,6 +320,7 @@ export const SendBotMessageRequest = z.object({
   referencedThreadIds: z.array(z.string()).optional(),
   docRef: z.object({ relPath: id, title: z.string().optional(), nodeId: id.optional() }).optional(),
   delivery: BotMessageDeliveryMode.optional(),
+  expectedThreadId: id.optional(),
   retryOf: RetryLineage.optional(),
   entryId: id.optional(),
   modelId: id.nullable().optional(),

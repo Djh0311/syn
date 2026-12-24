@@ -2,7 +2,7 @@ import { FileSaves, saveFileName } from "./fileSave";
 import { cleanupStaleRemoteTempCopies, copyLocalFile, readClipboardFiles, stageTempFileCopy } from "./fileClipboard";
 import type { StageTempFileCopyOptions } from "../shared/contracts/desktopBridge";
 import { isSystemOpenSafePath } from "../shared/fileLinkProtocol";
-import { parseInboxDeepLink } from "../shared/evolutionProtocol";
+import { collectNodeOrigins, fetchPairingProbe, fetchPairingWsTicket, resolveProxyOriginAccess, sanitizeSynDeepLink } from "./deepLinkAndProxyGuard";
 import { fetchAllNodesTrayThreads, releaseIdleAcrossNodes, trayPresentation, trayMenu, trayThreadsFromSnapshot, startTrayFallback, electronMemory, type TrayMemory, type TrayThread } from "./trayTicker";
 import { TrustedWindows, createSpotlight, openFileInMain, shortcutController, transferToMain } from "./spotlightWindow";
 import { registerMascot } from "./mascotWindow";
@@ -272,16 +272,29 @@ async function bootstrap() {
         baseUrl: origin, isLocal: true, token }, ...cached.filter(n => n !== local && !n.isLocal)];
     }
   }
+  rememberNodeOrigins(nodes);
   return { nodes, defaultDataDir: dataDir };
 }
 
 const activeProxies = new Map<string, AbortController>();
+let configuredNodeOrigins = new Set<string>();
+let nodeOriginsInitialized = false;
+function rememberNodeOrigins(list: readonly MachineNodeConfig[]) {
+  configuredNodeOrigins = new Set(collectNodeOrigins(list));
+  nodeOriginsInitialized = true;
+}
 
 async function proxy(input: unknown): Promise<HttpProxyResponse> {
   const req = HttpProxyRequest.parse(input);
   const url = new URL(req.url);
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("无效的内核地址");
   if (!url.pathname.startsWith("/api/")) throw new Error("无效的内核路径");
+  const access = await resolveProxyOriginAccess({
+    url, localOrigin: origin, configuredOrigins: configuredNodeOrigins, initialized: nodeOriginsInitialized,
+    loadCachedOrigins: async () => collectNodeOrigins(await cachedNodes().catch(() => [])),
+  });
+  if (!nodeOriginsInitialized && access.initialized) { configuredNodeOrigins = access.configuredOrigins; nodeOriginsInitialized = true; }
+  if (!access.allowed) throw new Error("拒绝向未配置的外部地址发起代理请求");
   const controller = new AbortController();
   if (req.requestId) activeProxies.set(req.requestId, controller);
   const reqTimeoutMs = proxyTimeoutMs(req.method, url.pathname, req.body);
@@ -421,10 +434,9 @@ ipcMain.on("syn:http-abort", (event, requestId) => {
   try { trusted(event); } catch { return; }
   if (typeof requestId === "string") activeProxies.get(requestId)?.abort();
 });
-ipcMain.handle("syn:http", async (event, req) => {
-  trusted(event);
-  return await proxy(req);
-});
+ipcMain.handle("syn:http", async (event, req) => { trusted(event); return await proxy(req); });
+ipcMain.handle("syn:probe-node", (event, target) => { trusted(event); return fetchPairingProbe(target, desktopFetchWithTimeout); });
+ipcMain.handle("syn:probe-ws-ticket", (event, target) => { trusted(event); return fetchPairingWsTicket(target, desktopFetchWithTimeout); });
 let nodeWrites = Promise.resolve();
 function serializeNodes<T>(run: () => Promise<T>) {
   const result = nodeWrites.then(run);
@@ -441,7 +453,9 @@ ipcMain.handle("syn:delete-node", async (event, id: unknown) => {
     if (!token) throw Error("需要本机内核的配对 Token");
     const client = new RemoteKernelClient(origin, { token, fetch: desktopFetch });
     await client.deleteNode(nodeId);
-    await cacheNodes(cached.filter(n => n.nodeId !== nodeId));
+    const remaining = cached.filter(n => n.nodeId !== nodeId);
+    await cacheNodes(remaining);
+    rememberNodeOrigins(remaining);
   });
 });
 ipcMain.handle("syn:save", async (event, input) => {
@@ -455,6 +469,7 @@ ipcMain.handle("syn:save", async (event, input) => {
       await client.saveNodes(nodes.map(n => n.isLocal ? { ...n, token: "" } : n), { signal: AbortSignal.timeout(4500) });
     } catch { throw Error("无法保存到本机内核"); }
     await cacheNodes(nodes).catch(() => {});
+    rememberNodeOrigins(nodes);
   });
 });
 function show() {
@@ -905,14 +920,6 @@ async function createMainWindow() {
   });
 }
 const pendingDeepLinks: string[] = [];
-function sanitizeSynDeepLink(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 512 || /[\r\n\0]/.test(trimmed)) return undefined;
-  if (!/^syn:\/\/\/?inbox\b/i.test(trimmed)) return undefined;
-  const parsed = parseInboxDeepLink(trimmed);
-  return parsed.isInbox ? trimmed : undefined;
-}
 function flushPendingDeepLinks() {
   if (!win || win.isDestroyed?.() || win.webContents?.isLoadingMainFrame?.()) return;
   while (pendingDeepLinks.length > 0) {

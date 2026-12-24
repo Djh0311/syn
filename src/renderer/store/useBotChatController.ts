@@ -1,3 +1,4 @@
+import { toast } from "sonner";
 import { useEffect, useRef, useState } from "react";
 import { MASCOT_BOT_TEMPLATE } from "../../shared/contracts/mascot";
 import type {
@@ -139,10 +140,16 @@ export function useBotDestination(key: string, snap?: KernelSnapshot, bot?: BotR
   }
 
   async function send(nodeId: string, botId: string, input: BotDestinationInput): Promise<SendBotMessageResponse> {
+    if (input.delivery === "steer" && bot?.supportsMessageSteer !== true)
+      throw new WorkbenchInputError("该设备不支持助手插话，请选择排队或更新内核");
     const response = await submitBotMessage(nodeId, botId, {
       ...input,
       ...(input.permissionMode === undefined && value ? { permissionMode: value } : {}),
     });
+    // A turn can finish while the request is in transit. Starting the next
+    // turn and accepting a legacy queue fallback both consume the request ID.
+    if (input.delivery === "steer" && response.queued)
+      toast.warning("未插话，设备已将消息排队，请勿重复发送");
     if (choice && getComposerEntry(key).botPermission === choice) setComposerBotPermission(key);
     return response;
   }
@@ -159,6 +166,10 @@ export interface BotChatControllerOptions {
   node?: NodeView;
   /** Target BotRecord when available on an online node. */
   bot?: BotRecord;
+  /** Main chat can also steer the current oneshot thread. */
+  mainThreadId?: string;
+  /** Live thread prop passed from main chat view so running state stays aligned with the rendered view. */
+  mainThread?: SnapshotThread;
   /** When true, retains and loads the active primary thread transcript. */
   active?: boolean;
   /**
@@ -187,7 +198,6 @@ export type BotChatSendBlockReason = "needs_approval" | "concurrent_active_sessi
 
 export type BotChatSendResult =
   | { sent: false; blockedReason?: BotChatSendBlockReason; message?: string; threadId?: string }
-  | { sent: true; mode: "queued" | "steered"; threadId: string; uploaded?: SendBotMessageRequest["attachments"] }
   | {
       sent: true;
       mode: "bot_message";
@@ -252,7 +262,7 @@ export function useBotChatController(opts: BotChatControllerOptions): BotChatCon
     draftFirstTurn = false,
     onLoadError,
   } = opts;
-  const isDraftFirstTurn = Boolean(draftFirstTurn || !eagerThreadPermission);
+  const isDraftFirstTurn = Boolean(draftFirstTurn || (!eagerThreadPermission && !opts.mainThreadId));
   const online = Boolean(node?.status === "online" && nodeId && bot);
   const snap = online ? node?.snapshot : undefined;
   const activeThread = resolveActiveBotPrimaryThread(snap, bot);
@@ -368,7 +378,16 @@ export function useBotChatController(opts: BotChatControllerOptions): BotChatCon
     const latestSnap = latestOnline ? latestNode?.snapshot : undefined;
     const latestBot = latestSnap?.bots.find((b) => b.botId === targetBot.botId) ?? targetBot;
     const latestActiveThread = resolveActiveBotPrimaryThread(latestSnap, latestBot);
-    const latestDisplayThread = resolveDisplayBotPrimaryThread(latestSnap, latestBot);
+    const resolvedDisplayThread = latestBot.mode === "oneshot" && opts.mainThreadId && latestBot.activeThreadId === opts.mainThreadId
+      ? latestSnap?.threads.find(t => t.threadId === opts.mainThreadId && !t.archived && t.originKind !== "room")
+      : resolveDisplayBotPrimaryThread(latestSnap, latestBot);
+    const latestDisplayThread =
+      !isDraftFirstTurn &&
+      opts.mainThread &&
+      resolvedDisplayThread?.threadId === opts.mainThread.threadId &&
+      opts.mainThread.status !== resolvedDisplayThread.status
+        ? opts.mainThread
+        : resolvedDisplayThread;
     const latestThreadId = latestDisplayThread?.threadId;
     const latestNeedsApproval = Boolean(
       latestDisplayThread?.status === "waiting_approval" ||
@@ -381,7 +400,7 @@ export function useBotChatController(opts: BotChatControllerOptions): BotChatCon
     const hasPendingDraftPermission = Boolean(destination.value || getComposerEntry(scopeKey).botPermission?.mode);
     const latestCanLiveThread = Boolean(latestOnline && latestBot.mode === "persistent" && latestActiveThread);
     const blockedConcurrent = Boolean(
-      (isDraftFirstTurn || hasPendingDraftPermission) && latestCanLiveThread && latestActiveThread && (latestRunning || queued),
+      latestCanLiveThread && (isDraftFirstTurn ? latestRunning : hasPendingDraftPermission && (latestRunning || queued)),
     );
     return {
       latestNode,
@@ -453,7 +472,8 @@ export function useBotChatController(opts: BotChatControllerOptions): BotChatCon
         text: destInput.text,
         ...(attArg ? { attachments: attArg } : "attachments" in destInput ? { attachments: destInput.attachments } : {}),
         ...(effectiveEffort !== undefined ? { effort: effectiveEffort } : {}),
-        delivery: post.latestRunning ? (queued ? "queue" : "steer") : undefined,
+        expectedThreadId: isDraftFirstTurn ? undefined : (input.expectedThreadId ?? threadId ?? pre.latestThreadId),
+        delivery: !isDraftFirstTurn && post.latestRunning ? (queued ? "queue" : "steer") : undefined,
         ...(isDraftFirstTurn ? { requireFreshSession: true } : {}),
       };
       const response = await destination.send(nodeId, post.latestBot.botId, payload);

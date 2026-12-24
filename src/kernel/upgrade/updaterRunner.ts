@@ -23,7 +23,7 @@ import {
   writeJsonAtomic,
   type FleetJobStoreFile,
 } from "./fleetJobStore";
-import { confirmSwitch } from "./switchGuard";
+import { confirmSwitch, waitForIdleSwitch } from "./switchGuard";
 import { runMacDetachedSwitch, type MacSwitchOptions, type MacSwitchResult } from "./macUpdater";
 import { runWslDetachedSwitch, type WslSwitchOptions, type WslSwitchResult } from "./wslUpdater";
 
@@ -123,7 +123,7 @@ export async function runUpdaterJobFile(
   const startIso = nowFn().toISOString();
   const job = claimFleetUpdater(spec, () => standaloneJob(spec, startIso));
   const local = job.targets.find(t => t.nodeId === spec.nodeId)!;
-  if (local.status !== "pending" && local.status !== "running") {
+  if (local.status !== "pending" && local.status !== "running" && local.status !== "queued_wait_idle") {
     const ok = local.status === "succeeded";
     return { ok, exitCode: ok ? 0 : 1, job };
   }
@@ -135,11 +135,21 @@ export async function runUpdaterJobFile(
       stageUpdates: [{ stage, status: "running", detail: detail ?? step }],
     });
   };
-  await onStep("backend", "正在执行独立升级切换");
+  if (local.status !== "queued_wait_idle") await onStep("backend", "正在执行独立升级切换");
 
   let release: (() => void) | undefined;
   const beforeSwitch = async () => {
-    if (spec.switchGuardSocket) release = await confirmSwitch(spec.switchGuardSocket);
+    if (!spec.switchGuardSocket) return;
+    if (spec.waitIdleTimeoutMs === undefined) {
+      release = await confirmSwitch(spec.switchGuardSocket);
+    } else {
+      release = await waitForIdleSwitch(spec.switchGuardSocket, spec.waitIdleTimeoutMs, detail => {
+        mergeFleetJobTarget(spec.dataDir, spec.jobId, spec.nodeId, { status: "queued_wait_idle", detail }, {
+          currentStage: "backend", stageUpdates: [{ stage: "backend", status: "queued_wait_idle", detail }],
+        });
+      }, spec.pollIntervalMs);
+    }
+    await onStep("backend", "已确认空闲，正在切换版本");
   };
   let switchResult: WslSwitchResult | MacSwitchResult;
   try {

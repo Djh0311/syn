@@ -99,8 +99,7 @@ it("T2-04: invalid native image frames consume the same bounded receive budget i
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-it("T1-04: attachment writes, rename and cleanup are addressed through the verified directory fd on Linux", () => {
-  if (process.platform !== "linux") return;
+it.skipIf(process.platform !== "linux")("T1-04: attachment writes, rename and cleanup are addressed through the verified directory fd on Linux", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "syn-v025-att-fd-"));
   const paths: string[] = [];
   const ops = {

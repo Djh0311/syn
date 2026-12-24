@@ -17,7 +17,7 @@ import { httpError, now, type IndexDb } from "../db";
 import type { EventBus } from "../eventBus";
 import { JobQueue } from "../jobQueue";
 import { createWorktree } from "../gitWorktree";
-import { assertEntryModelEnabled, isEntryModelDisabled, type ModelEnablementEntry } from "../gateway/modelEnablementGuard";
+import { assertEntryModelEnabled, inspectEntryModelEnablement, isEntryModelDisabled, type ModelEnablementEntry } from "../gateway/modelEnablementGuard";
 import type { ModuleHost } from "../moduleHost";
 import type { ModuleRegistry } from "../moduleRegistry";
 import { Scheduler } from "../scheduler";
@@ -310,13 +310,11 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
         }
       },
       startThreadTurn: async ({ thread, trace, ...req }) => {
-        if (thread.modelId) {
-          assertEntryModelEnabled(
-            entry(thread.entryId),
-            thread.modelId,
-            projectGuardOpts(thread.projectId, deps.getEngine().meta.read().threads[thread.threadId]?.effort),
-          );
-        }
+        const effectiveModel = req.modelId ?? thread.modelId;
+        if (effectiveModel) assertEntryModelEnabled(
+          entry(req.entryId ?? thread.entryId), effectiveModel,
+          projectGuardOpts(thread.projectId, req.effort ?? deps.getEngine().meta.read().threads[thread.threadId]?.effort),
+        );
         const reqCreatedBy = (req as { createdBy?: string }).createdBy?.trim() || undefined;
         const effectiveSource = req.creationSource ?? "bot";
         const createdBy =
@@ -331,13 +329,11 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
       },
       enqueueThreadTurn: async ({ threadId, trace, ...req }) => {
         const target = db.thread(threadId);
-        if (target.modelId) {
-          assertEntryModelEnabled(
-            entry(target.entryId),
-            target.modelId,
-            projectGuardOpts(target.projectId, deps.getEngine().meta.read().threads[threadId]?.effort),
-          );
-        }
+        const effectiveModel = req.modelId ?? target.modelId;
+        if (effectiveModel) assertEntryModelEnabled(
+          entry(req.entryId ?? target.entryId), effectiveModel,
+          projectGuardOpts(target.projectId, req.effort ?? deps.getEngine().meta.read().threads[target.threadId]?.effort),
+        );
         const reqCreatedBy = (req as { createdBy?: string }).createdBy?.trim() || undefined;
         const effectiveSource = req.creationSource ?? "bot";
         const createdBy =
@@ -500,12 +496,22 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
   }) as typeof bots.update;
 
   const origBotSendMessage = bots.sendMessage.bind(bots);
-  bots.sendMessage = ((id, req) => {
+  bots.sendMessage = (async (id, req, trace) => {
     const current = bots.get(id);
-    if (current.modelId) {
-      assertEntryModelEnabled(entry(current.entryId), current.modelId, projectGuardOpts(current.projectId, current.effort));
+    const target = entry(req.entryId ?? current.entryId);
+    const model = req.modelId ?? current.modelId ?? target.defaultModelId ?? defaultModelForEntry(target);
+    const effort = req.effort ?? current.effort;
+    const additionalSources = req.referencedThreadIds?.map(tid => projectGuardOpts(db.thread(tid).projectId));
+    const guard = { ...projectGuardOpts(current.projectId, effort), additionalSources };
+    assertEntryModelEnabled(target, model, guard);
+    if (req.modelId && req.modelId !== current.modelId && req.modelId !== target.defaultModelId) {
+      if (!target.models.length && !target.managedCatalog && guard.projectCwd)
+        await deps.getEngine().probe(target, guard.projectCwd);
+      const inspection = inspectEntryModelEnablement(target, req.modelId, guard);
+      if (!inspection.enabled || (!inspection.matchedModel && req.modelId !== target.defaultModelId))
+        throw httpError(400, inspection.reason ?? "当前入口没有该模型，请刷新模型列表");
     }
-    return origBotSendMessage(id, req);
+    return origBotSendMessage(id, req, trace);
   }) as typeof bots.sendMessage;
 
   function selectBackground(botId: string) {

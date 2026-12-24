@@ -1,3 +1,4 @@
+import { acquireDesktopLockPs1, releaseDesktopLockPs1 } from "../shared/desktopUpgrade/recoveryLaunchers";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -280,7 +281,10 @@ export function precheckWinDeltaPackage(request: WinUpdaterPrecheckRequest, opts
   };
 }
 
-const psSingleQuote = (value: string): string => `'${value.replaceAll("'", "''")}'`;
+const psSingleQuote = (value: string): string => {
+  if (/[\p{Cc}\u2018-\u201B]/u.test(value)) throw new Error("PowerShell 参数含控制字符或智能单引号");
+  return `'${value.replaceAll("'", "''")}'`;
+};
 
 export function resolveWinUpdaterDir(opts: { updaterDir?: string; dataDir?: string; env?: Record<string, string | undefined> } = {}): string {
   if (opts.updaterDir?.trim()) return path.resolve(opts.updaterDir.trim());
@@ -345,6 +349,11 @@ foreach ($Entry in @($Manifest.files)) {
   $SrcFile = Assert-SafeInside $PkgRoot $Entry.relPath; $null = Assert-SafeInside $InstRoot $Entry.relPath
   $Info = Get-FileDigest $SrcFile; if ($Info.size -ne [int64]$Entry.size -or $Info.sha256 -ne $Entry.sha256.ToLowerInvariant()) { throw "Pre-swap digest mismatch: $($Entry.relPath)" }
 }
+$RecoveryDir = Join-Path $InstRoot ".syn-recovery"
+$LockDir = Join-Path $InstRoot ".syn-recovery"
+[System.IO.Directory]::CreateDirectory($LockDir) | Out-Null
+${acquireDesktopLockPs1}
+try {
 if ($ConfirmHandoff) { [System.IO.File]::Move($PSCommandPath + ".pending", $PSCommandPath + ".ready") }
 try {
 if ($TargetPid -gt 0) {
@@ -460,6 +469,10 @@ if (Test-Path -LiteralPath $BackupsRootDir) {
   }
 }
 if ($BootGuardPath -and (Test-Path -LiteralPath $BootGuardPath)) { Write-Utf8NoBom $BootGuardPath ([ordered]@{ schemaVersion = 1; inFlightBootAt = $null; uncleanBootTimestamps = @(); lastHealthyAt = $NowIso; lastSafeModeAt = $null; lastSafeModeReason = $null } | ConvertTo-Json -Depth 4) }
+} finally {
+${releaseDesktopLockPs1}
+}
+$Relaunch = $Relaunch -and ((Get-Process -Id $PID).SessionId -gt 0)
 if ($Relaunch -and (Test-Path -LiteralPath $TargetExe -PathType Leaf)) { Start-Process -FilePath $TargetExe -WorkingDirectory $InstRoot }
 Write-Output (@{ ok = $true; version = $TargetVersion; backupId = $BackupId; verifiedFiles = @($Manifest.files).Count; relaunched = [bool]$Relaunch } | ConvertTo-Json -Compress)
 `;
@@ -517,7 +530,7 @@ export function prepareWinUpdaterHandoff(
   rfs.renameSync(tmpScript, scriptPath);
   return {
     ok: true, precheck, scriptPath, backupId, installDir: precheck.installDir,
-    args: ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", scriptPath],
+    args: ["-NoProfile", "-InputFormat", "None", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", scriptPath],
   };
 }
 

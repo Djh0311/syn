@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, Bell, CheckCircle2, Inbox, MessageSquarePlus, X } from "lucide-react";
+import type { KbSyncPublishResult } from "../../../shared/protocol";
 import { toast } from "sonner";
 import { z } from "zod";
 import type { InboxResponse, MonitoringSummary } from "../../../shared/protocol";
@@ -91,13 +92,13 @@ function useDetailRunner(reload: () => void | Promise<void>) {
         if (opts.reload !== false) await reload();
         const note = opts.resolutionNote?.(result)?.trim();
         if (note) {
-          const sync = (result as { kbSync?: { status?: string } } | undefined)?.kbSync;
+          const sync = (result as { kbSync?: KbSyncPublishResult } | undefined)?.kbSync;
           if (sync?.status === "failed" || sync?.status === "skipped" || sync?.status === "pending") {
             toastKbWriteOutcome(result as Parameters<typeof toastKbWriteOutcome>[0], opts.success ?? "");
           }
           toast.warning(note);
         } else if (opts.kbSyncToast) {
-          const sync = (result as { kbSync?: { status?: string } } | undefined)?.kbSync;
+          const sync = (result as { kbSync?: KbSyncPublishResult } | undefined)?.kbSync;
           if (opts.success || sync?.status === "failed" || sync?.status === "skipped" || sync?.status === "pending") {
             toastKbWriteOutcome(result as Parameters<typeof toastKbWriteOutcome>[0], opts.success ?? "");
           }

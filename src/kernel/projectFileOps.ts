@@ -208,7 +208,7 @@ async function tryMoveToOsTrash(targetPath: string, isDir: boolean, deps?: Proje
       "} else { " +
       "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p,'OnlyErrorDialogs','SendToRecycleBin') }";
     try {
-      await execFn("powershell.exe", ["-NonInteractive", "-NoProfile", "-Command", ps], {
+      await execFn("powershell.exe", ["-InputFormat", "None", "-NonInteractive", "-NoProfile", "-Command", ps], {
         windowsHide: true,
         timeout: 15_000,
         encoding: "utf8",

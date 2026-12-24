@@ -4,9 +4,9 @@ import { isPresignedUrl, preserveTransportText, preserveTransportValue, scrubPre
 export { isPresignedUrl, preserveTransportText, preserveTransportValue };
 
 const apiCredential =
-  /sntr[ysu]_[A-Za-z0-9_=-]{20,}|syn_(?:desktop|cli|mcp|bot|remote|feishu|legacy)_[A-Za-z0-9_-]+|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-(?:proj-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|(?:(?<![\w])|(?<=(?<!\\)(?:\\\\)*\\(?:[nrtbf]|u[0-9a-fA-F]{4})))(?:cog|new1)_[A-Za-z0-9]{20,}/;
+  /sntr[ysu]_[A-Za-z0-9_=-]{20,}|syn_(?:desktop|cli|mcp|bot|remote|feishu|legacy)_[A-Za-z0-9_-]+|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIzaSy[A-Za-z0-9_-]{33}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-(?:proj-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|(?:(?<![\w])|(?<=(?<!\\)(?:\\\\)*\\(?:[nrtbf]|u[0-9a-fA-F]{4})))(?:cog|new1)_[A-Za-z0-9]{20,}/;
 const highConfidenceApiCredential =
-  /sntr[ysu]_[A-Za-z0-9_=-]{20,}|syn_(?:desktop|cli|mcp|bot|remote|feishu|legacy)_[A-Za-z0-9_-]+|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-(?:proj-)?[A-Za-z0-9_-]{28,}|gh[pousr]_[A-Za-z0-9]{20,}|(?:(?<![\w])|(?<=(?<!\\)(?:\\\\)*\\(?:[nrtbf]|u[0-9a-fA-F]{4})))(?:cog|new1)_[A-Za-z0-9]{20,}/;
+  /sntr[ysu]_[A-Za-z0-9_=-]{20,}|syn_(?:desktop|cli|mcp|bot|remote|feishu|legacy)_[A-Za-z0-9_-]+|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIzaSy[A-Za-z0-9_-]{33}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-(?:proj-)?[A-Za-z0-9_-]{28,}|gh[pousr]_[A-Za-z0-9]{20,}|(?:(?<![\w])|(?<=(?<!\\)(?:\\\\)*\\(?:[nrtbf]|u[0-9a-fA-F]{4})))(?:cog|new1)_[A-Za-z0-9]{20,}/;
 const jwt = /eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_.-]{20,}|eyJ[\w-]*\.[\w-]+\.[\w-]+/;
 const webhook = /(?:https?:\/\/)?open\.(?:feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/[A-Za-z0-9-]{8,}/;
 const opaque = new RegExp([apiCredential, jwt, webhook].map((pattern) => pattern.source).join("|"), "g");
@@ -16,7 +16,7 @@ const hidden = "[REDACTED]";
 
 // Explicit credential key names ONLY (never match --max-tokens, uploadToken, nextPageToken, pageToken, etc.).
 const credentialKey =
-  /(?<![A-Za-z0-9_-])(?:(?:secret[_-]?)?access[_-]?key|private[_-]?key|(?:revoked|active)Tokens|(?:access[_-]?|refresh[_-]?|id[_-]?|auth[_-]?|session[_-]?|bearer[_-]?|oauth[_-]?|api[_-]?|client[_-]?)token(?!s\b)|(?<![A-Za-z0-9_-])token(?!s\b)|api[ _-]?key|apikey|密钥|密码|口令|(?:client[_-]?)?secret|password|passwd|(?:proxy[_-]?)?authorization|(?:set[_-])?cookie)/i;
+  /(?<![A-Za-z0-9_-])(?:(?:secret[_-]?)?access[_-]?key|private[_-]?key|(?:revoked|active)Tokens|(?:access[_-]?|refresh[_-]?|id[_-]?|auth[_-]?|session[_-]?|bearer[_-]?|oauth[_-]?|api[_-]?|client[_-]?)token(?!s\b)|(?<![A-Za-z0-9_-])token(?!(?:s\b|[ \t]+(?:usage|count|limit|budget|cost|rate|total|left|remaining|used|window|stats|size|length|ratio|speed|per)\b))|api[ _-]?key|apikey|密钥|密码|口令|(?:client[_-]?)?secret|password|passwd|(?:proxy[_-]?)?authorization|(?:set[_-])?cookie)/i;
 const sensitiveObjectKey =
   /^(?:(?:secret[_-]?)?access[_-]?key|private[_-]?key|(?:revoked|active)Tokens|(?:access|refresh|id|auth|session|bearer|oauth|api|client)[_-]?token|token|api[ _-]?key|apikey|密钥|密码|口令|(?:.*[_-])?secret|password|passwd|authorization|proxy[_-]?authorization|set[_-]?cookie|cookie)$/i;
 
@@ -31,18 +31,29 @@ const secretAssignments = new RegExp("(?:" + credentialKey.source + ")" + /["'`]
 const standaloneKey = new RegExp(/^\s*["'`]?/.source + "(?:" + credentialKey.source + ")" + /["'`]?\s*$/.source, "i");
 const namedCookieToken = /(\b(?:__Host-[\w.-]+|__Secure-[\w.-]+|session[_-]?id|sid|auth[_-]?token|csrf[_-]?token)=)([^\s;"'`,&]{8,})/gi;
 const oauthCallbackQuery = /([?&](?:code|state)=)(?!\[REDACTED\])([^&#\s"'`<>)\]]+)/gi;
-const loopbackCallbackStateUrlRe = /https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/[^\s"'`<>)\]]*[?&]state=/i;
+const loopbackCallbackStateUrlRe = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/[^\s"'`<>)\]]*[?&]state=/i;
+const urlSegmentForOAuthRe = /https?:\/\/[^\s"'`<>)\]]+/gi;
 function redactOAuthCallbackQuery(text: string): string {
   if (!/[?&](?:code|state)=/i.test(text)) return text;
-  const hasAuthCode = /[?&]code=/i.test(text);
-  const isLoopbackCallback =
-    !hasAuthCode &&
-    loopbackCallbackStateUrlRe.test(text) &&
-    !/[?&](?:redirect_uri|response_type)=/i.test(text);
-  if (!hasAuthCode && !isLoopbackCallback) return text;
-  return text.replace(oauthCallbackQuery, (_m, prefix: string) => prefix + hidden);
+  if (!/https?:\/\//i.test(text)) {
+    return /[?&]code=/i.test(text)
+      ? text.replace(oauthCallbackQuery, (_m, prefix: string) => prefix + hidden)
+      : text;
+  }
+  return text.replace(urlSegmentForOAuthRe, (urlToken) => {
+    if (!/[?&](?:code|state)=/i.test(urlToken)) return urlToken;
+    const hasAuthCode = /[?&]code=/i.test(urlToken);
+    const isLoopbackCallback =
+      !hasAuthCode &&
+      loopbackCallbackStateUrlRe.test(urlToken) &&
+      !/[?&](?:redirect_uri|response_type)=/i.test(urlToken);
+    if (!hasAuthCode && !isLoopbackCallback) return urlToken;
+    return urlToken.replace(oauthCallbackQuery, (_m, prefix: string) => prefix + hidden);
+  });
 }
-const imagePayloadHeader = /(?:data:image\/(?:png|jpe?g|webp|gif);base64,|iVBORw0KGg|\/9j\/|R0lGOD[dl]h|UklGR)/i;
+const imagePayloadHeader = /(?:[Dd][Aa][Tt][Aa]:[Ii][Mm][Aa][Gg][Ee]\/(?:[Pp][Nn][Gg]|[Jj][Pp][Ee]?[Gg]|[Ww][Ee][Bb][Pp]|[Gg][Ii][Ff]|[Ss][Vv][Gg]\+[Xx][Mm][Ll]);[Bb][Aa][Ss][Ee]64,|iVBORw0KGg|\/9j\/[w-z0-9+/][A-Za-z0-9+/]{3,}|R0lGOD[dDlL]h|UklGR)/;
+const imagePayloadLineTail = /(?:[Dd][Aa][Tt][Aa]:[Ii][Mm][Aa][Gg][Ee]\/(?:[Pp][Nn][Gg]|[Jj][Pp][Ee]?[Gg]|[Ww][Ee][Bb][Pp]|[Gg][Ii][Ff]|[Ss][Vv][Gg]\+[Xx][Mm][Ll]);[Bb][Aa][Ss][Ee]64,|iVBORw0KGg|\/9j\/[w-z0-9+/][A-Za-z0-9+/]{3,}|R0lGOD[dDlL]h|UklGR)[A-Za-z0-9+/]*$/;
+const imagePayloadStripRe = /(?:[Dd][Aa][Tt][Aa]:[Ii][Mm][Aa][Gg][Ee]\/(?:[Pp][Nn][Gg]|[Jj][Pp][Ee]?[Gg]|[Ww][Ee][Bb][Pp]|[Gg][Ii][Ff]|[Ss][Vv][Gg]\+[Xx][Mm][Ll]);[Bb][Aa][Ss][Ee]64,|iVBORw0KGg|\/9j\/[w-z0-9+/][A-Za-z0-9+/]{3,}|R0lGOD[dDlL]h|UklGR)[A-Za-z0-9+/]*={0,2}/g;
 const httpUrlCandidateRe = /https?:\/\/(?:\[REDACTED\]|[^\s"'`<>)\]])+/gi;
 
 function maskPresignedUrlsForScan(text: string): { masked: string; restore: (s: string) => string } {
@@ -181,7 +192,7 @@ export function redactLine(line: string, state: RedactLineState = createRedactLi
     state.pem = !pemFooter.test(line);
     return hidden;
   }
-  if (/(?:data:image\/(?:png|jpe?g|webp|gif);base64,|iVBORw0KGg|\/9j\/|R0lGOD[dl]h|UklGR)[A-Za-z0-9+/]*$/i.test(line)) {
+  if (imagePayloadLineTail.test(line)) {
     state.inImagePayload = true;
   }
   const { masked: presignedSafe, restore } = maskPresignedUrlsForScan(redactImageData(line));
@@ -275,6 +286,15 @@ export function redactValue<T>(value: T): T {
   function visit(item: unknown): unknown {
     if (typeof item === "string") return redactSecrets(item);
     if (item === null || typeof item !== "object") return item;
+    if (item instanceof URL) {
+      const redactedHref = redactSecrets(item.href);
+      return redactedHref === item.href ? item : redactedHref;
+    }
+    if (Buffer.isBuffer(item)) {
+      const text = item.toString("utf8");
+      const redacted = redactSecrets(text);
+      return redacted === text ? item : Buffer.from(redacted, "utf8");
+    }
     if (ancestors.has(item)) return "[Circular]";
     ancestors.add(item);
     try {
@@ -329,7 +349,7 @@ export function scanOversizedPrefix(line: string, state: RedactLineState) {
 
 /** Diagnostic streams from image-capable adapters can echo an entire input block. */
 export function redactImageData(text: string) {
-  return text.replace(/(?:data:image\/(?:png|jpe?g|webp|gif);base64,|iVBORw0KGg|\/9j\/|R0lGOD[dl]h|UklGR)[A-Za-z0-9+/]*={0,2}/gi, "[image omitted]");
+  return text.replace(imagePayloadStripRe, "[image omitted]");
 }
 
 export type RedactionTier = "diagnostic" | "business" | "targeted";
@@ -505,7 +525,7 @@ const PUBLIC_TRIGGER_HEADS = [
   "token", "secret", "password", "passwd", "api", "access", "private", "refresh",
   "client", "session", "sid", "csrf", "密钥", "密码", "口令",
   "eyj", "-----begin", "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
-  "akia", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "syn_", "sntry_", "sntrs_", "sntru_",
+  "akia", "asia", "aizasy", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "syn_", "sntry_", "sntrs_", "sntru_",
   "cog_", "new1_", "data:", "ivborw0kgg", "/9j/", "r0lgod", "uklgr",
   "http://", "https://", "ws://", "wss://",
 ];
@@ -686,6 +706,7 @@ export function createExactStreamSanitizer(options?: RedactionOptions) {
     "data:image/jpg;base64,",
     "data:image/webp;base64,",
     "data:image/gif;base64,",
+    "data:image/svg+xml;base64,",
     "iVBORw0KGg",
     "/9j/",
     "R0lGODdh",
@@ -821,15 +842,15 @@ const highConfidenceBusinessOpaque = new RegExp(
 );
 const BUSINESS_TRIGGER_HEADS = [
   "eyj", "-----begin", "sk-", "sk-proj-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
-  "akia", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "syn_", "syn_desktop_", "syn_cli_",
+  "akia", "asia", "aizasy", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "syn_", "syn_desktop_", "syn_cli_",
   "syn_mcp_", "syn_bot_", "syn_remote_", "syn_feishu_", "syn_legacy_", "sntry_", "sntrs_",
   "sntru_", "cog_", "new1_", "http://", "https://",
 ];
 const ACTIVE_BUSINESS_CREDENTIAL_TAIL_RE =
-  /(?:-----BEGIN[A-Z0-9 ]*(?:PRIVATE KEY)?-{0,5}|https?:\/\/[^\s"'`<>)\]]*|(?:sk-(?:proj-)?|gh[pousr]_|github_pat_|AKIA|xox[baprs]-|syn_(?:desktop|cli|mcp|bot|remote|feishu|legacy)_|sntr[ysu]_|(?:cog|new1)_|eyJ)[A-Za-z0-9_+./=-]*)$/;
+  /(?:-----BEGIN[A-Z0-9 ]*(?:PRIVATE KEY)?-{0,5}|https?:\/\/[^\s"'`<>)\]]*|(?:sk-(?:proj-)?|gh[pousr]_|github_pat_|AKIA|ASIA|AIzaSy|xox[baprs]-|syn_(?:desktop|cli|mcp|bot|remote|feishu|legacy)_|sntr[ysu]_|(?:cog|new1)_|eyJ)[A-Za-z0-9_+./=-]*)$/;
 
 const businessSecretPrefixRe =
-  /-----BEGIN |sntr|syn_|github_pat_|AKIA|xox|sk-|gh[pousr]_|cog_|new1_|eyJ|open\.(?:feishu\.cn|larksuite\.com)/;
+  /-----BEGIN |sntr|syn_|github_pat_|AKIA|ASIA|AIzaSy|xox|sk-|gh[pousr]_|cog_|new1_|eyJ|open\.(?:feishu\.cn|larksuite\.com)/;
 const businessSecretQuickRe = new RegExp(
   [pemHeader, highConfidenceApiCredential, jwt, webhook].map((pattern) => pattern.source).join("|"),
 );
@@ -863,33 +884,46 @@ export function redactDiagnosticText(text: string, options?: RedactionOptions): 
   return redactDiagnosticTextCore(text, secrets, testRe, options);
 }
 
-/** Tier 1 diagnostic structured value sanitizer. */
-export function redactDiagnosticValue<T>(value: T, options?: RedactionOptions): T {
-  const { secrets, testRe } = resolveEffectiveSecretsWithMatcher(options);
+function walkRedactedValue<T>(
+  value: T,
+  textFn: (text: string) => string,
+  secrets: readonly string[],
+  testRe: RegExp | null,
+  options: RedactionOptions | undefined,
+  diagnostic: boolean,
+): T {
   const ancestors = new WeakSet<object>();
   function visit(item: unknown): unknown {
-    if (typeof item === "string") return redactDiagnosticTextCore(item, secrets, testRe, options);
+    if (typeof item === "string") return textFn(item);
     if (item === null || typeof item !== "object") return item;
-    if (item instanceof Date || item instanceof RegExp || item instanceof URL || ArrayBuffer.isView(item)) return item;
+    if (item instanceof URL) {
+      const redactedHref = textFn(item.href);
+      return redactedHref === item.href ? item : redactedHref;
+    }
+    if (Buffer.isBuffer(item)) {
+      const text = item.toString("utf8");
+      const redacted = textFn(text);
+      return redacted === text ? item : Buffer.from(redacted, "utf8");
+    }
+    if (item instanceof Date || item instanceof RegExp || ArrayBuffer.isView(item)) return item;
     if (ancestors.has(item)) return "[Circular]";
     ancestors.add(item);
     try {
       if (Array.isArray(item)) {
-        return item.map((arg, index) => {
-          const previous = item[index - 1];
-          return typeof previous === "string" && sensitiveFlag.test(previous) ? hidden : visit(arg);
-        });
+        return item.map((arg, index) =>
+          diagnostic && typeof item[index - 1] === "string" && sensitiveFlag.test(item[index - 1] as string)
+            ? hidden
+            : visit(arg),
+        );
       }
-      const keys =
-        item instanceof Error
-          ? new Set([...Object.keys(item), "name", "message", "stack", ...("cause" in item ? ["cause"] : [])])
-          : Object.keys(item);
+      const keys = item instanceof Error
+        ? new Set([...Object.keys(item), "name", "message", "stack", ...("cause" in item ? ["cause"] : [])])
+        : Object.keys(item);
       return Object.fromEntries(
         Array.from(keys, (key) => {
-          const safeKey = options?.extraMask
-            ? options.extraMask(maskRegisteredValues(key, secrets, testRe))
-            : maskRegisteredValues(key, secrets, testRe);
-          return [safeKey, sensitiveObjectKey.test(key) ? hidden : visit(Reflect.get(item, key))];
+          const masked = maskRegisteredValues(key, secrets, testRe);
+          const safeKey = options?.extraMask ? options.extraMask(masked) : masked;
+          return [safeKey, diagnostic && sensitiveObjectKey.test(key) ? hidden : visit(Reflect.get(item, key))];
         }),
       );
     } finally {
@@ -897,6 +931,12 @@ export function redactDiagnosticValue<T>(value: T, options?: RedactionOptions): 
     }
   }
   return visit(value) as T;
+}
+
+/** Tier 1 diagnostic structured value sanitizer. */
+export function redactDiagnosticValue<T>(value: T, options?: RedactionOptions): T {
+  const { secrets, testRe } = resolveEffectiveSecretsWithMatcher(options);
+  return walkRedactedValue(value, (s) => redactDiagnosticTextCore(s, secrets, testRe, options), secrets, testRe, options, true);
 }
 
 /** Tier 1 diagnostic stateful stream sanitizer. */
@@ -953,32 +993,7 @@ export function redactBusinessText(text: string, options?: RedactionOptions): st
 /** Tier 2 business structured value sanitizer. */
 export function redactBusinessValue<T>(value: T, options?: RedactionOptions): T {
   const { secrets, testRe } = resolveEffectiveSecretsWithMatcher(options);
-  const ancestors = new WeakSet<object>();
-  function visit(item: unknown): unknown {
-    if (typeof item === "string") return redactBusinessTextCore(item, secrets, testRe, options);
-    if (item === null || typeof item !== "object") return item;
-    if (item instanceof Date || item instanceof RegExp || item instanceof URL || ArrayBuffer.isView(item)) return item;
-    if (ancestors.has(item)) return "[Circular]";
-    ancestors.add(item);
-    try {
-      if (Array.isArray(item)) return item.map((el) => visit(el));
-      const keys =
-        item instanceof Error
-          ? new Set([...Object.keys(item), "name", "message", "stack", ...("cause" in item ? ["cause"] : [])])
-          : Object.keys(item);
-      return Object.fromEntries(
-        Array.from(keys, (key) => {
-          const safeKey = options?.extraMask
-            ? options.extraMask(maskRegisteredValues(key, secrets, testRe))
-            : maskRegisteredValues(key, secrets, testRe);
-          return [safeKey, visit(Reflect.get(item, key))];
-        }),
-      );
-    } finally {
-      ancestors.delete(item);
-    }
-  }
-  return visit(value) as T;
+  return walkRedactedValue(value, (s) => redactBusinessTextCore(s, secrets, testRe, options), secrets, testRe, options, false);
 }
 
 /** Tier 2 business stateful cross-chunk stream sanitizer (prevents secrets or presigned URLs split across chunk boundaries from leaking or breaking). */
@@ -1170,20 +1185,11 @@ export function createRedactionExit(kind: RedactionExitKind, options?: Redaction
     return redactBusinessTextCore(JSON.stringify(businessValue(value)), secrets, testRe, options);
   };
   const targeted = <T>(value: T, recipient?: string) => createTargetedPayload(value, { ...options, recipient });
-
   return {
-    kind,
-    diagnosticText,
-    diagnosticValue,
-    diagnosticError,
+    kind, diagnosticText, diagnosticValue, diagnosticError, businessText, businessValue, businessJson, targeted,
     createDiagnosticStream: () => createDiagnosticStreamSanitizer(options),
-    businessText,
-    businessValue,
-    businessJson,
     createBusinessStream: () => createBusinessStreamSanitizer(options),
-    targeted,
-    sanitizeText: (tier, text) =>
-      tier === "targeted" ? text : tier === "business" ? businessText(text) : diagnosticText(text),
+    sanitizeText: (tier, text) => (tier === "targeted" ? text : tier === "business" ? businessText(text) : diagnosticText(text)),
     sanitizeValue: <T>(tier: RedactionTier, value: T): T =>
       tier === "targeted" ? value : tier === "business" ? businessValue(value) : diagnosticValue(value),
   };

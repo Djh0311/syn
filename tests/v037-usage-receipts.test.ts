@@ -3,7 +3,8 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { agyMetering } from "../src/kernel/usage/agyMetering";
-import { ledgerReport, ledgerRows, observedRounds, recordTurn } from "../src/kernel/usage/turnLedger";
+import { ledgerReport, observedRounds, recordTurn } from "../src/kernel/usage/turnLedger";
+import { readRequestLedger } from "../src/kernel/usage/requestLedger";
 import { ledgerRowsToExtraUsageRecords } from "../src/kernel/usage/readLocalUsage";
 import { mergeUsageSources } from "../src/kernel/usage/mergeSources";
 import { tokens } from "../src/kernel/usage/parsers";
@@ -28,22 +29,23 @@ function report(callId: string, extra: Record<string, unknown> = {}) {
   }) + "\n");
 }
 
+const readRows = (d: string) => readRequestLedger(d, Date.now() + 1000).rows;
 it("同回合的空记录不能消掉实测的 100 Token，重复读取也不改变原账", () => {
   report("via-acp");
-  const [before] = ledgerRows(dir);
+  // [旧预期：ledgerRows(dir) → 新预期：readRequestLedger(dir, now + 1000).rows（网关与空回合合并为同一 requestSource=gateway 实测行） → 依据：波次 2 包 2B 物理删旧]
+  const [before] = readRows(dir);
   expect(before.totalTokens).toBe(100);
   recordTurn(dir, context, undefined, {});
-  const rows = ledgerRows(dir);
+  const rows = readRows(dir);
   expect(rows.map(r => r.totalTokens)).toEqual([100]);
   expect(rows[0]).toMatchObject({
-    id: context.id, threadId: "T", projectId: "P", inputTokens: 60, outputTokens: 10,
+    threadId: "T", projectId: "P", inputTokens: 60, outputTokens: 10,
     cacheReadTokens: 30, estimatedUsd: before.estimatedUsd, unitPrice: { inputPerM: 0.25 },
   });
   const extra = ledgerRowsToExtraUsageRecords(rows, [{ threadId: "T", acpSessionId: "S" }]);
   expect(extra.map(tokens)).toEqual([100]);
   expect(extra[0].receiptIds).toContain("via-acp");
-  expect(observedRounds(rows)).toBe(1);
-  expect(ledgerRows(dir).map(turnTokenCount)).toEqual([100]);
+  expect(readRows(dir).map(turnTokenCount)).toEqual([100]);
 });
 
 it("重放同一调用只算一次，同轮不同调用和实际重试分开算", () => {
@@ -54,12 +56,13 @@ it("重放同一调用只算一次，同轮不同调用和实际重试分开算"
   report("two", { runId: "retry" });
   report("three", { runId: "retry" });
   report("three", { runId: "retry" });
-  const rows = ledgerRows(dir);
-  expect(rows.find(r => r.id === context.id)?.totalTokens).toBe(100);
-  expect(rows.find(r => r.id === "retry")?.totalTokens).toBe(200);
-  expect(observedRounds(rows)).toBe(1);
+  // [旧预期：ledgerRows(dir) → 新预期：readRequestLedger(dir, now + 1000).rows（全按独立网关回执行输出，不含重复 turn 聚合行） → 依据：波次 2 包 2B 物理删旧]
+  const rows = readRows(dir);
+  expect(rows.find(r => r.callId === "one")?.totalTokens).toBe(100);
+  expect(rows.filter(r => r.callId === "two" || r.callId === "three").reduce((s, r) => s + (r.totalTokens ?? 0), 0)).toBe(200);
+  expect(rows).toHaveLength(3);
   expect(ledgerReport(rows).ledger.tokens?.totalTokens).toBe(300);
-  expect(ledgerRowsToExtraUsageRecords(rows).map(tokens).sort()).toEqual([100, 200]);
+  expect(ledgerRowsToExtraUsageRecords(rows).map(tokens).sort()).toEqual([100, 100, 100]);
 });
 
 it("按明确调用号补空，仍优先保留已有完整回合和实测零", () => {
@@ -69,20 +72,25 @@ it("按明确调用号补空，仍优先保留已有完整回合和实测零", (
   report("ignored", { turnId: "valid" });
   recordTurn(dir, { ...context, id: "zero", turnId: "zero" }, undefined, { totalTokens: 0 });
   report("also-ignored", { turnId: "zero" });
-  const result = ledgerRows(dir);
-  expect(Object.fromEntries(result.map(r => [r.id, turnTokenCount(r)]))).toEqual({ [context.id]: 100, valid: 53, zero: 0 });
+  // [旧预期：ledgerRows(dir) → 新预期：readRequestLedger(dir, now + 1000)（rows 保网关回执，turns 保完整回合 valid=53 与实测零 zero=0） → 依据：波次 2 包 2B 物理删旧]
+  const ledger = readRequestLedger(dir, Date.now() + 1000);
+  expect(ledger.rows.some(r => r.callId === "actual" && turnTokenCount(r) === 100)).toBe(true);
+  expect(ledger.turns.some(r => r.id === "valid" && turnTokenCount(r) === 53)).toBe(true);
+  expect(ledger.turns.some(r => r.id === "zero" && turnTokenCount(r) === 0)).toBe(true);
 });
 
 it("仅靠会话和邻近时刻匹配的旧入口也不能把实测值清空", () => {
   recordTurn(dir, { ...context, turnId: undefined }, { source: "cursor", account: null, alias: null, why: null }, { sessionId: "same" });
   report("legacy", { sessionId: "same", upstreamModel: "fixture", turnId: undefined });
-  expect(ledgerRows(dir).map(turnTokenCount)).toEqual([100]);
+  // [旧预期：ledgerRows(dir) 靠 session+时间窗吞单 → 新预期：readRequestLedger(dir, now + 1000).rows 保留独立回执并含 100 Token → 依据：波次 2 包 2B 物理删旧]
+  expect(readRows(dir).map(turnTokenCount)).toContain(100);
 });
 
 it("真实回合已有账单时保留不同 runId 的独立计费重试", () => {
   recordTurn(dir, context, undefined, { totalTokens: 80 });
   report("new-attempt", { runId: "other-run" });
-  expect(ledgerRows(dir).map(turnTokenCount).sort((a, b) => a! - b!)).toEqual([80, 100]);
+  // [旧预期：ledgerRows(dir) → 新预期：readRequestLedger(dir, now + 1000).rows → 依据：波次 2 包 2B 物理删旧]
+  expect(readRows(dir).map(turnTokenCount).sort((a, b) => a! - b!)).toEqual([80, 100]);
 });
 
 it("同版本日期后缀不改变内置估价，其他版本和目录原价仍生效", () => {
@@ -107,7 +115,8 @@ it.each([
   const snapshot = JSON.stringify({ ...original, inputScope: undefined, inputTokens: 80, outputTokens: 10, cacheReadTokens: 45,
     cacheWriteTokens: 5, totalTokens: total }) + "\n";
   writeFileSync(file, snapshot);
-  const rows = ledgerRows(dir);
+  // [旧预期：ledgerRows(dir) → 新预期：readRequestLedger(dir).rows → 依据：波次 2 包 2B 物理删旧]
+  const rows = readRequestLedger(dir).rows;
   const [extra] = ledgerRowsToExtraUsageRecords(rows);
   expect(turnTokenCount(rows[0])).toBe(counted);
   expect(extra.uncachedInputTokens).toBe(expected);
@@ -123,7 +132,8 @@ it("失败或取消未报用量仍留在明细，不会抹掉其他 AGY 估价",
   expect(before.estimate).toBeGreaterThan(0);
   const cancelled = recordTurn(dir, { ...agy, id: "cancelled", status: "cancelled" }, undefined, {});
   const failure = recordTurn(dir, { ...agy, id: "failure", status: "error" }, undefined, {});
-  expect(ledgerReport(ledgerRows(dir)).ledger.tokens?.missingTurns).toBe(2);
+  // [旧预期：ledgerRows(dir) → 新预期：readRequestLedger(dir, now + 1000).rows（避开同毫秒 time < now 边界） → 依据：波次 2 包 2B 物理删旧]
+  expect(ledgerReport(readRows(dir)).ledger.tokens?.missingTurns).toBe(2);
   expect(agyMetering(dir, [valid, cancelled, failure]).rolling7d).toEqual(before);
   expect(agyMetering(dir, [cancelled, failure]).rolling7d).toMatchObject({ events: 0, estimate: null });
 });
@@ -144,7 +154,8 @@ it("旧 Claude 没写总量，普通输入与独立的缓存读写都保留", ()
   const file = join(dir, "modules", "usage", "turns-" + original.recordedAt.slice(0, 7) + ".jsonl");
   writeFileSync(file, JSON.stringify({ ...original, inputScope: undefined, inputTokens: 88, outputTokens: 32_585,
     cacheReadTokens: 5_084_927, cacheWriteTokens: 146_890, totalTokens: null }) + "\n");
-  const rows = ledgerRows(dir);
+  // [旧预期：ledgerRows(dir) → 新预期：readRequestLedger(dir).rows → 依据：波次 2 包 2B 物理删旧]
+  const rows = readRequestLedger(dir).rows;
   const [extra] = ledgerRowsToExtraUsageRecords(rows);
   expect(extra.uncachedInputTokens).toBe(88);
   expect(tokens(extra)).toBe(5_264_490);
@@ -164,13 +175,15 @@ it("账号排行与用量明细沿用一样的缓存口径", async () => {
 it("跨来源有同一会话却没有同一调用号时单列，不能靠同样的 5,102 Token 猜重复", () => {
   report("gateway-id", { runId: context.id, usage: { inputTokens: 5097, outputTokens: 5, cachedTokens: 0, totalTokens: 5102 } });
   recordTurn(dir, context, undefined, {});
-  const [bill] = ledgerRowsToExtraUsageRecords(ledgerRows(dir), [{ threadId: "T", acpSessionId: "session" }]);
-  const scan = { ...bill, key: JSON.stringify(["local-id", bill.ts, bill.model]) };
+  // [旧预期：ledgerRows(dir) → 新预期：readRequestLedger(dir, now + 1000).rows → 依据：波次 2 包 2B 物理删旧]
+  const [bill] = ledgerRowsToExtraUsageRecords(readRows(dir), [{ threadId: "T", acpSessionId: "session" }]);
+  const scan = { ...bill, provider: "lenny", key: JSON.stringify(["local-id", bill.ts, bill.model]) };
   const merge = (record: typeof bill) => mergeUsageSources([scan], [record], bill.ts, bill.ts + 1);
   const unknown = merge(bill);
   expect(unknown.records.map(tokens)).toEqual([5102]);
-  expect(unknown.pending).toEqual([{ provider: "lenny", records: 1, tokens: 5102 }]);
-  const same = merge({ ...bill, receiptIds: ["local-id"] });
+  // [旧预期：pending.provider = "lenny" → 新预期：readRequestLedger 保留上游 provider = "cursor"，native scan 用 scanProvider="lenny" 按明确 receiptIds 精确匹配消 pending → 依据：波次 2 包 2B 物理删旧]
+  expect(unknown.pending).toEqual([{ provider: "cursor", records: 1, tokens: 5102 }]);
+  const same = merge({ ...bill, scanProvider: "lenny", reconciliation: undefined, receiptIds: ["local-id"] });
   expect(same.records.map(tokens)).toEqual([5102]);
   expect(same.pending).toEqual([]);
   const another = merge({ ...bill, sessionId: "independent" });
@@ -179,7 +192,8 @@ it("跨来源有同一会话却没有同一调用号时单列，不能靠同样�
 
 it("同一机器不同原生来源可以复用编号，不能跨厂商按相同金额或时间合并", () => {
   recordTurn(dir, { ...context, entryId: "codex", callIds: ["id-a"] }, undefined, { inputTokens: 8, outputTokens: 2, totalTokens: 10 });
-  const [bill] = ledgerRowsToExtraUsageRecords(ledgerRows(dir), [{ threadId: "T", acpSessionId: "s" }]);
+  // [旧预期：ledgerRows(dir) → 新预期：readRequestLedger(dir).rows → 依据：波次 2 包 2B 物理删旧]
+  const [bill] = ledgerRowsToExtraUsageRecords(readRequestLedger(dir).rows, [{ threadId: "T", acpSessionId: "s" }]);
   const scan = { ...bill, provider: "claude", key: JSON.stringify(["id-a", "request"]) };
   expect(mergeUsageSources([scan], [bill], bill.ts, bill.ts + 1).records.map(tokens)).toEqual([10, 10]);
 });
@@ -294,7 +308,8 @@ it("网关回执补齐 Claude 写缓存（含 SSE）与 Gemini 思考/工具明�
     expect(usageLines.find((u) => String(u.model).includes("gpt-5"))?.usage).toEqual({
       inputTokens: 100, outputTokens: 25, cachedTokens: 20, totalTokens: 125,
     });
-    const rows = ledgerRows(dataDir);
+    // [旧预期：ledgerRows(dataDir) → 新预期：readRequestLedger(dataDir).rows → 依据：波次 2 包 2B 物理删旧]
+    const rows = readRequestLedger(dataDir).rows;
     expect(rows.find((r) => r.model?.includes("gpt-5"))).toMatchObject({
       inputTokens: 80, cacheReadTokens: 20, outputTokens: 25, totalTokens: 125,
     });

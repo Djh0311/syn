@@ -132,6 +132,10 @@ const api = {
   },
   platform: process.platform,
   httpRequest: (req: HttpProxyRequest): Promise<HttpProxyResponse> => ipcRenderer.invoke("syn:http", req),
+  probeNode: (target: { url: string; method?: "GET" | "POST"; authorization?: string }): Promise<HttpProxyResponse> =>
+    ipcRenderer.invoke("syn:probe-node", target),
+  probeWsTicket: (target: { url: string; authorization?: string }): Promise<HttpProxyResponse> =>
+    ipcRenderer.invoke("syn:probe-ws-ticket", target),
   httpAbort: (requestId: string): void => ipcRenderer.send("syn:http-abort", requestId),
   getBootstrap: (): Promise<{ nodes: MachineNodeConfig[]; defaultDataDir: string }> => ipcRenderer.invoke("syn:bootstrap"),
   deleteNode: (nodeId: string): Promise<void> => ipcRenderer.invoke("syn:delete-node", nodeId),

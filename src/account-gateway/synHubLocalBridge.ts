@@ -55,6 +55,9 @@ export const EXCLUDED_SYN_LOCAL_CAPABILITIES: ReadonlySet<string> = new Set([
   "open_file_preview",
   "list_terminals",
   "read_terminal",
+  "send_bot_message",
+  "desktop_upgrade_rollback",
+  "upgrade_rollback",
   "desktop_upgrade_apply",
   "upgrade_apply",
   "issue_token",
@@ -68,7 +71,7 @@ export const EXCLUDED_SYN_LOCAL_CAPABILITIES: ReadonlySet<string> = new Set([
 export function isCapabilityEligibleForSynLocal(capabilityId: string): boolean {
   if (!capabilityId || EXCLUDED_SYN_LOCAL_CAPABILITIES.has(capabilityId)) return false;
   if (capabilityId.startsWith("browser_")) return false;
-  if (/upgrade_apply/i.test(capabilityId)) return false;
+  if (/upgrade_(?:apply|rollback)/i.test(capabilityId)) return false;
   return true;
 }
 

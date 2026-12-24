@@ -9,6 +9,7 @@ import {
   type DoctorReport,
   type GavelTicket,
   type HttpProxyRequest,
+  type HttpProxyResponse,
   type KernelHealth,
   type KernelNodeStatus,
   type KernelSnapshot,
@@ -31,7 +32,7 @@ import { humanizeToastError } from "./errorHumanize";
 import { safeLoginUrl } from "./gatewayLoginUrl";
 import { readPersisted } from "./persistedState";
 import { dropNodeQuota } from "./quotaStore";
-import { invalidateModule, invalidateNode } from "./resourceStore";
+import { invalidateModule, invalidateNode, setResourceNodeGeneration } from "./resourceStore";
 
 export type HttpSummary = Readonly<{
   seq: number;
@@ -48,6 +49,8 @@ export type HttpSummary = Readonly<{
 declare global {
   interface Window {
     synDesktop?: DesktopAPI & {
+      probeNode?: (target: { url: string; method?: "GET" | "POST"; authorization?: string }) => Promise<HttpProxyResponse>;
+      probeWsTicket?: (target: { url: string; authorization?: string }) => Promise<HttpProxyResponse>;
       spotlightOpenFile?: (target: {
         nodeId: string;
         projectId: string;
@@ -807,6 +810,7 @@ export function connect(config: MachineNodeConfig, snapshot?: KernelSnapshot) {
   connectionCallbacks.onCancelNodeWaits?.(id);
   if (connections.has(id)) discardConnectionData(id);
   const connectionGeneration = ++nextConnectionGeneration;
+  setResourceNodeGeneration(id, connectionGeneration);
   const remote = makeClient(config);
   const socket = new RemoteSocketCoordinator(remote, {
     onSnapshot(next) {
@@ -890,20 +894,47 @@ const configs = () => Object.values(getState().nodes).map((n) => n.config);
 
 export function disconnectNode(id: string) {
   clearHeartbeatLatency(id);
+  setResourceNodeGeneration(id, undefined);
   connectionCallbacks.onDropNodeThreadCache?.(id);
   connectionCallbacks.onCancelNodeWaits?.(id);
   connections.get(id)?.socket.dispose();
   connections.delete(id);
   connectionCallbacks.onClearNodeSubmissionCaches?.(id);
-  const { nodes, selected } = getState();
+  const {
+    nodes,
+    selected,
+    pendingDocRef,
+    pendingFilePreview,
+    pendingTranscriptJump,
+    pendingTerminalId,
+    draftChat,
+    draftBotChat,
+    savedDraftChat,
+    focusedGavel,
+  } = getState();
   const remaining = { ...nodes };
   delete remaining[id];
+  const patch: Partial<WorkbenchState> = { nodes: remaining };
+  if (pendingDocRef?.nodeId === id) patch.pendingDocRef = null;
+  if (pendingFilePreview?.nodeId === id) patch.pendingFilePreview = undefined;
+  if (pendingTranscriptJump?.nodeId === id) patch.pendingTranscriptJump = undefined;
+  if (pendingTerminalId?.nodeId === id) patch.pendingTerminalId = undefined;
+  if (draftChat?.nodeId === id) patch.draftChat = undefined;
+  if (draftBotChat?.nodeId === id) patch.draftBotChat = undefined;
+  if (savedDraftChat?.nodeId === id) patch.savedDraftChat = undefined;
+  if (focusedGavel?.nodeId === id) patch.focusedGavel = undefined;
   if (selected?.nodeId === id) {
     bumpNavigationGeneration();
     connectionCallbacks.onDropSelectedState?.();
-    setState({ pendingDocRef: null, selected: undefined, items: [], loading: false, detailError: false });
+    patch.pendingDocRef = null;
+    patch.selected = undefined;
+    patch.items = [];
+    patch.userPrompts = [];
+    patch.oldestPageCursor = undefined;
+    patch.loading = false;
+    patch.detailError = false;
   }
-  setState({ nodes: remaining });
+  setState(patch);
   discardConnectionData(id);
 }
 
@@ -934,8 +965,42 @@ export function refreshNodeConfigs() {
   }).catch(() => {});
 }
 
+const pairingProbeFetch: typeof fetch = async (input, init) => {
+  const req = new Request(input, init);
+  const parsed = new URL(req.url);
+  const method = req.method.toUpperCase();
+  const isReadProbe = method === "GET" && (parsed.pathname === "/api/health" || parsed.pathname === "/api/snapshot");
+  const isTicketProbe = method === "POST" && parsed.pathname === "/api/ws-ticket";
+  const probeNode = window.synDesktop?.probeNode;
+  if (probeNode && (isReadProbe || isTicketProbe)) {
+    req.signal.throwIfAborted();
+    const res = await probeNode({
+      url: req.url,
+      method: method as "GET" | "POST",
+      authorization: req.headers.get("authorization") ?? undefined,
+    });
+    req.signal.throwIfAborted();
+    return new Response(res.bodyText ?? "", { status: res.status, headers: res.headers });
+  }
+  const probeTicket = window.synDesktop?.probeWsTicket;
+  if (probeTicket && isTicketProbe) {
+    req.signal.throwIfAborted();
+    const res = await probeTicket({
+      url: req.url,
+      authorization: req.headers.get("authorization") ?? undefined,
+    });
+    req.signal.throwIfAborted();
+    return new Response(res.bodyText ?? "", { status: res.status, headers: res.headers });
+  }
+  return desktopFetch(input, init);
+};
+
 export async function addNode(config: MachineNodeConfig, editingId?: string) {
-  const remote = makeClient(config);
+  const remote = new RemoteKernelClient(config.baseUrl, {
+    alternateUrls: config.alternateUrls,
+    token: config.token,
+    fetch: pairingProbeFetch,
+  });
   if (!(await remote.health()).ok) throw new Error("内核未就绪");
   const probe = await remote.probeConnectionWithSnapshot();
   if (!probe.ok || !probe.snapshot) {

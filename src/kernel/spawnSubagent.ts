@@ -1,5 +1,4 @@
 import { SendMessageResponse } from "../shared/protocol";
-import { httpError } from "./db";
 import { DEFAULT_PURE_LABOR_PRIMARY_MODEL, PURE_LABOR_AUTO_FULL_MODEL_ID } from "../shared/contracts/apiKeyProviders";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -15,7 +14,6 @@ export async function executeSpawnSubagent(
     creation.modelId = PURE_LABOR_AUTO_FULL_MODEL_ID;
     creation.effort ??= DEFAULT_PURE_LABOR_PRIMARY_MODEL.effort;
   }
-  if (ctx.source !== "user" && creation.permissionMode === "bypass") throw httpError(403, "子代理不能申请绕过审批");
   let projectId = creation.projectId;
   if (!projectId && creation.parentThreadId) {
     projectId = (await ctx.client.getThreadDetail(creation.parentThreadId)).thread.projectId;

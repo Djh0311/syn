@@ -1,4 +1,5 @@
 import { assessWorktreeCleanupSafety } from "../gitWorktree";
+import { isSensitiveLexicalPath } from "../../shared/sensitivePaths";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -138,7 +139,7 @@ export function resolveHome(): string {
 
 export function isSensitivePath(targetPath: string): boolean {
   const normalized = targetPath.normalize("NFKC").replaceAll("\\", "/");
-  return isCredentialPath(normalized) || /(?:^|\/)\.(?:ssh|aws|gnupg)(?:$|\/)/i.test(normalized);
+  return isCredentialPath(normalized) || isSensitiveLexicalPath(normalized);
 }
 
 export function realOrResolved(targetPath: string): string {

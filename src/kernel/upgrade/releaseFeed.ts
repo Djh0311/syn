@@ -1,3 +1,4 @@
+import { extractVerifiedArchive } from "./archiveMembers";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -8,7 +9,7 @@ import type { FleetUpgradeTargetPlatform } from "../../shared/contracts/upgradeF
 import { getAppVersion, resolveRealHome } from "../../shared/serviceUnit";
 import { assertIsolatedSshAllowed } from "../ops/io";
 import { resolveUserEnvConfig } from "../userEnvConfig";
-import { compareSemverLoose } from "./fleetJobStore";
+import { compareSemverLoose, stagedPackageRoot } from "./fleetJobStore";
 
 const execFileAsync = promisify(execFile);
 
@@ -117,7 +118,7 @@ export function resolveDefaultDataDir(): string {
 
 export function resolveStagedVersionDir(dataDir: string, version: string): string {
   const cleanVer = assertSafeVersion(version);
-  return path.join(path.resolve(dataDir), "upgrade", "staged", cleanVer);
+  return path.join(stagedPackageRoot(dataDir), cleanVer);
 }
 
 export function assertSafeHost(host: string): string {
@@ -417,23 +418,7 @@ function detectArchiveKind(filePath: string): "gzip" | "zip" | null {
 async function defaultExtractArchive(archivePath: string, stagedDir: string): Promise<boolean> {
   const kind = detectArchiveKind(archivePath);
   if (!kind) return false;
-  if (kind === "gzip") {
-    await execFileAsync("tar", ["-xzf", archivePath, "-C", stagedDir], { timeout: 60_000 });
-    return true;
-  }
-  if (process.platform === "win32") {
-    await execFileAsync(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", "Expand-Archive", "-Force", "-Path", archivePath, "-DestinationPath", stagedDir],
-      { timeout: 60_000 },
-    );
-    return true;
-  }
-  if (process.platform === "darwin") {
-    await execFileAsync("ditto", ["-xk", archivePath, stagedDir], { timeout: 60_000 });
-    return true;
-  }
-  await execFileAsync("unzip", ["-oq", archivePath, "-d", stagedDir], { timeout: 60_000 });
+  await extractVerifiedArchive(archivePath, stagedDir, kind);
   return true;
 }
 

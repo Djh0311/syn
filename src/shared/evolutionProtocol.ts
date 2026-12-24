@@ -154,9 +154,20 @@ export function buildEvolutionInboxLink(params: { briefId?: string; alertKey?: s
   return "syn://inbox";
 }
 
+export function parseRoomDeepLink(raw?: string): { roomId: string; roundId?: string } | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1024 || /[\r\n\0]/.test(trimmed)) return null;
+  const match = /(?:^|syn:\/\/\/?|#\/?)rooms\/([a-zA-Z0-9_-]+)(?:\?([^\s#]+))?/i.exec(trimmed);
+  if (!match?.[1]) return null;
+  const round = match[2] ? new URLSearchParams(match[2]).get("round")?.trim() || undefined : undefined;
+  return { roomId: match[1], ...(round ? { roundId: round } : {}) };
+}
+
 export function parseInboxDeepLink(raw: string): { isInbox: boolean; briefId?: string; alertKey?: string; itemId?: string } {
   const trimmed = (raw || "").trim();
   if (!trimmed || trimmed.length > 1024) return { isInbox: false };
+  const readItemId = (qs: URLSearchParams) => qs.get("item") || qs.get("itemId") || undefined;
   // Handle #inbox?..., #/inbox?..., syn://inbox?..., syn://inbox/?..., syn:///inbox?...
   const hashMatch = /^#\/?inbox\/?(?:\?(.*))?$/i.exec(trimmed);
   if (hashMatch) {
@@ -165,7 +176,7 @@ export function parseInboxDeepLink(raw: string): { isInbox: boolean; briefId?: s
       isInbox: true,
       briefId: qs.get("brief") || undefined,
       alertKey: qs.get("alert") || undefined,
-      itemId: qs.get("item") || undefined,
+      itemId: readItemId(qs),
     };
   }
   const synMatch = /^syn:\/\/\/?inbox\/?(?:\?(.*))?$/i.exec(trimmed);
@@ -175,7 +186,7 @@ export function parseInboxDeepLink(raw: string): { isInbox: boolean; briefId?: s
       isInbox: true,
       briefId: qs.get("brief") || undefined,
       alertKey: qs.get("alert") || undefined,
-      itemId: qs.get("item") || undefined,
+      itemId: readItemId(qs),
     };
   }
   try {
@@ -189,7 +200,7 @@ export function parseInboxDeepLink(raw: string): { isInbox: boolean; briefId?: s
         isInbox: true,
         briefId: u.searchParams.get("brief") || undefined,
         alertKey: u.searchParams.get("alert") || undefined,
-        itemId: u.searchParams.get("item") || undefined,
+        itemId: readItemId(u.searchParams),
       };
     }
   } catch {

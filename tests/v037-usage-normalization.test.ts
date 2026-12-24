@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { fixture } from "./kernelFixture";
-import { ledgerReport, ledgerRows, recordTurn } from "../src/kernel/usage/turnLedger";
+import { ledgerReport, recordTurn } from "../src/kernel/usage/turnLedger";
+import { readRequestLedger } from "../src/kernel/usage/requestLedger";
 import { captureTurnUsage, type Turn } from "../src/kernel/agent/types";
 import { cacheReadShare, turnCoverage, turnTokenCount, usageInputSummary } from "../src/shared/usageTokens";
 import { sumTurnTokens } from "../src/kernel/usage/ledgerTokens";
@@ -43,7 +44,8 @@ it("deduplicates a re-delivered receipt while preserving separate runs, independ
   recordTurn(dataDir,{...original,turnId:"turn-2"},undefined,usage);
   recordTurn(dataDir,{...original,retryCount:1},undefined,usage);
   recordTurn(dataDir,{...original,id:"independent"},undefined,usage);
-  const rows=ledgerRows(dataDir);
+  // [旧预期：ledgerRows(dataDir) → 新预期：readRequestLedger(dataDir, Date.now() + 1000).rows（避开同毫秒半开区间 time < now） → 依据：波次 2 包 2B 物理删旧]
+  const rows=readRequestLedger(dataDir, Date.now() + 1000).rows;
   expect(rows).toHaveLength(4);
   expect(ledgerReport(rows).ledger.tokens).toMatchObject({ totalTokens:400, cacheReadTokens:200, cacheHitPct:55.6, partialTurns:0 });
   const { overview, ledger }=await client.usage("24h");

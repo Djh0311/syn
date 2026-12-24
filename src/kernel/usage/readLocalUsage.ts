@@ -6,7 +6,7 @@ import { SingleflightSwrCache } from "../../infra/singleflight";
 import { usageStart } from "./aggregate";
 import { agyMetering } from "./agyMetering";
 import type { UsageRecord } from "./parsers";
-import { ledgerRows, ledgerReport, ledgerReceiptKey, observedRounds, billingStart } from "./turnLedger";
+import { ledgerReport, ledgerReceiptKey, observedRounds, billingStart, type LedgerRow } from "./turnLedger";
 import { gatewayUsageFiles, readRequestLedger, requestSessionKeys } from "./requestLedger";
 import { billingPeriodRows, pageRequestLedger } from "./requestProjection";
 import { normalizeBrandId } from "../../shared/brandCatalog";
@@ -22,7 +22,7 @@ export function clearUsageFileStamps() {
   usageStatMemo.clear();
 }
 
-export function ledgerRowsToExtraUsageRecords(rows: ReturnType<typeof ledgerRows>, threads: readonly Pick<P.ThreadRecord, "threadId" | "acpSessionId">[] = []): UsageRecord[] {
+export function ledgerRowsToExtraUsageRecords(rows: LedgerRow[], threads: readonly Pick<P.ThreadRecord, "threadId" | "acpSessionId">[] = []): UsageRecord[] {
   const sessions = new Map(threads.map(t => [t.threadId, t.acpSessionId]));
   const out: UsageRecord[] = [];
   for (const r of rows) {
@@ -178,7 +178,8 @@ export async function readLocalUsage(ctx: UsageContext, range: P.UsageRange, id?
       const computeStart = usageStart(range, computeNow);
       if (id === "agy-metering") {
         await yieldUsageLoop();
-        return agyMetering(meteringConfig, ledgerRows(dir, computeNow, 14), computeNow);
+        const { rows: meterRows } = readRequestLedger(dir, computeNow, 14);
+        return agyMetering(meteringConfig, meterRows, computeNow);
       }
       await yieldUsageLoop();
       const periodStart = subscriptions.reduce(
@@ -208,7 +209,11 @@ export async function readLocalUsage(ctx: UsageContext, range: P.UsageRange, id?
           ...summary.scanMeta,
           corruptLines: scanCorruptLines + ledgerCorruptLines,
         },
-        agyMetering: agyMetering(meteringConfig, ledgerRows(dir, computeNow, 14), computeNow),
+        agyMetering: agyMetering(
+          meteringConfig,
+          rows.filter((r) => Date.parse(r.recordedAt) >= computeNow - 14 * day),
+          computeNow,
+        ),
         ...(renewalsWarning ? { renewalsWarning } : {}),
       };
     });

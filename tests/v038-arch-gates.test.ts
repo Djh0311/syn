@@ -79,11 +79,12 @@ afterEach(() => {
 });
 
 describe("v0.3.8 verify:arch Wave 2 business-contract gates (RED -> GREEN)", () => {
-  it("real repository passes all 32 verify:arch rules with 0 violations and exact zero-slack empty-catch baselines", () => {
+  it("real repository passes all 35 verify:arch rules with 0 violations and exact zero-slack empty-catch baselines", () => {
     const res = runVerifyArch(REPO_ROOT, []);
     expect(res.ok, JSON.stringify(res.violations, null, 2)).toBe(true);
     expect(res.violations).toEqual([]);
-    expect(res.rules).toHaveLength(32);
+    // [旧预期：32 条 → 新预期：35 条 → 依据：波次 2 包 2C 底座 7 新增 3 条硬红线]
+    expect(res.rules).toHaveLength(35);
 
     const sumMap = (m: Map<string, number>) => [...m.values()].reduce((acc, n) => acc + n, 0);
     expect(sumMap(EMPTY_CATCH_FILE_CEILINGS)).toBe(EMPTY_CATCH_BASELINE_TOTAL);
@@ -735,5 +736,98 @@ describe("v0.3.8 verify:arch Wave 2 business-contract gates (RED -> GREEN)", () 
     fs.rmSync(kFile);
     fs.rmSync(iFile);
     expect(runVerifyArch(repo, ["--only=cycles"]).ok).toBe(true);
+  });
+
+  it("6. v0316 negative mutations: rejects discarded isSystemOpenSafePath, inverted canAuthorize polarity, and hand-written renderer kbSync", () => {
+    const repo = makeFixtureRepo();
+    writeRel(repo, "src/shared/sensitivePaths.ts", "export const isSensitivePath = () => false;\n");
+
+    // (a) Ignoring isSystemOpenSafePath return value (discarded check before shell.openPath) MUST fail no-unguarded-exec-or-open.
+    const openFile = writeRel(
+      repo,
+      "src/main/openGuardTest.ts",
+      [
+        'export function openOk(shell: { openPath: (p: string) => Promise<string> }, target: string) {',
+        '  if (!isSystemOpenSafePath(target)) throw new Error("unsafe");',
+        "  return shell.openPath(target);",
+        "}",
+      ].join("\n") + "\n",
+    );
+    expect(runVerifyArch(repo, ["--only=no-unguarded-exec-or-open"]).ok).toBe(true);
+
+    fs.writeFileSync(
+      openFile,
+      [
+        'export function openBad(shell: { openPath: (p: string) => Promise<string> }, target: string) {',
+        "  isSystemOpenSafePath(target);",
+        "  return shell.openPath(target);",
+        "}",
+      ].join("\n") + "\n",
+    );
+    const redDiscardedOpen = runVerifyArch(repo, ["--only=no-unguarded-exec-or-open"]);
+    expect(redDiscardedOpen.ok, "discarding isSystemOpenSafePath return value must fail").toBe(false);
+    expect(hasRule(redDiscardedOpen, "no-unguarded-exec-or-open")).toBe(true);
+
+    // (b) Inverting canAuthorize polarity (`if (canAuthorize) throw ...`) MUST fail single-sensitive-and-auth-gate.
+    const convFile = writeRel(
+      repo,
+      "src/kernel/modules/conversations.ts",
+      [
+        "export function handle(action: string, canAuthorize: boolean, resolve: () => void, httpError: (s: number, m: string) => Error) {",
+        '  if (action === "approvals") {',
+        '    if (!canAuthorize) throw httpError(403, "forbidden");',
+        "    resolve();",
+        "  }",
+        "}",
+      ].join("\n") + "\n",
+    );
+    expect(runVerifyArch(repo, ["--only=single-sensitive-and-auth-gate"]).ok).toBe(true);
+
+    fs.writeFileSync(
+      convFile,
+      [
+        "export function handle(action: string, canAuthorize: boolean, resolve: () => void, httpError: (s: number, m: string) => Error) {",
+        '  if (action === "approvals") {',
+        '    if (canAuthorize) throw httpError(403, "inverted");',
+        "    resolve();",
+        "  }",
+        "}",
+      ].join("\n") + "\n",
+    );
+    const redInvertedAuth = runVerifyArch(repo, ["--only=single-sensitive-and-auth-gate"]);
+    expect(redInvertedAuth.ok, "inverted canAuthorize polarity must fail").toBe(false);
+    expect(hasRule(redInvertedAuth, "single-sensitive-and-auth-gate")).toBe(true);
+
+    // (c) Renderer hand-writing `kbSync?: { status?: string }` MUST fail protocol-schema-ssot.
+    writeRel(
+      repo,
+      "src/shared/protocol/memory.ts",
+      'export type KbSyncStatus = "ok" | "pending" | "failed" | "skipped";\n',
+    );
+    const rendererFile = writeRel(
+      repo,
+      "src/renderer/features/chat/KbSyncConsumer.tsx",
+      [
+        'import type { KbSyncPublishResult } from "../../../shared/protocol";',
+        "export interface Resp { kbSync?: KbSyncPublishResult; }",
+      ].join("\n") + "\n",
+    );
+    expect(runVerifyArch(repo, ["--only=protocol-schema-ssot"]).ok).toBe(true);
+
+    fs.writeFileSync(
+      rendererFile,
+      "export interface Resp { kbSync?: { status?: string; detail?: string }; }\n",
+    );
+    const redKbSync = runVerifyArch(repo, ["--only=protocol-schema-ssot"]);
+    expect(redKbSync.ok, "hand-written renderer kbSync?: { status?: string } must fail").toBe(false);
+    expect(hasRule(redKbSync, "protocol-schema-ssot", /kbSync|KbSyncPublishResult/i)).toBe(true);
+
+    // R2-B11 必填字段也必须引用协议类型，运行时对象则不属于重复声明。
+    fs.writeFileSync(rendererFile, "interface Foo { kbSync: { status: string } }\n");
+    const required = runVerifyArch(repo, ["--only=protocol-schema-ssot"]);
+    expect(required.ok).toBe(false);
+    expect(hasRule(required, "protocol-schema-ssot", /kbSync|KbSyncPublishResult/i)).toBe(true);
+    fs.writeFileSync(rendererFile, 'const x = { kbSync: { status: "synced" } };\n');
+    expect(runVerifyArch(repo, ["--only=protocol-schema-ssot"]).ok).toBe(true);
   });
 });

@@ -296,6 +296,8 @@ describe("Phase 1 Wave-C clean audit regressions (P0-01, P1-01..04, P1-10, P2-09
       healthy: () => true,
       db: { notifications: () => [], threads: () => [] },
       memory: store,
+      // [旧预期：仅传 getOverview → 新预期：同时传真实 ledger，伴生文件只读一次 → 依据：波次 2 R2-B09 收件箱优先消费 ledger 单次裁决]
+      ledger,
       getOverview: () => ledger.getOverviewPayload(),
     } as never);
     const companionReads = readSpy.mock.calls.filter(([rel]) => String(rel) === `晨报/${day}.companion.json`);

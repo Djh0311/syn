@@ -31,6 +31,7 @@ const SYN_LOCAL_GOVERNED_EXCLUSIONS = new Set([
   "mutate_queue",
   "set_session_mcp",
   "send_message",
+  "send_bot_message",
   "queue_message",
   "create_thread",
   "cancel_thread",
@@ -57,6 +58,8 @@ const SYN_LOCAL_GOVERNED_EXCLUSIONS = new Set([
   // Desktop / backend binary self-replacement
   "desktop_upgrade_apply",
   "upgrade_apply",
+  "upgrade_rollback",
+  "desktop_upgrade_rollback",
   // Auth tokens & legacy meta aliases
   "issue_token",
   "revoke_token",

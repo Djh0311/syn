@@ -162,21 +162,6 @@ for (const [name, spec] of Object.entries(gatewayControlCapabilities)) commands[
 const commandSchemas = new Map<string, z.ZodObject>([...tools].map(([name, tool]) => [name, tool.schema]));
 for (const [name, { schema }] of gatewayControlTools)
   commandSchemas.set(name, schema.extend({ node: z.string().optional() }));
-const readThreadBaseSchema = commandSchemas.get("read_thread");
-if (readThreadBaseSchema) {
-  commandSchemas.set(
-    "read_thread",
-    readThreadBaseSchema.extend({
-      itemId: z.string().min(1).optional(),
-      around: z.number().int().min(0).max(30).optional(),
-      userOnly: z.boolean().optional(),
-      tail: z.number().int().positive().optional(),
-      beforeItemId: z.string().min(1).optional(),
-      maxChars: z.number().int().positive().optional(),
-    }),
-  );
-}
-
 const defaultOwnerHint = "默认归属只支持 magpie 或 external，把账号交给 Syn 必须逐个用 syn renewal set 登记。";
 const localUsage = [
   "backup run [--dest DIR]", "backup status [--dest DIR] [--verify]",

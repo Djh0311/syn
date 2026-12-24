@@ -654,6 +654,7 @@ export class MorningService {
           projectId: d.locator.projectId,
           projectName: d.locator.projectName,
           nodeId: d.locator.nodeId,
+          threadId: d.locator.threadId,
           resolveWorkspaceDir: this.resolveWorkspaceDir,
         });
         if (mut.mutated) artifactMutations[d.decisionId] = mut;
@@ -664,12 +665,35 @@ export class MorningService {
     const pendingDecisions: P.MorningDecisionItem[] =
       isHistoricalDateQuery || hasCompanionFinalized
         ? []
-        : this.overview()
-            .rows.map((r) => r.item)
-            .filter((item) => {
-              const receipt = findReceiptForOverviewItem(item, decisionReceipts);
-              return !receipt || receipt.status === "revoked" || receipt.status === "deferred";
-            });
+        : (() => {
+            const ov = this.overview();
+            const rowById = new Map(ov.rows.map((r) => [r.item.decisionId, r.item]));
+            const fileHash = hashContent(ov.text);
+            const resolver = this.ledger ?? new LedgerStore(this.store);
+            const resolved = resolver.resolveOverviewDecisionState({ overviewContent: ov.text });
+            const out: P.MorningDecisionItem[] = [];
+            for (const entry of resolved.entries) {
+              if (entry.acceptance) continue;
+              const matched = rowById.get(entry.decisionId);
+              if (matched) {
+                out.push(matched);
+                continue;
+              }
+              out.push({
+                source: "overview_md",
+                decisionId: entry.decisionId,
+                projectName: entry.ledgerItem.projectName,
+                text: entry.title,
+                relPath: "总览.md",
+                projectCardPath: projectCard(
+                  entry.ledgerItem.projectName,
+                  docs(this.store, (p) => category(p) === "key_decision").map((d) => d.relPath),
+                ),
+                currentFileHash: fileHash,
+              });
+            }
+            return out;
+          })();
     return {
       date,
       relPath,
@@ -776,7 +800,7 @@ export class MorningService {
   decide(
     input: z.infer<typeof P.MorningDecideRequest>,
     threadDelivery?: P.MorningThreadDeliveryReceipt,
-    opts?: { fromThreadSync?: boolean },
+    opts?: { fromThreadSync?: boolean; callerCanAuthorize?: boolean },
   ): Omit<P.MorningDecideResult, "auditId" | "receipt"> {
     if (input.source === "ledger") throw httpError(410, DEPRECATED_LEDGER_MESSAGE);
     const meta = resolveDecisionMeta(this.store, input, { ...opts, resolveWorkspaceDir: this.resolveWorkspaceDir });

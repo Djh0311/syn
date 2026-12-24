@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { FILE_ERROR_CODES } from "../../shared/fileLinkProtocol";
@@ -73,13 +72,7 @@ function syncMainAttachmentsToWorktree(
       continue;
     }
     if (wtBytes.equals(mainBytes)) continue;
-    const staged = writeVerifiedAttachmentFile(wtCwd, `.sync-${randomUUID()}-${savedName}`, mainBytes);
-    try {
-      fs.renameSync(staged.absPath, literalTarget);
-    } catch (err) {
-      try { fs.unlinkSync(staged.absPath); } catch (cleanupErr) { console.warn("[BotManager] staged attachment cleanup failed:", cleanupErr); }
-      throw Object.assign(httpError(500, `附件覆盖同步到工作副本失败，已中止发送：${att.name || att.relPath}`), { code: FILE_ERROR_CODES.WORKTREE_UNAVAILABLE, cause: err });
-    }
+    throw httpError(409, `工作副本附件已修改，已保留原文件，请改名后发送：${att.name || att.relPath}`);
   }
 }
 
@@ -229,7 +222,7 @@ export async function deliverBotMessageTurn(opts: {
       activeThreadId: updatedBot.activeThreadId ?? thread.threadId,
     };
     db.sql
-      .prepare("INSERT INTO idempotency_requests(thread_id, request_id, run_id, response_json, created_at) VALUES(?,?,?,?,?)")
+      .prepare("INSERT INTO idempotency_requests(thread_id, request_id, run_id, response_json, created_at) VALUES(?,?,?,?,?) ON CONFLICT(thread_id, request_id) DO UPDATE SET run_id=excluded.run_id,response_json=excluded.response_json,created_at=excluded.created_at WHERE json_extract(response_json,'$.discardedOnFailure')=1")
       .run("bot:" + id, req.requestId, runId, JSON.stringify(response), now());
     return response;
   } catch (error) {

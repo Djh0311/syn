@@ -51,7 +51,8 @@ describe("v0.2.8-S4 verify:arch 22-rule ratchet", () => {
     const result = runVerifyArch(process.cwd(), []);
     expect(result.ok).toBe(true);
     expect(result.violations).toEqual([]);
-    expect(result.rules).toHaveLength(32);
+    // [旧预期：32 条 → 新预期：35 条 → 依据：波次 2 包 2C 底座 7 新增 3 条硬红线]
+    expect(result.rules).toHaveLength(35);
     expect(result.rules).toEqual([
       "l0",
       "l1",
@@ -69,6 +70,9 @@ describe("v0.2.8-S4 verify:arch 22-rule ratchet", () => {
       "single-alert-engine",
       "no-first-run-prepare",
       "no-new-empty-catch",
+      "no-unguarded-exec-or-open",
+      "single-sensitive-and-auth-gate",
+      "protocol-schema-ssot",
       "file-size-ratchet",
       "single-writer-boundaries",
       "no-private-hardcoding",

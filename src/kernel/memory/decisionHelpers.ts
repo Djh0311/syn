@@ -5,41 +5,18 @@ import { z } from "zod";
 import * as P from "../../shared/protocol";
 import { checkSecrets } from "../../shared/redaction";
 import { RemoteHttpError, RemoteKernelClient } from "../../shared/remoteClient";
+import { isLocalNodeRef, resolvePeerNodeByIdentity } from "../../shared/nodeIdentity";
 import { httpError } from "../db";
+import { effectiveThreadCwd } from "../gitWorktree";
 import { artifactIdentityConflicts, type ArtifactBinding } from "./artifactDecisionReceipts";
 
 const CONJUNCTION_LEADING_RE = /^(?:\s*(?:以及|并且|还有|与|和|及|[、,，/／+＋&])\s*)+/;
 const CONJUNCTION_TRAILING_RE = /(?:\s*(?:以及|并且|还有|与|和|及|[、,，/／+＋&])\s*)+$/;
-const DOUBLE_NEGATION_RE =
-  /(?:不是|并非|并不|并不是|没|没有|不要|别|勿|不)(?:拒绝|不同意|不允许|取消|驳回|否决|不批|不授权|不推|不发|不行|不可以)/;
-const CONDITIONAL_CLAUSE_RE = /(?:如果|若|要是|假如|倘若|除非|万一|一旦|的话|否则|就(?!按这个办|这样)|才|则)/;
-const CLEAN_REJECT_CN_RE =
-  /^(?:(?:我|本次|这次|此次|单次|该项|这个)\s*)?(?:(?:拒绝|驳回|否决|禁止|不同意|不允许|不批准|不批|不予批准|不授权|取消授权|取消)(?:[\u4e00-\u9fa5A-Za-z0-9 _./:-]{0,16})?|(?:不要|不能|别)(?:发|推|执行|运行|调用|写入|操作|授权|批准|允许|推送|发送)(?:[\u4e00-\u9fa5A-Za-z0-9 _./:-]{0,12})?|不(?:发|推|推送|执行|发送)(?:[\u4e00-\u9fa5A-Za-z0-9 _./:-]{0,12})?|算了|不行|不可以|否)$/;
-const CLEAN_REJECT_EN_RE = /^(?:no|reject|deny|cancel|refuse)(?:\s+(?:once|this(?:\s+time)?|it|now))?$/i;
-const AUTHORIZE_INTERROGATIVE_RE =
-  /[?？]|(?:吗|呢|么)(?:[，,。.！!？?\s]|$)|(?:是否|能否|可否|能不能|好不好|行不行|要不要)/;
-const AUTHORIZE_DEFERRAL_OR_CONDITION_RE =
-  /(?:等我|暂缓|暂停|中止|停止|跳过|稍后|先不|先别|暂不|暂别|晚点|待定|再看|再说|再议|再想|再定|再决定|再(?:发|推|执行|运行|操作|放行)|另议|另行通知|搁置|延期|延迟|延后|定时|推迟|次日|明天|明早|后天|下周|下月|周末|今晚|晚上|凌晨|小时后|分钟后|天后|周[一二三四五六日天]|星期[一二三四五六日天]|讨论|先问|聊聊|如果|若|除非|要是|假如|倘若|万一|一旦|但|不过|只是|前提|条件|须先|需先|须等|需等|须待|需待|须经|需经|必须|仅在|只在|仅限周|才允许|才放行|才推|才发|才执行|为准|前先|先运行|先测|先看|先聊|听.+?(?:通知|命令|安排|消息)|看.+?(?:消息|通知|情况)|改为|等.+?(?:后|再|通过|确认|通知|给|出|完|看|说|回复|明确)|待.+?(?:确认|提供|给出|补充|完成|明确)|(?:通过|测试|成功|完成|确认|之后|以后|审批|审核|批准)(?:后|再|才|生效)|.+(?:后|之后|完|毕|好)(?:再)?(?:推送|发送|执行|运行|操作|放行|发|推)|(?:同意|允许|批准|放行|准许|确认)(?:本次|这次|此次|单次)?不(?:执行|推送|发送|运行|操作|发|推|批|允许)|好像|似乎|恐怕|有问题)/;
-const AUTHORIZE_CN_AFFIRM_RE =
-  /^(?:(?:仅)?(?:同意|允许|批准|放行|准许|确认|准了)(?:(?:本次|这次|此次|单次)?(?:推送|执行|发送|运行|操作|放行|授权|允许|确认)?|[，,\s]+(?:发吧|执行吧|推吧|办吧|按这个办|就按这个办|就这样|继续|可以|没问题|(?:仅)?允许本次(?:推送|执行|发送|运行|操作)?))|(?:可以|好的|好|行|没问题)(?:[，,\s]+(?:发吧|执行吧|推吧|办吧|按这个办|就按这个办|就这样|继续|可以|没问题|(?:仅)?允许本次(?:推送|执行|发送|运行|操作)?))?)$/;
-const AUTHORIZE_POSITIVE_ACTION_VERB =
-  "(?:立即|现在|直接)?(?:推送|发送|执行|运行|操作|写入|读取|修改|创建|删除|调用|生成|发版|上线|重启|合并|切换|安装|更新|同步|导入|导出|放行|授权|允许|访问|连接|提交|保存|应用|扣费|重抓|补抓|抓取|清理|吊销|开启|关闭|启用|禁用)";
-const AUTHORIZE_OPTION_SINGLE_ACTION_RE = new RegExp(
-  `^(?:仅)?(?:同意|允许|批准|放行|准许|确认)(?:本次|这次|此次|单次)?(?:${AUTHORIZE_POSITIVE_ACTION_VERB}[\\u4e00-\\u9fa5A-Za-z0-9 _./:-]{0,20})?$`,
-);
-const AUTHORIZE_EN_AFFIRM_RE =
-  /^(?:allow|approve|confirm|accept|yes|ok)(?:\s+(?:once|this(?:\s+time)?))?$/i;
-const SCOPE_PAREN_RE =
-  /[（(](?:仅限本次(?:请求)?|不写入长期(?:白名单|规则)|不修改长期(?:白名单|规则)|仅限本次[，,]不写入长期(?:白名单|规则))[）)]/g;
+const EXPLICIT_REJECT_LITERAL_RE =
+  /^(?:no|reject|deny|cancel|refuse|拒绝|驳回|否决|不同意|不批准|不授权|取消授权)$/i;
+const REJECT_OPTION_ID_RE = /(?:^|[-_])(?:reject|deny|cancel|refuse|no)(?:$|[-_])/i;
 const APPROVAL_ITEM_PREFIX = "approval:";
 const APPROVAL_ITEM_SEP = "@@approval:";
-
-const ARTIFACT_DEFERRAL_RE =
-  /(?:先不验收|暂不验收|晚点看|稍后再看|等我看看|暂缓|再看看|待定|[?？])/;
-const ARTIFACT_REWORK_OR_REJECT_RE =
-  /(?:不通过|未通过|没通过|不能通过|不合格|退回|打回|重做|驳回|否决|重拍|重剪|改一下|再改|调大|调小|改大|改小|修改|调整|太小|太大|不对|有问题|有误|错别字|重出)/;
-const ARTIFACT_EXPLICIT_ACCEPT_RE =
-  /^(?:(?:可以|没问题|同意|行|好的)[，,]\s*)?(?:[^不未没别勿暂先]{0,24})?(?:验收)?通过(?:[（(][^）)]*[）)])?$|^合格$/;
 
 const OVERVIEW_DEFERRAL_RE =
   /(?:暂不|先不|先别|暂别|暂缓|另议|待定|稍后|晚点|以后再定|再议|再看|再定|再决定|再说|搁置|等我|等.+?(?:再|后|确认|通知|给|出|完|看|说|回复|通过|明确)|待.+?(?:确认|提供|给出|补充|完成|明确)|先问|先聊聊|还没定|未定|先等等|等一等)/;
@@ -61,7 +38,7 @@ export interface DecisionDeliveryContext {
   nodeConfigs(): P.MachineNodeConfig[];
   nodeStatus(configs: P.MachineNodeConfig[]): Promise<{
     localNodeId: string;
-    nodes: Array<{ nodeId: string; online?: boolean; status?: string }>;
+    nodes: Array<{ nodeId: string; machineId?: string | null; online?: boolean; status?: string }>;
   }>;
 }
 
@@ -447,7 +424,23 @@ export type ProjectWorkspaceResolver = (locator: {
   projectId?: string;
   projectName?: string;
   nodeId?: string;
+  threadId?: string;
+  artifactRelPath?: string;
 }) => string | undefined;
+
+/** Resolve candidate local roots for an artifact (active thread worktree first, then project main cwd). */
+export function resolveArtifactWorkspaceRoots(
+  projectCwd: string,
+  worktree?: Parameters<typeof effectiveThreadCwd>[1],
+): string[] {
+  const roots: string[] = [];
+  if (worktree) {
+    const wtCwd = effectiveThreadCwd(projectCwd, worktree);
+    if (wtCwd && !roots.includes(wtCwd)) roots.push(wtCwd);
+  }
+  if (projectCwd && !roots.includes(projectCwd)) roots.push(projectCwd);
+  return roots;
+}
 
 /** Detect whether a local workspace artifact file was overwritten after morning finalization. */
 export function detectArtifactMutation(params: {
@@ -459,6 +452,7 @@ export function detectArtifactMutation(params: {
   projectId?: string;
   projectName?: string;
   nodeId?: string;
+  threadId?: string;
   resolveWorkspaceDir?: ProjectWorkspaceResolver;
 }): P.MorningArtifactMutation {
   const rel = params.artifactRelPath?.trim();
@@ -467,6 +461,8 @@ export function detectArtifactMutation(params: {
     projectId: params.projectId,
     projectName: params.projectName,
     nodeId: params.nodeId,
+    threadId: params.threadId,
+    artifactRelPath: rel,
   });
   if (!cwd) return { mutated: false };
   const normCwd = path.resolve(cwd);
@@ -508,33 +504,13 @@ export function detectArtifactMutation(params: {
   return { mutated: false, currentMtimeMs: stat.mtimeMs };
 }
 
-/** Detect narrow whole-sentence explicit rejection (excluding double-negations and conditional/deferred clauses). */
+/** Exact literal check for explicit rejection labels/tokens (no fuzzy Chinese free-text guessing). */
 export function isExplicitRejectionText(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed || hasAuthorizeConditionOrDeferral(trimmed)) return false;
-  const cleaned = trimmed
-    .replace(SCOPE_PAREN_RE, "")
-    .trim()
-    .replace(/[。.！!]+$/, "")
-    .trim();
-  if (!cleaned || DOUBLE_NEGATION_RE.test(cleaned) || CONDITIONAL_CLAUSE_RE.test(cleaned)) return false;
-  if (/[，,；;。！？!·]/.test(cleaned)) return false;
-  return CLEAN_REJECT_CN_RE.test(cleaned) || CLEAN_REJECT_EN_RE.test(cleaned);
+  const trimmed = text.trim().replace(/[。.！!]+$/, "").trim();
+  return Boolean(trimmed) && EXPLICIT_REJECT_LITERAL_RE.test(trimmed);
 }
 
-/** Detect conditions, prerequisites, temporal deferrals, questions, or multi-clause structures on approval text. */
-export function hasAuthorizeConditionOrDeferral(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) return true;
-  if (AUTHORIZE_INTERROGATIVE_RE.test(trimmed) || AUTHORIZE_DEFERRAL_OR_CONDITION_RE.test(trimmed)) return true;
-  const withoutScope = trimmed.replace(SCOPE_PAREN_RE, "").trim().replace(/[。.！!]+$/, "").trim();
-  if (!withoutScope) return true;
-  if (/[()（）]/.test(withoutScope)) return true;
-  if (/[。！？!；;]/.test(withoutScope) || /\.\s/.test(withoutScope)) return true;
-  return false;
-}
-
-/** Detect deferral-only answers (no affirmative decision segment) across single/compound overview & direction replies. */
+/** Detect deferral-only answers (no affirmative decision segment) across overview & direction replies. */
 export function isDeferralOnlyAnswer(answerText: string): boolean {
   const trimmed = answerText.trim();
   if (!trimmed) return false;
@@ -549,85 +525,64 @@ export function isDeferralOnlyAnswer(answerText: string): boolean {
   return hasDeferral && !hasAffirmative;
 }
 
-function isUnconditionalAuthorizeOptionText(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed || hasAuthorizeConditionOrDeferral(trimmed)) return false;
-  if (isExplicitRejectionText(trimmed) || DOUBLE_NEGATION_RE.test(trimmed)) return false;
-  const cleaned = trimmed
-    .replace(SCOPE_PAREN_RE, "")
-    .replace(/^推荐[：:\s]*/, "")
-    .trim()
-    .replace(/[。.！!]+$/, "")
-    .trim();
-  if (!cleaned) return false;
-  if (AUTHORIZE_EN_AFFIRM_RE.test(cleaned) || AUTHORIZE_CN_AFFIRM_RE.test(cleaned)) return true;
-  if (/[，,；;。！？!·]/.test(cleaned) || CONDITIONAL_CLAUSE_RE.test(cleaned)) return false;
-  return AUTHORIZE_OPTION_SINGLE_ACTION_RE.test(cleaned);
-}
-
-/** Classify free-text input on an `authorize_once` card into 3 states: confirmed, rejected, or deferred. */
+/**
+ * Policy 3A: Free-text input on an `authorize_once` card NEVER auto-grants `allow_once`.
+ * Only explicit literal rejection returns `"rejected"`; everything else is conservatively deferred.
+ */
 export function classifyAuthorizeOnceFreeText(text: string): "confirmed" | "rejected" | "deferred" {
-  const trimmed = text.trim();
-  if (!trimmed) return "deferred";
-  if (hasAuthorizeConditionOrDeferral(trimmed)) return "deferred";
-  if (DOUBLE_NEGATION_RE.test(trimmed) || CONDITIONAL_CLAUSE_RE.test(trimmed)) return "deferred";
-  if (isExplicitRejectionText(trimmed)) return "rejected";
-  const cleaned = trimmed
-    .replace(SCOPE_PAREN_RE, "")
-    .replace(/^推荐[：:\s]*/, "")
-    .replace(/^不改了[，,]\s*/, "")
-    .trim()
-    .replace(/[。.！!]+$/, "")
-    .trim();
-  if (!cleaned || cleaned.length > 48) return "deferred";
-  if (AUTHORIZE_EN_AFFIRM_RE.test(cleaned) || AUTHORIZE_CN_AFFIRM_RE.test(cleaned)) return "confirmed";
-  return "deferred";
+  return isExplicitRejectionText(text) ? "rejected" : "deferred";
 }
 
-/** Classify an `authorize_once` option button into 3 states, guarding both label & decisionText even on `confirmed`. */
+/**
+ * Policy 3A: Structured option buttons on an `authorize_once` card rely strictly on explicit `resolution`
+ * (never guessing confirmation from Chinese free-text copy).
+ */
 export function classifyAuthorizeOnceOption(
   opt: Pick<P.MorningDecisionOption, "optionId" | "label" | "decisionText" | "resolution">,
 ): "confirmed" | "rejected" | "deferred" {
   if (opt.resolution === "deferred") return "deferred";
   if (opt.resolution === "rejected") return "rejected";
   if (opt.resolution === "confirmed") {
-    if (isExplicitRejectionText(opt.label) || isExplicitRejectionText(opt.decisionText)) {
-      throw httpError(400, "授权选项 resolution 与文案拒绝意图冲突");
+    if (
+      REJECT_OPTION_ID_RE.test(opt.optionId) ||
+      isExplicitRejectionText(opt.label) ||
+      isExplicitRejectionText(opt.decisionText)
+    ) {
+      throw httpError(400, "授权选项 resolution 与拒绝标识冲突");
     }
-    if (isUnconditionalAuthorizeOptionText(opt.label) && isUnconditionalAuthorizeOptionText(opt.decisionText)) {
-      return "confirmed";
-    }
-    return "deferred";
+    return "confirmed";
   }
-  const hasDeferral = hasAuthorizeConditionOrDeferral(opt.label) || hasAuthorizeConditionOrDeferral(opt.decisionText);
-  const hasReject =
+  if (
+    REJECT_OPTION_ID_RE.test(opt.optionId) ||
     isExplicitRejectionText(opt.label) ||
-    isExplicitRejectionText(opt.decisionText) ||
-    /(?:^|[-_])(?:reject|deny|cancel|refuse|no)(?:$|[-_])/i.test(opt.optionId);
-  const labelOk = isUnconditionalAuthorizeOptionText(opt.label);
-  const textOk = isUnconditionalAuthorizeOptionText(opt.decisionText);
-  if (hasReject && (labelOk || textOk)) {
-    throw httpError(400, "授权选项文案同时包含允许与拒绝语义冲突");
+    isExplicitRejectionText(opt.decisionText)
+  ) {
+    return "rejected";
   }
-  if (hasDeferral) return "deferred";
-  if (hasReject) return "rejected";
-  if (labelOk && textOk) return "confirmed";
   return "deferred";
 }
 
-/** Classify artifact acceptance/rejection text without ever defaulting unknown remarks to pass. */
+/**
+ * Policy 3A: Free-text fallback on artifact cards NEVER auto-accepts an artifact.
+ * Acceptance/rejection must come from explicit `accept_artifact` / `reject_artifact` buttons.
+ */
 export function classifyArtifactVerdict(text: string): "accept" | "reject" | "ambiguous" {
-  const trimmed = text.trim();
-  if (!trimmed) return "ambiguous";
-  const cleaned = trimmed
-    .replace(/(?:无需|不用|不必|不需要)(?:再)?(?:修改|调整|重做|重拍|重剪)/g, "")
-    .replace(/[，,；;。.！!]+$/, "")
-    .trim();
-  if (!cleaned) return "ambiguous";
-  if (ARTIFACT_REWORK_OR_REJECT_RE.test(cleaned) || isExplicitRejectionText(cleaned)) return "reject";
-  if (ARTIFACT_DEFERRAL_RE.test(cleaned)) return "ambiguous";
-  if (ARTIFACT_EXPLICIT_ACCEPT_RE.test(cleaned)) return "accept";
+  if (isExplicitRejectionText(text)) return "reject";
   return "ambiguous";
+}
+
+/**
+ * Guard explicit `accept_artifact` calls carrying unmatched free-text `userVerbatim`
+ * so revision comments submitted without structured confirmation are deferred as notes.
+ */
+export function resolveArtifactKindDecision(
+  input: Pick<z.infer<typeof P.MorningDecideRequest>, "kind" | "decision" | "userVerbatim" | "resolution">,
+  hasMatchedOption: boolean,
+): { kind?: "accept_artifact" | "reject_artifact"; deferFreeText?: boolean } {
+  if (input.kind === "accept_artifact" && !hasMatchedOption && input.resolution !== "confirmed" && input.userVerbatim?.trim()) {
+    return { deferFreeText: true };
+  }
+  return input.kind === "accept_artifact" || input.kind === "reject_artifact" ? { kind: input.kind } : {};
 }
 
 /** Compare two artifact version labels (e.g. `v2` vs `v1`). Returns 1, -1, 0, or null. */
@@ -1050,6 +1005,7 @@ export async function deliverDecisionToWaitingThread(
   input: z.infer<typeof P.MorningDecideRequest>,
   receipt: P.MorningDecisionReceipt,
   hints?: DecisionDeliveryHints,
+  opts?: { callerCanAuthorize?: boolean },
 ): Promise<P.MorningThreadDeliveryReceipt> {
   if (receipt.status === "deferred" || input.resolution === "deferred" || hints?.effectiveResolution === "deferred") {
     return { attempted: false, delivered: false, skippedReason: "not_waiting" };
@@ -1081,45 +1037,56 @@ export async function deliverDecisionToWaitingThread(
       : input.resolution ?? receipt.resolution ?? (directFree && directFree !== "deferred" ? directFree : undefined);
   const effectiveResolution: "confirmed" | "rejected" | undefined =
     rawResolution === "confirmed" || rawResolution === "rejected" ? rawResolution : undefined;
+  if (isApprovalDecision && (effectiveResolution === "confirmed" || effectiveResolution === "rejected") && opts?.callerCanAuthorize === false) {
+    throw httpError(403, "请由本人在桌面端审批");
+  }
 
-  if (targetNodeId !== ctx.machine.machineId) {
-    const configs = ctx.nodeConfigs();
-    const nodeCfg = configs.find((n) => n.nodeId === targetNodeId);
-    if (!nodeCfg) return { attempted: false, delivered: false, nodeId: targetNodeId, threadId: targetThreadId, skippedReason: "offline" };
-    let isOnline = false;
+  const configs = ctx.nodeConfigs();
+  const localNodeId = configs.find((n) => n.isLocal)?.nodeId;
+  const isTargetLocal = isLocalNodeRef(targetNodeId, { machineId: ctx.machine.machineId, nodeId: localNodeId });
+  if (!isTargetLocal) {
+    let statusNodes: Array<{ nodeId: string; machineId?: string | null; online?: boolean; status?: string }> = [];
     try {
       const statusRes = await ctx.nodeStatus(configs);
-      const entry = statusRes.nodes.find((n) => n.nodeId === targetNodeId);
-      isOnline = Boolean(entry && (entry.online === true || entry.status === "online"));
+      statusNodes = statusRes.nodes;
     } catch (err) {
       console.warn("[decisionCoordinator] 远端节点状态检查失败:", targetNodeId, err);
     }
-    if (!isOnline) return { attempted: false, delivered: false, nodeId: targetNodeId, threadId: targetThreadId, skippedReason: "offline" };
-    try {
-      const client = new RemoteKernelClient(nodeCfg.baseUrl, { token: nodeCfg.token });
-      const detail = await client.getThreadDetail(targetThreadId, undefined, { tail: 50 });
-      let items = detail.items;
-      if (guards.sourceItemId && detail.hasMoreBefore === true && !hasItemInList(items, guards.sourceItemId)) {
-        const anchored = await client.getThreadDetail(targetThreadId, undefined, { itemId: guards.sourceItemId, around: 5 });
-        if (anchored.anchorPresent !== false && hasItemInList(anchored.items, guards.sourceItemId)) {
-          const seen = new Set(anchored.items.map((it) => it.itemId));
-          items = [...anchored.items, ...detail.items.filter((it) => !seen.has(it.itemId))];
+    const matched = resolvePeerNodeByIdentity(configs, statusNodes, targetNodeId);
+    const nodeCfg = matched?.node;
+    if (!nodeCfg) return { attempted: false, delivered: false, nodeId: targetNodeId, threadId: targetThreadId, skippedReason: "offline" };
+    if (isLocalNodeRef(nodeCfg.nodeId, { machineId: ctx.machine.machineId, nodeId: localNodeId })) {
+      // Matched back to local machine via identity; deliver in-process below.
+    } else {
+      const entry = matched?.status;
+      const isOnline = Boolean(entry && (entry.online === true || entry.status === "online"));
+      if (!isOnline) return { attempted: false, delivered: false, nodeId: targetNodeId, threadId: targetThreadId, skippedReason: "offline" };
+      try {
+        const client = new RemoteKernelClient(nodeCfg.baseUrl, { token: nodeCfg.token });
+        const detail = await client.getThreadDetail(targetThreadId, undefined, { tail: 50 });
+        let items = detail.items;
+        if (guards.sourceItemId && detail.hasMoreBefore === true && !hasItemInList(items, guards.sourceItemId)) {
+          const anchored = await client.getThreadDetail(targetThreadId, undefined, { itemId: guards.sourceItemId, around: 5 });
+          if (anchored.anchorPresent !== false && hasItemInList(anchored.items, guards.sourceItemId)) {
+            const seen = new Set(anchored.items.map((it) => it.itemId));
+            items = [...anchored.items, ...detail.items.filter((it) => !seen.has(it.itemId))];
+          }
         }
+        return await deliverToCheckedThread(nodeCfg.nodeId, targetThreadId, input, isApprovalDecision, effectiveResolution, guards, {
+          archived: detail.thread.archived,
+          pq: detail.pendingQuestion,
+          approvals: detail.pendingApprovals,
+          items,
+          answerQuestion: (payload) => client.answerQuestion(targetThreadId, payload),
+          resolveApproval: (approvalId, payload) => client.resolveApproval(targetThreadId, approvalId, payload),
+        });
+      } catch (err) {
+        if (err instanceof RemoteHttpError && err.status === 404) {
+          return { attempted: false, delivered: false, nodeId: targetNodeId, threadId: targetThreadId, skippedReason: "no_thread" };
+        }
+        console.warn("[decisionCoordinator] 远端原对话投递失败:", targetNodeId, targetThreadId, err);
+        return { attempted: false, delivered: false, nodeId: targetNodeId, threadId: targetThreadId, skippedReason: "offline" };
       }
-      return await deliverToCheckedThread(targetNodeId, targetThreadId, input, isApprovalDecision, effectiveResolution, guards, {
-        archived: detail.thread.archived,
-        pq: detail.pendingQuestion,
-        approvals: detail.pendingApprovals,
-        items,
-        answerQuestion: (payload) => client.answerQuestion(targetThreadId, payload),
-        resolveApproval: (approvalId, payload) => client.resolveApproval(targetThreadId, approvalId, payload),
-      });
-    } catch (err) {
-      if (err instanceof RemoteHttpError && err.status === 404) {
-        return { attempted: false, delivered: false, nodeId: targetNodeId, threadId: targetThreadId, skippedReason: "no_thread" };
-      }
-      console.warn("[decisionCoordinator] 远端原对话投递失败:", targetNodeId, targetThreadId, err);
-      return { attempted: false, delivered: false, nodeId: targetNodeId, threadId: targetThreadId, skippedReason: "offline" };
     }
   }
 

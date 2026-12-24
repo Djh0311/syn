@@ -204,8 +204,6 @@ export function buildOfflineCapabilityCatalogSummary(args: Record<string, unknow
   };
 }
 
-const TOOLBOX_NAME_RESOLVABLE = new Set(["run_tool", "start_tool", "stop_tool", "read_tool_logs"]);
-
 export async function listMcpTools(
   resolveTarget: typeof resolveDoctorTarget = resolveDoctorTarget,
 ) {
@@ -247,38 +245,6 @@ export async function listMcpTools(
   }
 }
 
-async function resolveToolboxArgs(
-  name: string,
-  args: Record<string, unknown>,
-): Promise<Record<string, unknown>> {
-  if (!TOOLBOX_NAME_RESOLVABLE.has(name)) return args;
-  const raw = typeof args.toolId === "string" && args.toolId.trim()
-    ? args.toolId.trim()
-    : typeof args.name === "string" && args.name.trim()
-      ? args.name.trim()
-      : "";
-  if (!raw) return args;
-  // Already a UUID -> use directly without extra round-trip
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw)) return args;
-  try {
-    const { client } = await resolveDoctorTarget({}, undefined, "mcp");
-    if (typeof (client as { listTools?: unknown }).listTools !== "function") return args;
-    const toolsList = await client.listTools();
-    const needle = raw.toLowerCase();
-    const exact = toolsList.find((t) => t.toolId === raw || t.name.toLowerCase() === needle);
-    const fuzzy = exact ?? (() => {
-      const matches = toolsList.filter((t) => t.name.toLowerCase().includes(needle));
-      return matches.length === 1 ? matches[0] : undefined;
-    })();
-    if (!fuzzy) return args;
-    const next: Record<string, unknown> = { ...args, toolId: fuzzy.toolId };
-    delete next.name;
-    return next;
-  } catch {
-    return args;
-  }
-}
-
 const send = (frame: object) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
 export async function handle(line: string) {
   let req;
@@ -299,8 +265,7 @@ export async function handle(line: string) {
   try {
     const name=z.string().parse(req.params?.name);
     const {idempotencyKey,gavelTicketId,...rawArgs}=z.record(z.string(),z.unknown()).parse(req.params?.arguments ?? {});
-    const resolvedArgs = await resolveToolboxArgs(name, rawArgs);
-    const args = stampMessageInvocationInput(name, resolvedArgs, "mcp");
+    const args = stampMessageInvocationInput(name, rawArgs, "mcp");
     let result: unknown;
     try {
       result = await invoke(name,args,"mcp",{idempotencyKey:z.string().optional().parse(idempotencyKey),gavelTicketId:z.string().optional().parse(gavelTicketId)});

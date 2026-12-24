@@ -1,3 +1,4 @@
+import { persistQueue } from "./agent/queueJournal";
 import fs from "node:fs";
 import path from "node:path";
 import { BotBindings, type BotBindingMeta } from "./bots/bindings";
@@ -667,6 +668,12 @@ export class BotManager {
       .get("bot:" + id, requestId);
     if (row) {
       const saved = JSON.parse(String(row.response_json)) as SendBotMessageResponse;
+      if (saved.queued) {
+        const receipt = this.lookupDispatchReceipt(id, requestId);
+        if (!receipt?.found) return;
+        saved.queued = receipt.queued;
+      }
+      if ("discardedOnFailure" in saved && saved.discardedOnFailure) return;
       const liveBot = this.findBot(id);
       const liveThread = this.findThread(saved.thread.threadId);
       return {
@@ -711,7 +718,15 @@ export class BotManager {
           thread?: { threadId?: string };
           threadId?: string;
           queued?: boolean;
+          discardedOnFailure?: boolean;
         };
+        if (parsed.discardedOnFailure) {
+          const forget = this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?");
+          forget.run("bot:" + botId, cleanReqId);
+          const tid = parsed.thread?.threadId ?? parsed.threadId;
+          if (tid) forget.run(tid, cleanReqId);
+          return { found: false, droppedFromQueue: true };
+        }
         threadId = parsed.thread?.threadId ?? parsed.threadId ?? null;
         queued = Boolean(parsed.queued);
       } catch (err) {
@@ -826,7 +841,7 @@ export class BotManager {
 
   private async sendMessageInner(id: string, req: SendBotMessageRequest, trace?: TraceContext): Promise<SendBotMessageResponse> {
     const configured = this.get(id);
-    this.checkEntry(configured.entryId, configured.mode, id);
+    this.checkEntry(req.entryId ?? configured.entryId, configured.mode, id);
     const saved = this.recalled(id, req.requestId);
     if (saved) return saved;
     this.assertEnabled(id);
@@ -834,24 +849,24 @@ export class BotManager {
       throw httpError(409, "当前后台不支持在发送时设置助手权限");
     if (this.isMaintaining(id)) {
       if (req.permissionMode) throw httpError(409, "维护期间不能修改助手权限，请等本轮结束后再发送");
-      if (req.delivery === "steer") {
-        await this.waitMaintenance(id);
-      } else {
-        const queue = this.queues.get(id);
-        if (!queue) {
-          await this.waitMaintenance(id);
-          return this.sendMessageInner(id, req, trace);
+      const queue = this.queues.get(id);
+      if (queue && req.delivery !== "steer") {
+        this.checkExpectedThread(configured, req);
+        const deduplicated = queue.deliveries.has(req.requestId);
+        if (!deduplicated) {
+          const maintenance = { botId: id, requestId: req.requestId };
+          const dir = path.dirname(this.root);
+          persistQueue(dir, queue.thread.threadId, [{ req, runId: trace?.runId ?? req.requestId }], maintenance);
+          const delivery = this.serialThread(queue.thread.threadId, async () => {
+            await this.deliverOnThread(id, queue.thread.threadId, req, false, undefined, trace);
+            persistQueue(dir, queue.thread.threadId, [], maintenance);
+          });
+          queue.deliveries.set(req.requestId, delivery);
         }
-      const deduplicated = queue.deliveries.has(req.requestId);
-      if (!deduplicated) {
-        const delivery = this.serialThread(queue.thread.threadId, () =>
-          this.deliverOnThread(id, queue.thread.threadId, req, false, undefined, trace),
-        ).then(() => {});
-        queue.deliveries.set(req.requestId, delivery);
+        return { bot: configured, thread: queue.thread, runId: trace?.runId ?? req.requestId, queued: true, steered: false, deduplicated, activeThreadId: configured.activeThreadId ?? queue.thread.threadId };
       }
-        const bot = this.get(id);
-        return { bot, thread: queue.thread, runId: req.requestId, queued: true, steered: false, deduplicated, activeThreadId: bot.activeThreadId ?? queue.thread.threadId };
-      }
+      await this.waitMaintenance(id);
+      if (this.isMaintaining(id)) throw httpError(409, "助手仍在维护，请稍后重试");
     }
     const target = await this.resolveOrCreatePrimaryThread(id, req);
     if ("early" in target) return target.early;
@@ -861,17 +876,23 @@ export class BotManager {
     );
   }
 
+  private checkExpectedThread(bot: BotRecord, req: SendBotMessageRequest) {
+    if (req.expectedThreadId !== undefined && req.expectedThreadId !== bot.activeThreadId)
+      throw httpError(409, "助手会话已切换，请刷新并确认目标会话后再发送");
+  }
+
   private async resolveOrCreatePrimaryThread(
     id: string,
     req: SendBotMessageRequest,
   ): Promise<{ early: SendBotMessageResponse } | { thread: ThreadRecord; appliedPermission: boolean }> {
     return this.serialBotState(id, async () => {
       const configured = this.get(id);
-      this.checkEntry(configured.entryId, configured.mode, id);
+      this.checkEntry(req.entryId ?? configured.entryId, configured.mode, id);
       const saved = this.recalled(id, req.requestId);
       if (saved) return { early: saved };
       this.assertEnabled(id);
       const bot = this.get(id);
+      this.checkExpectedThread(bot, req);
       let thread = this.findThread(bot.activeThreadId);
       if (thread && bot.mode === "oneshot") {
         const canSteerOneshot =
@@ -936,13 +957,21 @@ export class BotManager {
     trace?: TraceContext,
   ): Promise<SendBotMessageResponse> {
     const configured = this.get(id);
-    this.checkEntry(configured.entryId, configured.mode, id);
+    this.checkEntry(req.entryId ?? configured.entryId, configured.mode, id);
     const saved = this.recalled(id, req.requestId);
     if (saved) return saved;
     this.assertEnabled(id);
     const bot = this.get(id);
     const thread = this.findThread(threadId);
-    if (!thread || thread.archived || thread.status === "load_error") return this.sendMessageInner(id, req, trace);
+    if (!appliedPermission) this.checkExpectedThread(bot, req);
+    if (!thread || thread.archived || thread.status === "load_error") {
+      if (req.expectedThreadId) throw httpError(409, "助手会话已失效，请刷新后重试");
+      const next = await this.resolveOrCreatePrimaryThread(id, req);
+      if ("early" in next) return next.early;
+      if (next.thread.threadId === threadId) throw httpError(409, "助手会话暂不可用");
+      return this.serialThread(next.thread.threadId, () =>
+        this.deliverOnThread(id, next.thread.threadId, req, next.appliedPermission, (next.thread as ThreadRecord & { worktree?: WorktreeMeta }).worktree, trace));
+    }
     if (
       !appliedPermission &&
       req.openingDocs &&

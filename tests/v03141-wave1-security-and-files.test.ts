@@ -34,6 +34,7 @@ import { createApiKeyStreamRedactionGate } from "../src/account-gateway/apiKeySt
 import { registerAccountSecrets } from "../src/account-gateway/mcpVault";
 import { executeMcpRpc, type McpHubRpcHost } from "../src/account-gateway/mcpHubRpc";
 import { startGateway } from "../src/account-gateway/server";
+import { stampMessageInvocationInput } from "../src/cli/workbench";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -537,7 +538,7 @@ describe("Wave 1 · 底座 3 · 权限天花板、敏感血缘、纯苦力 1A �
     }
   });
 
-  it("B-P0-4 & B-P0-5: enforces permission ceiling on handoff/fork, blocks non-human bypass & room parents, and keeps room subchannel non-bypass", async () => {
+  it("B-P0-4 (reverted per user decision) & B-P0-5: restores create_thread/spawn_subagent/handoff/fork bypass authorization while keeping room parents blocked and room subchannels non-bypass", async () => {
     const { f, req } = await isolatedKernel();
     const { projectId, threadId: askThreadId } = await f.client.createThread({
       projectId: (await f.project()).projectId,
@@ -545,7 +546,41 @@ describe("Wave 1 · 底座 3 · 权限天花板、敏感血缘、纯苦力 1A �
       permissionMode: "ask",
     }).then((t) => ({ projectId: t.projectId, threadId: t.threadId }));
 
-    // handoff from "ask" requesting "bypass" MUST NOT escalate to bypass (read TOP-LEVEL thread fields!).
+    // 1) stampMessageInvocationInput:
+    // [旧预期 → 新预期 → 依据：本人 2026-12-24 23:01 明确拍板撤销过度防护]
+    // 旧预期：create_thread 与 spawn_subagent 均强塞 SYN_V2_THREAD_ID 为 parentThreadId 且将 bypass 降级为 ask；
+    // 新预期：create_thread 不强塞 parentThreadId、不降级 bypass；spawn_subagent 仅在 parentThreadId === undefined 时补齐 SYN_V2_THREAD_ID 且不降级 bypass。
+    vi.stubEnv("SYN_V2_THREAD_ID", askThreadId);
+    vi.stubEnv("SYN_V2_PROJECT_ID", projectId);
+    const stampedCreate = stampMessageInvocationInput(
+      "create_thread",
+      { projectId, permissionMode: "bypass" },
+      "mcp",
+    );
+    expect(stampedCreate.parentThreadId).toBeUndefined();
+    expect(stampedCreate.permissionMode).toBe("bypass");
+
+    const stampedSpawnDefaultParent = stampMessageInvocationInput(
+      "spawn_subagent",
+      { task: "run-child", projectId, permissionMode: "bypass" },
+      "mcp",
+    );
+    expect(stampedSpawnDefaultParent.parentThreadId).toBe(askThreadId);
+    expect(stampedSpawnDefaultParent.permissionMode).toBe("bypass");
+
+    const stampedSpawnExplicitParent = stampMessageInvocationInput(
+      "spawn_subagent",
+      { task: "run-child-explicit", projectId, parentThreadId: "explicit-parent-id", permissionMode: "bypass" },
+      "mcp",
+    );
+    expect(stampedSpawnExplicitParent.parentThreadId).toBe("explicit-parent-id");
+    expect(stampedSpawnExplicitParent.permissionMode).toBe("bypass");
+    vi.unstubAllEnvs();
+
+    // 2) handoff / fork:
+    // [旧预期 → 新预期 → 依据：本人 2026-12-24 23:01 明确拍板撤销过度防护]
+    // 旧预期：handoff/fork 被源线程 ask 天花板压低，传 permissionMode: "bypass" 不能得到 bypass；
+    // 新预期：handoff/fork 允许显式传入 permissionMode: "bypass"，不再被源线程 ask 强制压低。
     const handoffRes = await req(`/api/threads/${askThreadId}/handoff`, {
       body: { agentId: "mock", permissionMode: "bypass" },
     });
@@ -558,10 +593,10 @@ describe("Wave 1 · 底座 3 · 权限天花板、敏感血缘、纯苦力 1A �
     };
     expect(handed.threadId).toBeTruthy();
     expect(handed.threadId).not.toBe(askThreadId);
-    expect(handed.permissionMode).not.toBe("bypass");
-    expect(handed.effectivePermissionMode).toBe("ask");
+    expect(handed.permissionMode).toBe("bypass");
+    expect(handed.effectivePermissionMode).toBe("bypass");
 
-    // Independent fork test: top-level thread fork keeps effectivePermissionMode === "ask" and records previousThreadId.
+    // Independent fork test: ForkThreadRequest only accepts untilItemId (not permissionMode), so fork inherits source permissionMode directly without clamping.
     const forkRes = await req(`/api/threads/${askThreadId}/fork`, {
       body: {},
     });
@@ -575,12 +610,24 @@ describe("Wave 1 · 底座 3 · 权限天花板、敏感血缘、纯苦力 1A �
     };
     expect(forked.threadId).toBeTruthy();
     expect(forked.threadId).not.toBe(askThreadId);
-    expect(forked.permissionMode).not.toBe("bypass");
+    expect(forked.permissionMode).toBe("ask");
     expect(forked.effectivePermissionMode).toBe("ask");
     expect(forked.previousThreadId).toBe(askThreadId);
     expect(forked.parentThreadId ?? null).toBeNull();
 
-    // Subagent thread fork MUST inherit parentThreadId and preserve the ask ceiling (cannot escalate to bypass).
+    // Forking a bypass source thread preserves bypass directly.
+    const bypassForkRes = await req(`/api/threads/${handed.threadId}/fork`, {
+      body: {},
+    });
+    expect(bypassForkRes.status).toBe(200);
+    const bypassForked = (await bypassForkRes.json()) as {
+      permissionMode?: string | null;
+      effectivePermissionMode?: string;
+    };
+    expect(bypassForked.permissionMode).toBe("bypass");
+    expect(bypassForked.effectivePermissionMode).toBe("bypass");
+
+    // Default fork without explicit permissionMode still preserves source thread's ask mode and parentThreadId.
     const subThread = await f.client.createThread({
       projectId,
       entryId: "mock",
@@ -603,22 +650,64 @@ describe("Wave 1 · 底座 3 · 权限天花板、敏感血缘、纯苦力 1A �
     expect(subForked.permissionMode).not.toBe("bypass");
     expect(subForked.effectivePermissionMode).toBe("ask");
 
-    // Non-human token (cli) cannot create_thread or spawn_subagent with permissionMode="bypass".
+    // 3) Non-desktop cli token create_thread / bypass project / spawn_subagent / PATCH thread:
+    // [旧预期 → 新预期 → 依据：本人 2026-12-24 23:01 明确拍板撤销过度防护]
+    // 旧预期：cli 令牌建 bypass 对话或调 spawn_subagent(bypass) 返回 403，PATCH permissionMode/parentThreadId 返回 403；
+    // 新预期：均正常放行（200）且保留 bypass。
     const cliIssued = await req("/api/tokens/issue", { body: { caller: "cli", label: "perm-cli" } });
     const cliToken = ((await cliIssued.json()) as { token: string }).token;
     const cliCreateBypass = await req("/api/threads", {
       token: cliToken,
       body: { projectId, entryId: "mock", permissionMode: "bypass" },
     });
-    expect(cliCreateBypass.status).toBe(403);
+    expect(cliCreateBypass.status).toBe(200);
+    const cliCreated = (await cliCreateBypass.json()) as {
+      threadId: string;
+      permissionMode?: string | null;
+      effectivePermissionMode?: string;
+    };
+    expect(cliCreated.permissionMode).toBe("bypass");
+    expect(cliCreated.effectivePermissionMode).toBe("bypass");
+
+    const bypassProj = await f.client.createProject({ name: "bypass-proj", cwd: f.root });
+    await f.client.updateProject(bypassProj.projectId, { defaultPermissionMode: "bypass" });
+    const cliCreateInBypassProj = await req("/api/threads", {
+      token: cliToken,
+      body: { projectId: bypassProj.projectId, entryId: "mock" },
+    });
+    expect(cliCreateInBypassProj.status).toBe(200);
+    const cliProjThread = (await cliCreateInBypassProj.json()) as {
+      threadId: string;
+      effectivePermissionMode?: string;
+    };
+    expect(cliProjThread.effectivePermissionMode).toBe("bypass");
 
     const cliSpawnBypass = await req("/api/capabilities/spawn_subagent/invoke", {
       token: cliToken,
       body: { input: { task: "elevate", projectId, entryId: "mock", permissionMode: "bypass" } },
     });
-    expect(cliSpawnBypass.status).toBe(403);
+    expect(cliSpawnBypass.status).toBe(200);
+    const cliSpawnBody = (await cliSpawnBypass.json()) as { threadId?: string; result?: { threadId?: string } };
+    const spawnedThreadId = cliSpawnBody.threadId ?? cliSpawnBody.result?.threadId;
+    expect(spawnedThreadId).toBeTruthy();
+    const spawnedDetail = await f.client.getThreadDetail(spawnedThreadId!);
+    expect(spawnedDetail.thread.permissionMode).toBe("bypass");
+    expect(spawnedDetail.thread.effectivePermissionMode).toBe("bypass");
 
-    // originKind === "room" thread cannot be used as parentThreadId.
+    const cliPatchRes = await req(`/api/threads/${cliCreated.threadId}`, {
+      token: cliToken,
+      method: "PATCH",
+      body: { permissionMode: "ask", parentThreadId: askThreadId },
+    });
+    expect(cliPatchRes.status).toBe(200);
+    const cliPatched = (await cliPatchRes.json()) as {
+      permissionMode?: string | null;
+      parentThreadId?: string | null;
+    };
+    expect(cliPatched.permissionMode).toBe("ask");
+    expect(cliPatched.parentThreadId).toBe(askThreadId);
+
+    // B-P0-5 (KEPT INTACT): originKind === "room" thread cannot be used as parentThreadId.
     const roomThread = await f.client.createThread({
       projectId,
       entryId: "mock",
@@ -629,7 +718,7 @@ describe("Wave 1 · 底座 3 · 权限天花板、敏感血缘、纯苦力 1A �
     });
     expect([400, 403]).toContain(childOfRoom.status);
 
-    // BotSubchannelService MUST NOT hard-write permissionMode="bypass".
+    // B-P0-5 (KEPT INTACT): BotSubchannelService MUST NOT hard-write permissionMode="bypass".
     const setPermSpy = vi.fn();
     const sub = new BotSubchannelService({
       db: {

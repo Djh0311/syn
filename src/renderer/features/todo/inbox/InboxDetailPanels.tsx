@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { AlertTriangle, Bell, Check, MessageSquarePlus, Shield, Sparkles, X } from "lucide-react";
 import { formatTime } from "../../../../shared/format";
-import type { GavelTicket } from "../../../../shared/protocol";
+import type { GavelTicket, KbSyncPublishResult } from "../../../../shared/protocol";
 import type { NodeEntry, UnifiedInboxItem } from "../../../store/unifiedInbox";
 import * as wb from "../../../store/workbenchStore";
 import { ApprovalCard } from "../../../widgets/ChatCore/ChatTranscript";
@@ -215,7 +215,7 @@ function DecisionCard({
     text: string,
     opts?: { highRiskConfirmed?: boolean; resolution?: "deferred" },
   ) => Promise<{
-    kbSync?: { status?: string; detail?: string };
+    kbSync?: KbSyncPublishResult;
     auditId?: string;
     decisionReceipt?: { status?: string; userVerbatim?: string; decisionText?: string };
   } | unknown>;
@@ -228,7 +228,7 @@ function DecisionCard({
   const [highRiskPending, setHighRiskPending] = useState<{ text: string; reason: string } | null>(null);
 
   type SubmitRes = {
-    kbSync?: { status?: string; detail?: string };
+    kbSync?: KbSyncPublishResult;
     auditId?: string;
     decisionReceipt?: { status?: string; userVerbatim?: string; decisionText?: string };
   } | undefined;
@@ -421,23 +421,18 @@ function OverviewItemDetail({
         busy={busy}
         onOpenDoc={openOverview}
         onSubmitDecision={async (text, opts) => {
-          const isOverviewMd =
-            ledgerItem.category === "awaiting_user" ||
-            ledgerItem.sources.some((source) => source.role === "overview_md");
           const subQuestionClause = (payload as { subQuestionClause?: string }).subQuestionClause;
-          const res = (await (isOverviewMd
-            ? wb.decideMorningItem(item.nodeId, {
-                source: "overview_md",
-                decisionId: ledgerItem.itemId,
-                projectName: ledgerItem.projectName,
-                ...(subQuestionClause ? { subQuestionClause } : {}),
-                decision: text,
-                ...(opts?.highRiskConfirmed ? { highRiskConfirmed: true } : {}),
-                ...(opts?.resolution ? { resolution: opts.resolution } : {}),
-              })
-            : wb.decideOverviewItem(item.nodeId, ledgerItem.itemId, { decisionText: text }))) as
+          const res = (await wb.decideMorningItem(item.nodeId, {
+            source: "overview_md",
+            decisionId: ledgerItem.itemId,
+            projectName: ledgerItem.projectName,
+            ...(subQuestionClause ? { subQuestionClause } : {}),
+            decision: text,
+            ...(opts?.highRiskConfirmed ? { highRiskConfirmed: true } : {}),
+            ...(opts?.resolution ? { resolution: opts.resolution } : {}),
+          })) as
             | {
-                kbSync?: { status?: string };
+                kbSync?: KbSyncPublishResult;
                 auditId?: string;
                 alreadyDecided?: boolean;
                 decisionReceipt?: { status?: string; userVerbatim?: string; decisionText?: string };

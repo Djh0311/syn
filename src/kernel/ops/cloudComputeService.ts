@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { evaluateProjectSensitivity } from "../../shared/projectSensitivity";
 import { isSensitiveLexicalPath } from "../../shared/sensitivePaths";
-import type { CloudComputeTasksQuery, CloudTaskDispatchRequest, CloudTaskFinishRequest, CloudTaskRecord, CloudProviderKind } from "../../shared/contracts/cloudCompute";
+import type { CloudComputeTasksQuery, CloudTaskDispatchRequest, CloudTaskFinishRequest, CloudTaskFinishResponse, CloudTaskRecord, CloudProviderKind } from "../../shared/contracts/cloudCompute";
 import { CloudArtifactEntry, CloudTaskDispatchRequest as DispatchSchema, CloudTaskFinishRequest as FinishSchema } from "../../shared/contracts/cloudCompute";
 import { isCredentialPath, redactSecrets } from "./opsSanitizeGuard";
 import * as L from "./cloudTaskLedger";
@@ -150,24 +150,6 @@ function canonicalRowId(row: Record<string, unknown>, fallback: string): string 
   return fallback;
 }
 function rowStatus(row: Record<string, unknown>): string { return String(row.status ?? row.state ?? row.phase ?? "unknown").toLowerCase(); }
-const targetAliasCache = new Map<string, Set<string>>();
-function rememberTargetAliases(dataDir: string, provider: CloudProviderKind, canonicalId: string, aliases: readonly string[]): void {
-  const key = targetKey(dataDir, provider, canonicalId);
-  let set = targetAliasCache.get(key);
-  if (!set) { set = new Set<string>(); targetAliasCache.set(key, set); }
-  set.add(canonicalId);
-  for (const alias of aliases) set.add(alias);
-}
-function knownTargetAliases(dataDir: string, provider: CloudProviderKind, target: string): string[] {
-  const out = new Set<string>([target]);
-  const direct = targetAliasCache.get(targetKey(dataDir, provider, target));
-  if (direct) for (const a of direct) out.add(a);
-  const prefix = `${path.resolve(dataDir)}\0${provider}\0`;
-  for (const [k, aliases] of targetAliasCache) {
-    if (k.startsWith(prefix) && aliases.has(target)) for (const a of aliases) out.add(a);
-  }
-  return [...out];
-}
 async function checkBox(provider: "simular_box" | "instabox", target: string, ctx: CloudComputeContext): Promise<{ online: boolean; canonicalId: string; aliases: string[] }> {
   const res = provider === "simular_box" ? await A.listSimularBoxes(ctx.dataDir, ctx) : await A.listInstaboxSandboxes(ctx.dataDir, ctx);
   if (!res.ok) return { online: false, canonicalId: target, aliases: [target] };
@@ -175,7 +157,7 @@ async function checkBox(provider: "simular_box" | "instabox", target: string, ct
   if (!row || /offline|unreachable|missing|deleted|error/.test(rowStatus(row))) return { online: false, canonicalId: target, aliases: [target] };
   const canonicalId = canonicalRowId(row, target);
   const aliases = rowAliases(row);
-  rememberTargetAliases(ctx.dataDir, provider, canonicalId, aliases);
+  L.rememberTargetAliases(ctx.dataDir, provider, canonicalId, aliases);
   return { online: true, canonicalId, aliases };
 }
 function ensureNotLocal(target: string | undefined, label: string): string {
@@ -222,48 +204,35 @@ function g4Request(input: CloudTaskDispatchRequest, taskId: string, action: G4Ca
     clientId: taskId, projectId: input.projectId, threadId: input.threadId, externalTransferApproved: true,
   };
 }
-const targetOpChains = new Map<string, Promise<unknown>>();
-const targetIdleMarks = new Set<string>();
-function targetKey(dataDir: string, provider: CloudProviderKind, target: string): string { return `${path.resolve(dataDir)}\0${provider}\0${target}`; }
-function serializeTargetOp<T>(dataDir: string, provider: CloudProviderKind, target: string, fn: () => Promise<T>): Promise<T> {
-  const key = targetKey(dataDir, provider, target);
-  const prev = targetOpChains.get(key) ?? Promise.resolve();
-  const next = prev.then(fn, fn);
-  targetOpChains.set(key, next);
-  const cleanup = () => { if (targetOpChains.get(key) === next) targetOpChains.delete(key); };
-  next.then(cleanup, cleanup);
-  return next;
-}
 async function maybeReclaimBox(task: CloudTaskRecord, ctx: CloudComputeContext): Promise<CloudTaskRecord> {
-  return serializeTargetOp(ctx.dataDir, task.provider, task.target, async () => {
-    const key = targetKey(ctx.dataDir, task.provider, task.target);
-    const aliases = knownTargetAliases(ctx.dataDir, task.provider, task.target);
-    const activeOthers = L.withCloudTargetLock(ctx.dataDir, task.provider, task.target, () => L.countActiveCloudTasksOnTarget(ctx.dataDir, task.provider, task.target, task.taskId, aliases));
-    if (activeOthers > 0) return L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, reclaimed: false, reclaimNote: "kept_alive_other_tasks", updatedAt: now() }));
-    if (targetIdleMarks.has(key)) return L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, reclaimed: true, reclaimNote: "box_already_slept", updatedAt: now() }));
+  if (task.reclaimed) return task;
+  return L.coordinateCloudTarget(ctx.dataDir, task.provider, task.target, async () => {
+    const fresh = L.getCloudTask(ctx.dataDir, task.taskId) ?? task;
+    if (fresh.reclaimed || L.isDispatching(fresh) || ACTIVE.has(fresh.status)) return fresh;
+    const activeOthers = L.countActiveCloudTasksOnTarget(ctx.dataDir, fresh.provider, fresh.target, fresh.taskId);
+    if (activeOthers > 0) return L.updateCloudTask(ctx.dataDir, fresh.taskId, (row) => ({ ...row, reclaimed: false, reclaimNote: "kept_alive_other_tasks", updatedAt: now() }));
     try {
-      await A.sleepSimularBox(ctx.dataDir, task.target, ctx);
-      targetIdleMarks.add(key);
-      return L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, reclaimed: true, reclaimNote: "box_slept", updatedAt: now() }));
+      await A.sleepSimularBox(ctx.dataDir, fresh.target, ctx);
+      return L.markCloudTargetReclaimed(ctx.dataDir, fresh.provider, fresh.target, fresh.taskId, "box_slept", now());
     } catch (err) {
-      return L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, reclaimed: false, reclaimNote: "reclaim_failed: " + (err instanceof Error ? err.message : String(err)).slice(0, 240), updatedAt: now() }));
+      return L.updateCloudTask(ctx.dataDir, fresh.taskId, (row) => ({ ...row, reclaimed: false, reclaimNote: "reclaim_failed: " + (err instanceof Error ? err.message : String(err)).slice(0, 240), updatedAt: now() }));
     }
   });
 }
 async function maybeReclaimInstabox(task: CloudTaskRecord, ctx: CloudComputeContext): Promise<CloudTaskRecord> {
-  return serializeTargetOp(ctx.dataDir, task.provider, task.target, async () => {
-    const key = targetKey(ctx.dataDir, task.provider, task.target);
-    const aliases = knownTargetAliases(ctx.dataDir, task.provider, task.target);
-    const activeOthers = L.withCloudTargetLock(ctx.dataDir, task.provider, task.target, () => L.countActiveCloudTasksOnTarget(ctx.dataDir, task.provider, task.target, task.taskId, aliases));
-    if (activeOthers > 0) return L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, reclaimed: false, reclaimNote: "kept_alive_other_tasks", updatedAt: now() }));
-    if (targetIdleMarks.has(key)) return L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, reclaimed: true, reclaimNote: "sandbox_already_suspended", updatedAt: now() }));
+  if (task.reclaimed) return task;
+  return L.coordinateCloudTarget(ctx.dataDir, task.provider, task.target, async () => {
+    const fresh = L.getCloudTask(ctx.dataDir, task.taskId) ?? task;
+    if (fresh.reclaimed || L.isDispatching(fresh) || ACTIVE.has(fresh.status)) return fresh;
+    const activeOthers = L.countActiveCloudTasksOnTarget(ctx.dataDir, fresh.provider, fresh.target, fresh.taskId);
+    if (activeOthers > 0) return L.updateCloudTask(ctx.dataDir, fresh.taskId, (row) => ({ ...row, reclaimed: false, reclaimNote: "kept_alive_other_tasks", updatedAt: now() }));
     try {
-      const jobs = await A.listInstaboxJobs(ctx.dataDir, task.target, ctx);
-      if (!jobs.ok) return L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, reclaimed: false, reclaimNote: "kept_alive_remote_jobs_unconfirmed", updatedAt: now() }));
+      const jobs = await A.listInstaboxJobs(ctx.dataDir, fresh.target, ctx);
+      if (!jobs.ok) return L.updateCloudTask(ctx.dataDir, fresh.taskId, (row) => ({ ...row, reclaimed: false, reclaimNote: "kept_alive_remote_jobs_unconfirmed", updatedAt: now() }));
       const inspected = inspectInstaboxJobs(jobs.stdout);
       if (!inspected.valid || inspected.hasActiveOther) {
-        const ownStillActive = inspected.valid && task.remoteJobId && inspected.jobs.some((j) => String(j.jobId ?? j.job_id ?? j.id ?? "") === task.remoteJobId && !TERMINAL_JOB_RE.test(rowStatus(j)));
-        return L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({
+        const ownStillActive = inspected.valid && fresh.remoteJobId && inspected.jobs.some((j) => String(j.jobId ?? j.job_id ?? j.id ?? "") === fresh.remoteJobId && !TERMINAL_JOB_RE.test(rowStatus(j)));
+        return L.updateCloudTask(ctx.dataDir, fresh.taskId, (row) => ({
           ...row,
           ...(ownStillActive && row.status === "cancelled" ? { status: "uncertain" as const } : {}),
           reclaimed: false,
@@ -271,11 +240,10 @@ async function maybeReclaimInstabox(task: CloudTaskRecord, ctx: CloudComputeCont
           updatedAt: now(),
         }));
       }
-      await A.suspendInstaboxSandbox(ctx.dataDir, task.target, ctx);
-      targetIdleMarks.add(key);
-      return L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, reclaimed: true, reclaimNote: "sandbox_suspended", updatedAt: now() }));
+      await A.suspendInstaboxSandbox(ctx.dataDir, fresh.target, ctx);
+      return L.markCloudTargetReclaimed(ctx.dataDir, fresh.provider, fresh.target, fresh.taskId, "sandbox_suspended", now());
     } catch (err) {
-      return L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, reclaimed: false, reclaimNote: "reclaim_failed: " + (err instanceof Error ? err.message : String(err)).slice(0, 240), updatedAt: now() }));
+      return L.updateCloudTask(ctx.dataDir, fresh.taskId, (row) => ({ ...row, reclaimed: false, reclaimNote: "reclaim_failed: " + (err instanceof Error ? err.message : String(err)).slice(0, 240), updatedAt: now() }));
     }
   });
 }
@@ -333,17 +301,17 @@ export async function dispatchCloudTask(raw: CloudTaskDispatchRequest, ctx: Clou
   const remoteWorkDir = provider === "g4_colab" ? null : (input.remoteWorkDir ?? `/workspace/.syn-tasks/${safeTaskSlug(taskId)}`);
   const time = now();
   const baseRecord: CloudTaskRecord = { taskId, provider, target, ...(switchedFrom ? { switchedFrom } : {}), remoteWorkDir, projectId: input.projectId, threadId: input.threadId, status: "running", clientId: taskId, commandSummary: summaryCommand(input), pinTarget: input.pinTarget ?? false, externalTransferApproved: true, reclaimed: false, artifacts: [], technicalAcceptance: "pending", userAdoption: "pending", createdAt: time, updatedAt: time };
-  let task: CloudTaskRecord;
-  if (provider === "g4_colab") {
-    task = L.createCloudTask(ctx.dataDir, baseRecord);
-  } else {
-    task = await serializeTargetOp(ctx.dataDir, provider, target, async () => {
-      targetIdleMarks.delete(targetKey(ctx.dataDir, provider, target));
-      const created = L.createCloudTask(ctx.dataDir, baseRecord);
+  let task = await L.coordinateCloudTarget(ctx.dataDir, provider, target, async () =>
+    L.createCloudTask(ctx.dataDir, { ...baseRecord, dispatch: L.dispatchOwner(provider === "g4_colab") }));
+  // Race cancellation against the transition to execution in one ledger write.
+  const beginExecution = () => L.updateCloudTask(ctx.dataDir, taskId, row =>
+    ACTIVE.has(row.status) ? { ...row, dispatch: L.dispatchOwner(true) } : row);
+
+  const run = async () => {
+    if (provider !== "g4_colab") {
       try {
         if (provider === "simular_box") await A.wakeSimularBox(ctx.dataDir, target, ctx);
         else await A.wakeInstaboxSandbox(ctx.dataDir, target, ctx);
-        return created;
       } catch (err) {
         const isTimeout = Boolean((err as { result?: { timedOut?: boolean } })?.result?.timedOut);
         L.updateCloudTask(ctx.dataDir, taskId, (row) => {
@@ -354,76 +322,85 @@ export async function dispatchCloudTask(raw: CloudTaskDispatchRequest, ctx: Clou
         });
         throw err;
       }
-    });
-  }
-  const latestAfterWake = L.getCloudTask(ctx.dataDir, taskId);
-  if (!latestAfterWake || !ACTIVE.has(latestAfterWake.status)) {
-    return { ok: false, task: latestAfterWake ?? task, summary: "任务已在执行前终止，跳过远端命令" };
-  }
-  const execCtx: CloudComputeContext = { ...ctx, timeoutMs: input.timeoutSec ? input.timeoutSec * 1000 : (ctx.timeoutMs ?? 600_000) };
-  try {
-    let stdout = ""; let stderr = ""; let exitCode: number | null = 0; let timedOut = false;
-    if (provider === "simular_box") {
-      if (pushDir) await A.pushSimularDir(ctx.dataDir, target, pushDir, remoteWorkDir!, ctx);
-      const beforeExec = L.getCloudTask(ctx.dataDir, taskId);
-      if (!beforeExec || !ACTIVE.has(beforeExec.status)) return { ok: false, task: beforeExec ?? task, summary: "任务已在执行前终止，跳过远端命令" };
-      const res = await A.execSimularBox(ctx.dataDir, target, input.command!, input.args, execCtx, remoteWorkDir!); stdout = res.stdout; stderr = res.stderr; exitCode = res.code; timedOut = Boolean(res.timedOut);
-    } else if (provider === "instabox") {
-      if (pushDir) await A.pushInstaboxDir(ctx.dataDir, target, pushDir, remoteWorkDir!, ctx);
-      const beforeExec = L.getCloudTask(ctx.dataDir, taskId);
-      if (!beforeExec || !ACTIVE.has(beforeExec.status)) return { ok: false, task: beforeExec ?? task, summary: "任务已在执行前终止，跳过远端命令" };
-      const res = await A.execInstabox(ctx.dataDir, target, input.command!, input.args, input.background ?? false, execCtx, remoteWorkDir!, input.timeoutSec);
-      stdout = res.result.stdout; stderr = res.result.stderr; exitCode = res.result.code; timedOut = Boolean(res.result.timedOut);
-      if (input.background) {
-        task = L.updateCloudTask(ctx.dataDir, taskId, (row) => (ACTIVE.has(row.status) ? { ...row, remoteJobId: res.result.ok ? (res.jobId ?? null) : null, status: res.result.ok && res.jobId ? "running" : "uncertain", updatedAt: now(), error: res.result.ok && res.jobId ? undefined : "后台任务响应未确认 jobId" } : row));
-        return { ok: task.status === "running", task, stdout, stderr, exitCode, summary: task.status === "running" ? "InstaBox 后台任务已提交" : "提交结果不确定，已留待对账" };
-      }
-    } else {
-      const res = await executeCloudG4Call(g4Request(input, taskId), execCtx);
-      stdout = res.raw; stderr = res.stderr ?? ""; exitCode = res.exitCode;
-      let remoteJobId = res.ok ? parseG4JobStatusPayload(res.data, taskId).remoteJobId : undefined;
-      let status: CloudTaskRecord["status"] = res.ok && remoteJobId ? "running" : "uncertain";
-      if (!remoteJobId) {
-        const queue = await executeCloudG4Call({ action: "queue", clientId: taskId }, ctx);
-        const found = queue.ok ? parseG4JobStatusPayload(queue.data, taskId) : { status: "uncertain", remoteJobId: undefined };
-        if (queue.ok && found.remoteJobId) {
-          remoteJobId = found.remoteJobId;
-          status = "running";
+    }
+    const latestAfterWake = L.getCloudTask(ctx.dataDir, taskId);
+    if (!latestAfterWake || !ACTIVE.has(latestAfterWake.status)) {
+      return { ok: false, task: latestAfterWake ?? task, summary: "任务已在执行前终止，跳过远端命令" };
+    }
+    const execCtx: CloudComputeContext = { ...ctx, timeoutMs: input.timeoutSec ? input.timeoutSec * 1000 : (ctx.timeoutMs ?? 600_000) };
+    try {
+      let stdout = ""; let stderr = ""; let exitCode: number | null = 0; let timedOut = false;
+      if (provider === "simular_box") {
+        if (pushDir) await A.pushSimularDir(ctx.dataDir, target, pushDir, remoteWorkDir!, ctx);
+        const beforeExec = beginExecution();
+        if (!ACTIVE.has(beforeExec.status)) return { ok: false, task: beforeExec, summary: "任务已在执行前终止，跳过远端命令" };
+        const res = await A.execSimularBox(ctx.dataDir, target, input.command!, input.args, execCtx, remoteWorkDir!); stdout = res.stdout; stderr = res.stderr; exitCode = res.code; timedOut = Boolean(res.timedOut);
+      } else if (provider === "instabox") {
+        if (pushDir) await A.pushInstaboxDir(ctx.dataDir, target, pushDir, remoteWorkDir!, ctx);
+        const beforeExec = beginExecution();
+        if (!ACTIVE.has(beforeExec.status)) return { ok: false, task: beforeExec, summary: "任务已在执行前终止，跳过远端命令" };
+        const res = await A.execInstabox(ctx.dataDir, target, input.command!, input.args, input.background ?? false, execCtx, remoteWorkDir!, input.timeoutSec);
+        stdout = res.result.stdout; stderr = res.result.stderr; exitCode = res.result.code; timedOut = Boolean(res.result.timedOut);
+        if (input.background) {
+          task = L.updateCloudTask(ctx.dataDir, taskId, (row) => (ACTIVE.has(row.status) ? { ...row, remoteJobId: res.result.ok ? (res.jobId ?? null) : null, status: res.result.ok && res.jobId ? "running" : "uncertain", updatedAt: now(), error: res.result.ok && res.jobId ? undefined : "后台任务响应未确认 jobId" } : row));
+          return { ok: task.status === "running", task, stdout, stderr, exitCode, summary: task.status === "running" ? "InstaBox 后台任务已提交" : "提交结果不确定，已留待对账" };
         }
+      } else {
+        const res = await executeCloudG4Call(g4Request(input, taskId), execCtx);
+        stdout = res.raw; stderr = res.stderr ?? ""; exitCode = res.exitCode;
+        let remoteJobId = res.ok ? parseG4JobStatusPayload(res.data, taskId).remoteJobId : undefined;
+        let status: CloudTaskRecord["status"] = res.ok && remoteJobId ? "running" : "uncertain";
+        if (!remoteJobId) {
+          const queue = await executeCloudG4Call({ action: "queue", clientId: taskId }, ctx);
+          const found = queue.ok ? parseG4JobStatusPayload(queue.data, taskId) : { status: "uncertain", remoteJobId: undefined };
+          if (queue.ok && found.remoteJobId) {
+            remoteJobId = found.remoteJobId;
+            status = "running";
+          }
+        }
+        task = L.updateCloudTask(ctx.dataDir, taskId, (row) => (ACTIVE.has(row.status) ? { ...row, remoteJobId: remoteJobId ?? null, status, error: status === "uncertain" ? "提交后未能确认远端 jobId" : undefined, updatedAt: now() } : row));
+        return { ok: task.status === "running", task, stdout, stderr, exitCode, summary: task.status === "running" ? "G4 Colab 任务已提交" : "G4 提交状态不确定，已留待对账" };
       }
-      task = L.updateCloudTask(ctx.dataDir, taskId, (row) => (ACTIVE.has(row.status) ? { ...row, remoteJobId: remoteJobId ?? null, status, error: status === "uncertain" ? "提交后未能确认远端 jobId" : undefined, updatedAt: now() } : row));
-      return { ok: task.status === "running", task, stdout, stderr, exitCode, summary: task.status === "running" ? "G4 Colab 任务已提交" : "G4 提交状态不确定，已留待对账" };
+      if (timedOut) {
+        task = L.updateCloudTask(ctx.dataDir, taskId, (row) => (ACTIVE.has(row.status) ? { ...row, status: "uncertain", error: "云端命令超时，远端状态未确认", updatedAt: now() } : row));
+        return { ok: false, task, stdout, stderr, exitCode, summary: "云端命令超时，已标记 uncertain 等待核实，未盲目回收" };
+      }
+      const newArtifacts: CloudTaskRecord["artifacts"] = [];
+      if (input.pullRemotePath) {
+        const dir = newArtifactDir(pullBase ?? artifactRoot, taskId);
+        if (provider === "simular_box") await A.pullSimularPath(ctx.dataDir, target, input.pullRemotePath, dir, ctx);
+        else await A.pullInstaboxPath(ctx.dataDir, target, input.pullRemotePath, dir, ctx);
+        assertNonEmptyDir(dir, "产物拉取失败");
+        newArtifacts.push(artifact(taskId, dir, "latest"));
+      }
+      task = L.updateCloudTask(ctx.dataDir, taskId, (row) => {
+        const mergedArtifacts = newArtifacts.length ? [...row.artifacts, ...newArtifacts] : row.artifacts;
+        if (!ACTIVE.has(row.status)) return { ...row, artifacts: mergedArtifacts, updatedAt: now() };
+        return { ...row, status: exitCode === 0 ? "completed" : "failed", artifacts: mergedArtifacts, updatedAt: now(), finishedAt: now(), ...(exitCode === 0 ? {} : { error: stderr || "云端命令失败" }) };
+      });
+      return { ok: task.status === "completed", task, stdout, stderr, exitCode, summary: task.status === "completed" ? "云任务已完成" : "云任务执行失败" };
+    } catch (err) {
+      const isTimeout = Boolean((err as { result?: { timedOut?: boolean } })?.result?.timedOut);
+      task = L.updateCloudTask(ctx.dataDir, taskId, (row) => {
+        if (!ACTIVE.has(row.status)) return row;
+        return isTimeout
+          ? { ...row, status: "uncertain", error: "云端通信超时，远端状态未确认", updatedAt: now() }
+          : { ...row, status: "failed", error: (err instanceof Error ? err.message : String(err)).slice(0, 2000), updatedAt: now(), finishedAt: now() };
+      });
+      throw err;
     }
-    if (timedOut) {
-      task = L.updateCloudTask(ctx.dataDir, taskId, (row) => (ACTIVE.has(row.status) ? { ...row, status: "uncertain", error: "云端命令超时，远端状态未确认", updatedAt: now() } : row));
-      return { ok: false, task, stdout, stderr, exitCode, summary: "云端命令超时，已标记 uncertain 等待核实，未盲目回收" };
-    }
-    const newArtifacts: CloudTaskRecord["artifacts"] = [];
-    if (input.pullRemotePath) {
-      const dir = newArtifactDir(pullBase ?? artifactRoot, taskId);
-      if (provider === "simular_box") await A.pullSimularPath(ctx.dataDir, target, input.pullRemotePath, dir, ctx);
-      else await A.pullInstaboxPath(ctx.dataDir, target, input.pullRemotePath, dir, ctx);
-      assertNonEmptyDir(dir, "产物拉取失败");
-      newArtifacts.push(artifact(taskId, dir, "latest"));
-    }
-    task = L.updateCloudTask(ctx.dataDir, taskId, (row) => {
-      const mergedArtifacts = newArtifacts.length ? [...row.artifacts, ...newArtifacts] : row.artifacts;
-      if (!ACTIVE.has(row.status)) return { ...row, artifacts: mergedArtifacts, updatedAt: now() };
-      return { ...row, status: exitCode === 0 ? "completed" : "failed", artifacts: mergedArtifacts, updatedAt: now(), finishedAt: now(), ...(exitCode === 0 ? {} : { error: stderr || "云端命令失败" }) };
-    });
+  };
+
+  let result;
+  try {
+    result = await run();
+  } finally {
+    task = await L.coordinateCloudTarget(ctx.dataDir, provider, target, async () =>
+      L.updateCloudTask(ctx.dataDir, taskId, ({ dispatch: _owner, ...row }) => row));
+    // Reclaim acquires its own target lease. Never call it inside the lease above.
     if (!ACTIVE.has(task.status)) task = await maybeReclaim(task, ctx);
-    return { ok: task.status === "completed", task, stdout, stderr, exitCode, summary: task.status === "completed" ? "云任务已完成" : "云任务执行失败" };
-  } catch (err) {
-    const isTimeout = Boolean((err as { result?: { timedOut?: boolean } })?.result?.timedOut);
-    task = L.updateCloudTask(ctx.dataDir, taskId, (row) => {
-      if (!ACTIVE.has(row.status)) return row;
-      return isTimeout
-        ? { ...row, status: "uncertain", error: "云端通信超时，远端状态未确认", updatedAt: now() }
-        : { ...row, status: "failed", error: (err instanceof Error ? err.message : String(err)).slice(0, 2000), updatedAt: now(), finishedAt: now() };
-    });
-    if (provider !== "g4_colab" && !ACTIVE.has(task.status)) task = await maybeReclaim(task, ctx);
-    throw err;
   }
+  return { ...result, task };
 }
 
 function terminalStatus(value: string, exitCode?: unknown): CloudTaskRecord["status"] {
@@ -435,6 +412,7 @@ function terminalStatus(value: string, exitCode?: unknown): CloudTaskRecord["sta
   return "running";
 }
 async function reconcileCloudTask(task: CloudTaskRecord, ctx: CloudComputeContext): Promise<CloudTaskRecord> {
+  if (L.isDispatching(task)) return task;
   let updated = task;
   if (task.provider === "instabox") {
     const boxes = await A.listInstaboxSandboxes(ctx.dataDir, ctx);
@@ -442,7 +420,7 @@ async function reconcileCloudTask(task: CloudTaskRecord, ctx: CloudComputeContex
       const bRow = parseRows(boxes.stdout).find((item) => matchesRow(item, task.target));
       if (bRow) {
         const canonical = canonicalRowId(bRow, task.target);
-        rememberTargetAliases(ctx.dataDir, "instabox", canonical, rowAliases(bRow));
+        L.rememberTargetAliases(ctx.dataDir, "instabox", canonical, rowAliases(bRow));
         if (canonical !== task.target) {
           updated = L.updateCloudTask(ctx.dataDir, task.taskId, (cur) => ({ ...cur, target: canonical, updatedAt: now() }));
         }
@@ -477,7 +455,7 @@ async function reconcileCloudTask(task: CloudTaskRecord, ctx: CloudComputeContex
     const row = rows.ok ? parseRows(rows.stdout, true).find((item) => matchesRow(item, task.target)) : undefined;
     if (row) {
       const canonical = canonicalRowId(row, task.target);
-      rememberTargetAliases(ctx.dataDir, "simular_box", canonical, rowAliases(row));
+      L.rememberTargetAliases(ctx.dataDir, "simular_box", canonical, rowAliases(row));
       if (canonical !== task.target) {
         updated = L.updateCloudTask(ctx.dataDir, task.taskId, (cur) => ({ ...cur, target: canonical, updatedAt: now() }));
       }
@@ -527,7 +505,9 @@ export async function reconcileAllCloudTasks(
   let reconciledCount = 0;
   for (const task of candidates) {
     try {
-      await reconcileCloudTask(task, ctx);
+      const fresh = L.getCloudTask(ctx.dataDir, task.taskId);
+      if (!fresh || L.isDispatching(fresh) || (!ACTIVE.has(fresh.status) && fresh.reclaimed)) continue;
+      await reconcileCloudTask(fresh, ctx);
       reconciledCount++;
     } catch (err) {
       const msg = (err instanceof Error ? err.message : String(err)).slice(0, 400);
@@ -537,7 +517,7 @@ export async function reconcileAllCloudTasks(
   return { tasks: L.listCloudTasks(ctx.dataDir, filter), reconciledCount, updatedAt: now() };
 }
 
-export async function finishCloudTask(raw: CloudTaskFinishRequest, ctx: CloudComputeContext) {
+export async function finishCloudTask(raw: CloudTaskFinishRequest, ctx: CloudComputeContext): Promise<CloudTaskFinishResponse> {
   const input = FinishSchema.parse(raw);
   if (input.action === "reconcile" && !input.taskId) {
     const batch = await reconcileAllCloudTasks({ projectId: input.projectId, threadId: input.threadId, provider: input.provider }, ctx);
@@ -550,7 +530,10 @@ export async function finishCloudTask(raw: CloudTaskFinishRequest, ctx: CloudCom
     task = L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, ...(input.technicalAcceptance ? { technicalAcceptance: input.technicalAcceptance } : {}), ...(input.userAdoption ? { userAdoption: input.userAdoption } : {}), updatedAt: now() }));
     return { ok: true, task, summary: "技术验收与本人采纳状态已更新" };
   }
-  if (input.action === "reconcile") { task = await reconcileCloudTask(task, ctx); return { ok: true, task, summary: "云任务状态已对账" }; }
+  if (input.action === "reconcile") {
+    task = await reconcileCloudTask(task, ctx);
+    return { ok: true, task, summary: L.isDispatching(task) ? "云任务派发中，已跳过对账" : "云任务状态已对账" };
+  }
   if (input.action === "collect") {
     if (!input.pullLocalDir) throw failure("collect 必须提供 pullLocalDir");
     const project = ctx.resolveProject(task.projectId); const base = securePath(input.pullLocalDir, [fs.realpathSync(project.cwd), path.join(ctx.dataDir, "cloud-artifacts", safeTaskSlug(task.taskId))], false, "pullLocalDir");
@@ -570,6 +553,16 @@ export async function finishCloudTask(raw: CloudTaskFinishRequest, ctx: CloudCom
     return { ok: true, task, summary: "成果已保存到工作机并登记到账本", details };
   }
   if (input.action === "cancel") {
+    if (L.isDispatching(task)) {
+      task = L.updateCloudTask(ctx.dataDir, task.taskId, row =>
+        L.isDispatching(row) && !row.dispatch?.executing && ACTIVE.has(row.status)
+          ? { ...row, status: "cancelled", updatedAt: now(), finishedAt: now() }
+          : row);
+      if (L.isDispatching(task)) {
+        const cancelled = task.status === "cancelled";
+        return { ok: cancelled, task, summary: cancelled ? "已取消派发，待唤醒或上传结束后检查回收" : "命令正在执行或提交，暂无法确认取消" };
+      }
+    }
     if (task.provider === "instabox") {
       if (ACTIVE.has(task.status)) {
         if (!task.remoteJobId) {
@@ -598,33 +591,33 @@ export async function finishCloudTask(raw: CloudTaskFinishRequest, ctx: CloudCom
           task = L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, status: "uncertain", reclaimed: false, reclaimNote: "cancel_unconfirmed", updatedAt: now() }));
           return { ok: false, task, summary: "G4 任务缺少 remoteJobId，取消未获确认" };
         }
-        const cancelled = await executeCloudG4Call({ action: "cancel", jobId: task.remoteJobId }, ctx);
-        if (!cancelled.ok) {
-          task = L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, status: "uncertain", reclaimed: false, reclaimNote: "cancel_unconfirmed", error: cancelled.stderr ?? cancelled.summary, updatedAt: now() }));
-          return { ok: false, task, summary: "G4 取消命令失败，保留 uncertain" };
+          const cancelled = await executeCloudG4Call({ action: "cancel", jobId: task.remoteJobId }, ctx);
+          if (!cancelled.ok) {
+            task = L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, status: "uncertain", reclaimed: false, reclaimNote: "cancel_unconfirmed", error: cancelled.stderr ?? cancelled.summary, updatedAt: now() }));
+            return { ok: false, task, summary: "G4 取消命令失败，保留 uncertain" };
+          }
         }
+        task = L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, status: "cancelled", updatedAt: now(), finishedAt: now() }));
+        task = await checkG4Reclaim(task, ctx, "consumption_active_check_instances");
+        return { ok: true, task, summary: "G4 任务已取消并检查资源回收状态" };
       }
-      task = L.updateCloudTask(ctx.dataDir, task.taskId, (row) => ({ ...row, status: "cancelled", updatedAt: now(), finishedAt: now() }));
-      task = await checkG4Reclaim(task, ctx, "consumption_active_check_instances");
-      return { ok: true, task, summary: "G4 任务已取消并检查资源回收状态" };
+      if (ACTIVE.has(task.status)) {
+        const rows = await A.listSimularBoxes(ctx.dataDir, ctx);
+        const row = rows.ok ? parseRows(rows.stdout, true).find((item) => matchesRow(item, task.target)) : undefined;
+        if (!row || !/sleep|suspend|stop|pause/.test(rowStatus(row))) {
+          task = L.updateCloudTask(ctx.dataDir, task.taskId, (cur) => ({ ...cur, status: "uncertain", reclaimed: false, reclaimNote: "cancel_unconfirmed_running", error: "Simular Box 同步命令仍在运行，无法远端强停", updatedAt: now() }));
+          return { ok: false, task, summary: "Simular Box 任务仍在运行，未盲目休眠" };
+        }
+        task = L.updateCloudTask(ctx.dataDir, task.taskId, (cur) => ({ ...cur, status: "cancelled", reclaimed: true, reclaimNote: "box_already_idle", updatedAt: now(), finishedAt: now() }));
+        return { ok: true, task, summary: "Simular Box 已确认休眠并记为取消" };
+      }
+      task = await maybeReclaimBox(task, ctx);
+      return { ok: true, task, summary: "Simular Box 任务已检查资源回收状态" };
     }
+    if (ACTIVE.has(task.status)) task = await reconcileCloudTask(task, ctx);
     if (ACTIVE.has(task.status)) {
-      const rows = await A.listSimularBoxes(ctx.dataDir, ctx);
-      const row = rows.ok ? parseRows(rows.stdout, true).find((item) => matchesRow(item, task.target)) : undefined;
-      if (!row || !/sleep|suspend|stop|pause/.test(rowStatus(row))) {
-        task = L.updateCloudTask(ctx.dataDir, task.taskId, (cur) => ({ ...cur, status: "uncertain", reclaimed: false, reclaimNote: "cancel_unconfirmed_running", error: "Simular Box 同步命令仍在运行，无法远端强停", updatedAt: now() }));
-        return { ok: false, task, summary: "Simular Box 任务仍在运行，未盲目休眠" };
-      }
-      task = L.updateCloudTask(ctx.dataDir, task.taskId, (cur) => ({ ...cur, status: "cancelled", reclaimed: true, reclaimNote: "box_already_idle", updatedAt: now(), finishedAt: now() }));
-      return { ok: true, task, summary: "Simular Box 已确认休眠并记为取消" };
+      return { ok: false, task, summary: "远端任务仍在运行或状态未确认，拒绝释放并保留资源" };
     }
-    task = await maybeReclaimBox(task, ctx);
-    return { ok: true, task, summary: "Simular Box 任务已检查资源回收状态" };
-  }
-  if (ACTIVE.has(task.status)) task = await reconcileCloudTask(task, ctx);
-  if (ACTIVE.has(task.status)) {
-    return { ok: false, task, summary: "远端任务仍在运行或状态未确认，拒绝释放并保留资源" };
-  }
   if (task.provider !== "g4_colab") task = await maybeReclaim(task, ctx);
   else task = await checkG4Reclaim(task, ctx, "consumption_active_check_instances");
   return { ok: true, task, summary: "云任务已释放并检查资源回收状态" };
@@ -641,4 +634,17 @@ export async function listAndReconcileCloudTasks(query: CloudComputeTasksQuery &
     return { tasks, reconciledCount: batch.reconciledCount, updatedAt: batch.updatedAt };
   }
   return listCloudTasksView(query, ctx.dataDir);
+}
+
+export async function settleG4Cancellation(request: G4CallRequest, ok: boolean, ctx: CloudComputeContext) {
+  if (!request.jobId) return;
+  const tasks = L.listCloudTasks(ctx.dataDir, { provider: "g4_colab" });
+  for (const task of tasks) {
+    if (!ACTIVE.has(task.status) || task.remoteJobId !== request.jobId || (request.pool && request.pool !== task.target)) continue;
+    const updated = L.updateCloudTask(ctx.dataDir, task.taskId, row => !ACTIVE.has(row.status) ? row : ({
+      ...row, status: ok ? "cancelled" : "uncertain", updatedAt: now(), reclaimed: false,
+      ...(ok ? { finishedAt: now() } : { reclaimNote: "cancel_unconfirmed" }),
+    }));
+    if (ok && updated.status === "cancelled") await checkG4Reclaim(updated, ctx, "consumption_active_check_instances");
+  }
 }

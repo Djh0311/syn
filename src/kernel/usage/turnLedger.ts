@@ -315,15 +315,15 @@ export function readCachedDirectRows(filePath: string): { rows: CachedDirectRow[
         const parsedBytes = parseJsonLinesFromBytes(bytes);
         let corruptLines = parsedBytes.corruptLines;
         for (const raw of parsedBytes.rows) {
-          const callId = callIdOf(raw.callId) ?? callIdOf(raw.synCallId) ?? callIdOf(raw.requestId);
+          const callId = callIdOf(raw.callId) ?? callIdOf(raw.synCallId) ?? callIdOf(raw.requestId) ?? callIdOf(raw.gatewayExecutionId);
           const time = typeof raw.t === "string" ? Date.parse(raw.t) : NaN;
           if (callId && Number.isFinite(time)) {
-            const { t, synCallId, requestId, requestIds, runId, turnId, threadId, sessionKey, sessionId, session_id, session,
+            const { t, gatewayExecutionId, synCallId, requestId, requestIds, runId, turnId, threadId, sessionKey, sessionId, session_id, session,
               model, upstreamModel, provider, status, requestObserved, complete, usage, unitPrice, account, effort,
               accountKey, why, failoverFrom, durationMs, attempts, chargedUsd, billingMode, upstreamAttempt,
               upstreamAttempts, upstreamReceiptId, upstreamReceiptIds } = raw;
             out.push({ callId, time, turnId: callIdOf(turnId), raw: {
-              t, callId, synCallId, requestId, requestIds, runId, turnId, threadId, sessionKey, sessionId, session_id, session,
+              t, callId, gatewayExecutionId, synCallId, requestId, requestIds, runId, turnId, threadId, sessionKey, sessionId, session_id, session,
               model, upstreamModel, provider, status, requestObserved, complete, usage, unitPrice, account, effort,
               accountKey, why, failoverFrom, durationMs, attempts, chargedUsd, billingMode, upstreamAttempt,
               upstreamAttempts, upstreamReceiptId, upstreamReceiptIds,
@@ -486,114 +486,6 @@ export function readTurnLedgerFiles(dir: string, start: number, now: number) {
   return { turns, corruptLines };
 }
 
-export function ledgerRows(dir: string, now = Date.now(), lookback = 31): LedgerRow[] {
-  const start = now - lookback * 86400000;
-  const { turns, corruptLines: turnCorruptLines } = readTurnLedgerFiles(dir, start - duplicateMs, now);
-  let corruptLines = turnCorruptLines;
-  const rows: LedgerRow[] = turns.filter((turn) => turn.time >= start).map(({ row }) => row);
-  const loadedDirect = readCachedDirectRows(join(dir, "account-gateway", "usage.jsonl"));
-  corruptLines += loadedDirect.corruptLines;
-  lastCorruptLedgerCounts.set(dir, corruptLines);
-  const direct = loadedDirect.rows.filter((entry) => entry.time >= start && entry.time <= now);
-  if (!direct.length) return rows.sort(compareIsoDesc);
-  // Deterministically retain a usage-bearing attempt over an earlier retry
-  // with no reported usage, and never coalesce ACP rows with one another.
-  direct.sort((a, b) => Number(!!b.raw.usage) - Number(!!a.raw.usage) || a.time - b.time);
-  const byCallId = new Map<string, typeof turns[number]>();
-  const byTurnId = new Map<string, typeof turns[number]>();
-  for (const turn of turns) {
-    const { id, turnId } = turn.row;
-    for (const key of [id, ...commonReceiptIds(turn.row)]) byCallId.set(key, turn);
-    if (turnId) byTurnId.set(turnId, turn);
-  }
-  let rates: ReturnType<typeof loadRates> | undefined;
-  const price = (model: string) => {
-    const rate = (rates ??= loadRates())(model);
-    return rate ? { ...rate, capturedAt: new Date(now).toISOString() } : null;
-  };
-  const matched = new Set<CachedTurnRow>();
-  const unique = new Map<string, CachedDirectRow>();
-  const recovered = new Map<LedgerRow, LedgerRow[]>();
-  function pair(turn: CachedTurnRow, candidate: CachedDirectRow) {
-    matched.add(turn);
-    unique.delete(candidate.callId);
-    // A prompt with no counters establishes the user round, not a zero bill.
-    if (turnTokenCount(turn.row) !== null) return;
-    const receipt = gatewayRow(candidate.raw, candidate.time, candidate.callId, price);
-    if (!receipt || turnTokenCount(receipt) === null) return;
-    const list = recovered.get(turn.row) ?? [];
-    list.push(receipt);
-    recovered.set(turn.row, list);
-  }
-  for (const candidate of direct) {
-    if (!unique.has(candidate.callId)) unique.set(candidate.callId, candidate);
-  }
-  for (const candidate of unique.values()) {
-    // One user turn may include billed retries. An explicit run takes priority over the shared turn.
-    const runId = callIdOf(candidate.raw.runId);
-    const turn = commonReceiptIds(candidate.raw).map(id => byCallId.get(id)).find(Boolean) ??
-      (runId ? byCallId.get(runId) : candidate.turnId ? byTurnId.get(candidate.turnId) : undefined);
-    if (turn) pair(turn, candidate);
-  }
-
-  // Some adapters (including Pi) do not forward a prompt's turnId. Only
-  // unmatched ACP rows may fall back to the one-to-one session/time match.
-  const unmatched = turns.filter(turn => !matched.has(turn));
-  const bySession = new Map<string, typeof turns>();
-  const indexed = unmatched.length && [...unique.values()].some(({ raw }) => sessionKeyOf(raw))
-    ? threadSessionKeys(dir) : undefined;
-  for (const turn of unmatched) {
-    const model = canonicalModel(turn.row.model);
-    const provider = turn.row.provider;
-    if (!model || !provider) continue;
-    for (const session of new Set([turn.sessionKey, hashSession(turn.row.threadId), indexed?.get(turn.row.threadId)])) {
-      if (!session) continue;
-      const key = JSON.stringify([session, provider, model]);
-      const entries = bySession.get(key) ?? [];
-      entries.push(turn);
-      bySession.set(key, entries);
-    }
-  }
-  const matches: { callId: string; turn: typeof turns[number]; distance: number }[] = [];
-  for (const { raw, callId, time } of unique.values()) {
-    if (callIdOf(raw.runId)) continue;
-    const session = sessionKeyOf(raw);
-    if (!session || typeof raw.provider !== "string") continue;
-    for (const model of new Set([canonicalModel(raw.model), canonicalModel(raw.upstreamModel)])) {
-      if (!model) continue;
-      for (const turn of bySession.get(JSON.stringify([session, raw.provider, model])) ?? []) {
-        const distance = Math.abs(turn.time - time);
-        if (!matched.has(turn) && distance <= duplicateMs) matches.push({ callId, turn, distance });
-      }
-    }
-  }
-  // Pair nearest first across the burst: one ACP row cannot suppress several
-  // independent gateway calls sharing the same session and model.
-  for (const { callId, turn } of matches.sort((a, b) => a.distance - b.distance)) {
-    const candidate = unique.get(callId);
-    if (candidate && !matched.has(turn)) pair(turn, candidate);
-  }
-  for (const { raw, callId, time } of unique.values()) {
-    const row = gatewayRow(raw, time, callId, price);
-    if (row) rows.push(row);
-  }
-  return rows.map(row => {
-    const receipts = recovered.get(row);
-    if (!receipts) return row;
-    const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens, totalTokens } = sumTurnTokens(receipts);
-    const priced = receipts.every(r => r.estimatedUsd !== null);
-    return {
-      ...row, inputScope: "uncached" as const, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens, totalTokens,
-      callIds: [...new Set([...(row.callIds ?? []), ...receipts.map(r => r.id)])],
-      requestIds: callIdsOf([...(row.requestIds ?? []), ...receipts.flatMap(r => [r.requestId, ...(r.requestIds ?? [])])]),
-      upstreamReceiptIds: callIdsOf([...(row.upstreamReceiptIds ?? []), ...receipts.flatMap(r => [r.upstreamReceiptId, ...(r.upstreamReceiptIds ?? [])])]),
-      model: receipts.length === 1 ? receipts[0].model ?? row.model : row.model,
-      unitPrice: receipts.length === 1 ? receipts[0].unitPrice : null,
-      estimatedUsd: priced ? receipts.reduce((sum, r) => sum + r.estimatedUsd!, 0) : null,
-      usageStatus: priced ? "measured" as const : "unknown" as const,
-    };
-  }).sort(compareIsoDesc);
-}
 // A gateway call can belong to any step of a prompt. Only a Syn turn establishes a round.
 export function observedRounds(rows: LedgerRow[]) {
   const turns = new Set<string>();

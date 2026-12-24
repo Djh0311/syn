@@ -4,8 +4,17 @@ import path from "node:path";
 import { z } from "zod";
 import { FleetUpgradeJob, FleetUpgradeTargetPlatform } from "../../shared/contracts/upgradeFleet";
 import { withBoundedFileLock } from "../../infra/gateway/moduleStorage";
-import { listInstalledVersions } from "../../shared/selfUpgrade";
 import { httpError } from "../db";
+
+export function activeUpgrade(status?: string) {
+  return status === "pending" || status === "running" || status === "queued_wait_idle";
+}
+
+function activeStatus(targets: FleetUpgradeJob["targets"]) {
+  // The Windows receipt protocol requires a running parent until desktop acknowledgement.
+  return targets.some(t => t.status === "queued_wait_idle") &&
+    !targets.some(t => t.platform === "win32" && activeUpgrade(t.status)) ? "queued_wait_idle" : "running";
+}
 
 export const FLEET_JOB_MAX_HISTORY = 500;
 export const FLEET_JOB_MAX_BYTES = 512 * 1024;
@@ -37,6 +46,7 @@ export const UpdaterJobSpec = z.object({
   targetAppPath: z.string().optional(),
   launchAgentsDir: z.string().optional(),
   launchAgentLabels: z.array(z.string()).optional(),
+  waitIdleTimeoutMs: z.number().int().positive().optional(),
   timeoutMs: z.number().int().positive().optional(),
   pollIntervalMs: z.number().int().positive().optional(),
 });
@@ -93,7 +103,7 @@ export function boundFleetJobStore(store: FleetJobStoreFile): FleetJobStoreFile 
     schemaVersion: 1,
     updatedAt: store.updatedAt,
     activeJob: store.activeJob,
-    ...(store.updaterJobId && store.activeJob?.jobId === store.updaterJobId && store.activeJob.status === "running" && {
+    ...(store.updaterJobId && store.activeJob?.jobId === store.updaterJobId && activeUpgrade(store.activeJob.status) && {
       updaterJobId: store.updaterJobId, ...(store.updaterPid && { updaterPid: store.updaterPid }),
     }),
     history: store.history.slice(-FLEET_JOB_MAX_HISTORY),
@@ -144,13 +154,13 @@ export function claimFleetUpdater(spec: UpdaterJobSpec, standalone: () => FleetU
     const active = store.activeJob;
     let job = active?.jobId === spec.jobId ? active : store.history.find(h => h.jobId === spec.jobId);
     if (!job) {
-      if (spec.switchGuardSocket || active?.status === "running") throw Error("本次升级已失效或其他升级正在执行");
+      if (spec.switchGuardSocket || activeUpgrade(active?.status)) throw Error("本次升级已失效或其他升级正在执行");
       job = standalone();
     }
     const local = job.targets.find(t => t.nodeId === spec.nodeId && t.platform === spec.platform);
     if (!local || job.targetVersion !== spec.targetVersion) throw Error("更新器与升级任务不匹配");
-    if (local.status !== "pending" && local.status !== "running") return job;
-    if (job.status !== "running" || (job !== active && store.history.includes(job))) throw Error("本次升级已失效");
+    if (!activeUpgrade(local.status)) return job;
+    if (!activeUpgrade(job.status) || (job !== active && store.history.includes(job))) throw Error("本次升级已失效");
     if (store.updaterJobId === job.jobId) throw Error("本次升级正在执行，请勿重复启动");
     writeFleetJobStore(spec.dataDir, { ...store, activeJob: job, updaterJobId: job.jobId, updaterPid: process.pid, updatedAt: job.updatedAt });
     return job;
@@ -182,21 +192,21 @@ export function mergeFleetJobTarget(
     if (existing?.jobId !== jobId) return store.history.find(h => h.jobId === jobId) ?? null;
     const target = existing.targets.find(t => t.nodeId === nodeId);
     if (opts?.expectedStatus && target?.status !== opts.expectedStatus) return null;
-    if (!target || (target.status !== "pending" && target.status !== "running")) return existing;
+    if (!target || (!activeUpgrade(target.status))) return existing;
 
     const at = opts?.nowIso ?? new Date().toISOString();
     const targets = existing.targets.map((t) => {
       if (t.nodeId === nodeId) return { ...t, ...patch };
-      if (opts?.abortBeforeDispatch && (t.status === "pending" || t.status === "running")) {
+      if (opts?.abortBeforeDispatch && (activeUpgrade(t.status))) {
         return { ...t, status: "failed" as const, detail: "本机未能启动更新，未下发" };
       }
       return t;
     });
-    const hasActive = targets.some((t) => t.status === "pending" || t.status === "running");
+    const hasActive = targets.some((t) => activeUpgrade(t.status));
     const anyFailed = targets.some((t) => t.status === "failed");
     const anyRolledBack = targets.some((t) => t.rolledBack || t.status === "rolled_back");
     const finalStatus: FleetUpgradeJob["status"] = hasActive
-      ? "running"
+      ? activeStatus(targets)
       : anyFailed
         ? "failed"
         : anyRolledBack
@@ -204,6 +214,11 @@ export function mergeFleetJobTarget(
           : "succeeded";
 
     const mergedError = opts?.error ?? existing.error;
+    const hasPendingWin = targets.some((t) => t.platform === "win32" && t.status === "pending");
+    const backendTargets = targets.filter((t) => t.platform !== "win32");
+    const allBackendSucceeded = backendTargets.length > 0 && backendTargets.every((t) => t.status === "succeeded");
+    const desktopClaimReadyAt =
+      existing.desktopClaimReadyAt ?? (allBackendSucceeded && hasPendingWin ? at : undefined);
     const stageMap = new Map((opts?.stageUpdates ?? []).map((u) => [u.stage, u]));
     const nextStages = existing.stages.map((s) => {
       const upd = stageMap.get(s.stage);
@@ -235,6 +250,7 @@ export function mergeFleetJobTarget(
       status: finalStatus,
       currentStage: hasActive ? opts?.currentStage ?? existing.currentStage : "verify",
       updatedAt: at,
+      ...(desktopClaimReadyAt ? { desktopClaimReadyAt } : {}),
       ...(hasActive ? {} : { completedAt: existing.completedAt ?? at }),
       ...(mergedError ? { error: mergedError } : {}),
     };
@@ -262,11 +278,11 @@ export function reconcileFleetJobStatus(
         ? store.activeJob
         : store.history.find((h) => h.jobId === jobId);
     if (!existing) return null;
-    if (existing.status !== "running") return existing;
+    if (!activeUpgrade(existing.status)) return existing;
 
     let changed = false;
     let updatedTargets = existing.targets.map((t) => {
-      if (t.status !== "pending" && t.status !== "running") return t;
+      if (!activeUpgrade(t.status)) return t;
       if (reconciliation.unclaimedLocalId === t.nodeId && store.updaterJobId === jobId) return t;
       const verified = reconciliation.verifiedTargets.get(t.nodeId);
       if (!verified) return t;
@@ -274,7 +290,7 @@ export function reconcileFleetJobStatus(
       return { ...t, ...verified };
     });
 
-    const hasActive = updatedTargets.some((t) => t.status === "pending" || t.status === "running");
+    const hasActive = updatedTargets.some((t) => activeUpgrade(t.status));
     const anyFailed = updatedTargets.some((t) => t.status === "failed");
     const anyRolledBack = updatedTargets.some((t) => t.rolledBack || t.status === "rolled_back");
     const allSucceeded = !hasActive && !anyFailed && !anyRolledBack && updatedTargets.every((t) => t.status === "succeeded");
@@ -288,9 +304,16 @@ export function reconcileFleetJobStatus(
       });
     }
 
+    const hasPendingWin = updatedTargets.some((t) => t.platform === "win32" && t.status === "pending");
+    const backendTargets = updatedTargets.filter((t) => t.platform !== "win32");
+    const allBackendSucceeded = backendTargets.length > 0 && backendTargets.every((t) => t.status === "succeeded");
+    const desktopClaimReadyAt =
+      existing.desktopClaimReadyAt ?? (allBackendSucceeded && hasPendingWin ? reconciliation.nowIso : undefined);
+    if (!existing.desktopClaimReadyAt && desktopClaimReadyAt) changed = true;
+
     if (!changed && hasActive) return existing;
     const finalStatus: FleetUpgradeJob["status"] = hasActive
-      ? "running"
+      ? activeStatus(updatedTargets)
       : anyFailed
         ? "failed"
         : anyRolledBack
@@ -302,7 +325,7 @@ export function reconcileFleetJobStatus(
       if ((s.stage === "desktop" || s.stage === "backend") && !hasActive && targets.length) {
         const failed = targets.find(t => t.status === "failed") ?? targets.find(t => t.status === "rolled_back");
         if (failed) return { ...s, status: failed.status, detail: failed.detail, completedAt: reconciliation.nowIso };
-        if (s.status === "running" || s.status === "pending") {
+        if (activeUpgrade(s.status)) {
           return { ...s, status: "succeeded" as const, completedAt: reconciliation.nowIso, detail: "已核对升级结果" };
         }
       }
@@ -333,6 +356,7 @@ export function reconcileFleetJobStatus(
       ...(error && { error }),
       stages: nextStages,
       updatedAt: reconciliation.nowIso,
+      ...(desktopClaimReadyAt ? { desktopClaimReadyAt } : {}),
       status: finalStatus,
       currentStage: hasActive ? existing.currentStage : "verify",
       ...(hasActive ? {} : { completedAt: existing.completedAt ?? reconciliation.nowIso }),
@@ -360,18 +384,17 @@ export function compareSemverLoose(a: string, b: string): number {
   return pa.pre.localeCompare(pb.pre, "en", { numeric: true });
 }
 
+export function stagedPackageRoot(dataDir: string): string {
+  return path.join(path.resolve(dataDir), "upgrade", "staged");
+}
+
 export function discoverHighestStagedVersion(dataDir: string, currentVersion: string): string {
   const candidates = new Set<string>();
-  const resolvedRoot = path.resolve(dataDir);
-  for (const sub of ["staging", "staged"]) {
-    const dir = path.join(resolvedRoot, "upgrade", sub);
-    if (!fs.existsSync(dir)) continue;
+  const dir = stagedPackageRoot(dataDir);
+  if (fs.existsSync(dir)) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (entry.isDirectory() && VERSION_NAME_RE.test(entry.name)) candidates.add(entry.name);
     }
-  }
-  for (const v of listInstalledVersions(dataDir)) {
-    if (VERSION_NAME_RE.test(v)) candidates.add(v);
   }
   const newer = [...candidates].filter((v) => compareSemverLoose(v, currentVersion) > 0).sort(compareSemverLoose);
   return newer.at(-1) ?? currentVersion;
@@ -383,25 +406,15 @@ export function resolveDefaultPackagePaths(dataDir: string, targetVersion: strin
   wslCandidateDir?: string;
 }) {
   const root = path.resolve(dataDir);
-  const stagingRoots = [
-    path.join(root, "upgrade", "staging", targetVersion),
-    path.join(root, "upgrade", "staged", targetVersion),
-  ];
+  const dir = path.join(stagedPackageRoot(root), targetVersion);
   const versionDir = path.join(root, "versions", targetVersion);
-  const wslBundle = stagingRoots
-    .map((dir) => path.join(dir, "wsl-bundle"))
-    .find((candidate) => fs.existsSync(candidate));
-  const wslCandidateDir = input.wslCandidateDir ?? wslBundle;
-  const stagedMacApps = stagingRoots.flatMap((dir) => [
-    path.join(dir, "syn-v2.app"),
-    path.join(dir, "Syn v2.app"),
-  ]);
-  const macAppSourcePath = input.macAppSourcePath ?? stagedMacApps.find((candidate) => fs.existsSync(candidate));
-  const winDeltaPackageDir =
-    input.winDeltaPackageDir ??
-    stagingRoots
-      .map((dir) => path.join(dir, "win-delta"))
-      .find((candidate) => fs.existsSync(path.join(candidate, "delta-manifest.json")));
+  const wslBundle = path.join(dir, "wsl-bundle");
+  const wslCandidateDir = input.wslCandidateDir ?? (fs.existsSync(wslBundle) ? wslBundle : undefined);
+  const stagedMacApps = [path.join(dir, "syn-v2.app"), path.join(dir, "Syn v2.app")];
+  const macAppSourcePath = input.macAppSourcePath ?? stagedMacApps.find(candidate => fs.existsSync(candidate));
+  const winDelta = path.join(dir, "win-delta");
+  const winDeltaPackageDir = input.winDeltaPackageDir ??
+    (fs.existsSync(path.join(winDelta, "delta-manifest.json")) ? winDelta : undefined);
   return { wslCandidateDir, macAppSourcePath, winDeltaPackageDir, hasVersionDir: fs.existsSync(versionDir) };
 }
 

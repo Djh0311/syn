@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { CheckCircle2 } from "lucide-react";
-import { RenewalMethod, type RenewalItem } from "../../../../shared/protocol";
+import { RenewalMethod, type KbSyncPublishResult, type RenewalItem } from "../../../../shared/protocol";
 import type { UnifiedInboxItem } from "../../../store/unifiedInbox";
 import * as wb from "../../../store/workbenchStore";
 import { Btn, Card, SelectMenu, Tag } from "../../../ui";
@@ -278,7 +278,7 @@ export function RenewalDetail({
               async () => {
                 const res = (await wb.markRenewalRenewed(item.nodeId, renewal.id, {
                   expectedDueDate: renewal.nextDueDate,
-                })) as { auditId?: string; kbSync?: { status?: string } } | undefined;
+                })) as { auditId?: string; kbSync?: KbSyncPublishResult } | undefined;
                 if (res?.kbSync?.status !== "failed") {
                   onHandled?.(item, `已标记已续费：${renewal.name || item.title}`, {
                     undoable: true,

@@ -130,13 +130,7 @@ export function clearRoomFocusTarget(): void {
   emitChange();
 }
 
-export function parseRoomDeepLink(raw?: string): { roomId: string; roundId?: string } | null {
-  if (!raw) return null;
-  const match = /(?:^|syn:\/\/\/?|#\/?)rooms\/([a-zA-Z0-9_-]+)(?:\?([^\s#]+))?/i.exec(raw.trim());
-  if (!match?.[1]) return null;
-  const round = match[2] ? new URLSearchParams(match[2]).get("round")?.trim() || undefined : undefined;
-  return { roomId: match[1], ...(round ? { roundId: round } : {}) };
-}
+export { parseRoomDeepLink } from "../../shared/evolutionProtocol";
 
 export function useSelectedRoom(): SelectedRoom | null {
   return useSyncExternalStore(subscribe, getSelectedSnapshot, () => null);

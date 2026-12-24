@@ -438,8 +438,7 @@ it("K3 all rolling one-second windows admit at most 18 ordinary events plus two 
   for (const t of admissions) peak = Math.max(peak, admissions.filter(ms => ms > t - 1000 && ms <= t).length);
   expect(peak).toBe(20);
 });
-it("D-10 rotation tightens inherited 0644 permissions on every retained volume", () => {
-  if (process.platform === "win32") return;
+it.skipIf(process.platform === "win32")("D-10 rotation tightens inherited 0644 permissions on every retained volume", () => {
   const dir = tempDir(), store = createUxSensorStore({ dataDir: dir, maxBytes: 110 });
   store.appendBatch([sync, sync, sync]);
   const paths = ["", ".1", ".2"].map(suffix => join(dir, "logs/ux-friction.jsonl" + suffix));

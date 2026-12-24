@@ -75,6 +75,52 @@ function redactSkillText(text: string): string {
   return redactSecrets(text);
 }
 
+const AGY_EMAIL_DIR_RE = /((?:agy-cli-homes|official-agy[/\\]homes)[/\\])([^/\\]+)/gi;
+const PLAIN_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const ENCODED_EMAIL_SEG_RE = /(^|[/\\])[A-Za-z0-9._%+-]+_at_[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?=[/\\]|$)/gi;
+
+function redactSkillPath(filePath: string): string {
+  return redactSkillText(filePath)
+    .replace(AGY_EMAIL_DIR_RE, (_m, prefix: string, segment: string) =>
+      segment.includes("@") || /_at_/i.test(segment) ? `${prefix}[redacted-home]` : `${prefix}${segment}`,
+    )
+    .replace(ENCODED_EMAIL_SEG_RE, "$1[redacted-home]")
+    .replace(PLAIN_EMAIL_RE, "[email]");
+}
+
+function readSkillFileSafely(targetPath: string, allowedRootRealPaths: readonly string[]): { content: string; stat: fs.Stats } {
+  const realPath = fs.realpathSync(targetPath);
+  if (!isPathWithinAnyRoot(realPath, allowedRootRealPaths)) {
+    throw httpError(403, "越界 Skill 路径已拒绝");
+  }
+  const lstat = fs.lstatSync(realPath);
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    throw httpError(403, "仅允许读取普通 Skill 文件");
+  }
+  if (lstat.nlink !== 1) {
+    throw httpError(403, "拒绝读取硬链接 Skill 文件");
+  }
+  if (lstat.size > MAX_SKILL_FILE_BYTES) {
+    throw httpError(413, "Skill 文件过大，拒绝读取");
+  }
+  const fd = fs.openSync(
+    realPath,
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile() || fstat.nlink !== 1 || fstat.ino !== lstat.ino || fstat.dev !== lstat.dev) {
+      throw httpError(403, "Skill 文件在读取期间发生变更");
+    }
+    if (fstat.size > MAX_SKILL_FILE_BYTES) {
+      throw httpError(413, "Skill 文件过大，拒绝读取");
+    }
+    return { content: fs.readFileSync(fd, "utf8"), stat: fstat };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function tryRealDirectory(dirPath: string): string | null {
   try {
     const real = fs.realpathSync(dirPath);
@@ -143,6 +189,7 @@ function collectWhitelistRoots(options: SkillCatalogOptions): WhitelistRoot[] {
   };
 
   const homes = resolveCandidateHomes(options);
+  let hasBuiltinRoot = false;
   for (const home of homes) {
     addRoot({
       kind: "agents",
@@ -165,11 +212,17 @@ function collectWhitelistRoots(options: SkillCatalogOptions): WhitelistRoot[] {
       label: SOURCE_LABELS.gemini,
       rawPath: path.join(home, ".gemini", "config", "skills"),
     });
-    addRoot({
-      kind: "antigravity-builtin",
-      label: SOURCE_LABELS["antigravity-builtin"],
-      rawPath: path.join(home, ".gemini", "antigravity-cli", "builtin", "skills"),
-    });
+    if (!hasBuiltinRoot) {
+      const builtinRaw = path.join(home, ".gemini", "antigravity-cli", "builtin", "skills");
+      if (tryRealDirectory(builtinRaw)) {
+        addRoot({
+          kind: "antigravity-builtin",
+          label: SOURCE_LABELS["antigravity-builtin"],
+          rawPath: builtinRaw,
+        });
+        hasBuiltinRoot = true;
+      }
+    }
   }
 
   const codexHome = options.codexHome ?? (options.homes ? undefined : process.env.CODEX_HOME);
@@ -508,15 +561,26 @@ function scanAllSkills(options: SkillCatalogOptions): {
     }
   }
 
-  const records: ScannedSkillRecord[] = [];
+  const rawEntries: Array<{
+    realSkillMd: string;
+    realSkillDir: string;
+    stat: fs.Stats;
+    rawContent: string;
+    name: string;
+    description: string;
+    contentSha256: string;
+    sources: SkillSourceEntry[];
+  }> = [];
+
   for (const entry of byRealSkillMd.values()) {
     let rawContent = "";
+    let stat = entry.stat;
     try {
-      if (entry.stat.size <= MAX_SKILL_FILE_BYTES) {
-        rawContent = fs.readFileSync(entry.realSkillMd, "utf8");
-      }
+      const safe = readSkillFileSafely(entry.realSkillMd, allowedRootRealPaths);
+      rawContent = safe.content;
+      stat = safe.stat;
     } catch (err) {
-      console.warn("[skills] 读取 Skill 摘要失败，已跳过:", entry.realSkillMd, err);
+      console.warn("[skills] 安全读取 Skill 摘要失败，已跳过:", redactSkillPath(entry.realSkillMd), err);
       continue;
     }
 
@@ -525,6 +589,52 @@ function scanAllSkills(options: SkillCatalogOptions): {
       redactSkillText(rawContent),
       redactSkillText(fallbackName),
     );
+    const contentSha256 = createHash("sha256").update(rawContent, "utf8").digest("hex");
+    rawEntries.push({
+      realSkillMd: entry.realSkillMd,
+      realSkillDir: entry.realSkillDir,
+      stat,
+      rawContent,
+      name,
+      description,
+      contentSha256,
+      sources: entry.sources,
+    });
+  }
+
+  // Deduplicate global (non-project) physical copies by (skillName, contentSha256), merging sources[].
+  const grouped: typeof rawEntries = [];
+  const globalByNameHash = new Map<string, (typeof rawEntries)[number]>();
+  for (const entry of rawEntries) {
+    const isGlobalOnly = entry.sources.every((s) => s.kind !== "project");
+    if (!isGlobalOnly) {
+      grouped.push(entry);
+      continue;
+    }
+    const dedupKey = `${entry.name.trim().toLowerCase()}::${entry.contentSha256}`;
+    const existing = globalByNameHash.get(dedupKey);
+    if (!existing) {
+      globalByNameHash.set(dedupKey, entry);
+      grouped.push(entry);
+      continue;
+    }
+    for (const src of entry.sources) {
+      const dup = existing.sources.some(
+        (s) => s.kind === src.kind && s.path === src.path && s.projectId === src.projectId,
+      );
+      if (!dup) existing.sources.push(src);
+    }
+    const curPri = SOURCE_PRIORITY.indexOf(choosePrimarySource(existing.sources, existing.realSkillMd, roots).kind);
+    const candPri = SOURCE_PRIORITY.indexOf(choosePrimarySource(entry.sources, entry.realSkillMd, roots).kind);
+    if (candPri !== -1 && (curPri === -1 || candPri < curPri)) {
+      existing.realSkillMd = entry.realSkillMd;
+      existing.realSkillDir = entry.realSkillDir;
+      existing.stat = entry.stat;
+    }
+  }
+
+  const records: ScannedSkillRecord[] = [];
+  for (const entry of grouped) {
     const primary = choosePrimarySource(entry.sources, entry.realSkillMd, roots);
     const { totalDirSizeBytes, fileCount } = measureSkillDirectory(entry.realSkillDir, allowedRootRealPaths);
     const sortedSources: SkillSourceEntry[] = [...entry.sources]
@@ -536,20 +646,21 @@ function scanAllSkills(options: SkillCatalogOptions): {
       .map((s) => ({
         ...s,
         label: redactSkillText(s.label),
+        path: redactSkillPath(s.path),
         ...(s.projectName ? { projectName: redactSkillText(s.projectName) } : {}),
       }));
 
-    const display = resolveSkillDisplay({ name, description, path: entry.realSkillMd });
+    const display = resolveSkillDisplay({ name: entry.name, description: entry.description, path: entry.realSkillMd });
     const summary: SkillSummary = {
       id: stableSkillId(entry.realSkillMd),
-      name: redactSkillText(name),
-      description: redactSkillText(description),
+      name: redactSkillText(entry.name),
+      description: redactSkillText(entry.description),
       displayName: redactSkillText(display.displayName),
       summaryZh: redactSkillText(display.summaryZh),
       primarySource: primary.kind,
       primarySourceLabel: redactSkillText(primary.label),
       sources: sortedSources,
-      path: entry.realSkillMd,
+      path: redactSkillPath(entry.realSkillMd),
       sizeBytes: entry.stat.size,
       totalDirSizeBytes,
       fileCount,
@@ -600,27 +711,7 @@ export class SkillCatalog {
       throw httpError(404, "未找到对应的 Skill");
     }
 
-    let verifiedReal: string;
-    let stat: fs.Stats;
-    try {
-      verifiedReal = fs.realpathSync(target.realSkillMd);
-      stat = fs.statSync(verifiedReal);
-    } catch (err) {
-      console.warn("[skills] 读取 Skill 正文前校验失败:", cleanId, err);
-      throw httpError(404, "Skill 文件已不存在");
-    }
-
-    if (!isPathWithinAnyRoot(verifiedReal, allowedRootRealPaths)) {
-      throw httpError(403, "越界 Skill 路径已拒绝");
-    }
-    if (!stat.isFile()) {
-      throw httpError(403, "仅允许读取普通 Skill 文件");
-    }
-    if (stat.size > MAX_SKILL_FILE_BYTES) {
-      throw httpError(413, "Skill 文件过大，拒绝读取");
-    }
-
-    const raw = fs.readFileSync(verifiedReal, "utf8");
+    const { content: raw, stat } = readSkillFileSafely(target.realSkillMd, allowedRootRealPaths);
     const content = redactSkillText(raw);
     return SkillDetail.parse({
       ...target.summary,

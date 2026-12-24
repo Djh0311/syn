@@ -69,6 +69,7 @@ export interface ResourceEntry<T> {
   readonly subKey: string;
   readonly data: T;
   readonly fetchedAt: number;
+  readonly connectionGeneration?: number;
 }
 
 export interface StreamFrameKey {
@@ -89,6 +90,25 @@ export const useResourceMeta = create<ResourceStoreState>(() => ({
 const entries = new Map<string, ResourceEntry<unknown>>();
 const streamWatermarks = new Map<string, number>();
 const readModelRevisions = new Map<string, string>();
+const nodeConnectionGenerations = new Map<string, number>();
+
+/** Track the active connection generation for a node so late writes from old connections are dropped. */
+export function setResourceNodeGeneration(nodeId: string, generation: number | undefined): void {
+  if (!nodeId) return;
+  if (generation === undefined) {
+    nodeConnectionGenerations.delete(nodeId);
+    return;
+  }
+  const prev = nodeConnectionGenerations.get(nodeId);
+  nodeConnectionGenerations.set(nodeId, generation);
+  if (prev !== undefined && prev !== generation) {
+    invalidateNode(nodeId);
+  }
+}
+
+export function getResourceNodeGeneration(nodeId: string): number | undefined {
+  return nodeConnectionGenerations.get(nodeId);
+}
 
 function normalizeRevision(revision: ResourceRevision): string {
   return typeof revision === "number" ? String(revision) : revision;
@@ -181,12 +201,18 @@ export function readResource<T>(
   moduleId: string,
   revision: ResourceRevision,
   subKey = "",
+  connectionGeneration?: number,
 ): ResourceEntry<T> | undefined {
   if (!nodeId || !moduleId) return undefined;
   pruneExpiredResources();
   const key = resourceKey(nodeId, moduleId, revision, subKey);
   const hit = entries.get(key) as ResourceEntry<T> | undefined;
   if (!hit) return undefined;
+  const expectedGen = connectionGeneration ?? nodeConnectionGenerations.get(nodeId);
+  if (expectedGen !== undefined && hit.connectionGeneration !== undefined && hit.connectionGeneration !== expectedGen) {
+    entries.delete(key);
+    return undefined;
+  }
   // Refresh LRU recency on read
   entries.delete(key);
   entries.set(key, hit);
@@ -207,16 +233,24 @@ export function writeResource<T>(
   data: T,
   subKey = "",
   fetchedAt = Date.now(),
+  connectionGeneration?: number,
 ): ResourceEntry<T> {
+  const activeGen = nodeConnectionGenerations.get(nodeId);
+  if (connectionGeneration !== undefined && activeGen !== undefined && connectionGeneration !== activeGen) {
+    // Reject late write from a superseded connection generation without polluting current cache.
+    return { nodeId, moduleId, revision, subKey, data, fetchedAt, connectionGeneration };
+  }
   pruneExpiredResources();
   const revNorm = normalizeRevision(revision);
+  const effectiveGen = connectionGeneration ?? activeGen;
   // Evict stale revisions of the exact same (nodeId, moduleId, subKey) so old revisions cannot linger.
   for (const [existingKey, existing] of entries) {
     if (
       existing.nodeId === nodeId &&
       existing.moduleId === moduleId &&
       existing.subKey === subKey &&
-      normalizeRevision(existing.revision) !== revNorm
+      (normalizeRevision(existing.revision) !== revNorm ||
+        (effectiveGen !== undefined && existing.connectionGeneration !== effectiveGen))
     ) {
       entries.delete(existingKey);
     }
@@ -230,6 +264,7 @@ export function writeResource<T>(
     subKey,
     data,
     fetchedAt,
+    ...(effectiveGen !== undefined ? { connectionGeneration: effectiveGen } : {}),
   };
   entries.set(key, entry);
   while (entries.size > MAX_RESOURCE_ENTRIES) {
@@ -330,6 +365,7 @@ export function clearResourceStore(modulePrefix?: string): void {
     entries.clear();
     streamWatermarks.clear();
     readModelRevisions.clear();
+    nodeConnectionGenerations.clear();
     useResourceMeta.setState({ invalidations: {} });
     for (const hook of resetHooks) hook(undefined);
     return;

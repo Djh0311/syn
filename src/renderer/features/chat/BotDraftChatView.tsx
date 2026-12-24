@@ -463,11 +463,7 @@ export function BotDraftChatView({
   async function send(textOverride?: string) {
     const trimmed = (textOverride ?? text).trim();
     if (trimmed === "/new") {
-      if (bot && online && !botRecovery.resetting) {
-        botRecovery.onNewSession();
-      } else {
-        resetBotDraft();
-      }
+      botRecovery.onNewSession();
       return;
     }
     if ((!trimmed && !imageDraft.entries.length) || isLegacyHermes || !online || !node || !bot || busy || (imageDraft.entries.length && !targetProjectId)) return;
@@ -632,7 +628,7 @@ export function BotDraftChatView({
                   onChangeWorkflows: picker.change,
                   changeRefs: (ids) => setThreadReferences(attachmentKey, ids),
                   command: (name) => {
-                    if (name === "new") resetBotDraft();
+                    if (name === "new") botRecovery.onNewSession();
                   },
                 }}
                 readOnly={busy || isLegacyHermes}

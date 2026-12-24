@@ -158,6 +158,8 @@ export async function copyLocalFile(targetPath: string, clipboard: Clipboard, de
     await execFn(
       "powershell.exe",
       [
+        "-InputFormat",
+        "None",
         "-NonInteractive",
         "-NoProfile",
         "-STA",
@@ -187,7 +189,7 @@ export async function readClipboardFiles(clipboard: Clipboard, deps?: FileClipbo
       "$list=[System.Windows.Forms.Clipboard]::GetFileDropList(); " +
       "if ($null -eq $list -or $list.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($list) -Compress }";
     try {
-      const { stdout } = await execFn("powershell.exe", ["-NonInteractive", "-NoProfile", "-STA", "-Command", ps], {
+      const { stdout } = await execFn("powershell.exe", ["-InputFormat", "None", "-NonInteractive", "-NoProfile", "-STA", "-Command", ps], {
         windowsHide: true,
         timeout: 10_000,
         encoding: "utf8",

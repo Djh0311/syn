@@ -1,3 +1,4 @@
+import { ABSOLUTE_SENSITIVE_DIR_NAMES } from "../shared/sensitivePaths";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -50,7 +51,7 @@ function assertSafeImportFilePath(
   const resolvedHome = path.resolve(homeDir);
   const rel = path.relative(resolvedHome, resolved);
   const parts = resolved.split(path.sep).map((s) => s.toLowerCase());
-  if (parts.some((seg) => seg === ".ssh" || seg === ".gnupg" || seg === ".aws")) {
+  if (parts.some((seg) => ABSOLUTE_SENSITIVE_DIR_NAMES.has(seg))) {
     fail("拒绝读取系统敏感凭据目录中的文件", 403);
   }
   const st = fs.lstatSync(resolved, { throwIfNoEntry: false });

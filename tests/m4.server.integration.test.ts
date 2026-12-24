@@ -60,16 +60,16 @@ test("only the compact profile and verification hint enter the first successful 
   await expect(f.client.getThreadContextState(randomUUID())).rejects.toMatchObject({ status: 404 });
 });
 
-test("legacy /api/overview/items/* returns 410 while morning decide updates KB directly and archive writes local distill", async () => {
+test("legacy /api/overview/items/* methods are removed while morning decide updates KB directly and archive writes local distill", async () => {
   const run = vi.fn(async () => reply({ linkedItemOutcome: { summary: "等待人工检查", artifacts: [] } }));
   const f = await setup(run);
   const { itemId } = (await f.client.getOverview()).decisions[0];
-  const { threadId, projectId } = await f.thread();
-  const nodeId = (await f.client.health()).machine.machineId;
-  await expect(f.client.decideItem(itemId, { decisionText: "旧接口", close: false })).rejects.toMatchObject({ status: 410 });
-  await expect(f.client.dispatchItem(itemId, { projectId, threadId, nodeId, draftText: "旧派发" })).rejects.toMatchObject({
-    status: 410,
-  });
+  const { threadId } = await f.thread();
+  // [旧预期：f.client.decideItem/dispatchItem 存在并返回 410 → 新预期：旧客户端方法已物理删除且旧路由返回 404，统一改走 decideMorningItem → 依据：波次 2 包 2B 物理删旧]
+  expect("decideItem" in f.client).toBe(false);
+  expect("dispatchItem" in f.client).toBe(false);
+  await expect(f.client.request(`/api/overview/items/${itemId}/decide`, { parse: (v: unknown) => v } as never, { method: "POST", body: JSON.stringify({ decisionText: "旧接口", close: false }) })).rejects.toMatchObject({ status: 404 });
+  await expect(f.client.request(`/api/overview/items/${itemId}/dispatch`, { parse: (v: unknown) => v } as never, { method: "POST", body: JSON.stringify({}) })).rejects.toMatchObject({ status: 404 });
   expect(fs.existsSync(path.join(f.kbDir, "想法台账.md"))).toBe(false);
 
   const report = await f.client.getMorningReport();

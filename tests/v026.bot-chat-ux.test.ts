@@ -71,6 +71,8 @@ const makeBot = (overrides: Record<string, unknown> = {}) => ({
   fallbackRolloverRatio: 0.85,
   activeThreadId: "bt",
   previousThreadId: "bt-prev",
+  // [旧预期：默认支持插话 → 新预期：夹具显式声明支持 → 依据：波次 2 包 2A 严格校验 supportsMessageSteer === true]
+  supportsMessageSteer: true,
   status: "idle" as const,
   createdAt: nowIso,
   updatedAt: nowIso,
@@ -290,7 +292,8 @@ describe("v0.2.6 P4: bot reuse, micro-UX & error recovery", () => {
   it("shows waiting_approval placeholder, routes oneshot/archived bots to submitBotMessage with workflows, and equips BotDraftChatView", async () => {
     const waitingThread = { ...snapshot.threads[1], status: "waiting_approval" as const };
     await render(h(ChatView, { node, thread: waitingThread, drawer: false, toggleDrawer: vi.fn() }));
-    expect(document.querySelector("textarea")?.getAttribute("placeholder")).toBe("当前正在等待上方确认卡批准；回车可补充插话");
+    // [旧预期：待审批时回车可插话 → 新预期：先处理审批才能发送 → 依据：波次 2 包 2A 助手待审批期间阻断发送并透出明确提示]
+    expect(document.querySelector("textarea")?.getAttribute("placeholder")).toBe("请先处理上方助手待审批项，再发送消息");
 
     // v0.3.14：旧工作流经 governanceClient 直发 → 新总口对象同时提交工作流。
     const submitBot = vi.spyOn(store, "submitBotMessage").mockResolvedValue({ bot: snapshot.bots[1], thread: { ...snapshot.threads[3], threadId: "bt-new" }, runId: "r", queued: false, deduplicated: false });

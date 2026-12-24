@@ -722,6 +722,8 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
         source: "companion",
         decisionId: "dec-remote-push",
         kind: "authorize_once",
+        // [旧预期：自由文本 "仅允许本次推送" 猜 confirmed → 新预期：单次授权显式传 resolution: "confirmed" → 依据：波次 2 口径 3A 取消中文自由文本猜授权]
+        resolution: "confirmed",
         decision: "仅允许本次推送",
         targetNodeId: "remote-mac",
         targetThreadId: remoteThread.threadId,

@@ -8,7 +8,8 @@ import { AcpEngine } from "./acpEngine";
 import { EventBus } from "./eventBus";
 import { TranscriptStore } from "./transcriptStore";
 import { entries, describe } from "./acpEntries";
-import { ledgerRows, ledgerReport } from "./usage/turnLedger";
+import { ledgerReport } from "./usage/turnLedger";
+import { readRequestLedger } from "./usage/requestLedger";
 import { MarkdownStore } from "./memory/markdownStore";
 import { RenewalStore } from "./memory/renewals";
 import { runDoctorChecks } from "./doctor";
@@ -189,12 +190,13 @@ suite("perf1b scale benchmark", () => {
       });
       expect(transcriptBench.avg).toBeLessThan(2);
 
-      // Warm ledgerRows + ledgerReport + renewals.list
+      // [旧预期：ledgerRows → 新预期：readRequestLedger → 依据：波次 2 包 2B 物理删旧]
+      // Warm readRequestLedger + ledgerReport + renewals.list
       renewals.list();
-      ledgerRows(dataDir, Date.now(), 31);
-      const usageBench = measure("ledgerRows + ledgerReport + renewals.list warm x10", 10, () => {
+      readRequestLedger(dataDir, Date.now(), 31);
+      const usageBench = measure("readRequestLedger + ledgerReport + renewals.list warm x10", 10, () => {
         const items = renewals.list().items;
-        const rows = ledgerRows(dataDir, Date.now(), 31);
+        const rows = readRequestLedger(dataDir, Date.now(), 31).rows;
         ledgerReport(rows, items);
       });
       expect(usageBench.avg).toBeLessThan(25);

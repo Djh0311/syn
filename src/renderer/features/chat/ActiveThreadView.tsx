@@ -2,7 +2,7 @@ import { resolveUnifiedThreadStatus } from "../../../shared/threadDisplayStatus"
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Zap } from "lucide-react";
 import { toast } from "sonner";
-import { resetBotSession, useBotDestination } from "../../store/useBotChatController";
+import { resetBotSession, useBotChatController } from "../../store/useBotChatController";
 import { resolveFastMode } from "../../../shared/fastMode";
 import { BotErrorRecoveryNotice, ThreadErrorRecoverySection, useBotRecoveryActions, useTranscriptJump } from "./BotDraftChatView";
 import { BtwAsideCard } from "../../widgets/ChatCore/BtwAsideCard";
@@ -238,8 +238,14 @@ export function ActiveThreadView({
     if (effortChoice && syncedEffort?.toLowerCase() === effortChoice.toLowerCase()) setEffortChoice(undefined);
   }, [effortChoice, syncedEffort]);
   const bot = thread.botId ? snap.bots.find((b) => b.botId === thread.botId) : undefined;
+  const botApproval = !!bot && (pending.length > 0 || thread.status === "waiting_approval");
+  const botFreshSession = Boolean(bot && (thread.archived || (bot.mode === "persistent" && bot.activeThreadId !== threadId)));
   const botAutoNew = Boolean(bot && (bot.mode === "oneshot" || thread.archived || thread.status === "load_error" || bot.activeThreadId !== threadId));
-  const destination = useBotDestination(draftKey, snap, bot);
+  const botChat = useBotChatController({
+    scopeKey: draftKey, nodeId: node.config.nodeId, node, bot, mainThreadId: threadId, mainThread: thread,
+    draftFirstTurn: botFreshSession,
+    eagerThreadPermission: !botAutoNew,
+  });
   const fast = !botAutoNew && hasActiveSessionForLiveModels && targetEntryId === thread.entryId
     && (!modelChoice || modelChoice === (liveModelOption?.currentValue ?? thread.modelId))
     && runtime?.configCatalogComplete !== false ? resolveFastMode(runtime?.configOptions) : undefined;
@@ -379,6 +385,7 @@ export function ActiveThreadView({
     const message = hasQuoteOrDoc ? composeDocMessage(composeQuoteMessage(text, sentQuotes), submittedDocRef?.relPath) : text;
     if (bot) {
       if ((!message && !entries.length && (clear || !lastUser?.attachments?.length)) || thread.worktree?.status === "handed_off" || !online || isBusy || lock.current) return;
+      if (botApproval) { toast.info("请先处理助手待审批项，再发送消息"); return; }
       const wfIds = clear ? selectedIds : lastUser?.workflows?.map((w) => w.id);
       const refIds = clear ? references : lastUser?.referencedThreads?.map((r) => r.threadId);
       const activeDocRef = submittedDocRef ?? undefined;
@@ -389,21 +396,23 @@ export function ActiveThreadView({
       if (!detached) toBottom();
       void act(async () => {
         let uploaded: Files | undefined;
+        let activeThreadId: string | undefined;
         try {
-          if (botAutoNew) destination.check();
-          if (entries.length && !destination.projectId) throw new Error("找不到助手接收附件的项目，请刷新后重试");
-          uploaded = entries.length
-            ? await uploadAttachments(node.config.nodeId, destination.projectId!, destination.threadId, entries)
-            : !clear ? lastUser?.attachments : undefined;
-          const res = await destination.send(node.config.nodeId, bot.botId, {
-            text: message, ...(uploaded?.length ? { attachments: uploaded } : {}), effort: botEffort,
+          const result = await botChat.sendMessage({
+            text: message, effort: botEffort, queued: botFreshSession ? false : queued,
             workflowIds: wfIds, referencedThreadIds: refIds, docRef: activeDocRef, retryOf,
             entryId: entryChoice || undefined, modelId: model || undefined,
-            permissionMode: botAutoNew ? destination.value : undefined,
-            delivery: running ? (queued ? "queue" : "steer") : undefined,
+            permissionMode: botAutoNew ? botChat.permissionValue : undefined,
+            expectedThreadId: botFreshSession ? undefined : threadId,
+            prepareAttachments: async () => {
+              if (!entries.length) return clear ? undefined : lastUser?.attachments;
+              if (!botChat.targetProjectId) throw new Error("找不到助手接收附件的项目，请刷新后重试");
+              uploaded = await uploadAttachments(node.config.nodeId, botChat.targetProjectId, botChat.activeThread?.threadId ?? "", entries);
+              return uploaded;
+            },
           });
-          const activeThreadId = res?.activeThreadId ?? res?.bot?.activeThreadId ?? res?.thread?.threadId;
-          if (generation === getNavigationGeneration() && activeThreadId && activeThreadId !== threadId) await selectThread(node.config.nodeId, activeThreadId);
+          if (!result.sent) throw new Error(result.message ?? "助手暂时无法发送，请核对连接和会话状态");
+          activeThreadId = result.threadId;
         } catch (err) {
           if (clear) {
             restoreFailedThreadDraft({
@@ -420,6 +429,10 @@ export function ActiveThreadView({
           } else {
             throw err;
           }
+          return;
+        }
+        if (generation === getNavigationGeneration() && activeThreadId && activeThreadId !== threadId) {
+          await selectThread(node.config.nodeId, activeThreadId);
         }
       });
       return;
@@ -688,7 +701,7 @@ export function ActiveThreadView({
                 stopReady={stopArmed}
                 busy={isBusy}
                 locked={isBusy || !online}
-                canSend={isLegacyHermes ? false : botAutoNew ? Boolean((input.trim() || docRef || imageDraft.entries.length) && online && thread.worktree?.status !== "handed_off") : !((!input.trim() && !docRef && !imageDraft.entries.length) || thread.archived || thread.worktree?.status === "handed_off" || thread.status === "load_error" || !entry?.installed)}
+                canSend={isLegacyHermes || botApproval ? false : botAutoNew ? Boolean((input.trim() || docRef || imageDraft.entries.length) && online && thread.worktree?.status !== "handed_off") : !((!input.trim() && !docRef && !imageDraft.entries.length) || thread.archived || thread.worktree?.status === "handed_off" || thread.status === "load_error" || !entry?.installed)}
                 canRunAction={!isLegacyHermes && online && !isBusy && (Boolean(input.trim()) || Boolean(docRef) || Boolean(imageDraft.entries.length))}
                 disabled={isLegacyHermes || (bot ? !online || thread.worktree?.status === "handed_off" : thread.archived || thread.worktree?.status === "handed_off")}
                 placeholder={
@@ -696,6 +709,8 @@ export function ActiveThreadView({
                     : handoffHint ? handoffHint
                     : bot && thread.archived ? `这是「${bot.name}」的历史记录，直接发消息会自动开启新对话`
                     : thread.archived ? "这个对话已归档，点右上角「取消归档」即可继续"
+                    : botApproval ? "请先处理上方助手待审批项，再发送消息"
+                    : running && bot && !bot.supportsMessageSteer ? "当前设备不支持助手插话，请选择排队或更新内核"
                     : activity.streamingOutput ? "正在输出回答：回车排队等说完发，点「立刻打断」立即插话"
                     : activity.backgroundWaiting ? "后台定时任务等待中：回车直接插话（会中断后台定时），想保留定时请点「改为排队」"
                     : thread.status === "waiting_approval" ? "当前正在等待上方确认卡批准；回车可补充插话"
@@ -753,10 +768,10 @@ export function ActiveThreadView({
                     </button>
                   )}
                   <PermissionPicker
-                    value={botAutoNew ? destination.value : thread.permissionMode}
-                    inherited={botAutoNew ? destination.inherited : project?.defaultPermissionMode ?? snap.settings?.defaultPermissionMode ?? project?.effectivePermissionMode ?? (!thread.permissionMode ? thread.effectivePermissionMode : undefined)}
+                    value={botAutoNew ? botChat.permissionValue : thread.permissionMode}
+                    inherited={botAutoNew ? botChat.permissionInherited : project?.defaultPermissionMode ?? snap.settings?.defaultPermissionMode ?? project?.effectivePermissionMode ?? (!thread.permissionMode ? thread.effectivePermissionMode : undefined)}
                     disabled={isBusy || !online || (thread.archived && !botAutoNew) || isLegacyHermes}
-                    change={botAutoNew ? destination.change : (mode) => void act(async () => { await updateThreadPermissionMode(node.config.nodeId, threadId, mode); if (running && thread.entryId === "claude") toast.info("本轮按原模式，下一轮生效"); })}
+                    change={botAutoNew ? botChat.changePermission : (mode) => void act(async () => { await updateThreadPermissionMode(node.config.nodeId, threadId, mode); if (running && thread.entryId === "claude") toast.info("本轮按原模式，下一轮生效"); })}
                   />
                 </>}
                 status={thread.queuedCount ? <span className="whitespace-nowrap text-[11px]" title="这些消息会在当前这轮结束后依次发出">已排队 {thread.queuedCount} 条</span> : undefined}
@@ -778,11 +793,7 @@ export function ActiveThreadView({
           />
         </div>
       </div>
-      <HandoffModal open={Boolean(handoff)} nodeId={node.config.nodeId} thread={thread}
-        entries={bot ? snap.entries.filter((e) => e.automationAllowed !== false) : snap.entries}
-        initialNote={handoff?.note ?? ""} disabled={running || !online || thread.archived || isBusy}
-        onManageWorkflows={onManageWorkflows} onOpenGatewaySettings={onOpenGatewaySettings} onOpenModels={onOpenModels}
-        close={() => setHandoffDraft(draftKey, undefined)} />
+      <HandoffModal open={Boolean(handoff)} nodeId={node.config.nodeId} thread={thread} entries={bot ? snap.entries.filter((e) => e.automationAllowed !== false) : snap.entries} initialNote={handoff?.note ?? ""} disabled={running || !online || thread.archived || isBusy} onManageWorkflows={onManageWorkflows} onOpenGatewaySettings={onOpenGatewaySettings} onOpenModels={onOpenModels} close={() => setHandoffDraft(draftKey, undefined)} />
     </main>
   );
 }

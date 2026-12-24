@@ -44,6 +44,9 @@ export function decodeImagePayload(raw: unknown): DecodedImagePayload {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_IMAGE_DATA_URL_LENGTH) {
     throw Error("图片过大或格式无效");
   }
+  if (/^data:image\/svg\+xml\b/i.test(raw)) {
+    throw Error("SVG 矢量图暂不支持按位图保存，请通过文件抽屉下载原文件");
+  }
   const match = DATA_URL_RE.exec(raw);
   if (!match) throw Error("不支持的图片格式");
   const format = match[1].toLowerCase() as SupportedImageMimeFormat;

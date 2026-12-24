@@ -135,7 +135,8 @@ describe("KB-native overview & deprecated ledger guards", () => {
     fs.writeFileSync(path.join(kb, "项目卡-项目甲.md"), "# 项目甲\n\n## 关键决定\n- 旧决定保留\n");
 
     const l = new LedgerStore(store);
-    expect(() => l.upsertExtractedItem(idea("加入搜索"))).toThrow(expect.objectContaining({ status: 410 }));
+    // [旧预期：upsertExtractedItem 存在并抛 410 → 新预期：已随废弃台账写入接口物理删除 → 依据：波次 2 包 2B 物理删旧]
+    expect("upsertExtractedItem" in l).toBe(false);
     const initial = l.getOverviewPayload();
     expect(initial.pendingIdeas.map((i) => [i.title, i.originAuthor])).toEqual([
       ["加入全文搜索", "user"],
@@ -198,12 +199,12 @@ it("retains more than 100 changes and protects private state from linked directo
   expect(store.readDoc("A.md").content).toBe("100");
 });
 
-it("rejects legacy ledger mutation methods with 410 and blocks direct writes to 想法台账.md", () => {
+it("removes legacy ledger mutation methods and blocks direct writes to 想法台账.md", () => {
   const l = new LedgerStore(store);
-  expect(() => l.decideItem("x", { decisionText: "定" })).toThrow(expect.objectContaining({ status: 410 }));
-  expect(() => l.deferItem("x", { remindAt: "2099-12-01" })).toThrow(expect.objectContaining({ status: 410 }));
-  expect(() => l.dismissItem("x", { reason: "已有入口" })).toThrow(expect.objectContaining({ status: 410 }));
-  expect(() => l.adoptIdea("x")).toThrow(expect.objectContaining({ status: 410 }));
+  // [旧预期：decideItem/deferItem/dismissItem/adoptIdea 存在并抛 410 → 新预期：已物理删除且 store.writeDoc("想法台账.md") 仍抛 403 → 依据：波次 2 包 2B 物理删旧]
+  for (const method of ["decideItem", "deferItem", "dismissItem", "adoptIdea"] as const) {
+    expect(method in l, method).toBe(false);
+  }
   expect(() => store.writeDoc("想法台账.md", "# 想法台账", info)).toThrow(expect.objectContaining({ status: 403 }));
   expect(store.readOptional("想法台账.md")).toBeNull();
 });

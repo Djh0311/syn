@@ -40,7 +40,7 @@ export function resolveMentionTargets(
     const selectedIds = new Set<string>();
     for (const id of explicitTargetIds) {
       if (id === ROOM_STEWARD_MEMBER_ID) continue;
-      if (!byId.has(id)) throw httpError(400, "未找到指定成员：" + id);
+      if (!byId.has(id) || byId.get(id)?.enabled === false) throw httpError(400, "未找到指定成员：" + id);
       selectedIds.add(id);
     }
     return members.filter((member) => selectedIds.has(member.memberId));
@@ -61,6 +61,7 @@ export function resolveMentionTargets(
       if (!after.toLowerCase().startsWith(candidate.key.toLowerCase())) continue;
       const next = after[candidate.key.length];
       if (next === undefined || mentionBoundary.test(next)) {
+        if (byId.get(candidate.memberId)?.enabled === false) throw httpError(409, "该成员已停用");
         selectedIds.add(candidate.memberId);
         break;
       }
@@ -109,11 +110,10 @@ export function findLatestSummarizableRoundId(
 }
 
 export function resolveStewardHostMember(room: DiscussionRoom, requestedMemberId?: string): RoomMember {
-  const pick =
-    (requestedMemberId ? room.members.find((m) => m.memberId === requestedMemberId) : undefined) ??
-    (room.stewardMemberId ? room.members.find((m) => m.memberId === room.stewardMemberId) : undefined) ??
-    room.members.find((m) => m.enabled !== false) ??
-    room.members[0];
+  const targetId = requestedMemberId ?? room.stewardMemberId;
+  const pick = targetId
+    ? room.members.find((m) => m.memberId === targetId && m.enabled !== false)
+    : (room.members.find((m) => m.enabled !== false) ?? room.members[0]);
   if (!pick) throw httpError(400, "讨论组没有可用的管家宿主成员");
   return {
     ...pick,

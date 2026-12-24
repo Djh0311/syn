@@ -29,6 +29,97 @@ type ScanBudget = {
 };
 type SensitiveCtx = (Pick<KernelContext, "dir"> & { memory?: { kbDir?: string | null } }) | string;
 export const IGNORED_NODE_FILE_SEGMENTS = new Set([".git", ".syn-memory", ".vault-index", "node_modules", ".pnpm-store", ".ds_store", "thumbs.db"]);
+const LOCAL_RASTER_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".ico"]);
+export function isLocalRasterImagePath(filePath: string): boolean {
+  return LOCAL_RASTER_IMAGE_EXTS.has(path.extname(filePath).toLowerCase());
+}
+
+const OS_SYSTEM_ROOT_SYMLINKS = new Set(
+  process.platform === "darwin" ? ["/var", "/tmp", "/etc"] : [],
+);
+
+function isSystemRootAlias(ancestor: string): boolean {
+  if (!OS_SYSTEM_ROOT_SYMLINKS.has(ancestor)) return false;
+  try {
+    const target = fs.readlinkSync(ancestor);
+    return path.resolve(path.dirname(ancestor), target) === path.join("/private", ancestor.slice(1));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Check whether any user-space segment from `lexical` up to filesystem root (or `stopRoot`)
+ * is a symlink, permitting only canonical macOS system root aliases (`/var`, `/tmp`, `/etc` -> `/private/*`).
+ */
+function hasUserSymlinkInChain(lexical: string, stopRoot?: string): boolean {
+  let cur = path.resolve(lexical);
+  const stop = stopRoot ? path.resolve(stopRoot) : undefined;
+  for (;;) {
+    if (stop && cur === stop) break;
+    let lst: fs.Stats | undefined;
+    try {
+      lst = fs.lstatSync(cur, { throwIfNoEntry: false });
+    } catch (error) {
+      if (missingFs(error)) {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+        continue;
+      }
+      return true;
+    }
+    if (lst?.isSymbolicLink() && !isSystemRootAlias(cur)) return true;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+/**
+ * Resolve the real parent directory for a non-sensitive local raster image (excluding SVG)
+ * so AI-generated images saved outside the 5 fixed user directories can still be read-only previewed.
+ * Rejects sensitive paths, symlinks anywhere in the user-space ancestor chain, and missing files
+ * while preserving `openScopedFile` checks.
+ */
+function resolveLocalRasterImageEntry(
+  ctx: KernelContext,
+  candidatePath: string,
+): { entry: RootEntry; candidate: string } | "sensitive" | undefined {
+  if (!(path.isAbsolute(candidatePath) || path.win32.isAbsolute(candidatePath))) return undefined;
+  if (!isLocalRasterImagePath(candidatePath)) return undefined;
+  const lexical = path.resolve(candidatePath);
+  if (isSensitivePath(ctx, lexical, undefined, { projectScoped: false })) return "sensitive";
+  let lst: fs.Stats | undefined;
+  try {
+    lst = fs.lstatSync(lexical, { throwIfNoEntry: false });
+  } catch (error) {
+    if (unavailableFs(error)) return "sensitive";
+    throw error;
+  }
+  if (!lst) return undefined;
+  if (lst.isSymbolicLink()) return "sensitive";
+  if (!lst.isFile()) return undefined;
+  if (hasUserSymlinkInChain(path.dirname(lexical))) return "sensitive";
+  const realParent = realDirectory(path.dirname(lexical));
+  if (!realParent) return undefined;
+  let targetInRealParent: string;
+  try {
+    targetInRealParent = fs.realpathSync(lexical);
+  } catch (error) {
+    if (unavailableFs(error)) return "sensitive";
+    throw error;
+  }
+  if (!inside(realParent, targetInRealParent) || !isLocalRasterImagePath(targetInRealParent)) return "sensitive";
+  if (
+    isSensitivePath(ctx, realParent, undefined, { projectScoped: false }) ||
+    isSensitivePath(ctx, targetInRealParent, undefined, { projectScoped: false })
+  ) {
+    return "sensitive";
+  }
+  return { entry: { root: realParent, scope: "user_root" }, candidate: targetInRealParent };
+}
 const inside = (root: string, target: string) => {
   const rel = path.relative(root, target);
   return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
@@ -425,6 +516,9 @@ function matchInRoot(ctx: KernelContext, entry: RootEntry, file: string): Resolv
   let candidate = absolute ? path.resolve(file) : path.resolve(entry.root, file);
   if (!inside(entry.root, candidate)) {
     if (!absolute) return undefined;
+    if ((entry.scope === "user_root" || entry.scope === "kb") && hasUserSymlinkInChain(candidate)) {
+      return undefined;
+    }
     try { candidate = fs.realpathSync(candidate); }
     catch (error) { if (unavailableFs(error)) return undefined; throw error; }
     if (!inside(entry.root, candidate)) return undefined;
@@ -521,6 +615,17 @@ function localResult(ctx: KernelContext, relativeRoots: RootEntry[][], absoluteR
   const candidateGroups = absolute
     ? [...absoluteRoots, userRoots(/^\/mnt\/[a-z]\//i.test(clean)).map((root): RootEntry => ({ root, scope: "user_root" }))]
     : relativeRoots;
+  if (absolute && isLocalRasterImagePath(clean)) {
+    // Compare against canonical roots without following user links into a project.
+    const lexical = path.resolve(clean);
+    const alias = [...OS_SYSTEM_ROOT_SYMLINKS].find(root => inside(root, lexical) && isSystemRootAlias(root));
+    const comparable = alias ? path.join("/private", lexical) : lexical;
+    const inAuthorizedRoot = candidateGroups.some(group => group.some(entry => inside(entry.root, comparable)));
+    if (!inAuthorizedRoot && hasUserSymlinkInChain(lexical)) {
+      return { ...result, status: "outside", errorKind: "preview_forbidden",
+        errorCode: FILE_ERROR_CODES.SENSITIVE_PATH, errorDetail: "路径包含受保护内容或符号链接逃逸" };
+    }
+  }
   let candidateIncomplete = false;
   for (const group of candidateGroups) {
     const hits: ResolvedFileMatch[] = [];
@@ -545,6 +650,36 @@ function localResult(ctx: KernelContext, relativeRoots: RootEntry[][], absoluteR
       const ambiguous = hits.length > 1 || (bare && candidateIncomplete);
       return { ...result, status: ambiguous ? "ambiguous" : "resolved", matches: hits.slice(0, MAX_FILE_RESOLVE_MATCHES),
         ...(ambiguous ? { errorKind: "ambiguous_location" } : {}), ...(bare && candidateIncomplete ? { incomplete: true } : {}) };
+    }
+  }
+  if (absolute && isLocalRasterImagePath(clean)) {
+    const raster = resolveLocalRasterImageEntry(ctx, clean);
+    if (raster === "sensitive") {
+      return {
+        ...result,
+        status: "outside",
+        errorKind: "preview_forbidden",
+        errorCode: FILE_ERROR_CODES.SENSITIVE_PATH,
+        errorDetail: "路径包含受保护内容或符号链接逃逸",
+      };
+    }
+    if (raster) {
+      try {
+        const hit = matchInRoot(ctx, raster.entry, raster.candidate);
+        if (hit) return { ...result, status: "resolved", matches: [hit] };
+      } catch (error) {
+        const rec = error as { code?: string };
+        if (rec.code === FILE_ERROR_CODES.SENSITIVE_PATH || rec.code === "ELOOP") {
+          return {
+            ...result,
+            status: "outside",
+            errorKind: "preview_forbidden",
+            errorCode: FILE_ERROR_CODES.SENSITIVE_PATH,
+            errorDetail: "路径包含受保护内容或符号链接逃逸",
+          };
+        }
+        if (!unavailableFs(error)) throw error;
+      }
     }
   }
   return { ...result, status: inTree ? "missing" : "outside", errorKind: inTree ? "missing_original" : "preview_forbidden",
@@ -687,6 +822,14 @@ export function openNodeFile(ctx: KernelContext, req: NodeFileOpenRequest) {
     const opened = safeOpen(ctx, entry.root, candidate, entry.scope);
     if (opened) return { ...opened, root: entry.root, scope: entry.scope };
   }
+  if (req.scope === "user_root" && absolute && isLocalRasterImagePath(ref)) {
+    const raster = resolveLocalRasterImageEntry(ctx, ref);
+    if (raster === "sensitive") throw sensitiveError();
+    if (raster) {
+      const opened = safeOpen(ctx, raster.entry.root, raster.candidate, "user_root");
+      if (opened) return { ...opened, root: raster.entry.root, scope: "user_root" as const };
+    }
+  }
   throw fileError(inTree || !roots.length ? 404 : 403, inTree || !roots.length ? "允许范围内未找到原文件" : "文件不在指定只读范围内",
     inTree || !roots.length ? FILE_ERROR_CODES.NOT_FOUND : FILE_ERROR_CODES.OUTSIDE_SCOPE);
 }
@@ -698,7 +841,7 @@ export function nodeFileVersion(st: fs.Stats) {
 export const FILE_PREVIEW_FORMATS: Record<string, [ExtendedFilePreviewResponse["kind"], string]> = {
   md: ["markdown", "text/markdown"], mdx: ["markdown", "text/markdown"], pdf: ["pdf", "application/pdf"],
   png: ["image", "image/png"], jpg: ["image", "image/jpeg"], jpeg: ["image", "image/jpeg"], gif: ["image", "image/gif"],
-  webp: ["image", "image/webp"], svg: ["image", "image/svg+xml"], avif: ["image", "image/avif"], bmp: ["image", "image/bmp"],
+  webp: ["image", "image/webp"], svg: ["image", "image/svg+xml"], avif: ["image", "image/avif"], bmp: ["image", "image/bmp"], ico: ["image", "image/x-icon"],
   mp4: ["video", "video/mp4"], m4v: ["video", "video/mp4"], mov: ["video", "video/quicktime"], webm: ["video", "video/webm"],
   mp3: ["binary", "audio/mpeg"], wav: ["binary", "audio/wav"], ogg: ["binary", "audio/ogg"], m4a: ["binary", "audio/mp4"],
   flac: ["binary", "audio/flac"], aac: ["binary", "audio/aac"], csv: ["text", "text/csv"], json: ["text", "application/json"],

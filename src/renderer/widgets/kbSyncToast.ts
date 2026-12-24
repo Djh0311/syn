@@ -1,6 +1,7 @@
 import { toast } from "sonner";
+import type { KbSyncPublishResult } from "../../shared/protocol";
 
-type KbSyncCarrier = { kbSync?: { status?: string; detail?: string; reason?: string } } | undefined;
+type KbSyncCarrier = { kbSync?: Partial<KbSyncPublishResult> } | undefined;
 
 export function toastKbWriteOutcome(payload: KbSyncCarrier, success: string, options?: { description?: string }) {
   const sync = payload?.kbSync;

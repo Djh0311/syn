@@ -34,7 +34,7 @@ import {
   maybeTime,
   options,
   Pill,
-  readDevices,
+  readDevices, findFleetDeviceForSynNode,
   Result,
   runTone,
   Section,
@@ -283,9 +283,15 @@ function LogReader({ id, initialPreset }: Panel & { initialPreset?: OpsLogPreset
     source !== "syn-blackbox" && target && target !== "custom" && !serviceNames.includes(target)
       ? [target, ...serviceNames]
       : serviceNames;
+  const nodes = useWorkbench(s => s.nodes);
+  const logHost = source === "launchd" ? "mac" : source === "remote-ssh" ? host : undefined;
+  const matches = logHost ? Object.values(nodes).filter(n =>
+    findFleetDeviceForSynNode(n, fleetDevices, id)?.id === logHost || n.config.nodeId === logHost) : [];
+  const owner = matches.length === 1 ? matches[0].config.nodeId : id;
+  const unavailableMac = source === "launchd" && nodes[owner]?.snapshot?.machine.osKind !== "mac";
   const query: OpsLogQuery = {
     source: (source === "remote-ssh" ? kind : source) as OpsLogQuery["source"],
-    host: source === "remote-ssh" ? (host as OpsLogQuery["host"]) : undefined,
+    host: source === "remote-ssh" && matches.length !== 1 ? (host as OpsLogQuery["host"]) : undefined,
     target: target === "custom" ? custom : target,
     lines: Number(lines),
   };
@@ -366,7 +372,8 @@ function LogReader({ id, initialPreset }: Panel & { initialPreset?: OpsLogPreset
           onChange={setLines}
         />
       </div>
-      <LogOutput key={JSON.stringify(query)} id={id} query={query} />
+      {unavailableMac ? <span>请连接对应的 Mac 主控节点后查看日志</span>
+        : <LogOutput key={owner + JSON.stringify(query)} id={owner} query={query} />}
     </Section>
   );
 }

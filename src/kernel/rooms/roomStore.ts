@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import { isBackupExcludedSegment } from "../backup";
 import { httpError } from "../db";
 import {
   CreateRoomRequestSchema, DiscussionRoomSchema, DiscussionRoomSummarySchema, RoomApprovalRecordSchema,
@@ -12,8 +13,6 @@ import {
   type RoomMessage, type RoomSubchannelBinding, type UpdateRoomRequest,
 } from "../../shared/contracts/rooms";
 
-const BACKUP_EXCLUDED_RE =
-  /^(?:renewal-ownership\.json|agy-native-refresh\.json(?:\.lock)?|auth\.(?:json|seal)(?:\..*)?|mcp-seal(?:\..*)?|kernel\.lock|instance\.lock(?:-.*)?|usage\.jsonl|vault\.json|keystore|logs|versions|bin|backup|db-snapshots|\.env.*)$|\.env$|oauth|secret|credential|token|\.(?:pem|key)$|\.sqlite-(?:wal|shm|journal)$/i;
 const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
 const RoomIndexFileSchema = z.object({ version: z.literal(1).catch(1), rooms: z.array(DiscussionRoomSummarySchema) });
@@ -73,8 +72,8 @@ export function assertSafeRoomId(roomId: string): string {
   const clean = parsed.data;
   if (
     WINDOWS_RESERVED_RE.test(clean) ||
-    BACKUP_EXCLUDED_RE.test(`room-${clean}.json`) ||
-    BACKUP_EXCLUDED_RE.test(`room-${clean}.meta.json`)
+    isBackupExcludedSegment(`room-${clean}.json`) ||
+    isBackupExcludedSegment(`room-${clean}.meta.json`)
   ) {
     throw httpError(400, "讨论组 ID 包含保留关键字");
   }

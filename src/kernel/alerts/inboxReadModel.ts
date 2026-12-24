@@ -14,10 +14,10 @@ import {
   expandOverviewItemWithCompanionSubQuestions,
   isDecisionReceiptActiveForTodo,
   readLatestFinalizedCompanion,
-  readMorningDecisionReceipts,
+  readMorningDecisionsLedgerDoc,
 } from "../memory/decisionCoordinator";
 import { withFinalizedAcceptanceTodos } from "../memory/ledgerAcceptanceProjection";
-import { findReceiptForOverviewLedgerItem } from "../memory/overviewDecisions";
+import { resolveEffectiveOverviewTodos } from "../memory/overviewDecisions";
 import type { KernelContext } from "../modules/context";
 import { AlertStateStore } from "./alertStateStore";
 import { evaluateUnifiedAlerts } from "./unifiedAlerts";
@@ -106,26 +106,54 @@ function sourceLabelForUnifiedAlert(source: string): string {
   }
 }
 
-function isOverviewAcceptance(item: P.LedgerItem): boolean {
-  const status = String(item.overviewStatus);
-  if (status === "closed" || status === "deferred" || item.deliveryStatus === "verified_done") return false;
-  return (
-    status === "awaiting_acceptance" ||
-    status === "awaiting_verification" ||
-    item.deliveryStatus === "ai_claimed_done" ||
-    /待验收|awaiting[_ -]?verification/i.test([item.title, item.detail, item.suggestedAction ?? ""].join("\n"))
-  );
-}
+function resolveInboxOverview(ctx: KernelContext, suppressed: ReadonlySet<string>, now: number) {
+  const localNodeId = ctx.nodeConfigs?.()?.find((n) => n.isLocal)?.nodeId;
+  const localIdentity = { machineId: ctx.machine.machineId, nodeId: localNodeId };
+  if (typeof ctx.ledger?.resolveOverviewDecisionState === "function") {
+    return ctx.ledger.resolveOverviewDecisionState({ suppressedInboxIds: suppressed, nowMs: now, localIdentity });
+  }
 
-function isOverviewDecision(item: P.LedgerItem): boolean {
-  const status = String(item.overviewStatus);
-  return (
-    item.category === "awaiting_user" ||
-    item.awaitingDecision === true ||
-    status === "unhandled" ||
-    status === "awaiting_user" ||
-    /待拍板|等你定|待定|awaiting[_ -]?user/i.test([item.title, item.detail, item.suggestedAction ?? ""].join("\n"))
+  // Synthetic contexts without a ledger supply raw overview candidates.
+  if (!ctx.getOverview) return { entries: [] };
+  const overview = ctx.getOverview();
+  const ledgerDoc = ctx.memory ? readMorningDecisionsLedgerDoc(ctx.memory) : undefined;
+  const decisionReceipts = ledgerDoc?.receipts ?? {};
+  const deferredNotes = ledgerDoc?.deferredNotes ?? {};
+  const canExpandSubs = Boolean(
+    ctx.memory &&
+      typeof ctx.memory.listShelves === "function" &&
+      typeof ctx.memory.kbDir === "string",
   );
+  const latestCompanion = canExpandSubs ? readLatestFinalizedCompanion(ctx.memory!) : null;
+  return resolveEffectiveOverviewTodos({
+    overviewDecisions: withFinalizedAcceptanceTodos(overview.decisions ?? [], latestCompanion, decisionReceipts, localIdentity),
+    decisionReceipts,
+    deferredNotes,
+    suppressedInboxIds: suppressed,
+    nowMs: now,
+    isReceiptActiveForTodo: (ledgerItem, receipt, isAcceptance) =>
+      isDecisionReceiptActiveForTodo(ledgerItem, receipt, isAcceptance, latestCompanion),
+    hasSplitSubQuestions: latestCompanion
+      ? (ledgerItem) => {
+          const matching = latestCompanion.featuredDecisions.filter((d) => {
+            const clause = cleanDecisionClause(d.subQuestionClause ?? "");
+            if (!clause) return false;
+            return (
+              d.overviewDecisionId === ledgerItem.itemId ||
+              (d.locator.projectName === ledgerItem.projectName && ledgerItem.title.includes(clause))
+            );
+          });
+          return matching.length >= 2;
+        }
+      : undefined,
+    expandSubQuestions: canExpandSubs
+      ? (ledgerItem) =>
+          expandOverviewItemWithCompanionSubQuestions(ctx.memory!, ledgerItem, {
+            latestCompanion,
+            allReceipts: decisionReceipts,
+          })
+      : undefined,
+  });
 }
 
 /**
@@ -455,66 +483,19 @@ export async function buildInboxReadModel(
   }
 
   try {
-    if (ctx.healthy?.("memory") !== false && ctx.getOverview) {
+    if (ctx.healthy?.("memory") !== false) {
       await yieldToLoop();
-      const overview = ctx.getOverview();
-      const decisionReceipts = ctx.memory ? readMorningDecisionReceipts(ctx.memory) : {};
-      const canExpandSubs = Boolean(
-        ctx.memory &&
-          typeof ctx.memory.listShelves === "function" &&
-          typeof ctx.memory.kbDir === "string",
-      );
-      const latestCompanion = canExpandSubs ? readLatestFinalizedCompanion(ctx.memory!) : null;
-      for (const ledgerItem of withFinalizedAcceptanceTodos(overview.decisions ?? [], latestCompanion, decisionReceipts)) {
-        const acceptance = isOverviewAcceptance(ledgerItem);
-        const status = String(ledgerItem.overviewStatus ?? "unhandled");
-        if (!acceptance && status !== "unhandled" && status !== "awaiting_user") continue;
-        if (!acceptance && !isOverviewDecision(ledgerItem)) continue;
-        const matchedReceipt = findReceiptForOverviewLedgerItem(ledgerItem, decisionReceipts);
-        if (isDecisionReceiptActiveForTodo(ledgerItem, matchedReceipt, acceptance, latestCompanion)) continue;
-        const expandedSubs =
-          !acceptance && canExpandSubs
-            ? expandOverviewItemWithCompanionSubQuestions(ctx.memory!, ledgerItem, {
-                latestCompanion,
-                allReceipts: decisionReceipts,
-              })
-            : [];
-        if (expandedSubs.length > 0) {
-          for (const sub of expandedSubs) {
-            const subClause = cleanDecisionClause(sub.subQuestionClause ?? sub.title);
-            const subItemId = `overview-decision:${sub.decisionId}`;
-            if (isSuppressed(subItemId)) continue;
-            const subLedgerItem: P.LedgerItem = {
-              ...ledgerItem,
-              itemId: sub.decisionId,
-              title: subClause,
-              detail: sub.summary || subClause,
-            };
-            addItem({
-              id: subItemId,
-              group: "decisions",
-              sourceKind: "overview_decision",
-              sourceLabel: "总览",
-              severity: "warn",
-              title: subClause,
-              summary: [ledgerItem.projectName, "总览.md 待定"].filter(Boolean).join(" · "),
-              nodeId,
-              timestamp: ledgerItem.updatedAt ?? ledgerItem.createdAt,
-              payload: { kind: "overview_decision", ledgerItem: subLedgerItem, subQuestionClause: subClause },
-            });
-          }
-          continue;
-        }
+      const { entries } = resolveInboxOverview(ctx, suppressed, now);
+      for (const entry of entries) {
+        const { ledgerItem, acceptance, inboxItemId, subQuestionClause, morningAcceptance } = entry;
         const kind: P.InboxSourceKind = acceptance ? "overview_acceptance" : "overview_decision";
-        const itemId = `${acceptance ? "overview-acceptance" : "overview-decision"}:${ledgerItem.itemId}`;
-        if (isSuppressed(itemId)) continue;
         addItem({
-          id: itemId,
+          id: inboxItemId,
           group: "decisions",
           sourceKind: kind,
           sourceLabel: acceptance ? "验收" : "总览",
           severity: "warn",
-          title: acceptance ? `验收：${ledgerItem.title}` : ledgerItem.title,
+          title: acceptance ? `验收：${ledgerItem.title}` : entry.title,
           summary: [
             ledgerItem.projectName,
             acceptance ? ledgerItem.deliveryEvidence.claimedSummary ?? "AI 说已完成，等你验收" : "总览.md 待定",
@@ -526,7 +507,8 @@ export async function buildInboxReadModel(
           payload: {
             kind,
             ledgerItem,
-            ...(acceptance && ledgerItem.morningAcceptance ? { morningAcceptance: ledgerItem.morningAcceptance } : {}),
+            ...(subQuestionClause ? { subQuestionClause } : {}),
+            ...(acceptance && morningAcceptance ? { morningAcceptance } : {}),
           },
         });
       }

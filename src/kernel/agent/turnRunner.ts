@@ -1,3 +1,4 @@
+import { clearCancelledQueue, discardPending, markUndelivered, persistQueue, serializeQueue } from "./queueJournal";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
@@ -148,34 +149,12 @@ export function threadSummary(host: EngineHost, thread: ThreadRecord, allItems: 
 
 function recordReceipt(host: EngineHost, thread: ThreadRecord, requestId: string, runId: string, queued: boolean) {
   host.db.sql
-    .prepare("INSERT INTO idempotency_requests VALUES(?,?,?,?,?)")
+    .prepare("INSERT INTO idempotency_requests VALUES(?,?,?,?,?) ON CONFLICT(thread_id,request_id) DO UPDATE SET run_id=excluded.run_id,response_json=excluded.response_json,created_at=excluded.created_at WHERE json_extract(response_json,'$.discardedOnFailure')=1")
     .run(thread.threadId, requestId, runId, JSON.stringify({ thread, runId, queued }), now());
 }
 
-function discardQueueOnFailure(host: EngineHost, id: string): void {
-  const queue = host.queues.get(id);
-  if (queue?.length) {
-    host.db.transaction(() => {
-      const readStmt = host.db.sql.prepare("SELECT response_json FROM idempotency_requests WHERE thread_id=? AND request_id=?");
-      const updateStmt = host.db.sql.prepare("UPDATE idempotency_requests SET response_json=? WHERE thread_id=? AND request_id=?");
-      for (const { req, runId } of queue) {
-        const row = readStmt.get(id, req.requestId) as { response_json?: unknown } | undefined;
-        if (!row) continue;
-        let payload: Record<string, unknown> = { runId };
-        try {
-          const parsed = JSON.parse(String(row.response_json ?? "{}")) as Record<string, unknown>;
-          if (parsed && typeof parsed === "object") payload = parsed;
-        } catch (err) {
-          console.warn(`[turnRunner] discardQueueOnFailure parse failed for thread=${id}:`, err);
-        }
-        updateStmt.run(
-          JSON.stringify({ ...payload, runId: payload.runId ?? runId, queued: false, discardedOnFailure: true }),
-          id,
-          req.requestId,
-        );
-      }
-    });
-  }
+function discardQueueOnFailure(host: EngineHost, id: string, failed?: { req: TurnRequest; runId: string }) {
+  discardPending(host, id, failed);
   clearQueue(host, id);
 }
 
@@ -253,13 +232,22 @@ export function sendMessage(
   allowQueue = false,
   interruptedTask?: string,
   trace?: TraceContext,
+  promoting = false,
 ): { thread: ThreadRecord; runId: string; queued: boolean; deduplicated: boolean } {
   if (host.isDisposed()) throw httpError(503, "Kernel shutting down");
   host.preflightCwd(id);
   const old = host.db.sql
     .prepare("SELECT response_json FROM idempotency_requests WHERE thread_id=? AND request_id=?")
     .get(id, input.requestId);
-  if (old) return { queued: false, ...JSON.parse(String(old.response_json)), deduplicated: true };
+  if (old && !promoting) {
+    const receipt = JSON.parse(String(old.response_json));
+    const stale = receipt.queued && !host.queues.get(id)?.some(row => row.req.requestId === input.requestId);
+    if (stale && !host.store.read(id).some(item => item.itemId === input.requestId)) {
+      markUndelivered(host.db, id, input.requestId);
+      return { ...receipt, queued: false, discardedOnFailure: true, deduplicated: true };
+    }
+    return { ...receipt, queued: Boolean(receipt.queued && !stale), deduplicated: true };
+  }
   let thread = host.db.thread(id);
   if (thread.archived) throw httpError(409, "Thread archived");
   checkedEntry(host, thread, input);
@@ -290,6 +278,7 @@ export function sendMessage(
   const runId = trace?.runId ?? randomUUID();
   if (queued) {
     const queue = host.queues.get(id) ?? [];
+    persistQueue(host.dir, id, [...queue, { req, runId }]);
     host.db.transaction(() => {
       thread = host.meta.thread(host.db.update(id, { queuedCount: queue.length + 1 }));
       recordReceipt(host, thread, req.requestId, runId, true);
@@ -298,7 +287,7 @@ export function sendMessage(
     host.queues.set(id, queue);
     host.bus.emit({ type: "thread-updated", thread });
   } else {
-    thread = dispatchTurn(host, id, req, runId, true);
+    thread = dispatchTurn(host, id, req, runId, !promoting);
   }
   return { thread, runId, queued, deduplicated: false };
 }
@@ -319,8 +308,12 @@ export function queuedMessages(host: EngineHost, id: string) {
 }
 
 export async function mutateQueue(host: EngineHost, id: string, mutation: QueueMutation) {
+  return serializeQueue(host, id, () => applyQueueMutation(host, id, mutation));
+}
+
+async function applyQueueMutation(host: EngineHost, id: string, mutation: QueueMutation) {
   host.db.thread(id);
-  const queue = host.queues.get(id) ?? [];
+  const queue = [...(host.queues.get(id) ?? [])];
   if (mutation.op === "reorder") {
     if (
       new Set(mutation.requestIds).size !== queue.length ||
@@ -329,7 +322,8 @@ export async function mutateQueue(host: EngineHost, id: string, mutation: QueueM
     ) {
       throw httpError(409, "队列已变化，请刷新");
     }
-    host.queues.set(id, mutation.requestIds.map((key) => queue.find((row) => row.req.requestId === key)!));
+    const reordered = mutation.requestIds.map(key => queue.find(row => row.req.requestId === key)!);
+    queue.splice(0, queue.length, ...reordered);
   } else {
     const index = queue.findIndex((row) => row.req.requestId === mutation.requestId);
     if (index < 0) throw httpError(404, "排队消息已出队");
@@ -339,48 +333,39 @@ export async function mutateQueue(host: EngineHost, id: string, mutation: QueueM
         throw httpError(403, "讨论组正式拍板派发不可改写正文，请取消后重新拍板派发");
       }
       if (!mutation.text.trim() && !row.req.attachments?.length) throw httpError(400, "排队消息不能为空");
-      row.req.text = mutation.text;
+      queue[index] = { ...row, req: { ...row.req, text: mutation.text } };
     } else if (mutation.op === "steer") {
       host.preflightCwd(id);
       const session = host.sessions.get(id);
       if (session?.closing || session?.steering) throw httpError(409, "Thread unavailable");
-      const receipt = host.db.sql
-        .prepare("SELECT run_id, response_json, created_at FROM idempotency_requests WHERE thread_id=? AND request_id=?")
-        .get(id, row.req.requestId) as { run_id: string; response_json: string; created_at: string } | undefined;
-      host.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?").run(id, row.req.requestId);
-      try {
-        await steerMessage(host, id, row.req, { runId: row.runId });
-      } catch (err) {
-        if (receipt) {
-          host.db.sql
-            .prepare("INSERT OR IGNORE INTO idempotency_requests VALUES(?,?,?,?,?)")
-            .run(id, row.req.requestId, receipt.run_id, receipt.response_json, receipt.created_at);
-        }
-        throw err;
-      }
-      const currentIdx = queue.findIndex((item) => item.req.requestId === mutation.requestId);
-      if (currentIdx >= 0) queue.splice(currentIdx, 1);
-      host.update(id, { queuedCount: queue.length });
+      await steerMessage(host, id, row.req, { runId: row.runId }, true);
+      const latest = host.queues.get(id) ?? [];
+      const currentIdx = latest.findIndex(item => item.req.requestId === row.req.requestId);
+      if (currentIdx >= 0) latest.splice(currentIdx, 1);
+      host.update(id, { queuedCount: latest.length });
+      persistQueue(host.dir, id, latest);
+      return queuedMessages(host, id);
     } else {
       host.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?").run(id, row.req.requestId);
       queue.splice(index, 1);
-      host.update(id, { queuedCount: queue.length });
     }
   }
-  host.update(id, { queuedCount: host.queues.get(id)?.length ?? 0 });
+  persistQueue(host.dir, id, queue);
+  host.queues.set(id, queue);
+  host.update(id, { queuedCount: queue.length });
   return queuedMessages(host, id);
 }
 
-export async function steerMessage(host: EngineHost, id: string, input: QueueMessageRequest, trace?: TraceContext) {
+export async function steerMessage(host: EngineHost, id: string, input: QueueMessageRequest, trace?: TraceContext, promoting = false) {
   host.preflightCwd(id);
   const s = host.sessions.get(id);
   const hasActiveTask = Boolean(s?.task);
   const hasAsyncTurn = isAsyncContinuationTurn(s?.turn);
   if (
     (!hasActiveTask && !hasAsyncTurn) ||
-    host.db.sql.prepare("SELECT 1 FROM idempotency_requests WHERE thread_id=? AND request_id=?").get(id, input.requestId)
+    (!promoting && host.db.sql.prepare("SELECT 1 FROM idempotency_requests WHERE thread_id=? AND request_id=?").get(id, input.requestId))
   ) {
-    return sendMessage(host, id, input, false, undefined, trace);
+    return sendMessage(host, id, input, false, undefined, trace, promoting);
   }
   if ((!s!.userTask && !hasAsyncTurn) || s!.closing || s!.steering) throw httpError(409, "Thread unavailable");
   checkedEntry(host, host.db.thread(id), input);
@@ -401,17 +386,19 @@ export async function steerMessage(host: EngineHost, id: string, input: QueueMes
       await Promise.race([s!.task!, delay(1500)]);
     }
     if (s!.closing && !s!.steeredUserCancel) {
-      clearQueue(host, id, true);
+      await clearCancelledQueue(host, id, true);
+      clearQueue(host, id);
       throw httpError(409, "Thread cancelled");
     }
     const replacing = host.busy(id) || s!.rpc instanceof ClaudeCliRunner;
     if (replacing) await host.cancel(id, true);
     else settleSessionTurnOnce(host, s!.turnStateRef, host.db.thread(id), "cancelled");
     if (!s!.steering) {
-      clearQueue(host, id, true);
+      await clearCancelledQueue(host, id, true);
+      clearQueue(host, id);
       throw httpError(409, "Thread cancelled");
     }
-    const result = sendMessage(host, id, input, false, replacing ? original : undefined, trace);
+    const result = sendMessage(host, id, input, false, replacing ? original : undefined, trace, promoting);
     dispatched = true;
     return result;
   } finally {
@@ -767,7 +754,8 @@ export function launchSession(
     const settled = next ? host.db.update(id, { status: "idle" }) : host.db.thread(id);
     if (next) {
       try { dispatchTurn(host, id, next.req, next.runId); }
-      catch (error) { discardQueueOnFailure(host, id); reportFailure(host, id, false, error); }
+      catch (error) { discardQueueOnFailure(host, id, next); reportFailure(host, id, false, error); }
+      persistQueue(host.dir, id, host.queues.get(id) ?? []);
     } else if (outcome === "error") discardQueueOnFailure(host, id);
     settleSessionTurnOnce(host, turnStateRef, settled, outcome);
   });

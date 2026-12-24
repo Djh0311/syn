@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { BookOpen, Pencil, RefreshCw } from "lucide-react";
+import type { KbSyncPublishResult } from "../../../shared/protocol";
 import { toast } from "sonner";
 import { RemoteHttpError } from "../../../shared/remoteClient";
 import type { MemoryState, MemoryChangeDetail } from "../../../shared/protocol";
@@ -131,7 +132,7 @@ export function MemoryPanel({
   async function run(key: string, task: () => Promise<unknown>, done?: string) {
     setBusy(key);
     try {
-      const res = (await task()) as { kbSync?: { status?: string; detail?: string; reason?: string } } | undefined;
+      const res = (await task()) as { kbSync?: KbSyncPublishResult } | undefined;
       if (done) {
         reload();
         toastKbWriteOutcome(res, done);
