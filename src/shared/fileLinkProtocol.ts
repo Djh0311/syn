@@ -52,7 +52,7 @@ export const FILE_LINK_CANDIDATE_EXTENSIONS = new Set([
   "conf", "cfg", "ini", "env", "plist", "service", "timer", "bat", "ps1", "cmd",
   "go", "rs", "java", "swift", "c", "cpp", "h", "hpp", "scss", "less", "vue", "svelte",
   "lock", "diff", "patch", "htm", "zip", "rar", "tar", "gz", "tgz", "7z", "bz2", "xz",
-  "mp3", "wav", "ogg", "m4a", "flac", "aac", "odt", "ods", "odp", "avif", "bmp", "heic",
+  "mp3", "wav", "ogg", "m4a", "flac", "aac", "odt", "ods", "odp", "avif", "bmp", "heic", "ico",
 ]);
 
 export const MEDIA_STREAM_EXTENSIONS = new Set([

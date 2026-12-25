@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import * as P from "../../shared/protocol";
 import { httpError } from "../db";
+import { resolveTrustedInboundSource } from "../agent/userOriginPolicy";
 export async function handle(ctx: KernelContext, req: DomainRequest): Promise<any> {
   const {
     mcp,
@@ -72,7 +73,11 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     if (section === "tokens") return config.authStore.listTokens();
   }
   if (method === "POST" && section === "tokens" && id === "issue") {
-    if (auth.caller === "mcp") throw httpError(403, "MCP 不能签发口令");
+    const issueTrusted = Boolean(req.auth?.caller) && resolveTrustedInboundSource({
+      caller: req.auth?.caller,
+      headers: req.headers,
+    }).canAuthorize === true;
+    if (!issueTrusted) throw httpError(403, "请由本人在桌面端签发访问口令");
     const issued = config.authStore.issueToken(
       P.PublicTokenRecord.pick({ caller: true, label: true }).parse(data),
     );
@@ -80,7 +85,11 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     return { ...issued, token: "[REDACTED]" };
   }
   if (method === "POST" && section === "gavel" && (action === "confirm" || action === "reject")) {
-    if (action === "confirm" && !["desktop", "legacy", "remote"].includes(auth.caller))
+    const confirmTrusted = Boolean(req.auth?.caller) && resolveTrustedInboundSource({
+      caller: req.auth?.caller,
+      headers: req.headers,
+    }).canAuthorize === true;
+    if (action === "confirm" && !confirmTrusted)
       throw Object.assign(httpError(403, "落槌只能在桌面界面确认"), {
         code: "GAVEL_DESKTOP_ONLY",
         hint: "请前往 Syn 桌面端确认落槌票据",
@@ -296,6 +305,14 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     });
   if (section === "tokens" && id === "revoke" && !action && method === "POST") {
     const target = P.RevokeTokenRequest.parse(data);
+    const selfRevokeOnly = !target.tokenId && !target.token;
+    const revokeTrusted = Boolean(req.auth?.caller) && resolveTrustedInboundSource({
+      caller: req.auth?.caller,
+      headers: req.headers,
+    }).canAuthorize === true;
+    if (!selfRevokeOnly && !revokeTrusted) {
+      throw httpError(403, "请由本人在桌面端吊销访问口令");
+    }
     const result = config.authStore.revokeToken(target.tokenId ?? target.token ?? auth.tokenId);
     for (const [k, v] of tickets) if (v.tokenId === result.tokenId) tickets.delete(k);
     for (const [ws, t] of sockets) if (t === result.tokenId) ws.close(1008, "revoked");

@@ -1078,11 +1078,26 @@ export async function deliverDecisionToWaitingThread(
           approvals: detail.pendingApprovals,
           items,
           answerQuestion: (payload) => client.answerQuestion(targetThreadId, payload),
-          resolveApproval: (approvalId, payload) => client.resolveApproval(targetThreadId, approvalId, payload),
+          resolveApproval: async (approvalId, payload) => {
+            try {
+              return await client.resolveApproval(targetThreadId, approvalId, payload, undefined, {
+                desktopUiAuthorized: opts?.callerCanAuthorize === true,
+              });
+            } catch (err) {
+              if (err instanceof RemoteHttpError && err.status === 403) {
+                throw Object.assign(err, { synApprovalUnauthorized: true });
+              }
+              throw err;
+            }
+          },
         });
       } catch (err) {
         if (err instanceof RemoteHttpError && err.status === 404) {
           return { attempted: false, delivered: false, nodeId: targetNodeId, threadId: targetThreadId, skippedReason: "no_thread" };
+        }
+        if (err instanceof RemoteHttpError && err.status === 403 && (err as { synApprovalUnauthorized?: boolean }).synApprovalUnauthorized === true) {
+          console.warn("[decisionCoordinator] 远端原对话审批授权被拒（403）:", targetNodeId, targetThreadId, err);
+          return { attempted: true, delivered: false, nodeId: targetNodeId, threadId: targetThreadId, skippedReason: "unauthorized" };
         }
         console.warn("[decisionCoordinator] 远端原对话投递失败:", targetNodeId, targetThreadId, err);
         return { attempted: false, delivered: false, nodeId: targetNodeId, threadId: targetThreadId, skippedReason: "offline" };

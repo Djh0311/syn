@@ -390,14 +390,32 @@ describe("v0.3.16 Cross-Seam E2E · 剧本 ② 助理三入口交替连发与审
       body: { text: "after-restart-queued-msg", requestId: queuedReqId, delivery: "queue" },
     });
     expect(replayRes.status).toBe(200);
-    const replayBody = (await replayRes.json()) as { queued: boolean; deduplicated: boolean; discarded?: boolean };
-    // Never fake queued:true with 0 queued after restart, and never silently auto-replay an interrupted command.
+    const replayBody = (await replayRes.json()) as {
+      queued: boolean;
+      deduplicated: boolean;
+      discardedOnFailure?: boolean;
+      bot: { status: string };
+    };
+    // V-B03: Never fake queued:true OR deduplicated:false/running after restart, and never overwrite discardedOnFailure.
     expect(replayBody.queued).toBe(false);
+    expect(replayBody.deduplicated).toBe(true);
+    expect(replayBody.discardedOnFailure).toBe(true);
+    expect(replayBody.bot.status).not.toBe("running");
     expect(
       (await f.client.getThreadDetail(activeThreadId)).items.some(
         (i) => i.type === "user" && i.text === "after-restart-queued-msg",
       ),
     ).toBe(false);
+    // Second replay with the same requestId MUST keep reporting discardedOnFailure: true.
+    const replayAgainRes = await req(`/api/bots/${bot.botId}/messages`, {
+      body: { text: "after-restart-queued-msg", requestId: queuedReqId, delivery: "queue" },
+    });
+    expect(replayAgainRes.status).toBe(200);
+    expect(await replayAgainRes.json()).toMatchObject({
+      queued: false,
+      deduplicated: true,
+      discardedOnFailure: true,
+    });
 
     // Release hold file if present, and verify a fresh explicit retry delivers cleanly from error -> idle.
     putFile(path.join(f.root, "finish"), "1");

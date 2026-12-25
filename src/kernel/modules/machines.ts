@@ -7,6 +7,7 @@ import { isReadOnlyMachine, loadRuntimeSettings, saveKernelNodes } from "../conf
 import { isFeishuGloballyEnabled } from "../feishuEvents";
 import { collectDefaultScanTargets, resolveUserEnvConfig } from "../userEnvConfig";
 import { httpError } from "../db";
+import { resolveTrustedInboundSource } from "../agent/userOriginPolicy";
 import * as O from "../ops";
 import { day, safePath } from "../ops/io";
 import { memoryBill, releaseIdleMemory } from "../ops/memoryBill";
@@ -55,7 +56,14 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
   const { section, id, action, method, data, headers, recordConfigHash } = req;
   if (section === "ops") return handleOps(ctx, req);
   if (section === "nodes" && !action) {
-    if (method === "GET" && id === "configs") return nodeConfigs();
+    if (method === "GET" && id === "configs") {
+      const trusted = Boolean(req.auth?.caller) && resolveTrustedInboundSource({
+        caller: req.auth?.caller,
+        headers: req.headers,
+      }).canAuthorize === true;
+      if (!trusted) throw httpError(403, "仅桌面端可读取节点凭据配置");
+      return nodeConfigs();
+    }
     if (method === "GET" && !id) return nodeStatus(nodeConfigs());
     if (method === "PUT" && !id) {
       if (headers["if-none-match"] === "*" && fs.existsSync(path.join(dir, "nodes.json")))

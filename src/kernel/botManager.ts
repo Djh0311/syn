@@ -68,7 +68,7 @@ export interface BotManagerDeps {
   hasPendingApprovals?(threadId: string): boolean;
   steerThreadTurn?(threadId: string, req: Pick<SendBotMessageRequest,
     "requestId" | "text" | "attachments" | "effort" | "creationSource" | "createdBy" |
-    "workflowIds" | "referencedThreadIds" | "retryOf" | "entryId" | "modelId">, trace?: TraceContext): Promise<{ runId: string }>;
+    "workflowIds" | "referencedThreadIds" | "retryOf" | "entryId" | "modelId">, trace?: TraceContext): Promise<{ runId: string; queued?: boolean; deduplicated?: boolean; discardedOnFailure?: boolean }>;
   startThreadTurn(opts: {
     thread: ThreadRecord;
     text: string;
@@ -83,7 +83,7 @@ export interface BotManagerDeps {
     entryId?: SendBotMessageRequest["entryId"];
     modelId?: SendBotMessageRequest["modelId"];
     trace?: TraceContext;
-  }): Promise<{ runId: string }>;
+  }): Promise<{ runId: string; queued?: boolean; deduplicated?: boolean; discardedOnFailure?: boolean }>;
   enqueueThreadTurn(opts: {
     threadId: string;
     text: string;
@@ -98,7 +98,7 @@ export interface BotManagerDeps {
     entryId?: SendBotMessageRequest["entryId"];
     modelId?: SendBotMessageRequest["modelId"];
     trace?: TraceContext;
-  }): Promise<{ runId: string }>;
+  }): Promise<{ runId: string; queued?: boolean; deduplicated?: boolean; discardedOnFailure?: boolean }>;
   archiveThread(threadId: string): Promise<void>;
   updateThreadModel?(threadId: string, modelId: string | null, effort?: string | null): void;
   setThreadPermission?(threadId: string, mode: NonNullable<SendBotMessageRequest["permissionMode"]>): void;
@@ -664,24 +664,56 @@ export class BotManager {
 
   private recalled(id: string, requestId: string): SendBotMessageResponse | undefined {
     const row = this.db.sql
-      .prepare("SELECT response_json FROM idempotency_requests WHERE thread_id=? AND request_id=?")
-      .get("bot:" + id, requestId);
+      .prepare("SELECT run_id, response_json FROM idempotency_requests WHERE thread_id=? AND request_id=?")
+      .get("bot:" + id, requestId) as { run_id?: unknown; response_json?: unknown } | undefined;
     if (row) {
-      const saved = JSON.parse(String(row.response_json)) as SendBotMessageResponse;
-      if (saved.queued) {
-        const receipt = this.lookupDispatchReceipt(id, requestId);
-        if (!receipt?.found) return;
-        saved.queued = receipt.queued;
-      }
-      if ("discardedOnFailure" in saved && saved.discardedOnFailure) return;
+      const saved = JSON.parse(String(row.response_json)) as Partial<SendBotMessageResponse> & { threadId?: string };
+      const savedThreadId = saved.thread?.threadId ?? saved.threadId;
       const liveBot = this.findBot(id);
-      const liveThread = this.findThread(saved.thread.threadId);
+      const liveThread = savedThreadId ? this.findThread(savedThreadId) : undefined;
+      let discarded = saved.discardedOnFailure === true;
+      if (!discarded && saved.queued) {
+        const receipt = this.lookupDispatchReceipt(id, requestId, { pruneDropped: false });
+        if (!receipt?.found) {
+          discarded = true;
+          // Persist terminal discardedOnFailure state transactionally instead of deleting the receipt,
+          // so subsequent identical replays stay deduplicated and never re-dispatch the cancelled message.
+          this.db.transaction(() => {
+            const markStmt = this.db.sql.prepare(
+              `UPDATE idempotency_requests SET response_json =
+                json_set(response_json,'$.queued',json('false'),'$.discardedOnFailure',json('true'))
+                WHERE thread_id=? AND request_id=?`,
+            );
+            markStmt.run("bot:" + id, requestId);
+            if (savedThreadId) markStmt.run(savedThreadId, requestId);
+          });
+        } else {
+          saved.queued = receipt.queued;
+        }
+      }
+      const resolvedBot = liveBot ?? saved.bot;
+      const resolvedThread = liveThread ?? saved.thread;
+      if (!resolvedBot || !resolvedThread) return;
+      if (discarded) {
+        return {
+          bot: resolvedBot,
+          thread: resolvedThread,
+          runId: saved.runId ?? String(row.run_id ?? requestId),
+          queued: false,
+          steered: false,
+          deduplicated: true,
+          discardedOnFailure: true,
+          activeThreadId: liveBot ? (liveBot.activeThreadId ?? null) : (saved.activeThreadId ?? resolvedThread.threadId),
+        };
+      }
       return {
         ...saved,
-        bot: liveBot ?? saved.bot,
-        thread: liveThread ?? saved.thread,
+        bot: resolvedBot,
+        thread: resolvedThread,
+        runId: saved.runId ?? String(row.run_id ?? requestId),
+        queued: Boolean(saved.queued),
         deduplicated: true,
-        activeThreadId: liveBot ? (liveBot.activeThreadId ?? null) : (saved.activeThreadId ?? saved.thread.threadId),
+        activeThreadId: liveBot ? (liveBot.activeThreadId ?? null) : (saved.activeThreadId ?? resolvedThread.threadId),
       };
     }
   }
@@ -689,10 +721,12 @@ export class BotManager {
   lookupDispatchReceipt(
     botId: string,
     requestId: string,
+    opts?: { pruneDropped?: boolean },
   ):
     | { found: true; threadId: string | null; runId: string; queued: boolean; source: "bot" | "thread" }
     | { found: false; droppedFromQueue: true }
     | null {
+    const pruneDropped = opts?.pruneDropped ?? true;
     const cleanReqId = requestId.trim();
     if (!cleanReqId) return null;
     const stmt = this.db.sql.prepare(
@@ -721,10 +755,12 @@ export class BotManager {
           discardedOnFailure?: boolean;
         };
         if (parsed.discardedOnFailure) {
-          const forget = this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?");
-          forget.run("bot:" + botId, cleanReqId);
-          const tid = parsed.thread?.threadId ?? parsed.threadId;
-          if (tid) forget.run(tid, cleanReqId);
+          if (pruneDropped) {
+            const forget = this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?");
+            forget.run("bot:" + botId, cleanReqId);
+            const tid = parsed.thread?.threadId ?? parsed.threadId;
+            if (tid) forget.run(tid, cleanReqId);
+          }
           return { found: false, droppedFromQueue: true };
         }
         threadId = parsed.thread?.threadId ?? parsed.threadId ?? null;
@@ -748,18 +784,22 @@ export class BotManager {
           }
         }
         if (discardedOnFailure) {
-          const forget = this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?");
-          forget.run("bot:" + botId, cleanReqId);
-          forget.run(threadId, cleanReqId);
+          if (pruneDropped) {
+            const forget = this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?");
+            forget.run("bot:" + botId, cleanReqId);
+            forget.run(threadId, cleanReqId);
+          }
           return { found: false, droppedFromQueue: true };
         }
         if (queued && hasDispatched(threadId)) {
           queued = false;
         }
         if (queued && this.deps.isRequestInQueue && (!threadRow || !this.deps.isRequestInQueue(threadId, cleanReqId))) {
-          const forget = this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?");
-          forget.run("bot:" + botId, cleanReqId);
-          forget.run(threadId, cleanReqId);
+          if (pruneDropped) {
+            const forget = this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?");
+            forget.run("bot:" + botId, cleanReqId);
+            forget.run(threadId, cleanReqId);
+          }
           return { found: false, droppedFromQueue: true };
         }
       }
@@ -797,14 +837,18 @@ export class BotManager {
           console.warn(`[BotManager] lookupDispatchReceipt thread parse failed for thread=${tid}:`, err);
         }
         if (discardedOnFailure) {
-          this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?").run(tid, cleanReqId);
+          if (pruneDropped) {
+            this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?").run(tid, cleanReqId);
+          }
           return { found: false, droppedFromQueue: true };
         }
         if (queued && hasDispatched(tid)) {
           queued = false;
         }
         if (queued && this.deps.isRequestInQueue && !this.deps.isRequestInQueue(tid, cleanReqId)) {
-          this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?").run(tid, cleanReqId);
+          if (pruneDropped) {
+            this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?").run(tid, cleanReqId);
+          }
           return { found: false, droppedFromQueue: true };
         }
         return {

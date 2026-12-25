@@ -689,7 +689,8 @@ describe("Stage 5c — Desktop Paired Self-Upgrade (D2/D3), Safe Mode Recovery &
     expect(unpackedLock.blockers.some((b) => b.target.includes("app.asar.unpacked"))).toBe(true);
 
     // SF-1: Fresh 0-byte upgrade lock (<5s old) is NEVER stolen by concurrent caller
-    const lockPath = path.join(dataDir, "upgrade", "desktop-upgrade.lock");
+    // [旧预期: <dataDir>/upgrade/desktop-upgrade.lock → 新预期: <installDir>/.syn-recovery/desktop-upgrade.lock → 依据: V-B06 统一全部非 macOS bundle 升级与恢复入口至同一安装目录互斥锁]
+    const lockPath = path.join(installDir, ".syn-recovery", "desktop-upgrade.lock");
     fs.mkdirSync(path.dirname(lockPath), { recursive: true });
     fs.writeFileSync(lockPath, "");
     expect(() =>

@@ -678,7 +678,7 @@ export function MorningDecisionCard({
                   : "补充说明或自定义决定…"
               }
               onChange={(ev) => onDraftChange(ev.target.value)}
-              className="min-w-0 flex-1 rounded-md hairline bg-background px-2.5 py-1 text-xs text-foreground outline-none focus:border-ring"
+              className="min-w-[148px] flex-1 rounded-md hairline bg-background px-2.5 py-1 text-xs text-foreground outline-none focus:border-ring"
             />
             {isArtifactCategory ? (
               <>

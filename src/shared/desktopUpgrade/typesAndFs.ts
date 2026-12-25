@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -353,6 +354,31 @@ export function desktopInstallRecoveryDir(installDir: string): string {
   return path.join(path.resolve(installDir), INSTALL_RECOVERY_DIR_NAME);
 }
 
+export function isMacAppBundleInstallDir(installDir: string, asarRelPath?: string | null): boolean {
+  if (asarRelPath === "Contents/Resources/app.asar") return true;
+  const resolved = path.resolve(installDir);
+  if (!/\.app$/i.test(resolved)) return false;
+  return process.platform === "darwin" || Boolean(lstatSafe(path.join(resolved, "Contents"))?.isDirectory());
+}
+
+/**
+ * Single canonical lockfile path shared by desktop apply/rollback, Windows updater PS1,
+ * Windows recovery PS1, and offline Node recovery launcher:
+ * - Non-macOS-bundle installs (e.g. Windows desktop): `<installDir>/.syn-recovery/desktop-upgrade.lock`
+ * - macOS `.app` signed bundles (must never write `.syn-recovery` inside `.app`) or unknown installDir:
+ *   `<dataDir>/upgrade/desktop-upgrade.lock`
+ */
+export function desktopUpgradeLockPath(
+  dataDir: string,
+  installDir?: string | null,
+  asarRelPath?: string | null,
+): string {
+  if (installDir?.trim() && !isMacAppBundleInstallDir(installDir, asarRelPath)) {
+    return path.join(desktopInstallRecoveryDir(installDir), "desktop-upgrade.lock");
+  }
+  return path.join(upgradeRoot(dataDir), "desktop-upgrade.lock");
+}
+
 export function desktopStatePath(dataDir: string): string {
   return path.join(upgradeRoot(dataDir), "desktop-state.json");
 }
@@ -527,17 +553,89 @@ export function copyDirectoryRegular(srcDir: string, destDir: string): void {
   copyWalk(src, dest, 0);
 }
 
+const FOREIGN_LOCK_TTL_MS = 10 * 60 * 1000;
+const RECLAIM_LOCK_TTL_MS = 30 * 1000;
+
+function isSameLockNamespace(existing: { ownerPlatform?: unknown; ownerHost?: unknown }): boolean {
+  if (typeof existing.ownerPlatform !== "string" || existing.ownerPlatform.toLowerCase() !== process.platform.toLowerCase()) {
+    return false;
+  }
+  if (typeof existing.ownerHost === "string" && existing.ownerHost.trim()) {
+    return existing.ownerHost.trim().toLowerCase() === os.hostname().trim().toLowerCase();
+  }
+  return true;
+}
+
+function tryReclaimStaleLock(rfs: typeof fs, lockPath: string, expectedToken: string | null): boolean {
+  const reclaimPath = `${lockPath}.reclaim`;
+  let reclaimFd: number | undefined;
+  try {
+    try {
+      reclaimFd = rfs.openSync(reclaimPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST") {
+        const st = rfs.lstatSync(reclaimPath, { throwIfNoEntry: false });
+        if (st && Date.now() - st.mtimeMs > RECLAIM_LOCK_TTL_MS) {
+          try { rfs.unlinkSync(reclaimPath); } catch {}
+          reclaimFd = rfs.openSync(reclaimPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+        } else {
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+    const curStat = rfs.lstatSync(lockPath, { throwIfNoEntry: false });
+    if (!curStat) return true;
+    if (expectedToken !== null) {
+      try {
+        const cur = JSON.parse(rfs.readFileSync(lockPath, "utf8")) as { lockToken?: unknown };
+        if (cur.lockToken !== expectedToken) return false;
+      } catch {
+        return false;
+      }
+    } else if (Date.now() - curStat.mtimeMs < LOCK_GRACE_MS) {
+      return false;
+    }
+    rfs.unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (reclaimFd !== undefined) {
+      try { rfs.closeSync(reclaimFd); } catch {}
+      try { rfs.unlinkSync(reclaimPath); } catch {}
+    }
+  }
+}
+
 /**
- * SF-1: Race-free exclusive lockfile via populated temp file + atomic linkSync,
- * young-lock grace window (5s), and token-verified release.
+ * SF-1 / V-B06: Race-free exclusive lockfile via populated temp file + atomic linkSync,
+ * cross-OS PID namespace fail-closed isolation (`ownerPlatform` + `ownerHost`),
+ * serialized stale-lock reclamation, young-lock grace window (5s), and token-verified release.
  */
-export function acquireUpgradeOperationLock(dataDir: string): () => void {
+export function acquireUpgradeOperationLock(
+  dataDir: string,
+  installDir?: string | null,
+  asarRelPath?: string | null,
+): () => void {
   const rfs = rawFs();
-  const dir = upgradeRoot(dataDir);
+  const lockPath = desktopUpgradeLockPath(dataDir, installDir, asarRelPath);
+  const dir = path.dirname(lockPath);
+  const dirStat = rfs.lstatSync(dir, { throwIfNoEntry: false });
+  if (dirStat?.isSymbolicLink()) {
+    throw new DesktopUpgradeError(409, "UPGRADE_LOCK_BUSY", `拒绝在符号链接目录创建升级互斥锁：${dir}`);
+  }
   rfs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const lockPath = path.join(dir, "desktop-upgrade.lock");
   const lockToken = randomUUID();
-  const payload = JSON.stringify({ pid: process.pid, lockToken, acquiredAt: nowIso() }) + "\n";
+  const payload = JSON.stringify({
+    pid: process.pid,
+    ownerPlatform: process.platform,
+    ownerHost: os.hostname(),
+    lockToken,
+    acquiredAt: nowIso(),
+  }) + "\n";
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const tmpPath = `${lockPath}.${lockToken}.tmp`;
@@ -577,34 +675,38 @@ export function acquireUpgradeOperationLock(dataDir: string): () => void {
     }
 
     let stale = false;
+    let staleToken: string | null = null;
     try {
       const st = rfs.lstatSync(lockPath);
       const ageMs = Date.now() - st.mtimeMs;
-      if (ageMs >= LOCK_GRACE_MS) {
-        try {
-          const existing = JSON.parse(rfs.readFileSync(lockPath, "utf8")) as { pid?: unknown };
-          stale = typeof existing.pid === "number" ? !isPidAlive(existing.pid) : true;
-        } catch {
-          stale = true;
-        }
+      let existing: { pid?: unknown; ownerPlatform?: unknown; ownerHost?: unknown; lockToken?: unknown } | null = null;
+      try {
+        existing = JSON.parse(rfs.readFileSync(lockPath, "utf8")) as {
+          pid?: unknown;
+          ownerPlatform?: unknown;
+          ownerHost?: unknown;
+          lockToken?: unknown;
+        };
+      } catch {
+        existing = null;
+      }
+      if (!existing) {
+        stale = ageMs >= LOCK_GRACE_MS;
       } else {
-        try {
-          const existing = JSON.parse(rfs.readFileSync(lockPath, "utf8")) as { pid?: unknown };
-          if (typeof existing.pid === "number" && existing.pid !== process.pid && !isPidAlive(existing.pid)) {
-            stale = true;
-          }
-        } catch {
-          stale = false;
+        staleToken = typeof existing.lockToken === "string" ? existing.lockToken : null;
+        if (isSameLockNamespace(existing) && typeof existing.pid === "number") {
+          stale = existing.pid !== process.pid && !isPidAlive(existing.pid);
+        } else {
+          // Foreign OS PID namespace (e.g. Windows PS1 vs WSL Node) or missing ownerPlatform:
+          // NEVER trust local PID liveness; fail closed until hard abandonment TTL.
+          stale = ageMs >= FOREIGN_LOCK_TTL_MS;
         }
       }
     } catch {
       stale = true;
     }
 
-    if (stale && attempt === 0) {
-      try {
-        rfs.unlinkSync(lockPath);
-      } catch {}
+    if (stale && attempt === 0 && tryReclaimStaleLock(rfs, lockPath, staleToken)) {
       continue;
     }
     throw new DesktopUpgradeError(409, "UPGRADE_LOCK_BUSY", "已有另一项桌面自升级或回退操作正在进行，请稍后重试");

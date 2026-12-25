@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -6,12 +7,36 @@ import type { IndexDb } from "../db";
 import type { EngineHost, TurnRequest } from "./types";
 
 type Queue = { req: TurnRequest; runId: string }[];
+type HeldLockToken = { active: boolean };
 const locks = new WeakMap<EngineHost, Map<string, Promise<void>>>();
+const heldLocks = new AsyncLocalStorage<Map<EngineHost, Map<string, HeldLockToken>>>();
 
-export function serializeQueue<T>(host: EngineHost, id: string, action: () => Promise<T>) {
+export function serializeQueue<T>(host: EngineHost, id: string, action: () => Promise<T>): Promise<T> {
+  // Re-entrant calls within the same active serialized action (e.g. mutateQueue -> steerMessage -> clearCancelledQueue)
+  // already own this thread's queue lock; chaining onto our own tail would self-deadlock.
+  // The per-acquisition active flag is cleared in `finally` so detached descendants (e.g. `void host.launch(...)`)
+  // inheriting the ALS context can NEVER bypass a later lock holder.
+  if (heldLocks.getStore()?.get(host)?.get(id)?.active === true) {
+    return action();
+  }
   const byThread = locks.get(host) ?? new Map<string, Promise<void>>();
   locks.set(host, byThread);
-  const result = (byThread.get(id) ?? Promise.resolve()).then(action);
+  const runWithHeld = () => {
+    const nextHeld = new Map<EngineHost, Map<string, HeldLockToken>>();
+    for (const [k, v] of heldLocks.getStore() ?? []) nextHeld.set(k, new Map(v));
+    const ids = nextHeld.get(host) ?? new Map<string, HeldLockToken>();
+    const ownership: HeldLockToken = { active: true };
+    ids.set(id, ownership);
+    nextHeld.set(host, ids);
+    return heldLocks.run(nextHeld, async () => {
+      try {
+        return await action();
+      } finally {
+        ownership.active = false;
+      }
+    });
+  };
+  const result = (byThread.get(id) ?? Promise.resolve()).then(runWithHeld);
   const cleanup = () => { if (byThread.get(id) === tail) byThread.delete(id); };
   const tail = result.then(cleanup, cleanup);
   byThread.set(id, tail);

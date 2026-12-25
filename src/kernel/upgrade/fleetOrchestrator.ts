@@ -791,7 +791,7 @@ export function registerFleetUpgradeCapabilities(deps: FleetOrchestratorDeps): v
                 const e = execErr as { status?: number; code?: string; ticket?: { id?: string } };
                 if (e?.status === 428 && e?.code === "GAVEL_REQUIRED" && e.ticket?.id) {
                   sending = false;
-                  await client.confirmGavelTicket(e.ticket.id, { autoExecute: false });
+                  await client.confirmGavelTicket(e.ticket.id, { autoExecute: false }, { desktopUiAuthorized: true });
                   sending = true;
                   reply = await client.withGavelTicket(e.ticket.id).invokeCapability("fleet_upgrade_execute", remoteExecInput);
                 } else {

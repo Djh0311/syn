@@ -33,6 +33,7 @@ import { z } from "zod";
 import * as P from "../../shared/protocol";
 import { isReadOnlyMachine } from "../config";
 import { CURRENT_DB_SCHEMA_VERSION, httpError } from "../db";
+import { resolveTrustedInboundSource } from "../agent/userOriginPolicy";
 import { kbVersions } from "../memory/markdownStore";
 import { MarkdownStore } from "../memory";
 import {
@@ -212,7 +213,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
       finally { finish(); }
     }
     if (id === "confirm_gavel_ticket") throw httpError(403, "落槌只能在桌面界面确认");
-    if (id === "issue_token" && current().auth.caller === "mcp") throw httpError(403, "MCP 不能签发口令");
+    if (id === "issue_token" && !resolveTrustedInboundSource({ caller: current().auth.caller, headers: current().headers, viaCapability: !current().directRoute }).canAuthorize) throw httpError(403, "请由本人在桌面端签发访问口令");
     if (depth > 8) throw httpError(400, "Too many nested invocations");
     if (id === "invoke_capability")
       return invoke(

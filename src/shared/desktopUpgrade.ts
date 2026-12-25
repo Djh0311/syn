@@ -25,6 +25,7 @@ import {
   desktopBackupsRoot,
   type DesktopFileLockProbe,
   desktopInstallRecoveryDir,
+  desktopUpgradeLockPath,
   type DesktopLockReport,
   type DesktopPairManifest,
   DesktopUpgradeError,
@@ -57,6 +58,7 @@ export {
   DesktopUpgradeError,
   INSTALL_RECOVERY_DIR_NAME,
   desktopInstallRecoveryDir,
+  desktopUpgradeLockPath,
   desktopStatePath,
   desktopBackupsRoot,
   desktopInstanceLockPath,
@@ -107,7 +109,7 @@ export function adoptDesktopBaseline(opts: {
     return { adopted: false, backupId: null, state: existing };
   }
 
-  const releaseLock = acquireUpgradeOperationLock(opts.dataDir);
+  const releaseLock = acquireUpgradeOperationLock(opts.dataDir, installDir, layout.asarRelPath);
   try {
     const state = readDesktopUpgradeState(opts.dataDir, { installDir });
     const version = opts.version && DesktopVersionId.safeParse(opts.version).success ? opts.version : "baseline";
@@ -159,7 +161,7 @@ export function adoptDesktopBaseline(opts: {
       state: readDesktopUpgradeState(opts.dataDir, { installDir }),
     };
   } finally {
-    releaseLock();
+    releaseLock?.();
   }
 }
 
@@ -210,7 +212,7 @@ export function applyDesktopPair(opts: ApplyDesktopPairOptions): ApplyDesktopPai
     version, exeRelPath: opts.exeRelPath, asarRelPath: opts.asarRelPath, requiredAsarEntries: opts.requiredAsarEntries,
   });
 
-  const releaseLock = acquireUpgradeOperationLock(opts.dataDir);
+  const releaseLock = acquireUpgradeOperationLock(opts.dataDir, installDir, manifest.asar.relPath);
   const tracker = createDesktopUpgradeTracker();
   try {
     const state = readDesktopUpgradeState(opts.dataDir, { installDir });
@@ -298,7 +300,7 @@ export function applyDesktopPair(opts: ApplyDesktopPairOptions): ApplyDesktopPai
       lockReport, manifest, state: readDesktopUpgradeState(opts.dataDir, { installDir }),
     };
   } finally {
-    releaseLock();
+    releaseLock?.();
   }
 }
 
@@ -366,20 +368,54 @@ function recoveryAfterFailure(state: DesktopUpgradeStateView, fresh: DesktopBack
  * Automatically discovers backups from either `<dataDir>/upgrade/` or portable `<installDir>/.syn-recovery/` (B3).
  */
 export function rollbackDesktopPair(opts: RollbackDesktopPairOptions): DesktopRollbackResult {
-  const releaseLock = acquireUpgradeOperationLock(opts.dataDir);
+  // Peek installDir/asarRelPath before acquiring the canonical install-adjacent lock,
+  // then re-read authoritative desktop upgrade state under the lock and revalidate that
+  // the resolved target still maps to the acquired lock path (retry once on target drift).
+  const peekView = readDesktopUpgradeState(opts.dataDir, { installDir: opts.installDir });
+  const peekBackup = opts.backupId
+    ? peekView.backups.find((b) => b.backupId === opts.backupId)
+    : peekView.backups.find((b) => b.backupId === peekView.lastGoodBackupId && b.rollbackEligible) ??
+      [...peekView.backups].reverse().find((b) => b.rollbackEligible);
+  const rawLockInstall = opts.installDir ?? peekBackup?.installDir ?? peekView.installDir;
+  let lockInstallDir = rawLockInstall?.trim() ? assertNotSourceDirectory(rawLockInstall) : undefined;
+  let lockAsarRelPath: string | null | undefined = peekBackup?.asarRelPath ?? peekView.asarRelPath;
+  let releaseLock: (() => void) | null = null;
+  let view!: DesktopUpgradeStateView;
+  let targetBackup!: DesktopBackupRecord;
+  let installDir!: string;
+  let expectedExeSha256!: string;
+  let expectedAsarSha256!: string;
   const tracker = createDesktopUpgradeTracker();
   try {
-    const view = readDesktopUpgradeState(opts.dataDir, { installDir: opts.installDir });
-    const targetBackup = opts.backupId
-      ? view.backups.find((b) => b.backupId === opts.backupId)
-      : view.backups.find((b) => b.backupId === view.lastGoodBackupId && b.rollbackEligible) ??
-        [...view.backups].reverse().find((b) => b.rollbackEligible);
-
-    if (!targetBackup || !targetBackup.rollbackEligible || !targetBackup.exeSha256 || !targetBackup.asarSha256) {
-      throw new DesktopUpgradeError(404, "NO_ELIGIBLE_BACKUP", "没有可回退的完整上一版成对桌面备份");
+    for (let lockTry = 0; lockTry < 2; lockTry++) {
+      const acquiredLockPath = desktopUpgradeLockPath(opts.dataDir, lockInstallDir, lockAsarRelPath);
+      releaseLock = acquireUpgradeOperationLock(opts.dataDir, lockInstallDir, lockAsarRelPath);
+      const nextView = readDesktopUpgradeState(opts.dataDir, { installDir: opts.installDir });
+      const nextBackup = opts.backupId
+        ? nextView.backups.find((b) => b.backupId === opts.backupId)
+        : nextView.backups.find((b) => b.backupId === nextView.lastGoodBackupId && b.rollbackEligible) ??
+          [...nextView.backups].reverse().find((b) => b.rollbackEligible);
+      if (!nextBackup || !nextBackup.rollbackEligible || !nextBackup.exeSha256 || !nextBackup.asarSha256) {
+        throw new DesktopUpgradeError(404, "NO_ELIGIBLE_BACKUP", "没有可回退的完整上一版成对桌面备份");
+      }
+      const nextInstallDir = assertNotSourceDirectory(opts.installDir ?? nextBackup.installDir ?? nextView.installDir ?? "");
+      const canonicalLockPath = desktopUpgradeLockPath(opts.dataDir, nextInstallDir, nextBackup.asarRelPath);
+      if (canonicalLockPath === acquiredLockPath) {
+        view = nextView;
+        targetBackup = nextBackup;
+        installDir = nextInstallDir;
+        expectedExeSha256 = nextBackup.exeSha256;
+        expectedAsarSha256 = nextBackup.asarSha256;
+        break;
+      }
+      releaseLock();
+      releaseLock = null;
+      if (lockTry === 1) {
+        throw new DesktopUpgradeError(409, "UPGRADE_LOCK_BUSY", "回退目标安装目录在获取锁期间发生变更，请重试");
+      }
+      lockInstallDir = nextInstallDir;
+      lockAsarRelPath = nextBackup.asarRelPath;
     }
-
-    const installDir = assertNotSourceDirectory(opts.installDir ?? targetBackup.installDir ?? view.installDir ?? "");
     const backupDir = assertNotSourceDirectory(targetBackup.backupDir);
     const installRecoveryPrefix = desktopInstallRecoveryDir(installDir) + path.sep;
     if (!path.resolve(backupDir).startsWith(installRecoveryPrefix)) assertDisjointDirectories(installDir, backupDir);
@@ -415,7 +451,7 @@ export function rollbackDesktopPair(opts: RollbackDesktopPairOptions): DesktopRo
       swapped = executeTransactionalPairSwap({
         installDir, sourceDir: backupDir, exeRelPath: targetBackup.exeRelPath, asarRelPath: targetBackup.asarRelPath,
         unpackedRelPath: targetBackup.unpackedRelPath ?? null, bootAppRelPath: targetBackup.bootAppRelPath ?? null,
-        expectedExeSha256: targetBackup.exeSha256, expectedAsarSha256: targetBackup.asarSha256, pruneMissingBootApp: true,
+        expectedExeSha256, expectedAsarSha256, pruneMissingBootApp: true,
         saveState(pair) {
           tracker.step({ type: "BEGIN_VERIFY" });
           saved = saveDesktopState(opts.dataDir, {
@@ -465,6 +501,6 @@ export function rollbackDesktopPair(opts: RollbackDesktopPairOptions): DesktopRo
     tracker.settleOnce({ type: "FAIL", message: err instanceof Error ? err.message : String(err) }, () => {});
     throw err;
   } finally {
-    releaseLock();
+    releaseLock?.();
   }
 }

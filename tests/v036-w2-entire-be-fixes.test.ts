@@ -232,8 +232,9 @@ describe("Syn v0.3.6 Wave 2 Entire + Cross-Model Adjudication BE Fixes", () => {
     const pkgDir = path.join(root, "pkg-v2");
     writeDesktopPackage(installDir, "0.3.5");
     writeDesktopPackage(pkgDir, "0.3.6");
-    // Place a regular file at installDir/.syn-recovery so syncInstallRecoveryMirror throws after COMMIT
-    fs.writeFileSync(path.join(installDir, ".syn-recovery"), "mirror-blocker");
+    // [旧预期: regular file at .syn-recovery → 新预期: regular file at .syn-recovery/backups → 依据: V-B06 统一锁文件落盘于 <installDir>/.syn-recovery/desktop-upgrade.lock，故阻塞 backups 子路径以精准触发 post-commit syncInstallRecoveryMirror 失败]
+    fs.mkdirSync(path.join(installDir, ".syn-recovery"), { recursive: true });
+    fs.writeFileSync(path.join(installDir, ".syn-recovery", "backups"), "mirror-blocker");
 
     const res = applyDesktopPair({ dataDir, installDir, packageDir: pkgDir, version: "0.3.6" });
     expect(res.ok).toBe(true);

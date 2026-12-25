@@ -8,6 +8,7 @@ function buildNodeRecoveryScript(recoveryDir: string, portable: boolean): string
 // Sets process.noAsar = true and loads original-fs if ever executed under Electron (B2).
 process.noAsar = true;
 import nodeFs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -104,65 +105,193 @@ if (Number.isSafeInteger(waitPid) && waitPid > 0) {
   await delay(250);
 }
 
-const lockPath = path.join(path.dirname(statePath), "desktop-upgrade.lock");
-const lockToken = randomUUID();
-const lockPayload = JSON.stringify({ pid: process.pid, lockToken, acquiredAt: new Date().toISOString() }) + "\\n";
-let lockAcquired = false;
-for (let attempt = 0; attempt < 2; attempt++) {
-  const lockTmp = lockPath + "." + lockToken + ".tmp";
-  try {
-    fs.writeFileSync(lockTmp, lockPayload, { mode: 0o600, flag: "wx" });
-    try {
-      fs.linkSync(lockTmp, lockPath);
-      lockAcquired = true;
-    } catch (e) {
-      const code = e && e.code;
-      if (code === "EPERM" || code === "EXDEV" || code === "ENOSYS" || code === "ENOTSUP") {
-        const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
-        try { fs.writeFileSync(fd, lockPayload); } finally { fs.closeSync(fd); }
-        lockAcquired = true;
-      } else if (code !== "EEXIST") {
-        throw e;
-      }
+function resolveCanonicalLockDir(targetInstall, asarRel) {
+  let resolvedLockDir = path.dirname(statePath);
+  if (targetInstall) {
+    const resolvedLockInstall = path.resolve(targetInstall);
+    const isMacBundle = asarRel === "Contents/Resources/app.asar" ||
+      (/\\.app$/i.test(resolvedLockInstall) && (process.platform === "darwin" || fs.existsSync(path.join(resolvedLockInstall, "Contents"))));
+    const isSourceTree = fs.existsSync(path.join(resolvedLockInstall, ".git")) ||
+      (fs.existsSync(path.join(resolvedLockInstall, "src", "main", "main.ts")) && fs.existsSync(path.join(resolvedLockInstall, "package.json")));
+    if (!isMacBundle && !isSourceTree) {
+      resolvedLockDir = path.join(resolvedLockInstall, ".syn-recovery");
     }
-  } finally {
-    try { fs.unlinkSync(lockTmp); } catch {}
   }
-  if (lockAcquired) break;
-  let stale = false;
-  try {
-    const existing = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-    if (typeof existing.pid === "number") stale = !isAlive(existing.pid);
-    else stale = (Date.now() - fs.lstatSync(lockPath).mtimeMs) > 5000;
-  } catch {
-    try { stale = (Date.now() - fs.lstatSync(lockPath).mtimeMs) > 5000; } catch { stale = true; }
-  }
-  if (stale && attempt === 0) {
-    try { fs.unlinkSync(lockPath); } catch {}
-    continue;
-  }
-  console.error("Another desktop upgrade/recovery operation holds desktop-upgrade.lock: " + lockPath);
-  process.exit(1);
+  return resolvedLockDir;
 }
-const releaseRecoveryLock = () => {
-  if (!lockAcquired) return;
-  lockAcquired = false;
+
+const FOREIGN_LOCK_TTL_MS = 10 * 60 * 1000;
+const RECLAIM_LOCK_TTL_MS = 30 * 1000;
+function isSameLockNamespace(existing) {
+  if (typeof existing.ownerPlatform !== "string" || existing.ownerPlatform.toLowerCase() !== process.platform.toLowerCase()) return false;
+  if (typeof existing.ownerHost === "string" && existing.ownerHost.trim()) {
+    return existing.ownerHost.trim().toLowerCase() === os.hostname().trim().toLowerCase();
+  }
+  return true;
+}
+function tryReclaimStaleLock(targetLockPath, expectedToken) {
+  const reclaimPath = targetLockPath + ".reclaim";
+  let reclaimFd;
   try {
-    const cur = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-    if (cur && cur.lockToken === lockToken) fs.unlinkSync(lockPath);
+    try {
+      reclaimFd = fs.openSync(reclaimPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+    } catch (e) {
+      if (e && e.code === "EEXIST") {
+        const st = fs.lstatSync(reclaimPath, { throwIfNoEntry: false });
+        if (st && (Date.now() - st.mtimeMs) > RECLAIM_LOCK_TTL_MS) {
+          try { fs.unlinkSync(reclaimPath); } catch {}
+          reclaimFd = fs.openSync(reclaimPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+        } else return false;
+      } else return false;
+    }
+    const curStat = fs.lstatSync(targetLockPath, { throwIfNoEntry: false });
+    if (!curStat) return true;
+    if (expectedToken !== null) {
+      try {
+        const cur = JSON.parse(fs.readFileSync(targetLockPath, "utf8"));
+        if (!cur || cur.lockToken !== expectedToken) return false;
+      } catch { return false; }
+    } else if ((Date.now() - curStat.mtimeMs) < 5000) {
+      return false;
+    }
+    fs.unlinkSync(targetLockPath);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (reclaimFd !== undefined) {
+      try { fs.closeSync(reclaimFd); } catch {}
+      try { fs.unlinkSync(reclaimPath); } catch {}
+    }
+  }
+}
+
+let activeLockPath = null;
+let activeLockToken = null;
+const releaseRecoveryLock = () => {
+  if (!activeLockPath || !activeLockToken) return;
+  const p = activeLockPath;
+  const tok = activeLockToken;
+  activeLockPath = null;
+  activeLockToken = null;
+  try {
+    const cur = JSON.parse(fs.readFileSync(p, "utf8"));
+    if (cur && cur.lockToken === tok) fs.unlinkSync(p);
   } catch {}
 };
 process.once("exit", releaseRecoveryLock);
 
-try {
-const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-const backup = state.backups.find((b) => b.backupId === state.lastGoodBackupId && b.rollbackEligible)
-  ?? [...state.backups].reverse().find((b) => b.rollbackEligible);
-if (!backup) {
-  console.error("No eligible desktop pair backup found in " + statePath);
-  process.exit(1);
+function acquireRecoveryLock(targetLockDir) {
+  const dirStat = fs.lstatSync(targetLockDir, { throwIfNoEntry: false });
+  if (dirStat && dirStat.isSymbolicLink()) {
+    console.error("Refusing symlink lock directory: " + targetLockDir);
+    process.exit(1);
+  }
+  fs.mkdirSync(targetLockDir, { recursive: true, mode: 0o700 });
+  const lockPath = path.join(targetLockDir, "desktop-upgrade.lock");
+  const lockToken = randomUUID();
+  const lockPayload = JSON.stringify({
+    pid: process.pid,
+    ownerPlatform: process.platform,
+    ownerHost: os.hostname(),
+    lockToken,
+    acquiredAt: new Date().toISOString(),
+  }) + "\\n";
+  let acquired = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const lockTmp = lockPath + "." + lockToken + ".tmp";
+    try {
+      fs.writeFileSync(lockTmp, lockPayload, { mode: 0o600, flag: "wx" });
+      try {
+        fs.linkSync(lockTmp, lockPath);
+        acquired = true;
+      } catch (e) {
+        const code = e && e.code;
+        if (code === "EPERM" || code === "EXDEV" || code === "ENOSYS" || code === "ENOTSUP") {
+          const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+          try { fs.writeFileSync(fd, lockPayload); } finally { fs.closeSync(fd); }
+          acquired = true;
+        } else if (code !== "EEXIST") {
+          throw e;
+        }
+      }
+    } finally {
+      try { fs.unlinkSync(lockTmp); } catch {}
+    }
+    if (acquired) {
+      activeLockPath = lockPath;
+      activeLockToken = lockToken;
+      return lockPath;
+    }
+    let stale = false;
+    let staleToken = null;
+    try {
+      const st = fs.lstatSync(lockPath);
+      const ageMs = Date.now() - st.mtimeMs;
+      let existing = null;
+      try { existing = JSON.parse(fs.readFileSync(lockPath, "utf8")); } catch {}
+      if (!existing) {
+        stale = ageMs >= 5000;
+      } else {
+        staleToken = typeof existing.lockToken === "string" ? existing.lockToken : null;
+        if (isSameLockNamespace(existing) && typeof existing.pid === "number") {
+          stale = existing.pid !== process.pid && !isAlive(existing.pid);
+        } else {
+          stale = ageMs >= FOREIGN_LOCK_TTL_MS;
+        }
+      }
+    } catch {
+      stale = true;
+    }
+    if (stale && attempt === 0 && tryReclaimStaleLock(lockPath, staleToken)) continue;
+    console.error("Another desktop upgrade/recovery operation holds desktop-upgrade.lock: " + lockPath);
+    process.exit(1);
+  }
 }
-const installDir = path.resolve(installOverride || resolveRef(recoveryDir, backup.installDir || state.installDir));
+
+let peekInstall = installOverride;
+let peekAsarRel = null;
+try {
+  if (fs.existsSync(statePath)) {
+    const peekState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    const peekBackups = Array.isArray(peekState.backups) ? peekState.backups : [];
+    const peekBackup = peekBackups.find((b) => b.backupId === peekState.lastGoodBackupId && b.rollbackEligible)
+      ?? [...peekBackups].reverse().find((b) => b.rollbackEligible);
+    if (!peekInstall) peekInstall = resolveRef(recoveryDir, (peekBackup && peekBackup.installDir) || peekState.installDir);
+    peekAsarRel = (peekBackup && peekBackup.asarRelPath) || peekState.asarRelPath || null;
+  }
+} catch {}
+
+let state;
+let backup;
+let installDir;
+try {
+for (let lockTry = 0; lockTry < 2; lockTry++) {
+  const desiredLockDir = resolveCanonicalLockDir(peekInstall, peekAsarRel);
+  const acquiredPath = acquireRecoveryLock(desiredLockDir);
+  const nextState = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  const nextBackup = nextState.backups.find((b) => b.backupId === nextState.lastGoodBackupId && b.rollbackEligible)
+    ?? [...nextState.backups].reverse().find((b) => b.rollbackEligible);
+  if (!nextBackup) {
+    console.error("No eligible desktop pair backup found in " + statePath);
+    process.exit(1);
+  }
+  const nextInstallDir = path.resolve(installOverride || resolveRef(recoveryDir, nextBackup.installDir || nextState.installDir));
+  const canonicalPath = path.join(resolveCanonicalLockDir(nextInstallDir, nextBackup.asarRelPath), "desktop-upgrade.lock");
+  if (canonicalPath === acquiredPath) {
+    state = nextState;
+    backup = nextBackup;
+    installDir = nextInstallDir;
+    break;
+  }
+  releaseRecoveryLock();
+  if (lockTry === 1) {
+    console.error("Desktop recovery target changed during lock acquisition: " + nextInstallDir);
+    process.exit(1);
+  }
+  peekInstall = nextInstallDir;
+  peekAsarRel = nextBackup.asarRelPath || null;
+}
 const backupDir = resolveRef(recoveryDir, backup.backupDir);
 if (fs.existsSync(path.join(installDir, ".git")) || (fs.existsSync(path.join(installDir, "src", "main", "main.ts")) && fs.existsSync(path.join(installDir, "package.json")))) {
   console.error("Refusing to modify a source/git directory: " + installDir);
@@ -369,9 +498,10 @@ export const acquireDesktopLockPs1 = `if ([string]::IsNullOrWhiteSpace($LockDir)
 $LockPath = Join-Path $LockDir "desktop-upgrade.lock"
 $LockToken = [System.Guid]::NewGuid().ToString("N")
 $LockAcquired = $false
-${withDesktopLockMutex(`  for ($lockAttempt = 0; $lockAttempt -lt 2; $lockAttempt++) {
+${withDesktopLockMutex(`  if ((Test-Path -LiteralPath $LockDir) -and ((Get-Item -LiteralPath $LockDir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw "Refusing reparse-point lock directory: $LockDir" }
+  for ($lockAttempt = 0; $lockAttempt -lt 2; $lockAttempt++) {
     try {
-      $LockPayload = (@{ pid = $PID; lockToken = $LockToken; acquiredAt = [DateTime]::UtcNow.ToString("o") } | ConvertTo-Json -Compress) + [Environment]::NewLine
+      $LockPayload = (@{ pid = $PID; ownerPlatform = "win32"; ownerHost = $env:COMPUTERNAME; lockToken = $LockToken; acquiredAt = [DateTime]::UtcNow.ToString("o") } | ConvertTo-Json -Compress) + [Environment]::NewLine
       $LockStream = [System.IO.File]::Open($LockPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
       try {
         $Bytes = [System.Text.Encoding]::UTF8.GetBytes($LockPayload)
@@ -383,24 +513,70 @@ ${withDesktopLockMutex(`  for ($lockAttempt = 0; $lockAttempt -lt 2; $lockAttemp
       break
     } catch {
       $LockStale = $false
+      $StaleToken = $null
       if (Test-Path -LiteralPath $LockPath) {
+        $LockAgeMs = ((Get-Date) - (Get-Item -LiteralPath $LockPath).LastWriteTime).TotalMilliseconds
         try {
           $ExistingLock = Get-Content -LiteralPath $LockPath -Raw -Encoding UTF8 | ConvertFrom-Json
-          if ($ExistingLock.pid) {
+          if ($null -ne $ExistingLock.lockToken) { $StaleToken = $ExistingLock.lockToken.ToString() }
+          $SamePlatform = ($null -ne $ExistingLock.ownerPlatform) -and ($ExistingLock.ownerPlatform.ToString().ToLowerInvariant() -eq "win32")
+          $SameHost = ($null -eq $ExistingLock.ownerHost) -or [string]::IsNullOrWhiteSpace($ExistingLock.ownerHost.ToString()) -or ($ExistingLock.ownerHost.ToString().ToLowerInvariant() -eq $env:COMPUTERNAME.ToLowerInvariant())
+          if ($SamePlatform -and $SameHost -and $ExistingLock.pid) {
             $Proc = Get-Process -Id ([int]$ExistingLock.pid) -ErrorAction SilentlyContinue
             if ($null -eq $Proc) { $LockStale = $true }
           } else {
-            $LockStale = ((Get-Date) - (Get-Item -LiteralPath $LockPath).LastWriteTime).TotalMilliseconds -gt 5000
+            # Foreign OS namespace (e.g. WSL Node) or missing ownerPlatform: fail closed until 10m TTL.
+            $LockStale = $LockAgeMs -gt 600000
           }
         } catch {
-          $LockStale = ((Get-Date) - (Get-Item -LiteralPath $LockPath).LastWriteTime).TotalMilliseconds -gt 5000
+          $LockStale = $LockAgeMs -gt 5000
         }
       } else {
         $LockStale = $true
       }
       if ($LockStale -and $lockAttempt -eq 0) {
-        Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue
-        continue
+        # Share the exact .reclaim sidecar protocol with Node so PowerShell never unlinks a freshly acquired Node lock.
+        $ReclaimPath = "$LockPath.reclaim"
+        $ReclaimStream = $null
+        $Reclaimed = $false
+        try {
+          try {
+            $ReclaimStream = [System.IO.File]::Open($ReclaimPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+          } catch {
+            if ((Test-Path -LiteralPath $ReclaimPath) -and (((Get-Date) - (Get-Item -LiteralPath $ReclaimPath).LastWriteTime).TotalMilliseconds -gt 30000)) {
+              Remove-Item -LiteralPath $ReclaimPath -Force -ErrorAction SilentlyContinue
+              try {
+                $ReclaimStream = [System.IO.File]::Open($ReclaimPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+              } catch { $ReclaimStream = $null }
+            }
+          }
+          if ($null -ne $ReclaimStream) {
+            if (-not (Test-Path -LiteralPath $LockPath)) {
+              $Reclaimed = $true
+            } else {
+              $CanDelete = $false
+              if ($null -ne $StaleToken) {
+                try {
+                  $CurCheck = Get-Content -LiteralPath $LockPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                  if ($null -ne $CurCheck.lockToken -and $CurCheck.lockToken.ToString() -eq $StaleToken) { $CanDelete = $true }
+                } catch {}
+              } else {
+                $CurAgeMs = ((Get-Date) - (Get-Item -LiteralPath $LockPath).LastWriteTime).TotalMilliseconds
+                if ($CurAgeMs -ge 5000) { $CanDelete = $true }
+              }
+              if ($CanDelete) {
+                Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue
+                $Reclaimed = $true
+              }
+            }
+          }
+        } finally {
+          if ($null -ne $ReclaimStream) {
+            $ReclaimStream.Close()
+            Remove-Item -LiteralPath $ReclaimPath -Force -ErrorAction SilentlyContinue
+          }
+        }
+        if ($Reclaimed) { continue }
       }
       throw "Another desktop upgrade/recovery operation holds desktop-upgrade.lock: $LockPath"
     }
@@ -535,6 +711,15 @@ $BackupDir = Resolve-PortablePath $RecoveryDir ($Backup.backupDir)
 
 if ((Test-Path -LiteralPath (Join-Path $TargetInstall ".git")) -or ((Test-Path -LiteralPath (Join-Path $TargetInstall "src\\main\\main.ts")) -and (Test-Path -LiteralPath (Join-Path $TargetInstall "package.json")))) {
   throw "Refusing to modify a source/git directory: $TargetInstall"
+}
+
+$CanonicalLockDir = Join-Path $TargetInstall ".syn-recovery"
+if ((Test-Path -LiteralPath $CanonicalLockDir) -and ((Get-Item -LiteralPath $CanonicalLockDir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+  throw "Recovery directory must not be a symlink/junction: $CanonicalLockDir"
+}
+$CanonicalLockPath = [System.IO.Path]::GetFullPath((Join-Path $CanonicalLockDir "desktop-upgrade.lock"))
+if (-not [System.String]::Equals([System.IO.Path]::GetFullPath($LockPath), $CanonicalLockPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+  throw "Desktop recovery target changed during lock acquisition: $TargetInstall (held=$LockPath expected=$CanonicalLockPath)"
 }
 
 $BackupExe = Assert-SafeInside $BackupDir $Backup.exeRelPath

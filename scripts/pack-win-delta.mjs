@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { finished } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
@@ -17,6 +18,62 @@ const OPTIONAL_BUILD_ASSETS = DESKTOP_BUILD_ASSETS;
 
 function sha256Bytes(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+function readExpectedAsarMinSize(asarPath) {
+  const fd = fs.openSync(asarPath, "r");
+  try {
+    const fileSize = fs.fstatSync(fd).size;
+    if (fileSize < 16) return { fileSize, minSize: null };
+    const prefix = Buffer.alloc(16);
+    if (fs.readSync(fd, prefix, 0, 16, 0) < 16) return { fileSize, minSize: null };
+    const sizePickle = prefix.readUInt32LE(0);
+    const headerSize = prefix.readUInt32LE(4);
+    const headerPickle = prefix.readUInt32LE(8);
+    const strLen = prefix.readUInt32LE(12);
+    if (sizePickle !== 4 || headerSize < 8 || 8 + headerSize > fileSize || 4 + strLen > headerPickle || 16 + strLen > 8 + headerSize) {
+      return { fileSize, minSize: null };
+    }
+    const headerJsonBuf = Buffer.alloc(strLen);
+    if (fs.readSync(fd, headerJsonBuf, 0, strLen, 16) < strLen) return { fileSize, minSize: null };
+    const headerTotal = 8 + headerSize;
+    const parsed = JSON.parse(headerJsonBuf.toString("utf8"));
+    if (!parsed || typeof parsed.files !== "object") return { fileSize, minSize: null };
+    let maxEnd = headerTotal;
+    const walk = (files) => {
+      for (const node of Object.values(files)) {
+        if (!node || typeof node !== "object") continue;
+        if (node.files) walk(node.files);
+        else if (node.unpacked !== true && typeof node.size === "number" && node.size > 0) {
+          const end = headerTotal + Number(node.offset ?? 0) + node.size;
+          if (end > maxEnd) maxEnd = end;
+        }
+      }
+    };
+    walk(parsed.files);
+    return { fileSize, minSize: maxEnd };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+async function waitForFlushedAsar(asarPath, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastSize = -1;
+  while (Date.now() < deadline) {
+    try {
+      const { fileSize, minSize } = readExpectedAsarMinSize(asarPath);
+      if (minSize !== null && fileSize >= minSize && fileSize === lastSize) return;
+      lastSize = fileSize;
+    } catch {
+      lastSize = -1;
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  const { fileSize, minSize } = readExpectedAsarMinSize(asarPath);
+  if (minSize === null || fileSize < minSize) {
+    throw new Error(`app.asar 写入未完整刷盘（实际 ${fileSize} B，预期 >= ${String(minSize)} B）`);
+  }
 }
 
 function assertSafeRelativePath(relPath) {
@@ -326,10 +383,16 @@ export async function packWinDelta({
           ? `**/dist/main/{${unpackBasenames.join(",")}}`
           : undefined;
 
-    await asar.createPackageWithOptions(stageDir, asarOutPath, {
+    const maybeStream = await asar.createPackageWithOptions(stageDir, asarOutPath, {
       dot: false,
       ...(unpackPattern ? { unpack: unpackPattern } : {}),
     });
+    // @electron/asar@3.4.1 writeFileListToStream returns `out.end()` (the WriteStream) without awaiting stream close/finish;
+    // await stream completion directly when returned, then verify header-declared payload bounds are flushed to disk.
+    if (maybeStream && typeof maybeStream === "object" && typeof maybeStream.on === "function") {
+      await finished(maybeStream);
+    }
+    await waitForFlushedAsar(asarOutPath, 3000);
 
     // External Boot Shim matching build/after-pack.cjs & src/main/bootShim.ts
     fs.mkdirSync(bootAppDir, { recursive: true, mode: 0o755 });

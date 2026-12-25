@@ -87,7 +87,7 @@ export async function deliverBotMessageTurn(opts: {
   hasPendingApprovals?: (threadId: string) => boolean;
   steerThreadTurn?: (threadId: string, req: Pick<SendBotMessageRequest,
     "requestId" | "text" | "attachments" | "effort" | "creationSource" | "createdBy" |
-    "workflowIds" | "referencedThreadIds" | "retryOf" | "entryId" | "modelId">, trace?: TraceContext) => Promise<{ runId: string }>;
+    "workflowIds" | "referencedThreadIds" | "retryOf" | "entryId" | "modelId">, trace?: TraceContext) => Promise<{ runId: string; queued?: boolean; deduplicated?: boolean; discardedOnFailure?: boolean }>;
   trace?: TraceContext;
   setThreadPermission?: (threadId: string, mode: NonNullable<SendBotMessageRequest["permissionMode"]>) => void;
   startThreadTurn: (args: {
@@ -103,7 +103,7 @@ export async function deliverBotMessageTurn(opts: {
     entryId?: SendBotMessageRequest["entryId"];
     modelId?: SendBotMessageRequest["modelId"];
     trace?: TraceContext;
-  }) => Promise<{ runId: string }>;
+  }) => Promise<{ runId: string; queued?: boolean; deduplicated?: boolean; discardedOnFailure?: boolean }>;
   enqueueThreadTurn: (args: {
     threadId: string;
     text: string;
@@ -117,7 +117,7 @@ export async function deliverBotMessageTurn(opts: {
     entryId?: SendBotMessageRequest["entryId"];
     modelId?: SendBotMessageRequest["modelId"];
     trace?: TraceContext;
-  }) => Promise<{ runId: string }>;
+  }) => Promise<{ runId: string; queued?: boolean; deduplicated?: boolean; discardedOnFailure?: boolean }>;
   patchBot: (id: string, values: Partial<BotRecord>) => BotRecord;
   worktree?: WorktreeMeta;
 }): Promise<SendBotMessageResponse> {
@@ -178,10 +178,10 @@ export async function deliverBotMessageTurn(opts: {
     ...(req.modelId !== undefined ? { modelId: req.modelId } : {}),
   };
   try {
-    let runId: string;
+    let outcome: { runId: string; queued?: boolean; deduplicated?: boolean; discardedOnFailure?: boolean };
     let steered = false;
     if (!queued) {
-      ({ runId } = await startThreadTurn({
+      outcome = await startThreadTurn({
         thread,
         text: composedText,
         requestId: req.requestId,
@@ -189,19 +189,19 @@ export async function deliverBotMessageTurn(opts: {
         creationSource: req.creationSource ?? "bot",
         trace,
         ...turnExtras,
-      }));
+      });
     } else if (req.delivery === "steer") {
       if (!steerThreadTurn) throw httpError(409, "当前后台不支持在运行中插话，请改为排队发送");
-      ({ runId } = await steerThreadTurn(thread.threadId, {
+      outcome = await steerThreadTurn(thread.threadId, {
         requestId: req.requestId,
         text: composedText,
         attachments: stampedAttachments,
         creationSource: req.creationSource ?? "bot",
         ...turnExtras,
-      }, trace));
-      steered = true;
+      }, trace);
+      steered = !outcome.deduplicated && !outcome.discardedOnFailure;
     } else {
-      ({ runId } = await enqueueThreadTurn({
+      outcome = await enqueueThreadTurn({
         threadId: thread.threadId,
         text: composedText,
         requestId: req.requestId,
@@ -209,7 +209,23 @@ export async function deliverBotMessageTurn(opts: {
         creationSource: req.creationSource ?? "bot",
         trace,
         ...turnExtras,
-      }));
+      });
+    }
+    const { runId } = outcome;
+    if (outcome.discardedOnFailure === true || outcome.deduplicated === true) {
+      const liveBot = (() => {
+        try { return db.bot(id); } catch { return bot; }
+      })();
+      return {
+        bot: liveBot,
+        thread: db.thread(thread.threadId),
+        runId,
+        queued: outcome.discardedOnFailure ? false : Boolean(outcome.queued ?? (queued && !steered)),
+        steered: false,
+        deduplicated: true,
+        ...(outcome.discardedOnFailure ? { discardedOnFailure: true } : {}),
+        activeThreadId: liveBot.activeThreadId ?? thread.threadId,
+      };
     }
     const updatedBot = patchBot(id, { status: "running", lastError: null });
     const response: SendBotMessageResponse = {

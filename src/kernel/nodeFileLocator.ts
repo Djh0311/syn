@@ -34,6 +34,84 @@ export function isLocalRasterImagePath(filePath: string): boolean {
   return LOCAL_RASTER_IMAGE_EXTS.has(path.extname(filePath).toLowerCase());
 }
 
+function eqBytes(buf: Buffer, offset: number, expected: readonly number[]): boolean {
+  if (offset < 0 || offset + expected.length > buf.length) return false;
+  for (let i = 0; i < expected.length; i += 1) {
+    if (buf[offset + i] !== expected[i]) return false;
+  }
+  return true;
+}
+
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+const JPEG_MAGIC = [0xff, 0xd8, 0xff] as const;
+const GIF87A_MAGIC = [0x47, 0x49, 0x46, 0x38, 0x37, 0x61] as const;
+const GIF89A_MAGIC = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61] as const;
+const RIFF_MAGIC = [0x52, 0x49, 0x46, 0x46] as const;
+const WEBP_MAGIC = [0x57, 0x45, 0x42, 0x50] as const;
+const FTYP_MAGIC = [0x66, 0x74, 0x79, 0x70] as const;
+const AVIF_BRAND = [0x61, 0x76, 0x69, 0x66] as const;
+const AVIS_BRAND = [0x61, 0x76, 0x69, 0x73] as const;
+const MIF1_BRAND = [0x6d, 0x69, 0x66, 0x31] as const;
+const MSF1_BRAND = [0x6d, 0x73, 0x66, 0x31] as const;
+const BMP_DIB_HEADER_SIZES = new Set([12, 40, 52, 56, 108, 124]);
+
+/**
+ * Verify that an already-open descriptor starts with genuine raster image magic bytes
+ * (using exact byte comparisons and format-specific structural bounds, never lossy ASCII decoding).
+ * Prevents non-image files (e.g. plaintext keys, JSON, SQLite, scripts) renamed or linked
+ * with an image extension from being exfiltrated via the outside-root raster preview path.
+ */
+function hasValidRasterImageMagic(fd: number, ext: string): boolean {
+  const fileSize = fs.fstatSync(fd).size;
+  const header = Buffer.alloc(64);
+  const read = fs.readSync(fd, header, 0, 64, 0);
+  // Strong universal raster signatures (PNG, JPEG, GIF, WEBP, AVIF)
+  if (read >= 8 && eqBytes(header, 0, PNG_MAGIC)) return true;
+  if (read >= 3 && eqBytes(header, 0, JPEG_MAGIC)) return true;
+  if (read >= 6 && (eqBytes(header, 0, GIF87A_MAGIC) || eqBytes(header, 0, GIF89A_MAGIC))) return true;
+  if (read >= 12 && eqBytes(header, 0, RIFF_MAGIC) && eqBytes(header, 8, WEBP_MAGIC)) return true;
+  if (read >= 12 && eqBytes(header, 4, FTYP_MAGIC)) {
+    const boxSize = header.readUInt32BE(0);
+    if (boxSize >= 12 && boxSize <= fileSize) {
+      if (eqBytes(header, 8, AVIF_BRAND) || eqBytes(header, 8, AVIS_BRAND)) return true;
+      if (eqBytes(header, 8, MIF1_BRAND) || eqBytes(header, 8, MSF1_BRAND)) {
+        const scanEnd = Math.min(boxSize, read);
+        for (let off = 16; off + 4 <= scanEnd; off += 4) {
+          if (eqBytes(header, off, AVIF_BRAND) || eqBytes(header, off, AVIS_BRAND)) return true;
+        }
+      }
+    }
+  }
+  // Short signatures scoped strictly to their declared extension with structural bounds
+  const lower = ext.toLowerCase();
+  if (lower === ".bmp" && read >= 26 && header[0] === 0x42 && header[1] === 0x4d) {
+    const declaredSize = header.readUInt32LE(2);
+    const dataOffset = header.readUInt32LE(10);
+    const dibSize = header.readUInt32LE(14);
+    if (
+      declaredSize >= 26 &&
+      declaredSize <= fileSize &&
+      header.readUInt16LE(6) === 0 &&
+      header.readUInt16LE(8) === 0 &&
+      dataOffset >= 26 &&
+      dataOffset < fileSize &&
+      BMP_DIB_HEADER_SIZES.has(dibSize)
+    ) {
+      return true;
+    }
+  }
+  if (lower === ".ico" && read >= 22 && header[0] === 0x00 && header[1] === 0x00 && header[2] === 0x01 && header[3] === 0x00) {
+    const count = header.readUInt16LE(4);
+    const dirEnd = 6 + count * 16;
+    const bytesInRes = header.readUInt32LE(14);
+    const imageOffset = header.readUInt32LE(18);
+    if (count >= 1 && fileSize >= dirEnd && bytesInRes > 0 && imageOffset >= dirEnd && imageOffset + bytesInRes <= fileSize) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const OS_SYSTEM_ROOT_SYMLINKS = new Set(
   process.platform === "darwin" ? ["/var", "/tmp", "/etc"] : [],
 );
@@ -101,6 +179,7 @@ function resolveLocalRasterImageEntry(
   if (!lst) return undefined;
   if (lst.isSymbolicLink()) return "sensitive";
   if (!lst.isFile()) return undefined;
+  if (lst.nlink !== 1) return "sensitive";
   if (hasUserSymlinkInChain(path.dirname(lexical))) return "sensitive";
   const realParent = realDirectory(path.dirname(lexical));
   if (!realParent) return undefined;
@@ -345,6 +424,10 @@ export interface OpenScopedFileOptions {
   throwOnNonRegular?: boolean;
   /** Use project-oriented error messages for backwards compatibility with `openProjectFile`. */
   projectErrorMessages?: boolean;
+  /** Require `st.nlink === 1` (blocks hard-link aliases to sensitive files on the same filesystem). */
+  requireSingleHardlink?: boolean;
+  /** Require genuine raster image magic bytes on the open descriptor (used for outside-root raster previews). */
+  requireRasterMagic?: boolean;
 }
 
 export interface OpenedScopedFile {
@@ -495,6 +578,12 @@ export function openScopedFile(
       fs.closeSync(fd);
       return undefined;
     }
+    if ((opts.requireSingleHardlink || opts.scope === "user_root") && st.nlink !== 1) {
+      throw sensitiveError();
+    }
+    if (opts.requireRasterMagic && !hasValidRasterImageMagic(fd, path.extname(checked).toLowerCase())) {
+      throw sensitiveError();
+    }
     return { fd, st, absPath: checked, relPath: path.relative(root, checked).split(path.sep).join("/"), root };
   } catch (error) {
     fs.closeSync(fd);
@@ -503,15 +592,27 @@ export function openScopedFile(
 }
 
 /** Retain this descriptor through reads/streaming; re-opening the pathname loses the identity check. */
-function safeOpen(ctx: Pick<KernelContext, "dir"> & { memory?: { kbDir?: string | null } }, root: string, lexical: string, scope?: FileAccessScope) {
+function safeOpen(
+  ctx: Pick<KernelContext, "dir"> & { memory?: { kbDir?: string | null } },
+  root: string,
+  lexical: string,
+  scope?: FileAccessScope,
+  extra?: Pick<OpenScopedFileOptions, "requireSingleHardlink" | "requireRasterMagic">,
+) {
   return openScopedFile(ctx, root, lexical, {
     scope,
     returnUndefinedOnMissing: true,
     enforceIgnored: true,
+    ...extra,
   });
 }
 
-function matchInRoot(ctx: KernelContext, entry: RootEntry, file: string): ResolvedFileMatch | undefined {
+function matchInRoot(
+  ctx: KernelContext,
+  entry: RootEntry,
+  file: string,
+  extra?: Pick<OpenScopedFileOptions, "requireSingleHardlink" | "requireRasterMagic">,
+): ResolvedFileMatch | undefined {
   const absolute = path.isAbsolute(file) || path.win32.isAbsolute(file);
   let candidate = absolute ? path.resolve(file) : path.resolve(entry.root, file);
   if (!inside(entry.root, candidate)) {
@@ -523,7 +624,7 @@ function matchInRoot(ctx: KernelContext, entry: RootEntry, file: string): Resolv
     catch (error) { if (unavailableFs(error)) return undefined; throw error; }
     if (!inside(entry.root, candidate)) return undefined;
   }
-  const opened = safeOpen(ctx, entry.root, candidate, entry.scope);
+  const opened = safeOpen(ctx, entry.root, candidate, entry.scope, extra);
   if (!opened) return undefined;
   try {
     return { relPath: opened.relPath, absPath: opened.absPath, nodePath: opened.absPath, scope: entry.scope,
@@ -665,7 +766,10 @@ function localResult(ctx: KernelContext, relativeRoots: RootEntry[][], absoluteR
     }
     if (raster) {
       try {
-        const hit = matchInRoot(ctx, raster.entry, raster.candidate);
+        const hit = matchInRoot(ctx, raster.entry, raster.candidate, {
+          requireSingleHardlink: true,
+          requireRasterMagic: true,
+        });
         if (hit) return { ...result, status: "resolved", matches: [hit] };
       } catch (error) {
         const rec = error as { code?: string };
@@ -826,7 +930,10 @@ export function openNodeFile(ctx: KernelContext, req: NodeFileOpenRequest) {
     const raster = resolveLocalRasterImageEntry(ctx, ref);
     if (raster === "sensitive") throw sensitiveError();
     if (raster) {
-      const opened = safeOpen(ctx, raster.entry.root, raster.candidate, "user_root");
+      const opened = safeOpen(ctx, raster.entry.root, raster.candidate, "user_root", {
+        requireSingleHardlink: true,
+        requireRasterMagic: true,
+      });
       if (opened) return { ...opened, root: raster.entry.root, scope: "user_root" as const };
     }
   }

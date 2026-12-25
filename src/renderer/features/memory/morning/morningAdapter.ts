@@ -476,11 +476,13 @@ export function formatThreadDeliveryNote(delivery?: MorningThreadDeliveryReceipt
   if (!delivery) return null;
   if (delivery.delivered) return "已送达原等待会话继续执行";
   if (delivery.attempted) {
+    if (delivery.skippedReason === "unauthorized") return "对端拒绝审批授权，请前往目标机器桌面端确认";
     if (delivery.skippedReason === "offline") return "原对话投递失败（机器离线），可重试";
     if (delivery.skippedReason === "no_thread") return "原对话投递失败（未找到会话），可重试";
     if (delivery.skippedReason === "archived") return "原对话投递失败（会话已归档），可重试";
     return "原对话投递失败（当前未等待回答），可重试";
   }
+  if (delivery.skippedReason === "unauthorized") return "对端拒绝审批授权，仅更新知识库与项目记录，请前往目标机器桌面端确认";
   if (delivery.skippedReason === "archived") return "原对话已归档，仅更新知识库与项目记录，可重试";
   if (delivery.skippedReason === "offline") return "原对话所在机器离线，仅更新知识库与项目记录，可重试";
   if (delivery.skippedReason === "no_thread") return "仅更新知识库与项目记录，可重试";

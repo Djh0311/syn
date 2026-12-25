@@ -115,7 +115,7 @@ export const MorningThreadDeliveryReceipt = z.object({
   deliveryKind: z.enum(["question_answer", "approval_resolution"]).optional(),
   nodeId: z.string().optional(),
   threadId: z.string().optional(),
-  skippedReason: z.enum(["archived", "not_waiting", "offline", "no_thread"]).optional(),
+  skippedReason: z.enum(["archived", "not_waiting", "offline", "no_thread", "unauthorized"]).optional(),
 });
 export type MorningThreadDeliveryReceipt = z.infer<typeof MorningThreadDeliveryReceipt>;
 

@@ -301,11 +301,17 @@ export class RemoteKernelSessionClient extends RemoteKernelGatewayOpsClient {
     approvalId: string,
     body: ResolveApprovalRequest,
     signal?: AbortSignal,
+    opts?: { desktopUiAuthorized?: boolean },
   ) {
     return this.request(
       `/api/threads/${encodeURIComponent(threadId)}/approvals/${encodeURIComponent(approvalId)}`,
       z.object({ ok: z.boolean(), thread: ThreadRecord }),
-      { method: "POST", body: JSON.stringify(body), signal },
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+        ...(opts?.desktopUiAuthorized ? { headers: { "x-syn-desktop-ui": "1" } } : {}),
+        signal,
+      },
     );
   }
 

@@ -668,10 +668,12 @@ describe("Wave 4A-2 · Recovery, Crash Self-Healing & 0.3.5 Old-Binary Compatibi
     tracker.step({ type: "BEGIN_SWAP", backupId: lastGoodBackupId });
     expect(tracker.state().phase).toBe("swapping");
 
-    const upgradeLockPath = path.join(path.dirname(desktopStatePath(data2b)), "desktop-upgrade.lock");
+    // [旧预期: <dataDir>/upgrade/desktop-upgrade.lock 仅含 pid → 新预期: <installDir>/.syn-recovery/desktop-upgrade.lock 且同平台带 ownerPlatform 才按 PID 判死，缺省/异平台 fail-closed → 依据: V-B06 统一锁路径与跨 OS PID 命名空间安全]
+    const upgradeLockPath = path.join(install2b, ".syn-recovery", "desktop-upgrade.lock");
+    fs.mkdirSync(path.dirname(upgradeLockPath), { recursive: true });
     fs.writeFileSync(
       upgradeLockPath,
-      JSON.stringify({ pid: deadPid, lockToken: "crashed-apply", acquiredAt: new Date(Date.now() - 10_000).toISOString() }),
+      JSON.stringify({ pid: deadPid, ownerPlatform: process.platform, lockToken: "crashed-apply", acquiredAt: new Date(Date.now() - 10_000).toISOString() }),
       { mode: 0o600 },
     );
     fs.writeFileSync(path.join(install2b, "resources", "app.asar"), Buffer.from("TRUNCATED_MID_FLASH"));
@@ -713,10 +715,10 @@ describe("Wave 4A-2 · Recovery, Crash Self-Healing & 0.3.5 Old-Binary Compatibi
     expect(terminalPhase).toBe("rolled_back");
     expect(rollbackDesktopPair({ dataDir: data2b, installDir: install2b }).restoredVersion).toBe("0.3.5");
 
-    // Also test standalone offline desktop-recovery.mjs launcher with stale lock + corrupted payload
+    // Also test standalone offline desktop-recovery.mjs launcher with stale same-platform lock + corrupted payload
     fs.writeFileSync(
       upgradeLockPath,
-      JSON.stringify({ pid: deadPid, lockToken: "crashed-offline", acquiredAt: new Date(Date.now() - 10_000).toISOString() }),
+      JSON.stringify({ pid: deadPid, ownerPlatform: process.platform, lockToken: "crashed-offline", acquiredAt: new Date(Date.now() - 10_000).toISOString() }),
       { mode: 0o600 },
     );
     fs.writeFileSync(path.join(install2b, "resources", "app.asar"), Buffer.from("BROKEN_FOR_OFFLINE_LAUNCHER"));

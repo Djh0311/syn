@@ -333,6 +333,7 @@ export const SendBotMessageResponse = z.object({
   queued: z.boolean(),
   steered: z.boolean().optional(),
   deduplicated: z.boolean(),
+  discardedOnFailure: z.boolean().optional(),
   activeThreadId: id.nullish(),
 });
 
