@@ -442,12 +442,21 @@ export const RoomListResponseSchema = z.object({
 });
 export type RoomListResponse = z.infer<typeof RoomListResponseSchema>;
 
+export const SkippedArchivedRoomMemberSchema = z.object({
+  memberId: z.string().min(1),
+  label: z.string().min(1),
+  reason: z.string().min(1),
+});
+export type SkippedArchivedRoomMember = z.infer<typeof SkippedArchivedRoomMemberSchema>;
+
 export const RoomRoundResponseSchema = z.object({
   room: DiscussionRoomSchema,
   roundId: z.string().min(1),
   newMessages: z.array(RoomMessageSchema),
   streaming: z.boolean().optional(),
   activeMemberIds: z.array(z.string()).optional(),
+  notice: z.string().optional(),
+  skippedArchivedMembers: z.array(SkippedArchivedRoomMemberSchema).optional(),
 });
 export type RoomRoundResponse = z.infer<typeof RoomRoundResponseSchema>;
 

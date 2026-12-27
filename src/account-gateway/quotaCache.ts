@@ -6,6 +6,7 @@ import { guardAccount } from "../infra/gateway/redlineGate";
 import { isRow, rowsOf, type Row } from "../infra/gateway/storage";
 import { readProtectedFile } from "../infra/secretStore";
 import { isDeprecatedLennySource } from "../shared/gatewayVaultProtocol";
+import { normalizeDevinPlanTier } from "../shared/devinAuthParser";
 import { redactSecrets } from "../shared/redaction";
 import { accountKey, atomicWriteSync, maskAccountSecrets, publicText, registerAccountSecrets, withSyncLock } from "./mcpVault";
 import { AccountAuthStateSchema, QuotaErrorCodeSchema } from "../shared/contracts/ssot";
@@ -110,7 +111,18 @@ export function normalizePluginQuota(provider: string, data: Row, attributedAcco
         resetsAt: quotaTimestamp(w.resetsAt ?? w.resetAt), scope: w.scope === "cloud" || w.scope === "model" ? w.scope : undefined });
       return result.success ? [result.data] : [];
     });
-    const plan = publicString(quota.plan ?? row.plan);
+    const rawPlan = publicString(
+      quota.plan ?? row.plan ?? quota.tier ?? row.tier ?? quota.subscriptionType ?? row.subscriptionType,
+    );
+    const noPaidSubscription =
+      quota.hasPaidSubscription === false ||
+      row.hasPaidSubscription === false ||
+      quota.isFree === true ||
+      row.isFree === true;
+    const plan =
+      provider === "devin"
+        ? (normalizeDevinPlanTier(rawPlan, { noPaidSubscription })?.planLabel ?? rawPlan)
+        : rawPlan;
     if (!windows.length && !plan) return [];
     const ts = quotaTimestamp(row.readAt ?? quota.readAt ?? row.at) ?? now;
     const entry = quotaEntry.safeParse({ provider, accountId: accountId ?? null,
@@ -175,9 +187,22 @@ export class QuotaCache {
         if (!next.windows.length && !next.plan && next.models === undefined && !isExpired && !isAttemptErrorOnly) continue;
         const k = key(next), current = entries.get(k);
         if (!isAttemptErrorOnly && !isExpired && current && current.readAt > next.readAt) continue;
+        const hadExplicitModels = raw.models !== undefined;
+        if (next.provider === "devin" && next.plan) {
+          const normDevin = normalizeDevinPlanTier(next.plan);
+          if (normDevin) next.plan = normDevin.planLabel;
+        }
+        const devinPlanChanged = Boolean(
+          next.provider === "devin" &&
+            current &&
+            next.plan &&
+            (normalizeDevinPlanTier(current.plan)?.tier !== normalizeDevinPlanTier(next.plan)?.tier ||
+              (normalizeDevinPlanTier(next.plan)?.tier === "free" &&
+                normalizeDevinPlanTier(current.plan)?.tier !== "free")),
+        );
         if (current && next.models === undefined && current.models !== undefined) next.models = current.models;
         if (current && !next.plan && current.plan) next.plan = current.plan;
-        if (current && next.resetCards === undefined && current.resetCards !== undefined) next.resetCards = current.resetCards;
+        if (current && !devinPlanChanged && next.resetCards === undefined && current.resetCards !== undefined) next.resetCards = current.resetCards;
         if (isExpired) {
           entries.set(k, {
             ...(current ?? {}),
@@ -193,19 +218,19 @@ export class QuotaCache {
             needsReauth: true,
           });
         } else if (isAttemptErrorOnly) {
-          // Retain the last valid quota windows & readAt; record only the failed attempt metadata.
+          // Retain the last valid quota windows & readAt; for Devin also keep verified plan instead of stale error plan.
           entries.set(k, {
             ...(current ?? next),
             readAt: current?.readAt ?? next.readAt,
             windows: current?.windows ?? [],
-            plan: next.plan ?? current?.plan,
-            models: next.models ?? current?.models,
-            resetCards: next.resetCards ?? current?.resetCards,
+            plan: next.provider === "devin" ? (current?.plan ?? next.plan) : (next.plan ?? current?.plan),
+            models: current?.models ?? next.models,
+            resetCards: current?.resetCards ?? next.resetCards,
             lastAttemptAt: next.lastAttemptAt ?? next.readAt,
             ...(next.lastErrorCode !== undefined ? { lastErrorCode: next.lastErrorCode } : {}),
             ...(next.lastError !== undefined ? { lastError: next.lastError } : {}),
           });
-        } else if (current && !next.windows.length && next.models !== undefined) {
+        } else if (current && !next.windows.length && !devinPlanChanged && hadExplicitModels && next.models !== undefined) {
           // Model-only responses update routing metadata without resetting the age of known quota.
           entries.set(k, {
             ...current,
@@ -214,6 +239,15 @@ export class QuotaCache {
             ...(next.lastAttemptAt !== undefined ? { lastAttemptAt: next.lastAttemptAt } : {}),
           });
         } else {
+          if (current && !next.windows.length && next.plan) {
+            if (devinPlanChanged) {
+              // Tier changed (e.g. Devin Max -> Devin Free): clear stale paid windows & reset cards.
+              next.windows = [];
+              delete next.resetCards;
+            } else if (current.windows.length > 0) {
+              next.windows = current.windows;
+            }
+          }
           if (next.windows.length > 0 && next.authState === undefined) {
             next.authState = "ok";
             next.needsReauth = false;

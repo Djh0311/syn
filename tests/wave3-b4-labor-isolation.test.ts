@@ -482,7 +482,8 @@ it("runs a pure-labor /btw request through the conversation relay and accounts f
   const origin = `http://127.0.0.1:${gateway.port}`;
   upsertApiKeyProvider(dataDir, {
     providerId: "fixture-btw", displayName: "Synthetic side-answer station", baseUrl: upstream.origin,
-    group: "pure_labor", autoRotate: true, apiKey: "sk-fixture-btw-only", models: [{ id: "gpt-6-astra", enabled: true }],
+    group: "pure_labor", autoRotate: true, allowPaid: true, apiKey: "sk-fixture-btw-only",
+    models: [{ id: "gpt-6-astra", enabled: true }],
   });
   // 旧夹具误将内核机密目录 dataDir 作普通项目 cwd；新夹具改为独立普通项目目录 projectCwd，并显式补测 cwd: dataDir 被 B05 返回 403 拦截。
   const project = { projectId: "fixture-btw-project", name: "Synthetic public sample", cwd: projectCwd, machineId: "fixture" };

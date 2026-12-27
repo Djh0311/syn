@@ -58,18 +58,19 @@ export function assessMissedJobs(opts: {
     reasons.push("WSL 04:15 备份失败、缺失或超过 26 小时");
   if (reasons.length)
     alerts.push({ job: "backup_daily", reason: reasons.join("；"), lastRunAt: wsl.lastOkAt });
-  function daily(job: "daily_refresh_0800" | "intel_radar", dir: string | null, deadline: number) {
-    const folders = dir === null ? [] : job === "intel_radar" ? [dir, path.join(dir, "日报")] : [dir];
+  function daily(
+    job: "daily_refresh_0800" | "intel_radar",
+    folders: Array<{ dir: string; pattern: RegExp }>,
+    deadline: number,
+  ) {
     const reports = folders
-      .flatMap((folder) =>
-        entries(folder).flatMap((e) => {
-          const match = (
-            job === "intel_radar" ? /(\d{4})-?(\d\d)-?(\d\d).*\.md$/i : /^(\d{4})(\d\d)(\d\d)\.md$/
-          ).exec(e.name);
+      .flatMap(({ dir, pattern }) =>
+        entries(dir).flatMap((e) => {
+          const match = pattern.exec(e.name);
           if (!e.isFile() || !match) return [];
           const date = match.slice(1, 4).join("-");
           if (date > day(now)) return [];
-          const mtime = fs.statSync(safePath(path.join(folder, e.name))).mtime;
+          const mtime = fs.statSync(safePath(path.join(dir, e.name))).mtime;
           const stamp =
             day(mtime) <= date
               ? mtime
@@ -87,14 +88,24 @@ export function assessMissedJobs(opts: {
     )
       alerts.push({
         job,
-        reason: job === "intel_radar" ? "情报雷达日报缺失或过期" : "晨报/每日刷新缺失或过期",
+        reason: job === "intel_radar" ? "情报雷达日报缺失或过期" : "第二大脑每日任务记录缺失或过期",
         lastRunAt: last,
       });
   }
-  daily("daily_refresh_0800", opts.dailyDir ?? path.join(opts.kbDir, "工具/每日任务记录"), 525);
+  daily(
+    "daily_refresh_0800",
+    [{ dir: opts.dailyDir ?? path.join(opts.kbDir, "工具/每日任务记录"), pattern: /^(\d{4})(\d\d)(\d\d)\.md$/ }],
+    525,
+  );
+  const radarDir = opts.radarDir === undefined ? path.resolve(opts.kbDir, "../02-Topics/情报雷达") : opts.radarDir;
   daily(
     "intel_radar",
-    opts.radarDir === undefined ? path.resolve(opts.kbDir, "../02-Topics/情报雷达") : opts.radarDir,
+    radarDir === null
+      ? []
+      : [
+          { dir: radarDir, pattern: /(\d{4})-?(\d\d)-?(\d\d).*\.md$/i },
+          { dir: path.join(radarDir, "日报"), pattern: /(\d{4})-?(\d\d)-?(\d\d).*\.md$/i },
+        ],
     540,
   );
   const file = opts.healthFile ?? path.join(opts.kbDir, "体检.md"),

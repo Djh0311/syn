@@ -6,8 +6,9 @@ import type { WebSocket } from "ws";
 import { describe, isLegacySunsetEntryId, type Entry } from "../acpEntries";
 import { applyEntryModelVisibility } from "../agent/opencodeAuth";
 import type { CapabilityRegistry } from "../capabilityRegistry";
-import { configure, isReadOnlyMachine } from "../config";
+import { configure, isReadOnlyMachine, loadKernelNodes } from "../config";
 import { httpError, type IndexDb } from "../db";
+import { migrateArchivedProjectsFromMeta, resumePendingProjectArchives } from "../projectLifecycle";
 import { clearDoctorCaches } from "../doctor";
 import { EventBus } from "../eventBus";
 import { stampTranscriptItemOrigin } from "../fileLinkCrossResolve";
@@ -25,6 +26,13 @@ import { SwitchGuard } from "../upgrade/switchGuard";
 import { registerFleetUpgradeCapabilities } from "../upgrade/fleetOrchestrator";
 import { registerManusCapabilities } from "./manusCapabilities";
 import { createManusResults } from "./manusResults";
+import {
+  commitOrForwardSharedUnifiedConfig,
+  resolveDefaultPrimaryWriterMachineId,
+  resolveUnifiedConfigWriterState,
+} from "./unifiedConfigRoutes";
+import { ensureUnifiedConfigMigrated } from "../../infra/config/unifiedConfigMigration";
+import { readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
 import { registerApiKeyProviderCapabilities } from "../gateway/apiKeyProviderCapabilities";
 import {
   CapabilitySpine,
@@ -299,11 +307,62 @@ export async function assemble(
     getCatalog: () => catalog,
   });
 
+  if (!readOnly()) {
+    const defaultPrimaryWriterMachineId = resolveDefaultPrimaryWriterMachineId(
+      dir,
+      machine,
+      loadKernelNodes(dir, true),
+      systemDomain.lastNodeStatus,
+    );
+    await ensureUnifiedConfigMigrated(dir, {
+      machineId: machine.machineId,
+      primaryWriterMachineId: defaultPrimaryWriterMachineId,
+      readOnly: false,
+      onlyIfLegacyPresent: true,
+    }).catch((err) => {
+      console.warn("[context] unified config startup migration skipped:", err);
+    });
+  }
+
+  const unifiedConfigWriterCtx = {
+    dir,
+    machine,
+    nodeConfigs: systemDomain.nodeConfigs,
+    nodeStatus: systemDomain.nodeStatus,
+    get lastNodeStatus() {
+      return systemDomain.lastNodeStatus;
+    },
+  };
+  systemDomain.settings.configureUnifiedConfig({
+    machineId: machine.machineId,
+    getPrimaryWriterState: async () => {
+      const state = await resolveUnifiedConfigWriterState(
+        unifiedConfigWriterCtx,
+        readCommittedUnifiedConfig(dir),
+        true,
+      );
+      return {
+        primaryWriterMachineId: state.primaryWriterMachineId,
+        primaryWriterOnline: state.primaryWriterOnline,
+        ...(state.primaryNodeConfig ? { primaryNode: state.primaryNodeConfig } : {}),
+      };
+    },
+    forwardSharedMutation: async (input, primaryNode, callerOpts) => {
+      await commitOrForwardSharedUnifiedConfig(unifiedConfigWriterCtx, {
+        callerRole: callerOpts?.callerRole ?? "main",
+        ...(callerOpts?.headers ? { headers: callerOpts.headers } : {}),
+        buildInput: () => input,
+        ...(primaryNode ? { preResolvedPrimaryNode: primaryNode } : {}),
+      });
+    },
+  });
+
   const mcpDomain = createMcpDomain({
     dir,
     bus,
     customMcpServers: options.mcpServers,
     getGateway: () => gatewayDomain.gateway,
+    machineId: config.machine.machineId,
   });
 
   let knowledgeDomain!: ReturnType<typeof createKnowledgeDomain>;
@@ -381,6 +440,19 @@ export async function assemble(
   });
 
   sessionsDomain.engine.setBotExecutionCheck(id => automationDomain.bots.assertEnabled(id));
+  if (!readOnly()) {
+    const lifecycleCtx = {
+      db,
+      engine: sessionsDomain.engine,
+      bots: automationDomain.bots,
+      jobs: automationDomain.jobs,
+      bus,
+    };
+    migrateArchivedProjectsFromMeta(lifecycleCtx);
+    void resumePendingProjectArchives(lifecycleCtx).catch((err) => {
+      console.warn("[context] resumePendingProjectArchives failed:", err);
+    });
+  }
   sessionsDomain.engine.onTurnStarted((thread) => {
     if (thread.originKind === "bot" && thread.botId) {
       automationDomain.bots.markRunning(thread.botId, thread.threadId);

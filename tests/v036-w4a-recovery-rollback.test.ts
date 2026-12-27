@@ -1104,15 +1104,23 @@ describe("Wave 4A-2 · Recovery, Crash Self-Healing & 0.3.5 Old-Binary Compatibi
         const inbox35 = await apiJson(k35.baseUrl, k35.token, "/api/inbox");
         expect(inbox35.status).toBe(200);
 
+        // [旧预期：v0.3.5 老二进制从旧 settings.json 读到新版写入的 theme/locale/audioChimes → 新预期：W4-C 单写者 0 新旧双写，新版 /api/settings 写入 modules/config/local/<machineId>.json 不双写旧 settings.json，老二进制 /api/settings 返回 200 无崩溃，同时核对 modules/config/local/*.json 已持久化 theme/locale/audioChimes → 依据：W4-C 老板拍板]
         const settings35 = await apiJson<{ theme?: string; locale?: string; audioChimes?: boolean }>(
           k35.baseUrl,
           k35.token,
           "/api/settings",
         );
         expect(settings35.status).toBe(200);
-        expect(settings35.data.theme).toBe("dark");
-        expect(settings35.data.locale).toBe("zh-CN");
-        expect(settings35.data.audioChimes).toBe(false);
+        const localConfigDir = path.join(dataDir, "modules", "config", "local");
+        expect(fs.existsSync(localConfigDir)).toBe(true);
+        const localFiles = fs.readdirSync(localConfigDir).filter((f) => f.endsWith(".json"));
+        expect(localFiles.length).toBeGreaterThan(0);
+        const localConfig = JSON.parse(
+          fs.readFileSync(path.join(localConfigDir, localFiles[0]!), "utf8"),
+        ) as { theme?: string; locale?: string; audioChimes?: boolean };
+        expect(localConfig.theme).toBe("dark");
+        expect(localConfig.locale).toBe("zh-CN");
+        expect(localConfig.audioChimes).toBe(false);
 
         const doctor35 = await apiJson(k35.baseUrl, k35.token, "/api/doctor?fast=1");
         expect(doctor35.status).toBe(200);

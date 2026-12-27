@@ -7,6 +7,7 @@ import * as P from "../../shared/protocol";
 import { extractTraceHeaders } from "../../shared/contracts/trace";
 import { isReadOnlyMachine } from "../config";
 import { httpError } from "../db";
+import { assertProjectRunnable } from "../projectLifecycle";
 import { EXTERNAL_FORBIDDEN_CREATED_BY, resolveTrustedInboundSource } from "../agent/userOriginPolicy";
 export async function handle(ctx: KernelContext, req: DomainRequest): Promise<any> {
   const { recipePath, bots, scheduler, deleting } = ctx;
@@ -99,10 +100,37 @@ function init(ctx: KernelContext) {
   jobs.registerHandler("schedule.run", async (j) => {
     if (!ctx.healthy(id)) throw httpError(503, "Automation module unavailable");
     if (!canRunSchedules()) return { skipped: true, reason: "read_only_machine" };
-    const input = z.object({ id: z.string(), entryId: z.string().optional() }).parse(j.payload);
+    const input = z.object({
+      id: z.string(),
+      entryId: z.string().optional(),
+      projectId: z.string().optional(),
+      archiveEpoch: z.number().int().optional(),
+      scheduleRev: z.number().int().optional(),
+      slot: z.string().optional(),
+      timezone: z.string().optional(),
+      claimKey: z.string().optional(),
+    }).parse(j.payload);
+    const exists = ctx.db.sql.prepare("SELECT 1 FROM schedules WHERE schedule_id=?").get(input.id);
+    if (!exists) {
+      if (input.claimKey) scheduler.claims.markSkipped(input.claimKey, "schedule_deleted");
+      return { skipped: true, reason: "schedule_deleted" };
+    }
     const schedule = ctx.db.schedule(input.id);
-    if (!schedule.enabled || (input.entryId && schedule.entryId !== input.entryId)) return { skipped: true };
-    return scheduler.runQueued(input.id, j.id);
+    if (!schedule.enabled || (input.entryId && schedule.entryId !== input.entryId)) {
+      if (input.claimKey) scheduler.claims.markSkipped(input.claimKey, !schedule.enabled ? "schedule_disabled" : "entry_changed");
+      return { skipped: true };
+    }
+    if (input.scheduleRev !== undefined && (schedule.scheduleRev ?? 1) !== input.scheduleRev) {
+      if (input.claimKey) scheduler.claims.markSkipped(input.claimKey, "schedule_rev_mismatch");
+      return { skipped: true, reason: "schedule_rev_mismatch" };
+    }
+    try {
+      assertProjectRunnable(ctx.db, schedule.projectId, input.archiveEpoch, "执行定时任务");
+    } catch (error) {
+      if (input.claimKey) scheduler.claims.markSkipped(input.claimKey, error instanceof Error ? error.message : String(error));
+      return { skipped: true, reason: (error as { code?: string })?.code ?? "project_not_runnable" };
+    }
+    return scheduler.runQueued(input.id, j.id, input);
   });
   if (canRunSchedules()) {
     bots.startIdleSweep(() => !ctx.switchGuard.switching && canRunSchedules());

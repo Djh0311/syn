@@ -43,7 +43,9 @@ import {
 } from "../src/kernel/filePreview";
 import { resolveLocalNodeFileCandidates } from "../src/kernel/nodeFileLocator";
 import { makeLocalLocatorCtx } from "./helpers/nodeFileLocatorFixture";
+import { AccountVault } from "../src/account-gateway/accountVault";
 import { startGateway } from "../src/account-gateway/server";
+import { updateSelector } from "../src/infra/gateway/selector";
 import { GatewayService } from "../src/kernel/gateway/gatewayService";
 import { setAccountRenewalOwner } from "../src/shared/renewalOwnership";
 import { updateItems } from "../src/renderer/store/projection";
@@ -1689,10 +1691,11 @@ describe("A2 · I-7 (T1-01 full envelope scrubbing, T2-08..T2-12/T2-15 real gate
     fs.mkdirSync(path.join(gwRoot, "scripts"), { recursive: true });
     fs.mkdirSync(stateDir, { recursive: true });
     fs.writeFileSync(path.join(gwRoot, "scripts/account_strategy.py"), "# Syn selector overrides v1\n");
+    // [旧预期：warp/cursor/factory/devin 四插件多候选错误信封 → 新预期：Batch 3 摘除三家旧插件后由唯一插件源 warp 多账号验证相同错误信封与 RenewalPolicyError → 依据：Delivery 4]
     fs.writeFileSync(
       path.join(gwRoot, "providers.json"),
       JSON.stringify({
-        providers: [{ id: "warp" }, { id: "cursor" }, { id: "factory" }, { id: "devin" }],
+        providers: [{ id: "warp" }],
       }),
     );
     fs.writeFileSync(
@@ -1702,11 +1705,7 @@ describe("A2 · I-7 (T1-01 full envelope scrubbing, T2-08..T2-12/T2-15 real gate
           {
             id: "multi-cand",
             name: "Multi",
-            sources: [
-              { provider: "warp", id: "warp-m" },
-              { provider: "cursor", id: "cursor-m" },
-              { provider: "factory", id: "factory-m" },
-            ],
+            sources: [{ provider: "warp", id: "multi-cand" }],
           },
           {
             id: "zero-cand",
@@ -1716,11 +1715,21 @@ describe("A2 · I-7 (T1-01 full envelope scrubbing, T2-08..T2-12/T2-15 real gate
           {
             id: "int-cand",
             name: "Int",
-            sources: [{ provider: "devin", id: "devin-m" }],
+            sources: [{ provider: "warp", id: "int-cand" }],
           },
         ],
       }),
     );
+    vi.stubEnv("SYN_SECRET_STORE", "file");
+    const vault = new AccountVault({ dataDir: gwRoot, stateDir });
+    vault.upsert({ provider: "warp", accountId: "warp-1-24k" }, { type: "oauth", access: "tok-single-24k", expires: Date.now() + 3_600_000 });
+    vault.upsert({ provider: "warp", accountId: "warp-2-500" }, { type: "oauth", access: "tok-empty-500", expires: Date.now() + 3_600_000 });
+    vault.upsert({ provider: "warp", accountId: "warp-3-policy" }, { type: "oauth", access: "tok-policy", expires: Date.now() - 60_000 });
+    vault.close();
+    updateSelector(gwRoot, (sel) => {
+      sel.order.warp = ["warp-1-24k", "warp-2-500", "warp-3-policy"];
+      sel.vendorAutoSwitch = { warp: true };
+    });
 
     const nodeGetResponse = (urlStr: string, authHeader: string) =>
       new Promise<Response>((resolve, reject) => {
@@ -1744,8 +1753,8 @@ describe("A2 · I-7 (T1-01 full envelope scrubbing, T2-08..T2-12/T2-15 real gate
         req.end();
       });
 
-    for (const p of ["warp", "cursor", "devin"]) {
-      setAccountRenewalOwner(gwRoot, { provider: p, accountId: `${p}-acct`, owner: "syn-gateway" });
+    for (const acct of ["warp-1-24k", "warp-2-500"]) {
+      setAccountRenewalOwner(gwRoot, { provider: "warp", accountId: acct, owner: "syn-gateway" });
     }
 
     const gw = await startGateway({
@@ -1756,48 +1765,32 @@ describe("A2 · I-7 (T1-01 full envelope scrubbing, T2-08..T2-12/T2-15 real gate
       lennyHome: gwRoot,
       dataDir: gwRoot,
       stateDir,
-      getAuth: async (provider: string) => {
-        if (provider === "factory") {
-          // Expired token whose owner defaults to "magpie" -> triggers real RenewalPolicyError!
-          return { accountId: "acct-policy", expires: Date.now() - 60_000 };
-        }
-        return { accountId: `${provider}-acct`, expires: Date.now() + 3_600_000 };
-      },
       setAuth: async () => {},
       plugins: {
         warp: async () => ({
-          auth: {
-            loader: async () => ({
-              fetch: async () => nodeGetResponse(upstreamUrl, "Bearer tok-single-24k"),
+          provider: {
+            models: async () => ({
+              "multi-cand": { displayId: "multi-cand", modelId: "multi-cand", name: "Multi" },
+              "int-cand": { displayId: "int-cand", modelId: "int-cand", name: "Int" },
             }),
           },
-        }),
-        cursor: async () => ({
-          auth: {
-            loader: async () => ({
-              fetch: async () => nodeGetResponse(upstreamUrl, "Bearer tok-empty-500"),
-            }),
-          },
-        }),
-        factory: async () => ({
           auth: {
             refreshLead: 60_000,
             refresh: async (a: Record<string, unknown>) => ({ ...a, expires: Date.now() + 120_000 }),
-            loader: async () => ({
-              fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
-            }),
-          },
-        }),
-        devin: async () => ({
-          auth: {
-            loader: async () => ({
-              fetch: async () => nodeGetResponse(upstreamUrl, "Bearer tok-interrupt"),
+            loader: async (get) => ({
+              fetch: async (_url, init) => {
+                const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+                if (body.model === "int-cand") return nodeGetResponse(upstreamUrl, "Bearer tok-interrupt");
+                const auth = await get();
+                return nodeGetResponse(upstreamUrl, `Bearer ${String(auth.access ?? "")}`);
+              },
             }),
           },
         }),
       },
     });
     onTestFinished(() => gw.close());
+    await fetch(`http://127.0.0.1:${gw.port}/api/capabilities/discover`, { method: "POST" });
     const gwUrl = `http://127.0.0.1:${gw.port}/v1/chat/completions`;
     const nodePostJson = (urlStr: string, headers: Record<string, string>, payload: unknown) =>
       new Promise<{ status: number; json: () => Promise<unknown> }>((resolve, reject) => {
@@ -1878,7 +1871,7 @@ describe("A2 · I-7 (T1-01 full envelope scrubbing, T2-08..T2-12/T2-15 real gate
     expect(envMulti.attempts![1].cause.category).not.toBe("upstream_refusal");
     // Attempt 3 RenewalPolicyError recorded in attempts with local source!
     expect(envMulti.attempts![2]).toMatchObject({
-      source: "factory",
+      source: "warp",
       cause: { source: "local", category: "local_error" },
     });
 

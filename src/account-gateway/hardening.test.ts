@@ -208,28 +208,21 @@ describe("v0.2.6 Batch 1A hardening", () => {
       vault.commitAuthOp("factory", "fac-1", staleOp.opId, staleOp.authEpoch, { access: "acc-stale", refresh: "ref-stale" }),
     ).toThrow(StaleAuthWriteError);
 
-    // 2. PluginRefreshScheduler: refreshes Factory expiring token & keeps alive Warp via usage without refresh hook
-    vault.upsert({ provider: "warp", accountId: "warp-1" }, { access: "warp-tok" });
+    // 2. PluginRefreshScheduler: refreshes Warp expiring token & keeps alive second Warp slot without refresh
+    // [旧预期：factory+warp 插件刷新 → 新预期：Batch 3 摘除 factory 旧插件后由唯一插件源 warp 覆盖刷新与保活 → 依据：plan §六 + Delivery 4]
+    vault.upsert({ provider: "warp", accountId: "warp-1" }, { access: "warp-tok", refresh: "ref-3", expires: Date.now() + 5 * 60_000 });
     const refreshCalls: string[] = [];
     const warpUsageCalls: string[] = [];
-    vault.upsert({ provider: "factory", accountId: "fac-1" }, { access: "acc-3", refresh: "ref-3", expires: Date.now() + 5 * 60_000 });
 
     const plugins = new PluginHost(env.configHome, {
       isolate: false,
       plugins: {
-        factory: () => ({
+        warp: () => ({
           auth: {
             async refresh(cur: Record<string, unknown>) {
               refreshCalls.push(String(cur.refresh));
               return { ...cur, access: "acc-4", refresh: "ref-4", expires: Date.now() + 3_600_000 };
             },
-            async usage() {
-              return { windows: [{ name: "Standard", remainingPct: 90 }] };
-            },
-          },
-        }),
-        warp: () => ({
-          auth: {
             async usage() {
               warpUsageCalls.push("warp-ping");
               return { signIn: "expired" };
@@ -252,9 +245,11 @@ describe("v0.2.6 Batch 1A hardening", () => {
     });
     const cycle = await scheduler.runCycle();
     expect(refreshCalls).toEqual(["ref-3"]);
-    expect(warpUsageCalls).toEqual(["warp-ping"]);
     expect(cycle.refreshed).toBe(1);
     expect(cycle.expired).toBe(0);
+    // Run keepalive usage when token is fresh (not expiring)
+    await scheduler.runCycle();
+    expect(warpUsageCalls).toEqual(["warp-ping"]);
 
     // 3. F-047: Non-official quota 401/signIn=expired does NOT mark needsReauth=true or wipe prior quota
     const normalized = normalizePluginQuota("warp", { signIn: "expired", plan: "Warp Pro" }, "warp-1");

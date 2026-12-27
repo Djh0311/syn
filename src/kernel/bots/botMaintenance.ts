@@ -17,7 +17,10 @@ import type {
   WorktreeMeta,
 } from "../../shared/protocol";
 import { FILE_ERROR_CODES } from "../../shared/fileLinkProtocol";
+import { isUnifiedConfigInitialized, readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
+import { defaultDataDir } from "../config";
 import { httpError, now, type IndexDb } from "../db";
+import { assertProjectRunnable, isProjectArchived } from "../projectLifecycle";
 import { classifyUserTranscriptItem } from "../agent/userOriginPolicy";
 import type { EventBus } from "../eventBus";
 import type { TranscriptStore } from "../transcriptStore";
@@ -42,7 +45,18 @@ export const DEFAULT_IDLE_ROLLOVER_THRESHOLD_MS = 2 * 60 * 60 * 1000;
 export const DEFAULT_IDLE_TOKEN_THRESHOLD = 1;
 export const ESTIMATED_CONTEXT_WINDOW = 200000;
 
-export function automationAllowed(entry: AcpEntryDescriptor): boolean {
+export function automationAllowed(entry: AcpEntryDescriptor, dataDir?: string): boolean {
+  const dir = dataDir ?? defaultDataDir();
+  if (dir && isUnifiedConfigInitialized(dir)) {
+    try {
+      const policy =
+        readCommittedUnifiedConfig(dir).domains.permissions.channelAutomation?.[entry.id]?.automationAllowed;
+      if (policy === false) return false;
+      if (policy === true) return true;
+    } catch (err) {
+      console.warn("[botMaintenance] 读取统一配置 channelAutomation 失败，沿用入口默认值:", err);
+    }
+  }
   if (entry.id === "devin" || entry.id === "devin-cli") return false;
   return entry.automationAllowed !== false;
 }
@@ -171,7 +185,7 @@ export function isIdleRolloverEligible(opts: {
   idleTokenThreshold: number;
 } {
   const { bot, thread, store, getEntry, isThreadBusy, nowMs, idleThresholdMs, idleTokenThreshold } = opts;
-  if (bot.mode !== "persistent" || bot.status !== "idle" || !bot.activeThreadId) return false;
+  if (bot.archived || bot.enabled === false || bot.mode !== "persistent" || bot.status !== "idle" || !bot.activeThreadId) return false;
   if (
     !thread ||
     thread.threadId !== bot.activeThreadId ||
@@ -211,6 +225,7 @@ export function healSupersededErrorThreads(opts: {
       .map((b) => [b.botId, b.activeThreadId ?? null]),
   );
   for (const t of db.threads()) {
+    if (isProjectArchived(db, t.projectId)) continue;
     // Guard originKind === "bot" so errored originKind === "room" sub-channels are never archived by primary-chat healing.
     if (
       t.originKind === "bot" &&
@@ -221,7 +236,7 @@ export function healSupersededErrorThreads(opts: {
       (t.status === "error" || t.status === "load_error") &&
       !isThreadBusy(t.threadId)
     ) {
-      const archived = db.update(t.threadId, { archived: true });
+      const archived = db.update(t.threadId, { archived: true, rolloverRetired: true, archiveBatchId: null });
       if (publish) bus.emit({ type: "thread-updated", thread: archived });
     }
   }
@@ -282,7 +297,8 @@ export async function performBotRollover(opts: {
   getEntry: (entryId: string) => AcpEntryDescriptor | undefined;
   summarizeHandoff?: (threadId: string, prompt: string) => Promise<string | null>;
   botMemory?: BotMemoryStoreApi;
-  archiveThread: (threadId: string) => Promise<void>;
+  retireThread?: (threadId: string) => Promise<void>;
+  archiveThread?: (threadId: string) => Promise<void>;
   patchBot: (id: string, values: Partial<BotRecord>) => void;
   ensureIdleDoneEntry: (botId: string, thread: ThreadRecord) => void;
   createNextThread: (oldThreadId: string, turns: string[]) => Promise<void>;
@@ -297,6 +313,7 @@ export async function performBotRollover(opts: {
     getEntry,
     summarizeHandoff,
     botMemory,
+    retireThread,
     archiveThread,
     patchBot,
     ensureIdleDoneEntry,
@@ -336,7 +353,7 @@ export async function performBotRollover(opts: {
     if (summary) refreshIdleMemoryNote(botMemory, bot.botId, summary);
   }
   if (!canWrite()) return;
-  await archiveThread(old);
+  await (retireThread ?? archiveThread)?.(old);
   if (!canWrite()) return;
   await createNextThread(old, turns);
 }
@@ -503,7 +520,15 @@ export async function handleBotSubagentSettled(opts: {
   });
   await serialBotState(bot.botId, async () => {
     const latestBot = findBot(bot.botId);
-    if (!latestBot || latestBot.mode !== "persistent") return;
+    if (
+      !latestBot ||
+      latestBot.archived ||
+      latestBot.mode !== "persistent" ||
+      (latestBot.projectId && isProjectArchived(db, latestBot.projectId)) ||
+      isProjectArchived(db, subagentThread.projectId)
+    ) {
+      return;
+    }
     const statusLabel = outcome === "ok" ? "完成" : outcome === "cancelled" ? "已取消" : "失败";
     const activeThread = latestBot.activeThreadId ? findThread(latestBot.activeThreadId) : undefined;
     if (!activeThread || activeThread.archived) {
@@ -542,6 +567,7 @@ export async function runIdleSweepCycle(opts: {
   listBots: () => BotRecord[];
   findBot: (id?: string | null) => BotRecord | undefined;
   findThread: (id?: string | null) => ThreadRecord | undefined;
+  isProjectArchived?: (projectId: string) => boolean;
   hasBotStateLock: (botId: string) => boolean;
   hasThreadLock: (threadId: string) => boolean;
   queues: Map<string, { thread: ThreadRecord; deliveries: Map<string, Promise<void>> }>;
@@ -560,6 +586,7 @@ export async function runIdleSweepCycle(opts: {
     listBots,
     findBot,
     findThread,
+    isProjectArchived: isProjArchived,
     hasBotStateLock,
     hasThreadLock,
     queues,
@@ -576,9 +603,10 @@ export async function runIdleSweepCycle(opts: {
   if (!canWrite()) return;
   for (const candidate of listBots()) {
     if (!canWrite()) return;
+    if (candidate.archived || (candidate.projectId && isProjArchived?.(candidate.projectId))) continue;
     if (hasBotStateLock(candidate.botId) || queues.has(candidate.botId)) continue;
     const candidateThread = findThread(candidate.activeThreadId);
-    if (!candidateThread || hasThreadLock(candidateThread.threadId)) continue;
+    if (!candidateThread || isProjArchived?.(candidateThread.projectId) || hasThreadLock(candidateThread.threadId)) continue;
     if (
       !isIdleRolloverEligible({
         bot: candidate,
@@ -597,10 +625,19 @@ export async function runIdleSweepCycle(opts: {
     await serialThread(candidateThread.threadId, async () => {
       if (!canWrite()) return;
       const bot = findBot(candidate.botId);
-      if (!bot || bot.enabled === false || queues.has(bot.botId)) return;
+      if (
+        !bot ||
+        bot.archived ||
+        bot.enabled === false ||
+        (bot.projectId && isProjArchived?.(bot.projectId)) ||
+        queues.has(bot.botId)
+      ) {
+        return;
+      }
       const thread = findThread(bot.activeThreadId);
       if (
         !thread ||
+        isProjArchived?.(thread.projectId) ||
         !isIdleRolloverEligible({
           bot,
           thread,
@@ -651,8 +688,10 @@ export async function settleBotPrimaryThread(opts: {
   findBot: (id?: string | null) => BotRecord | undefined;
   patchBot: (id: string, values: Partial<BotRecord>) => void;
   recordDone: (botId: string, thread: ThreadRecord, outcome: "ok" | "error" | "cancelled") => void;
-  archiveThread: (threadId: string) => Promise<void>;
+  retireThread?: (threadId: string) => Promise<void>;
+  archiveThread?: (threadId: string) => Promise<void>;
   isThreadBusy: (threadId: string) => boolean;
+  isProjectArchived?: (projectId: string) => boolean;
   store: TranscriptStore;
   getEntry: (id: string) => AcpEntryDescriptor | undefined;
   hasRuntimeCompactCommand?: (threadId: string) => boolean;
@@ -672,8 +711,10 @@ export async function settleBotPrimaryThread(opts: {
     findBot,
     patchBot,
     recordDone,
+    retireThread,
     archiveThread,
     isThreadBusy,
+    isProjectArchived: isProjArchived,
     store,
     getEntry,
     hasRuntimeCompactCommand,
@@ -687,8 +728,14 @@ export async function settleBotPrimaryThread(opts: {
   const errors: unknown[] = [];
   await serialThread(thread.threadId, async () => {
     const bot = getBot(id);
+    if (bot.archived || (bot.projectId && isProjArchived?.(bot.projectId)) || isProjArchived?.(thread.projectId)) {
+      if (!bot.archived && bot.activeThreadId === thread.threadId && bot.status !== "idle") {
+        patchBot(id, { status: "idle" });
+      }
+      return;
+    }
     recordDone(id, thread, outcome);
-    if (bot.mode === "oneshot" && outcome === "ok") await archiveThread(thread.threadId);
+    if (bot.mode === "oneshot" && outcome === "ok") await (retireThread ?? archiveThread)?.(thread.threadId);
     if (bot.activeThreadId !== thread.threadId || isThreadBusy(thread.threadId)) return;
     const currentUserCount = () => store.read(thread.threadId).filter((i) => i.type === "user").length;
     const settledUserCount = currentUserCount();
@@ -815,8 +862,10 @@ export async function createPrimaryBotThread(opts: {
     store,
     botMemory,
   });
+  if (bot.archived) throw httpError(409, `助手「${bot.name}」所属项目已归档，无法新建会话`);
   const previousThread = bot.activeThreadId ? findThread(previous) : undefined;
   const project = resolveTargetProject(bot);
+  if (!project.isSystem) assertProjectRunnable(db, project.projectId, undefined, "新建助手会话");
   let thread!: ThreadRecord;
   db.transaction(() => {
     thread = db.createThread(project.projectId, bot.entryId, bot.name, previousThread?.modelId ?? bot.modelId, {
@@ -884,7 +933,7 @@ export function createBotRecordInStore(opts: {
   const { db, bus, root, recipePath, readBindings, writeBindings, hydrate, checkEntry, req: rawReq } = opts;
   const { recipeContent, enabled, projectId, useWorktree, worktreeBaseBranch, effort, ...req } = rawReq;
   checkEntry(req.entryId, req.mode);
-  if (projectId) db.project(projectId);
+  if (projectId) assertProjectRunnable(db, projectId, undefined, "创建助手");
   const parsedModel = typeof req.modelId === "string" ? splitLegacyModelEffort(req.modelId) : undefined;
   const normalizedModelId = parsedModel ? parsedModel.modelId : req.modelId;
   const effectiveEffort = effort !== undefined ? effort : parsedModel?.effort;
@@ -965,12 +1014,16 @@ export function updateBotRecordInStore(opts: {
     setThreadEffort,
   } = opts;
   const bot = getBot(id);
+  if (bot.archived) throw httpError(409, `助手「${bot.name}」已随项目归档，归档期间禁止修改配置或绑定`);
+  if (bot.projectId && isProjectArchived(db, bot.projectId)) {
+    throw httpError(409, "助手所属项目已归档或正在归档中，归档期间禁止修改配置或绑定");
+  }
   const { enabled, projectId, useWorktree, worktreeBaseBranch, effort, ...dbPatch } = patch;
   if (!Object.values(patch).some((v) => v !== undefined)) throw httpError(400, "助手设置不能为空");
   if (enabled !== false || Object.entries(patch).some(([key, value]) => key !== "enabled" && value !== undefined)) {
     checkEntry(dbPatch.entryId ?? bot.entryId, dbPatch.mode ?? bot.mode, id);
   }
-  if (projectId) db.project(projectId);
+  if (projectId) assertProjectRunnable(db, projectId, undefined, "绑定助手到该项目");
   const parsedModel = typeof dbPatch.modelId === "string" ? splitLegacyModelEffort(dbPatch.modelId) : undefined;
   const normalizedPatch = parsedModel ? { ...dbPatch, modelId: parsedModel.modelId } : dbPatch;
   const effectiveEffort = effort !== undefined ? effort : parsedModel?.effort;

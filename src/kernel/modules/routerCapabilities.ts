@@ -71,16 +71,33 @@ export function parseCatalogQuery(url: URL): Record<string, unknown> {
   const input: Record<string, unknown> = {};
   const parseBool = (raw: string | null) =>
     raw === null ? undefined : raw === "1" || raw === "true" ? true : raw === "0" || raw === "false" ? false : raw;
+  const parseIntParam = (raw: string | null) => {
+    if (raw === null || raw.trim() === "") return undefined;
+    const trimmed = raw.trim();
+    return /^-?\d+$/.test(trimmed) ? Number(trimmed) : raw;
+  };
   const includeRemoteNodes = parseBool(sp.get("includeRemoteNodes"));
   if (includeRemoteNodes !== undefined) input.includeRemoteNodes = includeRemoteNodes;
   const kind = sp.get("kind");
   if (kind) input.kind = kind;
   const machineParam = sp.get("machine");
   if (machineParam) input.machine = machineParam;
+  const machineId = sp.get("machineId");
+  if (machineId) input.machineId = machineId;
+  const projectId = sp.get("projectId");
+  if (projectId) input.projectId = projectId;
+  const callable = parseBool(sp.get("callable"));
+  if (callable !== undefined) input.callable = callable;
+  const source = sp.get("source");
+  if (source) input.source = source;
   const mutating = parseBool(sp.get("mutating"));
   if (mutating !== undefined) input.mutating = mutating;
   const query = sp.get("query");
   if (query) input.query = query;
+  const limit = parseIntParam(sp.get("limit"));
+  if (limit !== undefined) input.limit = limit;
+  const offset = parseIntParam(sp.get("offset"));
+  if (offset !== undefined) input.offset = offset;
   return input;
 }
 
@@ -299,7 +316,21 @@ export function registerRouterCapabilities(deps: RouterCapabilityRegistrationDep
       async handler(input, invocation) {
         const { serviceId, ...body } = input;
         const route = spec.route.replace(":id", () => P.GatewayMcpServiceId.parse(serviceId));
-        const run = () => dispatch(new URL(route, "http://localhost"), spec.method, body, {}, undefined, true);
+        const store = current();
+        const rawHeaders = store.headers ?? {};
+        const inheritedHeaders: http.IncomingHttpHeaders = store.directRoute
+          ? rawHeaders
+          : (() => {
+              const next: http.IncomingHttpHeaders = {};
+              for (const [k, v] of Object.entries(rawHeaders)) {
+                if (k.toLowerCase() === "x-syn-desktop-ui") continue;
+                next[k] = v;
+              }
+              next["x-syn-internal-capability"] = "1";
+              return next;
+            })();
+        const run = () =>
+          dispatch(new URL(route, "http://localhost"), spec.method, body, inheritedHeaders, undefined, true);
         const target = invocation.policyBinding?.target;
         if (cutover && (invocation.consumedGavel !== true || typeof target !== "string")) {
           throw httpError(428, "迁移或回退需要落槌确认");

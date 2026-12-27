@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isAttachmentDirectoryOrFile } from "../attachmentPaths";
+import {
+  createProjectToolsPathMatcher,
+  isDefaultProjectToolsDocRelPath,
+  isManagedProjectToolDocRelPath,
+} from "./projectHarnessTools";
 
 const CLOSEOUT_EXCLUDED_EXACT = new Set(["AGENTS.md", "CLAUDE.md"]);
 const CLOSEOUT_EXCLUDED_DIRS = ["docs", ".harness", ".agents", ".claude", ".codex", ".syn"] as const;
@@ -198,18 +203,56 @@ export function isStrictHarnessDocsWriteTarget(projectCwd: string, targetPath: s
   return true;
 }
 
-export function isNonBusinessForVerifyFingerprint(relPath: string): boolean {
+export function createVerifyFingerprintNonBusinessMatcher(
+  projectCwd?: string,
+  dataDir?: string,
+  projectId?: string,
+): (relPath: string) => boolean {
+  const isManagedDoc = createProjectToolsPathMatcher(projectCwd, dataDir, projectId);
+  return (relPath: string) => {
+    if (!relPath || relPath.includes("\0")) return false;
+    const norm = normalizeRepoRelPath(relPath);
+    if (!norm) return false;
+    if (norm === ".syn/tools.json") return true;
+    if (isManagedDoc(norm)) return true;
+    return isAttachmentDirectoryOrFile(norm) || norm === "docs" || norm.startsWith("docs/");
+  };
+}
+
+export function isNonBusinessForVerifyFingerprint(
+  relPath: string,
+  projectCwd?: string,
+  dataDir?: string,
+  projectId?: string,
+): boolean {
   if (!relPath || relPath.includes("\0")) return false;
   const norm = normalizeRepoRelPath(relPath);
   if (!norm) return false;
+  if (norm === ".syn/tools.json") return true;
+  if (projectCwd) {
+    if (isManagedProjectToolDocRelPath(projectCwd, norm, dataDir, projectId)) return true;
+  } else if (isDefaultProjectToolsDocRelPath(norm)) {
+    return true;
+  }
   return isAttachmentDirectoryOrFile(norm) || norm === "docs" || norm.startsWith("docs/");
 }
 
-export function isBusinessFileForCloseout(relPath: string): boolean {
+export function isBusinessFileForCloseout(
+  relPath: string,
+  projectCwd?: string,
+  dataDir?: string,
+  projectId?: string,
+): boolean {
   if (!relPath || relPath.includes("\0")) return false;
   const norm = normalizeRepoRelPath(relPath);
   if (!norm) return false;
   if (isAttachmentDirectoryOrFile(norm)) return false;
+  if (norm === ".syn/tools.json") return false;
+  if (projectCwd) {
+    if (isManagedProjectToolDocRelPath(projectCwd, norm, dataDir, projectId)) return false;
+  } else if (isDefaultProjectToolsDocRelPath(norm)) {
+    return false;
+  }
   if (CLOSEOUT_EXCLUDED_EXACT.has(norm)) return false;
   for (const dir of CLOSEOUT_EXCLUDED_DIRS) {
     if (norm === dir || norm.startsWith(`${dir}/`)) return false;

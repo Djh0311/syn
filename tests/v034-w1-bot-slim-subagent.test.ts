@@ -468,18 +468,24 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
       }),
     ).rejects.toThrow(/机器人会话与子代理相互隔离/);
 
-    // Archiving bot thread t1 via PATCH must NOT cascade-archive subagent!
-    await c.updateThread(t1, { archived: true });
-    expect((await c.getThreadDetail(t1)).thread.archived).toBe(true);
+    // [旧预期：PATCH /api/threads/:id { archived: true } 直接归档 bot 线程且不级联子代理 → 新预期：外部手工归档 bot 线程返 409，随后 POST /api/bots/:id/reset 内部退休 t1 (archived=true, rolloverRetired=true) 且不级联归档子代理 → 依据：W4-A 老板拍板]
+    await expect(c.updateThread(t1, { archived: true })).rejects.toMatchObject({
+      status: 409,
+    });
+    expect((await c.getThreadDetail(t1)).thread.archived).toBe(false);
     expect((await c.getThreadDetail(subagent.threadId)).thread.archived).toBe(false);
 
-    // POST /api/bots/:id/reset clears previousThreadId and starts clean t2
+    // POST /api/bots/:id/reset clears previousThreadId, retires t1 without cascading to subagent, and starts clean t2
     const resetBot = await c.request(`/api/bots/${encodeURIComponent(bot.botId)}/reset`, (await import("../src/shared/protocol")).BotRecord, {
       method: "POST",
       body: JSON.stringify({ clearPrevious: true }),
     });
     expect(resetBot.previousThreadId).toBeNull();
     expect(resetBot.activeThreadId).toBeNull();
+    const retiredT1 = (await c.getThreadDetail(t1)).thread;
+    expect(retiredT1.archived).toBe(true);
+    expect(retiredT1.rolloverRetired).toBe(true);
+    expect((await c.getThreadDetail(subagent.threadId)).thread.archived).toBe(false);
 
     const t2Res = await c.sendBotMessage(bot.botId, { requestId: randomUUID(), text: "新开话题" });
     const t2 = t2Res.thread.threadId;

@@ -232,6 +232,10 @@ describe("v0.3.14 A1 · node file locator / real HTTP and disk", () => {
 describe("v0.3.14 B · pure labor dispatch and sanitized workflows", () => {
   it("dispatches via the real capability catalog and HTTP, inheriting caller parent and the default labor route", async () => {
     const { f, token } = await kernel();
+    // [旧预期：非 Git 临时目录即可派发纯苦力子代理 → 新预期：W1-C 纯苦力前置预检要求 Git 仓库根目录且有提交，为非敏感临时工作区初始化最小 Git 仓库 → 依据：W1-C 纯苦力三类预检]
+    const gitEnv = { PATH: process.env.PATH, HOME: f.root, LANG: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" };
+    execFileSync("git", ["init", "-b", "main", f.root], { env: gitEnv, stdio: "ignore" });
+    execFileSync("git", ["-C", f.root, "-c", "user.name=QA", "-c", "user.email=qa@example.invalid", "commit", "--allow-empty", "-m", "init"], { env: gitEnv, stdio: "ignore" });
     const parent = await f.thread();
     vi.stubEnv("SYN_V2_AUTH_TOKEN", token);
     vi.stubEnv("SYN_V2_THREAD_ID", parent.threadId);
@@ -480,7 +484,7 @@ describe("v0.3.14 D · F10 shared receipts across gateway / route / turn / reque
     const base = `http://127.0.0.1:${gw.port}`;
     const sessionId = randomUUID();
     for (const providerId of ["seam-a", "seam-b"]) {
-      const response = await fetch(base + "/api/api-key-providers", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ providerId, displayName: providerId, baseUrl: `http://127.0.0.1:${(upstream.address() as import("node:net").AddressInfo).port}/v1`, apiKey: "synthetic-seam-access-value", models: [{ id: "seam-model" }] }) });
+      const response = await fetch(base + "/api/api-key-providers", { method: "POST", headers: { "content-type": "application/json", "x-syn-desktop-ui": "1" }, body: JSON.stringify({ providerId, displayName: providerId, baseUrl: `http://127.0.0.1:${(upstream.address() as import("node:net").AddressInfo).port}/v1`, apiKey: "synthetic-seam-access-value", allowPaid: true, models: [{ id: "seam-model" }] }) });
       expect(response.status).toBe(201);
     }
     const threads: Array<{ threadId: string; projectId: string; entryId: string; acpSessionId: string }> = [];

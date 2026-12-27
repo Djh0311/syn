@@ -262,10 +262,11 @@ export function resolveTrustedInboundSource(params: {
     (creationSource === "bot" || creationSource === "schedule" ? defaultBotId : undefined);
 
   const isTrustedDesktopCaller =
-    !caller ||
-    caller === "desktop" ||
-    caller === "legacy" ||
-    (caller === "remote" && !viaCapability && desktopUiHeader);
+    !viaCapability &&
+    (!caller ||
+      caller === "desktop" ||
+      caller === "legacy" ||
+      (caller === "remote" && desktopUiHeader));
   const canAuthorize =
     isTrustedDesktopCaller &&
     creationSource === "user" &&
@@ -277,4 +278,41 @@ export function resolveTrustedInboundSource(params: {
   return createdBy
     ? { creationSource, createdBy, canAuthorize }
     : { creationSource, canAuthorize };
+}
+
+export interface OwnerPersonalActionInput {
+  caller?: string | null;
+  headers?: Record<string, string | string[] | undefined>;
+  viaCapability?: boolean;
+  allowUnauthenticatedInProcess?: boolean;
+}
+
+/**
+ * Fail-closed gate for irreversible owner-only personal actions
+ * (token issuance/non-self revoke, one-time high-risk approval/gavel confirm,
+ * artifact acceptance, metered/paid permission).
+ */
+export function isOwnerPersonalActionAuthorized(input: OwnerPersonalActionInput): boolean {
+  const caller = input.caller?.trim() || "";
+  const viaCapability = Boolean(input.viaCapability || hasInternalCapabilityHeader(input.headers));
+  if (viaCapability) return false;
+  if (!caller) return input.allowUnauthenticatedInProcess === true;
+  if (caller === "mcp" || caller === "cli" || caller === "bot" || caller === "feishu") return false;
+  return (
+    resolveTrustedInboundSource({
+      caller,
+      headers: input.headers,
+      viaCapability: false,
+    }).canAuthorize === true
+  );
+}
+
+export function assertOwnerPersonalAction(
+  input: OwnerPersonalActionInput,
+  actionLabel: string,
+  extras?: Record<string, unknown>,
+): void {
+  if (!isOwnerPersonalActionAuthorized(input)) {
+    throw httpError(403, `${actionLabel}仅限本人在桌面端确认`, extras);
+  }
 }

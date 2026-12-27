@@ -1,5 +1,6 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useState, type PointerEventHandler, type RefObject } from "react";
 import { Archive, ChevronDown, ChevronRight, Pin, Plus, Settings, Star } from "lucide-react";
+import { isBotOwnedThread } from "../../../shared/contracts/botLifecycle";
 import type { BotRecord, ConversationThreadRecord, ProjectRecord, ThreadRecord, ThreadRuntimeInfo } from "../../../shared/protocol";
 import type { UiMeta } from "../../store/uiMetaClient";
 import { useWorkbench } from "../../store/workbenchStore";
@@ -184,7 +185,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow({
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
   const showActionIcons = hovered || focused;
-  const hasHoverActions = Boolean(onToggleFavorite || onTogglePin || !t.botId);
+  const canArchiveThread = !isBotOwnedThread(t);
+  const hasHoverActions = Boolean(onToggleFavorite || onTogglePin || canArchiveThread);
   const statusVisibilityClass = cn("transition-opacity", hasHoverActions && "group-hover/row:opacity-0 group-focus-within/row:opacity-0");
   const relTime = useMemo(
     () => formatSidebarRelativeTime(t.lastActivityAt, minuteNow),
@@ -335,7 +337,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow({
               }}
               className={cn(
                 "absolute top-1/2 grid size-5 -translate-y-1/2 place-items-center rounded-md opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-within/row:opacity-100 hover:bg-accent disabled:pointer-events-none disabled:opacity-40",
-                !t.botId && onTogglePin ? "right-[46px]" : !t.botId || onTogglePin ? "right-[26px]" : "right-1.5",
+                canArchiveThread && onTogglePin ? "right-[46px]" : canArchiveThread || onTogglePin ? "right-[26px]" : "right-1.5",
                 isCurrent ? "bg-card/95" : "bg-sidebar/95",
                 t.favorited ? "text-warn" : "text-muted-foreground hover:text-foreground",
               )}
@@ -357,7 +359,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow({
               }}
               className={cn(
                 "absolute top-1/2 grid size-5 -translate-y-1/2 place-items-center rounded-md opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-within/row:opacity-100 hover:bg-accent disabled:pointer-events-none disabled:opacity-40",
-                !t.botId ? "right-[26px]" : "right-1.5",
+                canArchiveThread ? "right-[26px]" : "right-1.5",
                 isCurrent ? "bg-card/95" : "bg-sidebar/95",
                 t.pinned ? "text-primary" : "text-muted-foreground hover:text-foreground",
               )}
@@ -365,7 +367,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow({
               {(showActionIcons || t.pinned) && <Pin size={11.5} aria-hidden className={t.pinned ? "fill-current" : undefined} />}
             </button>
           )}
-          {!t.botId && (
+          {canArchiveThread && (
             <button
               type="button"
               title="归档"

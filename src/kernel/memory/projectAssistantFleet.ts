@@ -23,6 +23,7 @@ import type {
 import type { RemoteKernelClient } from "../../shared/remoteClient";
 import type { BotManager } from "../botManager";
 import type { IndexDb } from "../db";
+import { isProjectRecordArchived } from "../projectLifecycle";
 import type { EventBus } from "../eventBus";
 import { getPeerBridge } from "../peerBridge";
 import { createRoomService } from "../rooms/roomService";
@@ -507,18 +508,26 @@ export function isDedicatedProjectAssistantBot(
 export function findCachedProjectAssistantBot(
   bots: readonly BotRecord[],
   projectId: string,
+  projects?: readonly ProjectRecord[] | ReadonlyMap<string, ProjectRecord>,
 ): BotRecord | undefined {
   if (!bots.length) return undefined;
+  if (projects) {
+    const targetProject =
+      projects instanceof Map
+        ? projects.get(projectId)
+        : (projects as readonly ProjectRecord[]).find((p) => p.projectId === projectId);
+    if (isProjectRecordArchived(targetProject)) return undefined;
+  }
   const sig = bots
     .map(
       (b) =>
-        `${b.botId}:${b.updatedAt}:${b.projectId ?? ""}:${b.enabled !== false ? 1 : 0}:${b.mode}:${b.entryId}:${b.isProjectAssistant ?? ""}:${b.recipeFile ?? ""}`,
+        `${b.botId}:${b.updatedAt}:${b.projectId ?? ""}:${b.enabled !== false ? 1 : 0}:${b.archived ? 1 : 0}:${b.mode}:${b.entryId}:${b.isProjectAssistant ?? ""}:${b.recipeFile ?? ""}`,
     )
     .join("|");
   if (!cachedProjectAssistantIndex || cachedProjectAssistantIndex.sig !== sig) {
     const byProject = new Map<string, BotRecord>();
     for (const bot of bots) {
-      if (!bot.projectId || bot.enabled === false) continue;
+      if (!bot.projectId || bot.enabled === false || bot.archived) continue;
       if (!byProject.has(bot.projectId) && isDedicatedProjectAssistantBot(bot)) {
         byProject.set(bot.projectId, bot);
       }
@@ -561,7 +570,7 @@ export async function selectActiveBusinessProjects(
 
   const botsByProject = new Map<string, Set<string>>();
   for (const bot of input.bots) {
-    if (!bot.projectId || isMasterControlBot(bot) || isMorningEditorBot(bot)) continue;
+    if (!bot.projectId || bot.archived || isMasterControlBot(bot) || isMorningEditorBot(bot)) continue;
     const set = botsByProject.get(bot.projectId) ?? new Set<string>();
     set.add(bot.botId);
     botsByProject.set(bot.projectId, set);
@@ -573,7 +582,7 @@ export async function selectActiveBusinessProjects(
 
   for (const project of input.projects) {
     if (project.isSystem) { pushExcluded(project, "system_project"); continue; }
-    if (project.archived) { pushExcluded(project, "archived_project"); continue; }
+    if (isProjectRecordArchived(project)) { pushExcluded(project, "archived_project"); continue; }
     if (project.assistantDisabled === true) { pushExcluded(project, "assistant_disabled"); continue; }
     if (isSandboxOrTempProjectPath(project.cwd, { isLocal: input.isLocal, allowedBusinessRoots: options.allowedBusinessRoots, extraSandboxRoots: options.extraSandboxRoots })) {
       pushExcluded(project, "sandbox_or_temp");
@@ -849,8 +858,9 @@ function findReusableProjectAssistant(
   project: ProjectRecord,
   bots: readonly (BotRecord & { recipeContent?: string })[],
 ): BotRecord | undefined {
+  if (isProjectRecordArchived(project)) return undefined;
   const eligible = bots.filter(
-    (bot) => bot.projectId === project.projectId && isDedicatedProjectAssistantBot(bot, project),
+    (bot) => !bot.archived && bot.projectId === project.projectId && isDedicatedProjectAssistantBot(bot, project),
   );
   if (project.assistantBotId) {
     const bound = eligible.find((b) => b.botId === project.assistantBotId);

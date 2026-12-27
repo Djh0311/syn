@@ -50,12 +50,14 @@ beforeEach(async () => {
     { agent: "antigravity", user: "one@host", on: true },
     ...["A@host", "B@host", "C@host"].map((user) => ({ agent: "codex", user, on: true })),
     { agent: "cursor", user: "cursor@host", on: true },
+    { agent: "warp", user: "warp@host", on: true },
   ]);
   write("providers.json", {
     providers: [
       { id: "antigravity" },
       { id: "codex", accountOrder: ["B@host", "C@host", "A@host"] },
       { id: "cursor" },
+      { id: "warp" },
     ],
     groups: [
       { id: "g", family: "lenny", members: ["a", "b"] },
@@ -68,13 +70,13 @@ beforeEach(async () => {
         id: "m",
         name: "Model",
         sources: [
-          { provider: "cursor", id: "m1" },
-          { provider: "cursor", id: "m2" },
+          { provider: "warp", id: "m1" },
+          { provider: "warp", id: "m2" },
         ],
       },
     ],
   });
-  write("usage.jsonl", { provider: "cursor", model: "m2", t: new Date().toISOString() });
+  write("usage.jsonl", { provider: "warp", model: "m2", t: new Date().toISOString() });
   write("official-codex/routes-log.jsonl", { event: "start", account: "1", at: new Date().toISOString() });
   write("library.json", {
     mcp: [
@@ -207,16 +209,16 @@ it("arranges first and partial order using known account spelling", async () => 
   await expect(service.setAccountOrder({ engine: "codex", users: ["c@host", "C@host"] })).rejects.toThrow();
 });
 it("serializes concurrent edits, checks revisions and confirms the selected offers", async () => {
-  const summary = (await service.getRouting()).lenny.sources.find((s) => s.id === "cursor")!;
+  const summary = (await service.getRouting()).lenny.sources.find((s) => s.id === "warp")!;
   const input = {
-    sources: [{ source: "cursor", revision: summary.revision, changes: [{ id: "m", enabled: false }] }],
+    sources: [{ source: "warp", revision: summary.revision, changes: [{ id: "m", enabled: false }] }],
   };
   const [first, second] = await Promise.allSettled([service.updateModels(input), service.updateModels(input)]);
   expect(first.status).toBe("fulfilled");
   expect(second).toMatchObject({ status: "rejected", reason: { status: 409 } });
   const r = await service.getRouting();
   expect(r.models[0].offers[0].enabled).toBe(false);
-  input.sources[0].revision = r.lenny.sources.find((s) => s.id === "cursor")!.revision;
+  input.sources[0].revision = r.lenny.sources.find((s) => s.id === "warp")!.revision;
   input.sources[0].changes[0].enabled = true;
   await service.updateModels(input);
   expect((await service.getRouting()).models[0].offers[0].enabled).toBe(true);
@@ -237,14 +239,14 @@ it("rejects stale revisions cleanly on repeated strategy updates", async () => {
 });
 it("updates model visibility across disable and re-enable edits", async () => {
   const r0 = await service.getRouting();
-  const rev0 = r0.lenny.sources.find((s) => s.id === "cursor")!.revision;
+  const rev0 = r0.lenny.sources.find((s) => s.id === "warp")!.revision;
   const r1 = await service.updateModels({
-    sources: [{ source: "cursor", revision: rev0, changes: [{ id: "m", enabled: false }] }],
+    sources: [{ source: "warp", revision: rev0, changes: [{ id: "m", enabled: false }] }],
   });
   expect(r1.models[0].offers[0].enabled).toBe(false);
-  const rev1 = r1.lenny.sources.find((s) => s.id === "cursor")!.revision;
+  const rev1 = r1.lenny.sources.find((s) => s.id === "warp")!.revision;
   const r2 = await service.updateModels({
-    sources: [{ source: "cursor", revision: rev1, changes: [{ id: "m", enabled: true }] }],
+    sources: [{ source: "warp", revision: rev1, changes: [{ id: "m", enabled: true }] }],
   });
   expect(r2.models[0].offers[0].enabled).toBe(true);
 });
@@ -269,7 +271,7 @@ it("merges quota stores by reading time and flags stale snapshots", async () => 
 });
 
 it("computes enabled Lenny sources via own gateway catalog", async () => {
-  write("providers.json", {providers:[{id:"cursor",models:["m1"]},{id:"factory",noModels:true}]});
+  write("providers.json", {providers:[{id:"warp",models:["m1"]},{id:"factory",noModels:true}]});
   expect(await service.getEnabledLennyModels()).toEqual([
     expect.objectContaining({modelId:"lenny/m",name:"Model",vendor:"其他"}),
   ]);
@@ -277,11 +279,11 @@ it("computes enabled Lenny sources via own gateway catalog", async () => {
   try {
     fs.mkdirSync(join(d2, "plugins/lenny-subscriptions"), { recursive: true });
     fs.writeFileSync(join(d2, "providers.json"), JSON.stringify({
-      providers: [{ id: "cursor", models: ["m1"] }, { id: "factory", noModels: true }],
-      groups: [{ id: "group", family: "lenny", members: ["cursor/m1"] }],
+      providers: [{ id: "warp", models: ["m1"] }, { id: "factory", noModels: true }],
+      groups: [{ id: "group", family: "lenny", members: ["warp/m1"] }],
     }));
     fs.writeFileSync(join(d2, "plugins/lenny-subscriptions/catalog.json"), JSON.stringify({
-      models: [{ id: "m", key: "m-pi", name: "Model", routes: { pi: "group" }, sources: [{ provider: "cursor", id: "m1" }, { provider: "factory", id: "f" }] }],
+      models: [{ id: "m", key: "m-pi", name: "Model", routes: { pi: "group" }, sources: [{ provider: "warp", id: "m1" }, { provider: "factory", id: "f" }] }],
     }));
     const gw2 = await startGateway({ dataDir: d2, stateDir: join(d2, "gw"), configHome: d2, lennyHome: d2, refreshMs: 0, port: 0, mcpPort: 0, onLog() {} });
     try {
@@ -291,8 +293,8 @@ it("computes enabled Lenny sources via own gateway catalog", async () => {
       expect(await svc2.getEnabledLennyModels()).toEqual([
         expect.objectContaining({ modelId: "lenny/m-pi", name: "Model", vendor: "其他" }),
       ]);
-      const rev = (await svc2.getRouting()).lenny.sources.find((s) => s.id === "cursor")!.revision;
-      await svc2.updateModels({ sources: [{ source: "cursor", revision: rev, changes: [{ id: "m", enabled: false }] }] });
+      const rev = (await svc2.getRouting()).lenny.sources.find((s) => s.id === "warp")!.revision;
+      await svc2.updateModels({ sources: [{ source: "warp", revision: rev, changes: [{ id: "m", enabled: false }] }] });
       expect(await svc2.getEnabledLennyModels()).toEqual([]);
     } finally {
       await gw2.close();

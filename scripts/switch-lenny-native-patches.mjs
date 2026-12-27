@@ -463,17 +463,22 @@ def _syn_codex_home(account, lease=None):
         finally:
             if os.path.exists(temp.name):
                 os.unlink(temp.name)
-    if os.environ.get('SYN_CODEX_SKIP_GLOBAL_AGENTS_MD') == '1' and (
-        (home/'AGENTS.md').exists() or (home/'AGENTS.override.md').exists()
-    ):
+    if os.environ.get('SYN_CODEX_SKIP_GLOBAL_AGENTS_MD') == '1':
+        import shutil as _syn_shutil, stat as _syn_stat
         iso = home.parent / (home.name + '.syn-no-global-agents')
+        if iso.is_symlink():
+            raise RuntimeError('Invalid isolated Codex home: symlink not allowed')
         iso.mkdir(parents=True, exist_ok=True, mode=0o700)
-        for name in ('AGENTS.md', 'AGENTS.override.md'):
-            p = iso / name
-            if p.exists() or p.is_symlink():
-                p.unlink()
+        if iso.resolve() == home.resolve():
+            raise RuntimeError('Invalid isolated Codex home: resolves to account home')
+        for existing_entry in list(iso.iterdir()):
+            if existing_entry.name.lower() in ('agents.md', 'agents.override.md'):
+                if existing_entry.is_dir() and not existing_entry.is_symlink():
+                    _syn_shutil.rmtree(existing_entry)
+                else:
+                    existing_entry.unlink()
         for entry in home.iterdir():
-            if entry.name in ('AGENTS.md', 'AGENTS.override.md') or entry.name.startswith('.syn-auth-'):
+            if entry.name.lower() in ('agents.md', 'agents.override.md') or entry.name.startswith('.syn-auth-'):
                 continue
             dst = iso / entry.name
             if dst.exists() or dst.is_symlink():
@@ -483,6 +488,48 @@ def _syn_codex_home(account, lease=None):
                     continue
                 dst.unlink()
             os.symlink(str(entry), str(dst))
+        managed_file = os.environ.get('SYN_CODEX_MANAGED_GLOBAL_RULES_FILE', '').strip()
+        if managed_file:
+            mp = Path(managed_file)
+            try:
+                mst = os.lstat(mp)
+            except OSError:
+                mst = None
+            if mst is not None and not _syn_stat.S_ISLNK(mst.st_mode) and _syn_stat.S_ISREG(mst.st_mode):
+                raw_bytes = None
+                try:
+                    fd = os.open(mp, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                    try:
+                        rf = os.fdopen(fd, 'rb')
+                    except Exception:
+                        os.close(fd)
+                        raise
+                    with rf:
+                        raw_bytes = rf.read()
+                except OSError:
+                    raw_bytes = None
+                if (
+                    raw_bytes is not None
+                    and b'<!-- SYN-GLOBAL-RULES:BEGIN -->' in raw_bytes
+                    and b'<!-- SYN-GLOBAL-RULES:END -->' in raw_bytes
+                    and raw_bytes.find(b'<!-- SYN-GLOBAL-RULES:BEGIN -->') < raw_bytes.find(b'<!-- SYN-GLOBAL-RULES:END -->')
+                ):
+                    target_agents = iso / 'AGENTS.md'
+                    if target_agents.exists() or target_agents.is_symlink():
+                        if target_agents.is_dir() and not target_agents.is_symlink():
+                            _syn_shutil.rmtree(target_agents)
+                        else:
+                            target_agents.unlink()
+                    with tempfile.NamedTemporaryFile(mode='wb', dir=iso, prefix='.syn-agents-', delete=False) as tf:
+                        try:
+                            tf.write(raw_bytes)
+                            tf.flush()
+                            tf.close()
+                            os.chmod(tf.name, 0o600)
+                            os.replace(tf.name, target_agents)
+                        finally:
+                            if os.path.exists(tf.name):
+                                os.unlink(tf.name)
         return iso
     return home
 

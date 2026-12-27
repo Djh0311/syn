@@ -46,6 +46,43 @@ function syntheticTodo(item: Pick<ProjectTodoItem, "itemId" | "status" | "title"
     discussionRef: null, tags: [], rawLine: "", lineNumber: 1, ...item };
 }
 
+export interface ProjectErrorThreadsSummary {
+  all: ThreadWithActivity[];
+  erroredSubagents: ThreadWithActivity[];
+  erroredMainThreads: ThreadWithActivity[];
+}
+
+/**
+ * Collect all non-archived errored threads (including child subagents) for a project.
+ * Keeps running subagents out of `doingItems` while ensuring failed subagents are never hidden.
+ */
+export function collectProjectErrorThreads(
+  threads: readonly ThreadWithActivity[],
+  projectId?: string,
+): ProjectErrorThreadsSummary {
+  if (!projectId) {
+    return { all: [], erroredSubagents: [], erroredMainThreads: [] };
+  }
+  const byId = new Map<string, ThreadWithActivity>();
+  for (const thread of threads) {
+    if (
+      thread.projectId !== projectId ||
+      thread.archived ||
+      thread.originKind === "room" ||
+      thread.status !== "error"
+    ) {
+      continue;
+    }
+    byId.set(thread.threadId, thread);
+  }
+  const all = Array.from(byId.values()).sort((a, b) =>
+    (b.lastActivityAt || b.updatedAt || "").localeCompare(a.lastActivityAt || a.updatedAt || ""),
+  );
+  const erroredSubagents = all.filter((t) => Boolean(t.parentThreadId));
+  const erroredMainThreads = all.filter((t) => !t.parentThreadId);
+  return { all, erroredSubagents, erroredMainThreads };
+}
+
 /** Project facts only: no transcript inference and no writes to the plan. */
 export function deriveProjectPanelItems(
   plan: ProjectHarnessPlanResolution | null,
@@ -113,6 +150,18 @@ export function ProjectPanel({ active, context, onOpenThread, onClose }: Project
     [plan, entry?.activeThreads, projectId, verify],
   );
 
+  const snapshotThreads = target?.node.snapshot?.threads;
+  const projectErrorThreads = useMemo(() => {
+    const merged = new Map<string, ThreadWithActivity>();
+    for (const thread of snapshotThreads ?? []) {
+      if (thread.projectId === projectId) merged.set(thread.threadId, thread);
+    }
+    for (const thread of entry?.activeThreads ?? []) {
+      if (thread.projectId === projectId) merged.set(thread.threadId, thread);
+    }
+    return collectProjectErrorThreads(Array.from(merged.values()), projectId);
+  }, [snapshotThreads, entry?.activeThreads, projectId]);
+
   if (!target || !nodeId || !projectId) {
     return (
       <ProjectPanelSelector
@@ -130,16 +179,55 @@ export function ProjectPanel({ active, context, onOpenThread, onClose }: Project
 
   const activeThreads = entry?.activeThreads ?? [];
   const activeThreadsFailed = entry?.activeThreadsStatus === "error" || Boolean(entry?.activeThreadsError);
-  const threadActivities = activeThreads.map((thread) => deriveThreadDisplayActivity({ nodeId, thread, online: nodeOnline,
-    hasPendingApproval: target.node.snapshot?.pendingApprovals.some((p) => p.threadId === thread.threadId) }));
+  const erroredSubagentCount = projectErrorThreads.erroredSubagents.length;
+  const erroredMainCount = projectErrorThreads.erroredMainThreads.length;
+  const erroredTotalCount = projectErrorThreads.all.length;
+  const dropdownThreads: ThreadWithActivity[] = [];
+  const dropdownSeen = new Set<string>();
+  for (const t of activeThreads) {
+    if (dropdownSeen.has(t.threadId)) continue;
+    dropdownSeen.add(t.threadId);
+    dropdownThreads.push(t);
+  }
+  for (const t of projectErrorThreads.all) {
+    if (dropdownSeen.has(t.threadId)) continue;
+    dropdownSeen.add(t.threadId);
+    dropdownThreads.push(t);
+  }
+  const threadActivities = dropdownThreads.map((thread) =>
+    deriveThreadDisplayActivity({
+      nodeId,
+      thread,
+      online: nodeOnline,
+      hasPendingApproval: target.node.snapshot?.pendingApprovals.some((p) => p.threadId === thread.threadId),
+    }),
+  );
   const runningThreadCount = threadActivities.filter((a) => a.unifiedStatus === "running").length;
   const approvalThreadCount = threadActivities.filter((a) => a.unifiedStatus === "waiting_approval").length;
   const backgroundThreadCount = threadActivities.filter((a) => a.backgroundWaiting).length;
-  const activeThreadStatus = approvalThreadCount > 0 ? "waiting_approval" : runningThreadCount > 0 ? "running" : backgroundThreadCount > 0 ? "background_waiting" : "idle";
-  const activeThreadLabel = activeThreadsFailed ? "⚠ 在跑未确认"
-    : entry?.activeThreadsStatus === "loading" && activeThreads.length === 0 ? "在跑读取中…"
-      : [runningThreadCount > 0 ? `在跑 ${runningThreadCount}` : "", approvalThreadCount > 0 ? `待批 ${approvalThreadCount}` : "",
-          backgroundThreadCount > 0 ? `后台等待 ${backgroundThreadCount}` : ""].filter(Boolean).join(" · ") || "在跑 0";
+  const activeThreadStatus =
+    approvalThreadCount > 0
+      ? "waiting_approval"
+      : erroredTotalCount > 0 && runningThreadCount === 0 && backgroundThreadCount === 0
+        ? "error"
+        : runningThreadCount > 0
+          ? "running"
+          : backgroundThreadCount > 0
+            ? "background_waiting"
+            : "idle";
+  const activeThreadLabel = activeThreadsFailed
+    ? "⚠ 在跑未确认"
+    : entry?.activeThreadsStatus === "loading" && dropdownThreads.length === 0
+      ? "在跑读取中…"
+      : [
+          runningThreadCount > 0 ? `在跑 ${runningThreadCount}` : "",
+          approvalThreadCount > 0 ? `待批 ${approvalThreadCount}` : "",
+          backgroundThreadCount > 0 ? `后台等待 ${backgroundThreadCount}` : "",
+          erroredSubagentCount > 0 ? `${erroredSubagentCount} 派工出错` : "",
+          erroredMainCount > 0 ? `${erroredMainCount} 对话出错` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ") || "在跑 0";
 
   const awaiting = plan?.awaitingDecisions ?? [];
   const decisionCount = awaiting.filter((a) => a.waitingKind === "decision").length;
@@ -367,7 +455,9 @@ export function ProjectPanel({ active, context, onOpenThread, onClose }: Project
                 "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] transition-colors",
                 activeThreadsFailed || approvalThreadCount > 0
                   ? "bg-warn/15 text-warn"
-                  : "bg-secondary text-foreground hover:bg-accent/70",
+                  : erroredTotalCount > 0
+                    ? "bg-destructive/15 text-destructive hover:bg-destructive/20"
+                    : "bg-secondary text-foreground hover:bg-accent/70",
               )}
             >
               {!activeThreadsFailed && <ThreadStatusIndicator status={activeThreadStatus} />}
@@ -375,22 +465,53 @@ export function ProjectPanel({ active, context, onOpenThread, onClose }: Project
             </button>
           </div>
 
-          {activeThreadsOpen && activeThreads.length > 0 && (
-            <div className="mx-3 mb-2 space-y-1 rounded-xl border border-border bg-card/85 p-2 text-[11px]">
-              {activeThreads.map((t, index) => (
-                <button
-                  key={t.threadId}
-                  type="button"
-                  onClick={() => onOpenThread(nodeId, t.threadId)}
-                  className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left transition-colors hover:bg-accent/60"
-                >
-                  <ThreadStatusIndicator status={threadActivities[index].unifiedStatus ?? "idle"} />
-                  <span className="min-w-0 flex-1 truncate text-foreground">{t.title || t.threadId}</span>
-                  <span className="shrink-0 text-[10px] text-muted-foreground">
-                    {THREAD_STATUS_DEFAULT_LABEL[threadActivities[index].unifiedStatus ?? "idle"]}
-                  </span>
-                </button>
-              ))}
+          {activeThreadsOpen && dropdownThreads.length > 0 && (
+            <div
+              data-testid="project-active-threads-dropdown"
+              className="mx-3 mb-2 space-y-1 rounded-xl border border-border bg-card/85 p-2 text-[11px]"
+            >
+              {dropdownThreads.map((t, index) => {
+                const status = threadActivities[index]?.unifiedStatus ?? (t.status === "error" ? "error" : "idle");
+                const isSubagent = Boolean(t.parentThreadId);
+                const statusText =
+                  t.status === "error"
+                    ? isSubagent
+                      ? "派工出错"
+                      : "对话出错"
+                    : THREAD_STATUS_DEFAULT_LABEL[status];
+                return (
+                  <button
+                    key={t.threadId}
+                    type="button"
+                    onClick={() => onOpenThread(nodeId, t.threadId)}
+                    title={t.errorMessage ?? t.title ?? t.threadId}
+                    className="flex w-full items-start gap-1.5 rounded-lg px-2 py-1 text-left transition-colors hover:bg-accent/60"
+                  >
+                    <ThreadStatusIndicator status={status} className="mt-0.5" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1">
+                        {isSubagent && (
+                          <span className="shrink-0 rounded bg-secondary px-1 py-0 text-[9.5px] text-muted-foreground">
+                            派工
+                          </span>
+                        )}
+                        <span className="min-w-0 truncate text-foreground">{t.title || t.threadId}</span>
+                      </div>
+                      {t.status === "error" && t.errorMessage && (
+                        <div className="mt-0.5 truncate text-[10px] text-destructive/90">{t.errorMessage}</div>
+                      )}
+                    </div>
+                    <span
+                      className={cn(
+                        "shrink-0 text-[10px]",
+                        t.status === "error" ? "font-medium text-destructive" : "text-muted-foreground",
+                      )}
+                    >
+                      {statusText}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           )}
 
@@ -414,6 +535,53 @@ export function ProjectPanel({ active, context, onOpenThread, onClose }: Project
 
           {/* Scrollable Pipeline Body (.body) */}
           <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+            {/* Compact Errored Subagents / Project Threads Alert */}
+            {projectErrorThreads.all.length > 0 && (
+              <div
+                data-testid="project-error-threads-alert"
+                className="mx-1 mb-2 space-y-1 rounded-xl border border-destructive/30 bg-destructive/10 p-2 text-xs"
+              >
+                <div className="flex items-center gap-1.5 font-medium text-destructive">
+                  <AlertTriangle size={12} className="shrink-0" />
+                  <span>
+                    {erroredSubagentCount > 0
+                      ? `${erroredSubagentCount} 个派工子代理出错`
+                      : `${erroredMainCount} 个项目对话出错`}
+                    {erroredSubagentCount > 0 && erroredMainCount > 0 ? ` · ${erroredMainCount} 个对话出错` : ""}
+                  </span>
+                </div>
+                {projectErrorThreads.all.slice(0, 5).map((t) => {
+                  const isSubagent = Boolean(t.parentThreadId);
+                  return (
+                    <button
+                      key={t.threadId}
+                      type="button"
+                      data-testid={`project-error-thread-${t.threadId}`}
+                      title={t.errorMessage ?? t.title ?? t.threadId}
+                      onClick={() => onOpenThread(nodeId, t.threadId)}
+                      className="flex w-full items-start gap-1.5 rounded-lg bg-card/80 px-2 py-1.5 text-left transition-colors hover:bg-card"
+                    >
+                      <span className="mt-0.5 shrink-0 rounded bg-destructive/15 px-1.5 py-0 text-[10px] font-semibold text-destructive">
+                        {isSubagent ? "派工出错" : "对话出错"}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium text-foreground">{t.title || t.threadId}</div>
+                        {t.errorMessage && (
+                          <div className="mt-0.5 truncate text-[10.5px] text-destructive/90">{t.errorMessage}</div>
+                        )}
+                      </div>
+                      <span className="mt-0.5 shrink-0 text-[10px] text-primary">查看 ›</span>
+                    </button>
+                  );
+                })}
+                {projectErrorThreads.all.length > 5 && (
+                  <div className="px-1 text-[10.5px] text-destructive/85">
+                    另有 {projectErrorThreads.all.length - 5} 条异常对话，点击上方状态胶囊查看全部
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* N 件等你 Yellow Bar */}
             {awaiting.length > 0 && (
               <div className="mx-1 mb-2">

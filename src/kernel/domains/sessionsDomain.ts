@@ -15,6 +15,7 @@ import type { Entry } from "../acpEntries";
 import type { BotManager } from "../botManager";
 import { isReadOnlyMachine } from "../config";
 import { httpError, now, type IndexDb } from "../db";
+import { assertProjectRunnable } from "../projectLifecycle";
 import type { EventBus } from "../eventBus";
 import { guardThreadWorktree } from "../gitWorktree";
 import type { MarkdownStore } from "../memory";
@@ -22,6 +23,12 @@ import type { ModuleHost } from "../moduleHost";
 import { TerminalManager } from "../terminalManager";
 import { TranscriptStore } from "../transcriptStore";
 import { isSameBaseModelId } from "../../shared/modelIdentity";
+import {
+  BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE,
+  isBotOwnedThread,
+  isRolloverRetiredThread,
+  retireBotRolloverThread,
+} from "../bots/botLifecycleGuard";
 
 export function collectDescendantSubagents(
   db: IndexDb,
@@ -544,6 +551,12 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
     const existing = db.thread(id);
     const wasArchived = existing.archived;
     const { permissionMode, parentThreadId, effort, pinned, favorited, ...fields } = patch;
+    if (fields.archived === false) {
+      if (isRolloverRetiredThread(existing)) {
+        throw httpError(409, BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE);
+      }
+      assertProjectRunnable(db, existing.projectId, undefined, "解档对话");
+    }
     if (parentThreadId !== undefined && parentThreadId !== null) {
       validateParentThreadLink(id, existing.projectId, existing.originKind, existing.botId, parentThreadId, permissionMode);
     }
@@ -620,6 +633,13 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
     rootPatch?: Omit<P.UpdateThreadRequest, "archived">,
   ): P.ThreadRecord {
     const existing = db.thread(rootId);
+    if (
+      isRolloverRetiredThread(existing) ||
+      (isBotOwnedThread(existing) && existing.originKind !== "room")
+    ) {
+      throw httpError(409, BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE);
+    }
+    assertProjectRunnable(db, existing.projectId, undefined, "解档对话");
     const {
       permissionMode,
       parentThreadId,
@@ -645,15 +665,22 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
       uniqueChildIds.push(cid);
     }
     db.transaction(() => {
-      rootRow = db.update(rootId, { ...fields, archived: false });
+      rootRow = db.update(rootId, { ...fields, archived: false, archiveBatchId: null });
       for (const childId of uniqueChildIds) {
+        let child: P.ThreadRecord;
         try {
-          db.thread(childId);
+          child = db.thread(childId);
         } catch (err) {
           if ((err as { status?: number })?.status === 404) continue;
           throw err;
         }
-        childRows.push(db.update(childId, { archived: false }));
+        if (
+          isRolloverRetiredThread(child) ||
+          (isBotOwnedThread(child) && child.originKind !== "room")
+        ) {
+          continue;
+        }
+        childRows.push(db.update(childId, { archived: false, archiveBatchId: null }));
       }
     });
     applyThreadMetaPatch(rootId, { permissionMode, parentThreadId, effort, pinned, favorited });
@@ -681,6 +708,25 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
   }
 
   async function archiveThread(id: string) {
+    let existing: P.ThreadRecord;
+    try {
+      existing = db.thread(id);
+    } catch (err) {
+      if ((err as { status?: number })?.status === 404) return;
+      throw err;
+    }
+    if (isBotOwnedThread(existing) && existing.originKind !== "room") {
+      await retireBotRolloverThread(
+        {
+          db,
+          bus,
+          engine,
+          prepareArchiveScope: (tid, opts) => prepareThreadArchiveScope({ db, engine, dir }, tid, opts),
+        },
+        id,
+      );
+      return;
+    }
     const verified = await prepareThreadArchiveScope(
       { db, engine, dir },
       id,

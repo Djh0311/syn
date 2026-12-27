@@ -1,6 +1,7 @@
 import { compareAgentVersions } from "../shared/contracts/agentUpdates";
 import { annotateModelCatalog } from "../infra/gateway/ssot";
 import { FileProjectionCache } from "../infra/fileProjectionCache";
+import { readUnifiedConfigLocal } from "../infra/config/unifiedConfigStore";
 import { defaultClaudeModels, detectClaudeBinary } from "./claudeAdapter";
 import { findExecutable } from "./processHelpers";
 import fs from "node:fs";
@@ -43,6 +44,54 @@ export function isOfficialDevinEntry(entry: Pick<AcpEntryDescriptor, "id" | "com
   // into pool automation semantics.
   if (entry.id === "devin" || entry.id === "devin-cli") return true;
   return isOfficialDevinCommand(entry.command || "");
+}
+
+export function detectFactoryBinary(env: NodeJS.ProcessEnv = process.env, homeDir = os.homedir()): string | undefined {
+  if (env.SYN_FACTORY_BIN !== undefined) {
+    const explicit = env.SYN_FACTORY_BIN.trim();
+    return explicit ? findExecutable([explicit]) : undefined;
+  }
+  const names = process.platform === "win32" ? ["droid.exe", "droid.cmd", "droid"] : ["droid"];
+  const pathDirs = (env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  const dirs = [...new Set([path.join(homeDir, ".local", "bin"), ...pathDirs, "/usr/local/bin", "/opt/homebrew/bin"])];
+  return findExecutable(dirs.flatMap((d) => names.map((n) => path.join(d, n))));
+}
+
+export function isOfficialFactoryCommand(command: string, env: NodeJS.ProcessEnv = process.env, homeDir = os.homedir()): boolean {
+  const base = path.basename(command || "").toLowerCase();
+  if (base === "droid" || base === "droid.exe" || base === "droid.cmd") return true;
+  const detected = detectFactoryBinary(env, homeDir);
+  return !!detected && path.isAbsolute(command) && sameFileIdentity(command, detected);
+}
+
+export function isOfficialFactoryEntry(entry: Pick<AcpEntryDescriptor, "id" | "command">): boolean {
+  if (entry.id === "factory" || entry.id === "droid") return true;
+  return isOfficialFactoryCommand(entry.command || "");
+}
+
+export function detectCursorBinary(env: NodeJS.ProcessEnv = process.env, homeDir = os.homedir()): string | undefined {
+  if (env.SYN_CURSOR_BIN !== undefined) {
+    const explicit = env.SYN_CURSOR_BIN.trim();
+    return explicit ? findExecutable([explicit]) : undefined;
+  }
+  const names = process.platform === "win32"
+    ? ["cursor-agent.exe", "cursor-agent.cmd", "agent.exe", "agent.cmd", "agent"]
+    : ["agent", "cursor-agent"];
+  const pathDirs = (env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  const dirs = [...new Set([path.join(homeDir, ".local", "bin"), ...pathDirs, "/usr/local/bin", "/opt/homebrew/bin"])];
+  return findExecutable(dirs.flatMap((d) => names.map((n) => path.join(d, n))));
+}
+
+export function isOfficialCursorCommand(command: string, env: NodeJS.ProcessEnv = process.env, homeDir = os.homedir()): boolean {
+  const base = path.basename(command || "").toLowerCase();
+  if (["agent", "agent.exe", "agent.cmd", "cursor-agent", "cursor-agent.exe", "cursor-agent.cmd"].includes(base)) return true;
+  const detected = detectCursorBinary(env, homeDir);
+  return !!detected && path.isAbsolute(command) && sameFileIdentity(command, detected);
+}
+
+export function isOfficialCursorEntry(entry: Pick<AcpEntryDescriptor, "id" | "command">): boolean {
+  if (entry.id === "cursor" || entry.id === "cursor-agent") return true;
+  return isOfficialCursorCommand(entry.command || "");
 }
 
 export function isLegacySunsetEntryId(id: string): boolean {
@@ -137,10 +186,40 @@ function applyEntryIdentity<T extends Entry>(entry: T): T {
     entry.isolated = true;
     entry.automationAllowed = false;
     if (!entry.args?.length && /^(?:devin|devin\.exe|devin\.cmd)$/i.test(path.basename(entry.command))) {
-      entry.args = ["acp"];
+      entry.args = ["acp", "--process-model", "in-process"];
     }
     if (!entry.label || /^devin$/i.test(entry.label.trim())) {
       entry.label = "Devin（官方 CLI）";
+    }
+  } else if (isOfficialFactoryEntry(entry)) {
+    entry.isolated = true;
+    entry.automationAllowed ??= true;
+    if (!entry.args?.length && /^(?:droid|droid\.exe|droid\.cmd)$/i.test(path.basename(entry.command))) {
+      entry.args = ["acp", "--no-telemetry", "--no-cloud-sync"];
+    }
+    entry.capabilities = {
+      nativeCompact: entry.capabilities?.nativeCompact ?? false,
+      mcp: entry.capabilities?.mcp ?? true,
+      loadSession: entry.capabilities?.loadSession ?? true,
+      cancel: entry.capabilities?.cancel ?? true,
+    };
+    if (!entry.label || /^(?:factory|droid)$/i.test(entry.label.trim())) {
+      entry.label = "Factory（官方 CLI）";
+    }
+  } else if (isOfficialCursorEntry(entry)) {
+    entry.isolated = true;
+    entry.automationAllowed ??= true;
+    if (!entry.args?.length && /^(?:agent|agent\.exe|agent\.cmd|cursor-agent|cursor-agent\.exe|cursor-agent\.cmd)$/i.test(path.basename(entry.command))) {
+      entry.args = ["acp"];
+    }
+    entry.capabilities = {
+      nativeCompact: entry.capabilities?.nativeCompact ?? false,
+      mcp: entry.capabilities?.mcp ?? true,
+      loadSession: entry.capabilities?.loadSession ?? true,
+      cancel: entry.capabilities?.cancel ?? true,
+    };
+    if (!entry.label || /^(?:cursor|cursor-agent)$/i.test(entry.label.trim())) {
+      entry.label = "Cursor（官方 CLI）";
     }
   } else if (entry.id === "omp") {
     entry.isolated = true;
@@ -195,12 +274,42 @@ function readActiveVersionsCached(filePath: string): Record<string, string | { c
   }
 }
 
+function readLocalMachineIdForEntries(dataDir: string): string | undefined {
+  try {
+    const raw = fs.readFileSync(path.join(dataDir, "machine.json"), "utf8");
+    const id = (JSON.parse(raw) as { machineId?: unknown })?.machineId;
+    return typeof id === "string" && id.trim() ? id.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveLocalCliPathOverride(
+  dataDir: string,
+  machineId: string,
+  entryId: string,
+): string | undefined {
+  const mid = machineId.trim();
+  const eid = entryId.trim();
+  if (!dataDir || !mid || !eid) return undefined;
+  const local = readUnifiedConfigLocal(dataDir, mid);
+  const raw = local?.cliPaths?.[eid] ?? (eid === "claude-cli" ? local?.cliPaths?.claude : undefined);
+  const candidate = typeof raw === "string" ? raw.trim() : "";
+  if (!candidate) return undefined;
+  const found = findExecutable([candidate]);
+  if (found) return found;
+  return path.isAbsolute(candidate) && fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()
+    ? candidate
+    : undefined;
+}
+
 export function entries(
   dir: string,
   custom: Entry[] = [],
   file = process.env.SYN_V2_ENTRIES_FILE || path.join(dir, "entries.json"),
   env: NodeJS.ProcessEnv = process.env,
   homeDir = os.homedir(),
+  machineId?: string,
 ) {
   const bin = path.join(os.homedir(), ".local/share/lenny/bin");
   const pi = fs.existsSync(path.join(bin, "lenny-pi-acp"));
@@ -211,6 +320,11 @@ export function entries(
       const canonical = super.get(id) ?? (id === "claude-cli" ? super.get("claude") : undefined);
       const entry = canonical && canonical.id !== id ? { ...canonical, id } : canonical;
       if (!entry) return;
+      const resolvedMachineId = machineId?.trim() || readLocalMachineIdForEntries(dir);
+      if (resolvedMachineId) {
+        const localOverride = resolveLocalCliPathOverride(dir, resolvedMachineId, id);
+        if (localOverride) return applyEntryIdentity({ ...entry, command: localOverride, installed: true });
+      }
       try {
         const slots = readActiveVersionsCached(activeVersionsPath);
         const slot = slots?.[id] ?? (id === "claude-cli" ? slots?.claude : undefined), command = typeof slot === "string" ? slot : slot?.command;
@@ -250,15 +364,39 @@ export function entries(
     capabilities: { nativeCompact: false, mcp: true, loadSession: true, cancel: true },
     models: defaultClaudeModels(),
   });
-  const devinBin = detectDevinBinary();
+  const devinBin = detectDevinBinary(env, homeDir);
   result.set("devin", {
     id: "devin",
     label: "Devin（官方 CLI）",
     command: devinBin || "devin",
-    args: ["acp"],
+    args: ["acp", "--process-model", "in-process"],
     installed: !!devinBin,
     isolated: true,
     automationAllowed: false,
+    capabilities: { nativeCompact: false, mcp: true, loadSession: true, cancel: true },
+    models: [],
+  });
+  const factoryBin = detectFactoryBinary(env, homeDir);
+  result.set("factory", {
+    id: "factory",
+    label: "Factory（官方 CLI）",
+    command: factoryBin || "droid",
+    args: ["acp", "--no-telemetry", "--no-cloud-sync"],
+    installed: !!factoryBin,
+    isolated: true,
+    automationAllowed: true,
+    capabilities: { nativeCompact: false, mcp: true, loadSession: true, cancel: true },
+    models: [],
+  });
+  const cursorBin = detectCursorBinary(env, homeDir);
+  result.set("cursor", {
+    id: "cursor",
+    label: "Cursor（官方 CLI）",
+    command: cursorBin || "agent",
+    args: ["acp"],
+    installed: !!cursorBin,
+    isolated: true,
+    automationAllowed: true,
     capabilities: { nativeCompact: false, mcp: true, loadSession: true, cancel: true },
     models: [],
   });

@@ -342,7 +342,8 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     const configHome = path.join(root, "config");
     const lennyHome = path.join(root, "lenny");
     for (const d of [dataDir, stateDir, configHome, lennyHome]) fs.mkdirSync(d, { recursive: true });
-    fs.writeFileSync(path.join(configHome, "providers.json"), JSON.stringify({ providers: [{ id: "factory", routing: "order" }], groups: [] }));
+    // [旧预期：factory 插件承载 B-02 预检回归 → 新预期：Batch 3 摘除 factory 旧插件后由唯一插件源 warp 验证 B-02 预检 → 依据：Delivery 4]
+    fs.writeFileSync(path.join(configHome, "providers.json"), JSON.stringify({ providers: [{ id: "warp", routing: "order" }], groups: [] }));
 
     const gw = await startGateway({
       dataDir,
@@ -354,7 +355,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
       refreshMs: 0,
       isolate: false,
       plugins: {
-        factory: async () => ({
+        warp: async () => ({
           provider: {
             models: async () => ({
               "gemini-4-argon": {
@@ -362,7 +363,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
                 name: "Gemini 4 Argon",
                 protocol: "google-generative-ai",
                 limit: { context: 1_048_576, output: 1_000_000 },
-                provider: { npm: "@ai-sdk/google", api: "https://factory.invalid/api/llm/g/v1beta" },
+                provider: { npm: "@ai-sdk/google", api: "https://warp.invalid/api/llm/g/v1beta" },
               },
             }),
           },
@@ -382,7 +383,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     const gwUrl = `http://127.0.0.1:${gw.port}`;
     fs.writeFileSync(
       path.join(configHome, "plugin-auth.json"),
-      JSON.stringify({ "factory#argon-acc": { accountId: "argon-acc", access: "tok-argon", expires: Date.now() + 3600_000 } }),
+      JSON.stringify({ "warp#argon-acc": { accountId: "argon-acc", access: "tok-argon", expires: Date.now() + 3600_000 } }),
     );
     await fetch(`${gwUrl}/v1/models?refresh=1`);
 

@@ -302,6 +302,7 @@ describe("Wave 0.5 Astra R1 Regressions (P0-1, P1-1..5, P1-9..10, P2-1)", () => 
       baseUrl: relay.baseUrl,
       group: "pure_labor",
       autoRotate: true,
+      allowPaid: true,
       apiKey: "sk-test-fake-p01-welfare",
       models: [{ id: "gpt-5", enabled: true }],
     });
@@ -798,6 +799,7 @@ describe("Wave 0.5 Astra R1 Regressions (P0-1, P1-1..5, P1-9..10, P2-1)", () => 
       baseUrl: station1.baseUrl,
       group: "pure_labor",
       autoRotate: true,
+      allowPaid: true,
       urgencyTier: "24h_trial",
       apiKeys: [
         { id: "k1", apiKey: "sk-test-fake-st1-k1", enabled: true },
@@ -814,6 +816,7 @@ describe("Wave 0.5 Astra R1 Regressions (P0-1, P1-1..5, P1-9..10, P2-1)", () => 
       baseUrl: station2.baseUrl,
       group: "pure_labor",
       autoRotate: true,
+      allowPaid: true,
       urgencyTier: "long_term",
       apiKey: "sk-test-fake-st2-k1",
       models: [{ id: "gpt-5-pro", enabled: true }],
@@ -823,6 +826,7 @@ describe("Wave 0.5 Astra R1 Regressions (P0-1, P1-1..5, P1-9..10, P2-1)", () => 
       displayName: "Standard Direct Legacy",
       baseUrl: legacyDirect.baseUrl,
       group: "standard",
+      allowPaid: true,
       apiKey: "sk-test-fake-std-direct",
       models: [{ id: "gpt-5", enabled: true }],
     });
@@ -933,6 +937,7 @@ describe("Wave 0.5 Astra R1 Regressions (P0-1, P1-1..5, P1-9..10, P2-1)", () => 
       providerId: "usage-drop-st",
       displayName: "Usage Drop Station",
       baseUrl: dropUpstream.baseUrl,
+      allowPaid: true,
       apiKey: "sk-test-fake-usage-drop",
       models: [{ id: "deepseek-chat", enabled: true }],
     });
@@ -1089,6 +1094,7 @@ describe("Wave 0.5 Astra R1 Regressions (P0-1, P1-1..5, P1-9..10, P2-1)", () => 
       providerId: "p21-custom-hdr",
       displayName: "P2-1 Custom Header Relay",
       baseUrl: upstream.baseUrl,
+      allowPaid: true,
       apiKey: "sk-test-fake-p21-live",
       defaultHeaders: {
         Originator: "legacy_blocked_originator",

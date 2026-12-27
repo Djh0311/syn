@@ -1,11 +1,96 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type { ThreadRecord } from "../../shared/protocol";
 import type { Entry } from "../acpEntries";
 import { findLatestHarnessHandoff, resolveProjectHarnessPlan } from "../harness/projectPlanReader";
+import { isStrictlyInside, resolveProjectToolsConfig } from "../harness/projectHarnessTools";
 import type { ExtendedStartupContextProvider, OpeningDocsSentSet } from "./openingDocsState";
 import { buildOpeningToolCheatSheet } from "./toolCheatSheet";
 import type { EngineHost } from "./types";
 
 const INTERNAL_SYSTEM_BOT_IDS = new Set(["archive-distiller", "daily-summarizer"]);
+
+function isFirstThreadTurn(host: EngineHost, threadId: string): boolean {
+  return !host.store
+    .read(threadId)
+    .some((i) => i.type === "assistant" && !i.text.startsWith("[子代理完工回传]"));
+}
+
+function resolvePureLaborIsolatedCwd(host: EngineHost, threadId: string, rpc: unknown): string | null {
+  const direct = (rpc as { worktreeCwd?: unknown } | null)?.worktreeCwd;
+  if (typeof direct === "string" && direct.trim()) return direct.trim();
+  const laborRoot = path.resolve(host.dir, "runtime", "labor");
+  const metaFile = path.join(laborRoot, `${createHash("sha256").update(threadId).digest("hex")}.json`);
+  if (!fs.existsSync(metaFile)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(metaFile, "utf8")) as { workspace?: { folder?: unknown } };
+    const folder = parsed?.workspace?.folder;
+    if (typeof folder !== "string" || !folder.trim()) return null;
+    const candidate = path.resolve(laborRoot, folder, "work");
+    if (!isStrictlyInside(laborRoot, candidate)) return null;
+    const st = fs.lstatSync(candidate, { throwIfNoEntry: false });
+    return st && !st.isSymbolicLink() && st.isDirectory() ? candidate : null;
+  } catch (err) {
+    console.warn("[openingContext] failed to resolve pure-labor isolated cwd:", threadId, err);
+    return null;
+  }
+}
+
+export function buildProjectToolsOpeningPointer(
+  host: EngineHost,
+  thread: ThreadRecord,
+  options?: { isolatedCwd?: string; isFirstTurn?: boolean },
+): string | null {
+  if (thread.botId && INTERNAL_SYSTEM_BOT_IDS.has(thread.botId)) return null;
+  const firstTurn = options?.isFirstTurn ?? isFirstThreadTurn(host, thread.threadId);
+  if (!firstTurn) return null;
+
+  if (options?.isolatedCwd !== undefined) {
+    if (!options.isolatedCwd) return null;
+    try {
+      const cfg = resolveProjectToolsConfig(options.isolatedCwd, host.dir, thread.projectId);
+      if (!cfg.docExists) return null;
+      return `[Syn 项目工具索引（仅首轮只读定位提示，需要时按需读取，勿预展开）] ${cfg.docRelPath}`;
+    } catch (err) {
+      console.warn("[openingContext] resolveProjectToolsConfig (isolated) failed:", thread.threadId, err);
+      return null;
+    }
+  }
+
+  let project: ReturnType<EngineHost["db"]["project"]>;
+  try {
+    project = host.db.project(thread.projectId);
+  } catch (err) {
+    if ((err as { status?: number })?.status !== 404) {
+      console.warn("[openingContext] project lookup for tools pointer failed:", thread.projectId, err);
+    }
+    return null;
+  }
+  if (project.isSystem || project.archived || !project.cwd) return null;
+
+  try {
+    const cfg = resolveProjectToolsConfig(project.cwd, host.dir, project.projectId);
+    if (!cfg.docExists) return null;
+    return `[Syn 项目工具索引（仅首轮只读定位提示，需要时按需读取，勿预展开）] ${cfg.docRelPath}`;
+  } catch (err) {
+    console.warn("[openingContext] resolveProjectToolsConfig failed:", project.cwd, err);
+    return null;
+  }
+}
+
+export function buildIsolatedProjectToolsOpeningPrefix(
+  host: EngineHost,
+  thread: ThreadRecord,
+  rpc: unknown,
+  skip: boolean,
+): string[] {
+  if (skip) return [];
+  const isolatedCwd = resolvePureLaborIsolatedCwd(host, thread.threadId, rpc);
+  if (!isolatedCwd) return [];
+  const pointer = buildProjectToolsOpeningPointer(host, thread, { isolatedCwd });
+  return pointer ? [pointer] : [];
+}
 
 function buildHarnessOpeningIndex(host: EngineHost, thread: ThreadRecord): string | null {
   const id = thread.threadId;
@@ -72,9 +157,7 @@ export async function openingContext(host: EngineHost, thread: ThreadRecord, ent
   const id = thread.threadId;
   const context = host.db.getThreadBootstrapContext(id);
   const switchBootstrap = host.meta.getAccountOverride(id)?.pendingBootstrap;
-  const isFirstTurn = !host.store
-    .read(id)
-    .some((i) => i.type === "assistant" && !i.text.startsWith("[子代理完工回传]"));
+  const isFirstTurn = isFirstThreadTurn(host, id);
   const provider = host.getStartupContextProvider() as ExtendedStartupContextProvider | undefined;
   let startupBlocks: string[] = [];
   let openingSent: OpeningDocsSentSet = { whoami: false, agentsMd: false };
@@ -95,12 +178,14 @@ export async function openingContext(host: EngineHost, thread: ThreadRecord, ent
   }
   const startup = startupBlocks.length ? startupBlocks.join("\n\n---\n\n") : null;
   const toolCheatSheet = isFirstTurn ? await buildOpeningToolCheatSheet({ host, thread, entry }) : null;
+  const projectToolsPointer = isFirstTurn ? buildProjectToolsOpeningPointer(host, thread, { isFirstTurn }) : null;
   const harnessOpening = buildHarnessOpeningIndex(host, thread);
   const prefixParts = [
     context || null,
     switchBootstrap || null,
     ...startupBlocks,
     toolCheatSheet || null,
+    projectToolsPointer || null,
     harnessOpening || null,
   ].filter((part): part is string => Boolean(part));
   return { prefixParts, context, switchBootstrap, startup, openingSent, harnessOpening };

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { LENNY_SOURCES } from "../infra/gateway/quotas";
+import { LEGACY_PLUGIN_SOURCES } from "../shared/gatewayVaultProtocol";
 import { readSelector, removed } from "../infra/gateway/selector";
 import { readProtectedFile } from "../infra/secretStore";
 import { accountKey, authExpiry, isNativeProvider } from "./accountVault";
@@ -120,7 +120,7 @@ export class PluginRefreshScheduler {
     let keptAlive = 0;
     let expired = 0;
 
-    for (const source of LENNY_SOURCES) {
+    for (const source of LEGACY_PLUGIN_SOURCES) {
       if (signal?.aborted) break;
       if (!this.options.plugins.hasConfiguredPlugin(source)) continue;
       const accounts = this.eligiblePluginAccounts(source);

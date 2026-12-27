@@ -138,6 +138,15 @@ function getServices(ctx: KernelContext): RoomServices {
       subchannels: ctx.bots.roomSubchannels,
       botMemory: ctx.bots.memoryStore,
       signal: ctx.shutdown.signal,
+      db: ctx.db,
+      findBot: (botId) => {
+        try {
+          return ctx.bots.get(botId);
+        } catch (err) {
+          if ((err as { status?: number })?.status === 404) return undefined;
+          throw err;
+        }
+      },
       checkBotExecution: (id) => ctx.bots.assertEnabled(id),
       emitEvent: (event) => ctx.bus.emit(event),
       resolveManagedModel: (entryId, requestedModelId, sessionCurrentModel, requestedEffort) => {

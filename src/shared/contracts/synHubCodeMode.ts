@@ -68,6 +68,21 @@ export interface CodeModeToolClassification {
   reason?: string;
 }
 
+export interface CodeModeCatalogTool {
+  fullToolName: string;
+  serviceId: string;
+  serviceName?: string;
+  serviceDescription?: string;
+  serviceAllowWrite?: boolean;
+  admittedByException?: boolean;
+  mutating?: boolean;
+  bareToolName: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } | null;
+}
+
 const READONLY_LEADING_VERBS = new Set([
   "get",
   "list",
@@ -320,7 +335,9 @@ export function isToolReadOnlyByHeuristic(input: {
   bareToolName: string;
   serviceId?: string;
   annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } | null;
+  mutating?: boolean;
 }): boolean {
+  if (input.mutating === true) return false;
   const ann = input.annotations;
   const bareLower = input.bareToolName.trim().toLowerCase();
   if (SYN_LOCAL_SINGLE_STEP_ONLY_TOOLS.has(bareLower)) return false;
@@ -365,6 +382,7 @@ export function classifyToolForCodeMode(input: {
   bareToolName: string;
   annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } | null;
   serviceAllowWrite?: boolean;
+  mutating?: boolean;
 }): CodeModeToolClassification {
   const family = normalizeServiceFamily(input.serviceId);
   const bareLower = input.bareToolName.trim().toLowerCase();
@@ -391,7 +409,10 @@ export function classifyToolForCodeMode(input: {
 
   // 2. High-risk guardrails evaluated BEFORE generic readOnlyHint:true admission (immune to upstream mis-annotation)
   if (SPEND_SERVICES.has(family)) {
-    if (isStrictHighRiskPureQuery(tokens, normalizedSnake, input.annotations, SPEND_ACTION_TOKENS, SPEND_ACTION_PHRASES)) {
+    if (
+      input.mutating !== true &&
+      isStrictHighRiskPureQuery(tokens, normalizedSnake, input.annotations, SPEND_ACTION_TOKENS, SPEND_ACTION_PHRASES)
+    ) {
       return { admitted: true, tier: "readonly_auto", isReadOnly: true };
     }
     return {
@@ -403,7 +424,10 @@ export function classifyToolForCodeMode(input: {
   }
 
   if (EXTERNAL_MESSAGE_SERVICES.has(family)) {
-    if (isStrictHighRiskPureQuery(tokens, normalizedSnake, input.annotations, EXTERNAL_MESSAGE_ACTION_TOKENS)) {
+    if (
+      input.mutating !== true &&
+      isStrictHighRiskPureQuery(tokens, normalizedSnake, input.annotations, EXTERNAL_MESSAGE_ACTION_TOKENS)
+    ) {
       return { admitted: true, tier: "readonly_auto", isReadOnly: true };
     }
     return {
@@ -415,7 +439,7 @@ export function classifyToolForCodeMode(input: {
   }
 
   if (PROD_INFRA_SERVICES.has(family)) {
-    if (isStrictHighRiskPureQuery(tokens, normalizedSnake, input.annotations)) {
+    if (input.mutating !== true && isStrictHighRiskPureQuery(tokens, normalizedSnake, input.annotations)) {
       return { admitted: true, tier: "readonly_auto", isReadOnly: true };
     }
     return {
@@ -440,6 +464,7 @@ export function classifyToolForCodeMode(input: {
     bareToolName: input.bareToolName,
     serviceId: input.serviceId,
     annotations: input.annotations,
+    mutating: input.mutating,
   });
 
   if (readOnly) {

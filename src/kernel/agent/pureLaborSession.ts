@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import { DEFAULT_PURE_LABOR_PRIMARY_MODEL, PURE_LABOR_AUTO_MODEL_ID } from "../../shared/contracts/apiKeyProviders";
+import {
+  DEFAULT_PURE_LABOR_PRIMARY_MODEL,
+  PURE_LABOR_AUTO_MODEL_ID,
+  PURE_LABOR_POOL_PROVIDER_ID,
+  parseApiKeyModelId,
+} from "../../shared/contracts/apiKeyProviders";
+import type { ManualSelectedApiKeyTarget } from "../../shared/contracts/paidBillingPolicy";
+import { splitLegacyModelEffort } from "../../shared/modelIdentity";
 import { pureLaborRequestPolicy } from "./pureLaborProxyPolicy";
 import { evaluateProjectSensitivity } from "../../shared/projectSensitivity";
 import type { ThreadRecord } from "../../shared/protocol";
@@ -10,6 +17,7 @@ import { httpError } from "../db";
 import { isPureLaborCatalogModel } from "../gateway/modelEnablementGuard";
 import { startLennySessionProxy, type ActiveTurnTrace, type LennySessionProxy } from "./lennySessionProxy";
 import { newIsolatedCodexSession, startIsolatedCodex } from "./pureLaborIsolation";
+import { runPureLaborPreflightForProject } from "./pureLaborPreflight";
 import { reservePureLaborWorkspace } from "./pureLaborReviewStore";
 export { closeAndReviewPureLaborWorkspace, finishPureLaborReview, hasPureLaborWorkspace } from "./pureLaborReviewStore";
 import { isThreadSensitive } from "./sensitiveReferenceGuard";
@@ -24,7 +32,7 @@ type SessionOptions = {
   receive: (message: RpcData) => void;
   onExit: () => void;
 };
-export function isPureLaborThreadModel(dir: string, thread: ThreadRecord, entry: Entry) {
+export function isPureLaborThreadModel(dir: string, thread: Pick<ThreadRecord, "modelId">, entry: Entry) {
   const modelId = thread.modelId ?? entry.defaultModelId;
   return Boolean(modelId && (isPureLaborCatalogModel(modelId, dir) ||
     isPureLaborCatalogModel(modelId, { matchedModel: entry.models.find(model => model.modelId === modelId) })));
@@ -43,6 +51,7 @@ export class PureLaborSession {
   private activePolicy?: ReturnType<PureLaborSession["policy"]>;
   private readOnly?: boolean;
   private requestedEffort?: string | null;
+  private pendingManualTarget?: ManualSelectedApiKeyTarget;
 
   constructor(private readonly options: SessionOptions) {}
 
@@ -66,6 +75,7 @@ export class PureLaborSession {
   }
 
   setResolvedEffort(effort: string | undefined) { this.requestedEffort = effort ?? null; }
+  setManualSelectedTarget(target: ManualSelectedApiKeyTarget | undefined) { this.pendingManualTarget = target; }
 
   private policy() {
     const { host, thread, entry } = this.options;
@@ -81,6 +91,35 @@ export class PureLaborSession {
     if (!["127.0.0.1", "[::1]", "localhost"].includes(url.hostname) || url.username || url.password) {
       throw httpError(503, "苦力 Codex 需要本机账号网关");
     }
+    const project = host.db.project(thread.projectId);
+    const kbDir = host.meta.safeSettings?.()?.kbDir;
+    const currentThread = host.meta.thread(host.db.thread(thread.threadId));
+    const parsedTarget = parseApiKeyModelId(
+      splitLegacyModelEffort(currentThread.modelId ?? this.options.entry.defaultModelId ?? "").modelId,
+    );
+    const activeManualTarget = getActiveTurn()?.manualSelectedTarget ?? this.pendingManualTarget;
+    const isManualConcreteTarget = Boolean(
+      parsedTarget &&
+        parsedTarget.providerId !== PURE_LABOR_POOL_PROVIDER_ID &&
+        activeManualTarget &&
+        activeManualTarget.providerId.trim().toLowerCase() === parsedTarget.providerId &&
+        activeManualTarget.upstreamModelId.trim().toLowerCase() === parsedTarget.modelId.toLowerCase(),
+    );
+    await runPureLaborPreflightForProject({
+      projectDir: cwd,
+      projectName: project.name,
+      dataDir: host.dir,
+      kbDir,
+      checkSandbox: true,
+      checkProviderPool: true,
+      ...(isManualConcreteTarget && parsedTarget
+        ? {
+            targetProviderId: parsedTarget.providerId,
+            targetModelId: parsedTarget.modelId,
+            isManualTarget: true,
+          }
+        : {}),
+    });
     const policy = this.policy();
     const readOnly = this.readOnly = host.meta.thread(thread).effectivePermissionMode === "ask";
     this.relay = await startLennySessionProxy(url.toString(), {
@@ -91,7 +130,7 @@ export class PureLaborSession {
     });
     if (this.closed) throw httpError(409, "苦力 Codex 已停止");
     const workspace = this.workspace = await reservePureLaborWorkspace(
-      host.dir, thread.threadId, cwd, () => this.close(), host.meta.safeSettings?.()?.kbDir,
+      host.dir, thread.threadId, cwd, () => this.close(), kbDir,
     );
     try {
       if (this.closed || this.blocked()) throw httpError(403, "当前对话未授权苦力 Codex");

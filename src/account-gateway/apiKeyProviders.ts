@@ -65,6 +65,13 @@ import {
   type ApiKeyProviderStoreOps,
 } from "./apiKeyProviderProxy";
 import { verifyApiKeyProviderModels } from "./apiKeyProviderVerify";
+import {
+  assertGatewayPaidMutationAuthorized,
+  bodyExpandsPaidConsent,
+  hasDesktopOwnerConfirmHeader,
+  parseManualApiKeySelectionHeader,
+  type ManualSelectedApiKeyTarget,
+} from "./paidBillingGate";
 import { isFakeFreeSuperBalanceProvider } from "./welfareLaborPool";
 
 const DEFAULT_AUTO_FETCH_TIMEOUT_MS = 6_000;
@@ -472,21 +479,47 @@ export function upsertApiKeyProvider(
     const requiresNonUsNode = input.requiresNonUsNode ?? existing?.requiresNonUsNode;
     const skipReason =
       input.skipReason === null ? undefined : (input.skipReason ?? existing?.skipReason);
+    const allowPaid =
+      input.allowPaid !== undefined ? input.allowPaid : originChanged ? undefined : existing?.allowPaid;
 
     const displayName = input.displayName.trim();
+    const existingModelsById = !originChanged
+      ? new Map((existing?.models ?? []).map((m) => [m.id, m]))
+      : new Map<string, ApiKeyProviderModel>();
     const nextModels =
       input.models !== undefined
-        ? dedupeModels(input.models).map((model) => ({
-            ...model,
-            vendor:
-              model.vendor?.trim() ||
-              inferApiKeyModelVendor({
-                id: model.id,
-                displayName: model.displayName,
-                providerDisplayName: displayName,
-              }),
-          }))
-        : (existing?.models ?? []);
+        ? dedupeModels(input.models).map((model) => {
+            const { pricing: incomingPricing, ...restModel } = model;
+            const existingPricing = existingModelsById.get(model.id)?.pricing;
+            const pNum = incomingPricing?.prompt != null ? Number(incomingPricing.prompt) : null;
+            const cNum = incomingPricing?.completion != null ? Number(incomingPricing.completion) : null;
+            const incomingPaidOnly =
+              incomingPricing &&
+              ((pNum !== null && Number.isFinite(pNum) && pNum > 0) ||
+                (cNum !== null && Number.isFinite(cNum) && cNum > 0) ||
+                incomingPricing.isFree === false)
+                ? {
+                    ...(incomingPricing.prompt !== undefined ? { prompt: incomingPricing.prompt } : {}),
+                    ...(incomingPricing.completion !== undefined ? { completion: incomingPricing.completion } : {}),
+                    isFree: false,
+                  }
+                : undefined;
+            const safePricing = existingPricing ?? incomingPaidOnly;
+            return {
+              ...restModel,
+              ...(safePricing !== undefined ? { pricing: safePricing } : {}),
+              vendor:
+                model.vendor?.trim() ||
+                inferApiKeyModelVendor({
+                  id: model.id,
+                  displayName: model.displayName,
+                  providerDisplayName: displayName,
+                }),
+            };
+          })
+        : originChanged
+          ? (existing?.models ?? []).map(({ allowPaid: _oldAllowPaid, pricing: _oldPricing, ...rest }) => rest)
+          : (existing?.models ?? []);
     if (originChanged && parsedCustomHeaders && existing?.defaultHeaders) {
       const carriedCredentialHeaders = findCarriedOverCredentialHeaders(
         existing.defaultHeaders,
@@ -519,6 +552,7 @@ export function upsertApiKeyProvider(
       ...(urgencyTier ? { urgencyTier } : {}),
       ...(requiresNonUsNode !== undefined ? { requiresNonUsNode } : {}),
       ...(skipReason ? { skipReason } : {}),
+      ...(allowPaid !== undefined ? { allowPaid } : {}),
       ...(nextPublicKeys?.length ? { keys: nextPublicKeys } : {}),
       ...(keyCount !== undefined ? { keyCount } : {}),
       ...(activeKeyCount !== undefined ? { activeKeyCount } : {}),
@@ -754,6 +788,8 @@ export async function forwardApiKeyChatCompletion(params: {
   timeoutMs?: number;
   firstChunkMs?: number;
   streamIdleMs?: number;
+  explicitPaidConsent?: boolean;
+  manualSelectedTarget?: ManualSelectedApiKeyTarget;
   logUsage?: (record: Row) => void;
 }): Promise<boolean> {
   const parsedModel = parseApiKeyModelId(params.requestedModel);
@@ -1059,6 +1095,9 @@ export async function handleApiKeyProviderAdminRoute(opts: {
     }
     if (req.method === "POST") {
       const body = await readBody(req);
+      if (bodyExpandsPaidConsent(listApiKeyProviders(dataDir), body)) {
+        assertGatewayPaidMutationAuthorized(req.headers, "开启按量付费许可");
+      }
       const autoFetch =
         body.skipAutoFetch === true ? false : typeof body.autoFetch === "boolean" ? body.autoFetch : undefined;
       const { provider } = await upsertApiKeyProviderWithAutoFetch(dataDir, body, { autoFetch, fetchImpl });
@@ -1083,6 +1122,9 @@ export async function handleApiKeyProviderAdminRoute(opts: {
     const id = decodeURIComponent(itemMatch[1]);
     if (req.method === "PUT") {
       const body = await readBody(req);
+      if (bodyExpandsPaidConsent(listApiKeyProviders(dataDir), body, id)) {
+        assertGatewayPaidMutationAuthorized(req.headers, "开启按量付费许可");
+      }
       const autoFetch =
         body.skipAutoFetch === true ? false : typeof body.autoFetch === "boolean" ? body.autoFetch : undefined;
       const { provider } = await upsertApiKeyProviderWithAutoFetch(
@@ -1125,7 +1167,23 @@ export async function handleApiKeyProviderAdminRoute(opts: {
     const hasPayload =
       Boolean(req.headers["transfer-encoding"]) || Number(req.headers["content-length"] ?? 0) > 0;
     const body = hasPayload ? await readBody(req) : {};
-    const result = await verifyApiKeyProviderModels(dataDir, { ...body, providerId: id }, { fetchImpl });
+    if (body.allowPaid === true) {
+      assertGatewayPaidMutationAuthorized(req.headers, "执行按量付费模型验真");
+    }
+    const isPureLaborOnly =
+      req.headers["x-syn-pure-labor-only"] === "1" ||
+      (Array.isArray(req.headers["x-syn-pure-labor-only"]) &&
+        req.headers["x-syn-pure-labor-only"].includes("1"));
+    const isOwnerDesktopVerify = !isPureLaborOnly && hasDesktopOwnerConfirmHeader(req.headers);
+    const manualHeaderTarget = isOwnerDesktopVerify ? parseManualApiKeySelectionHeader(req) : undefined;
+    const result = await verifyApiKeyProviderModels(dataDir, { ...body, providerId: id }, {
+      fetchImpl,
+      ...(manualHeaderTarget
+        ? { manualSelectedTarget: manualHeaderTarget }
+        : isOwnerDesktopVerify
+          ? { ownerManualVerify: true }
+          : {}),
+    });
     sendJson(res, result);
     return true;
   }

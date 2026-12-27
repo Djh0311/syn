@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Plus, Settings, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { normalizeBrandId } from "../../../shared/brandCatalog";
 import { formatRelativeTime } from "../../../shared/format";
 import type { BotRecord } from "../../../shared/protocol";
 import {
@@ -9,6 +10,7 @@ import {
   openBotChat,
   useWorkbench,
 } from "../../store/workbenchStore";
+import { formatProjectDeviceShortLabel } from "../../widgets/AppShell/projectDeviceLabel";
 import { ThreadBrandIcon } from "../../widgets/BrandIcons";
 import {
   BotEditorForm,
@@ -18,7 +20,7 @@ import {
   type BotEditor,
   type BotNodeFilter,
 } from "../../widgets/BotEditorForm";
-import { resolveTriggerModelDisplay } from "../../widgets/ChatCore/ModelPicker";
+import { partitionVisibleBots, type PreparedBotRow } from "./BotSidebarPane";
 import { Btn, Card, EmptyState, PageHeader, PageShell, PageSubBar, Seg, Tag, cn, useUiPersistedState } from "../../ui";
 
 export { matchesBotNodeFilter, type BotNodeFilter };
@@ -42,10 +44,26 @@ export function BotsDirectoryView({
   const [editor, setEditor] = useState<BotEditor>();
 
   const scopedNodes = onlineNodes.filter((n) => matchesBotNodeFilter(n, nodeFilter));
-  const multiNode = onlineNodes.length > 1;
-  const botRows = scopedNodes.flatMap((node) =>
-    (node.snapshot?.bots ?? []).map((bot) => ({ node, bot })),
-  );
+  const defaultModelByNode = useMemo(() => {
+    const byNode = new Map<string, Record<string, string>>();
+    for (const n of Object.values(allNodes)) {
+      if (n.status !== "online" || !n.snapshot) continue;
+      const map: Record<string, string> = {};
+      for (const entry of n.snapshot.entries ?? []) {
+        const candidate = entry.defaultModelId?.trim() || entry.models?.[0]?.modelId?.trim();
+        if (!candidate) continue;
+        map[entry.id] = candidate;
+        const canonical = normalizeBrandId(entry.id);
+        if (canonical !== "unknown" && !map[canonical]) map[canonical] = candidate;
+      }
+      byNode.set(n.config.nodeId, map);
+    }
+    return byNode;
+  }, [allNodes]);
+  const visibleBots = partitionVisibleBots(scopedNodes);
+  const botRows = visibleBots.all;
+  const showBotDeviceBadge =
+    nodeFilter === "all" && scopedNodes.length > 1 && visibleBots.distinctNodeCount > 1;
 
   function handleOpenBot(nodeId: string, botId: string) {
     if (onSelectBot) onSelectBot(nodeId, botId);
@@ -70,6 +88,81 @@ export function BotsDirectoryView({
   }
 
   const filterEmpty = onlineNodes.length > 0 && scopedNodes.length === 0;
+
+  function renderDirectoryRow(item: PreparedBotRow) {
+    const { node, bot, updatedAt, isDisabled, isProtected, statusLabel, statusClass, previewLine, previewIsError } = item;
+    const nodeId = node.config.nodeId;
+    const deviceShortLabel = showBotDeviceBadge
+      ? formatProjectDeviceShortLabel(node.config.label, node.snapshot?.machine?.osKind)
+      : "";
+
+    return (
+      <div
+        key={`${nodeId}:${bot.botId}`}
+        data-testid="bots-view-row"
+        className={cn(
+          "group flex items-center gap-3 px-3.5 py-2.5 transition-colors hover:bg-accent/40",
+          isDisabled && "opacity-65",
+        )}
+      >
+        <button
+          type="button"
+          onClick={() => handleOpenBot(nodeId, bot.botId)}
+          className="flex min-w-0 flex-1 items-center gap-3 text-left"
+        >
+          <ThreadBrandIcon
+            entryId={bot.entryId}
+            modelId={bot.modelId}
+            defaultModelByEntry={defaultModelByNode.get(nodeId)}
+            className="size-4 shrink-0"
+          />
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
+                {bot.name}
+              </span>
+              {statusLabel && <Tag className={cn("shrink-0 px-1.5 py-0 text-[10px]", statusClass)}>{statusLabel}</Tag>}
+              {deviceShortLabel && <Tag className="shrink-0 px-1.5 py-0 text-[10px]">{deviceShortLabel}</Tag>}
+              <span className="num ml-auto shrink-0 text-[11px] text-muted-foreground">
+                {formatRelativeTime(updatedAt)}
+              </span>
+            </div>
+            <p
+              title={previewLine}
+              className={cn(
+                "h-4 truncate text-[11.5px] leading-4",
+                previewIsError ? "text-destructive" : "text-muted-foreground",
+              )}
+            >
+              {previewLine}
+            </p>
+          </div>
+        </button>
+        <div className="flex shrink-0 items-center gap-1 opacity-75 transition-opacity group-hover:opacity-100">
+          <button
+            type="button"
+            aria-label={`编辑助手 ${bot.name}`}
+            title={`编辑「${bot.name}」配方`}
+            onClick={() => setEditor({ kind: "bot", nodeId, bot })}
+            className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <Settings size={13} />
+          </button>
+          {!isProtected && (
+            <button
+              type="button"
+              aria-label={`删除助手 ${bot.name}`}
+              title={`删除助手「${bot.name}」`}
+              onClick={() => void handleDeleteBot(nodeId, bot)}
+              className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
+            >
+              <Trash2 size={13} />
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <>
@@ -133,100 +226,30 @@ export function BotsDirectoryView({
             />
           </Card>
         ) : (
-          <section className="space-y-2" aria-label="助手列表">
-            <div className="flex items-center justify-between px-0.5 text-xs text-muted-foreground">
-              <span className="font-medium text-foreground/85">助手</span>
-              <span className="num">{botRows.length} 项</span>
-            </div>
-            <Card className="divide-y divide-border/60 overflow-hidden">
-              {botRows.map(({ node, bot }) => {
-                const nodeId = node.config.nodeId;
-                const activeThread =
-                  node.snapshot?.threads.find((t) => t.threadId === bot.activeThreadId && t.originKind !== "room") ??
-                  node.snapshot?.threads
-                    .filter((t) => t.botId === bot.botId && t.originKind !== "room")
-                    .sort((a, z) => z.lastActivityAt.localeCompare(a.lastActivityAt))[0];
-                const entry = node.snapshot?.entries.find((e) => e.id === bot.entryId);
-                const modelDisp = bot.modelId && entry ? resolveTriggerModelDisplay(entry, bot.modelId) : undefined;
-                const modelText = modelDisp && !modelDisp.unavailable ? modelDisp.name : entry?.label ?? bot.entryId;
-                const isRunning = bot.status === "running" || activeThread?.status === "running";
-                const isWaiting = activeThread?.status === "waiting_approval";
-                const isError = bot.status === "error";
-                const statusLabel = isError
-                  ? "异常"
-                  : isWaiting
-                    ? "待处理"
-                    : isRunning
-                      ? "运行中"
-                      : bot.mode === "persistent"
-                        ? "持续"
-                        : "单次";
-                const statusClass = isError
-                  ? "bg-destructive/12 text-destructive"
-                  : isWaiting
-                    ? "bg-warn/12 text-warn"
-                    : isRunning
-                      ? "bg-ok/15 text-ok"
-                      : undefined;
-                const updatedAt = activeThread?.lastActivityAt ?? bot.updatedAt ?? bot.createdAt;
-                const previewLine =
-                  isError && bot.lastError
-                    ? bot.lastError
-                    : activeThread?.title
-                      ? `最近对话：${activeThread.title}`
-                      : `${modelText} · ${bot.mode === "persistent" ? "持续记忆上下文，随时对话调用" : "每次独立会话执行任务"}`;
-
-                return (
-                  <div
-                    key={`${nodeId}:${bot.botId}`}
-                    data-testid="bots-view-row"
-                    className="group flex items-center gap-3 px-3.5 py-2.5 transition-colors hover:bg-accent/40"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleOpenBot(nodeId, bot.botId)}
-                      className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                    >
-                      <ThreadBrandIcon entryId={bot.entryId} modelId={bot.modelId} className="size-4 shrink-0" />
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span className="min-w-0 truncate text-[13px] font-medium text-foreground">
-                            {bot.name}
-                          </span>
-                          <Tag className={cn("shrink-0 text-[10px]", statusClass)}>{statusLabel}</Tag>
-                          {multiNode && <Tag className="shrink-0 text-[10px]">{node.config.label}</Tag>}
-                          <span className="num ml-auto shrink-0 text-[11px] text-muted-foreground">
-                            {formatRelativeTime(updatedAt)}
-                          </span>
-                        </div>
-                        <p className="h-4 truncate text-[11.5px] leading-4 text-muted-foreground">{previewLine}</p>
-                      </div>
-                    </button>
-                    <div className="flex shrink-0 items-center gap-1 opacity-75 transition-opacity group-hover:opacity-100">
-                      <button
-                        type="button"
-                        aria-label={`编辑助手 ${bot.name}`}
-                        title={`编辑「${bot.name}」配方`}
-                        onClick={() => setEditor({ kind: "bot", nodeId, bot })}
-                        className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-                      >
-                        <Settings size={13} />
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`删除助手 ${bot.name}`}
-                        title={`删除助手「${bot.name}」`}
-                        onClick={() => void handleDeleteBot(nodeId, bot)}
-                        className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </Card>
-          </section>
+          <div className="space-y-4">
+            {visibleBots.coreBots.length > 0 && (
+              <section data-testid="bots-view-group-core" className="space-y-2" aria-label="核心与自定义助手">
+                <div className="flex items-center justify-between px-0.5 text-xs text-muted-foreground">
+                  <span className="font-medium text-foreground/85">核心与自定义助手</span>
+                  <span className="num">{visibleBots.coreBots.length} 项</span>
+                </div>
+                <Card className="divide-y divide-border/60 overflow-hidden">
+                  {visibleBots.coreBots.map(renderDirectoryRow)}
+                </Card>
+              </section>
+            )}
+            {visibleBots.projectBots.length > 0 && (
+              <section data-testid="bots-view-group-project" className="space-y-2" aria-label="项目助手">
+                <div className="flex items-center justify-between px-0.5 text-xs text-muted-foreground">
+                  <span className="font-medium text-foreground/85">项目助手</span>
+                  <span className="num">{visibleBots.projectBots.length} 项</span>
+                </div>
+                <Card className="divide-y divide-border/60 overflow-hidden">
+                  {visibleBots.projectBots.map(renderDirectoryRow)}
+                </Card>
+              </section>
+            )}
+          </div>
         )}
       </PageShell>
 

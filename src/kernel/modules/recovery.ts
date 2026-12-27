@@ -7,7 +7,7 @@ import * as P from "../../shared/protocol";
 import { redactSecrets } from "../../shared/redaction";
 import { getSnapshot, restoreSnapshot, captureConfigPreWriteSnapshot } from "../gitSnapshot";
 import { loadKernelNodes, saveKernelNodes } from "../config";
-import { httpError, type IndexDb } from "../db";
+import { httpError, now, type IndexDb } from "../db";
 import { createModuleStorage } from "../../infra/gateway/moduleStorage";
 import { sealGcm, unsealGcm } from "../../infra/secretBox";
 import { loadOrCreateProtectedKey } from "../../infra/secretStore";
@@ -208,6 +208,20 @@ export function createRecoveryService(
         )
         .all("bot:" + id);
       const botRecord = bots.get(id);
+      const activePrimaryThreadId =
+        botRecord.activeThreadId
+          ? (() => {
+              try {
+                const activeThread = db.thread(botRecord.activeThreadId);
+                return activeThread.originKind === "bot" && !activeThread.archived && !activeThread.rolloverRetired
+                  ? activeThread.threadId
+                  : null;
+              } catch {
+                return null;
+              }
+            })()
+          : null;
+      attachments.activeThreadId = activePrimaryThreadId;
       if (botRecord.enabled === false || botRecord.effort || botRecord.projectId || botRecord.useWorktree || botRecord.worktreeBaseBranch) {
         attachments.binding = {
           enabled: botRecord.enabled, effort: botRecord.effort,
@@ -289,6 +303,7 @@ export function createRecoveryService(
           throw error;
         }
       }
+      let restoredActiveThreadId: string | null = null;
       try {
         db.transaction(() => {
           if (item.kind === "bot" && item.attachments?.requests)
@@ -340,7 +355,35 @@ export function createRecoveryService(
                 if (!prevExists) row.previous_thread_id = null;
               }
               if (table === "bots" && item.kind === "bot") {
-                if (typeof row.active_thread_id === "string" && !db.sql.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(row.active_thread_id)) {
+                const restoredBotId = typeof row.bot_id === "string" ? row.bot_id : item.resourceId;
+                const hasExplicitActiveAttachment = Boolean(
+                  item.attachments && Object.hasOwn(item.attachments, "activeThreadId"),
+                );
+                const candidateActiveId = hasExplicitActiveAttachment
+                  ? (typeof item.attachments?.activeThreadId === "string" ? item.attachments.activeThreadId : null)
+                  : (typeof row.active_thread_id === "string" ? row.active_thread_id : null);
+                if (candidateActiveId && !row.archived) {
+                  const activeRow = db.sql
+                    .prepare("SELECT thread_id, origin_kind, bot_id FROM threads WHERE thread_id=?")
+                    .get(candidateActiveId) as
+                    | { thread_id?: unknown; origin_kind?: unknown; bot_id?: unknown }
+                    | undefined;
+                  if (
+                    activeRow &&
+                    activeRow.origin_kind === "bot" &&
+                    (activeRow.bot_id == null || activeRow.bot_id === restoredBotId)
+                  ) {
+                    row.active_thread_id = candidateActiveId;
+                    restoredActiveThreadId = candidateActiveId;
+                  } else {
+                    row.active_thread_id = null;
+                  }
+                } else if (hasExplicitActiveAttachment && !candidateActiveId) {
+                  row.active_thread_id = null;
+                } else if (
+                  typeof row.active_thread_id === "string" &&
+                  !db.sql.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(row.active_thread_id)
+                ) {
                   row.active_thread_id = null;
                 }
                 if (typeof row.previous_thread_id === "string" && !db.sql.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(row.previous_thread_id)) {
@@ -361,6 +404,14 @@ export function createRecoveryService(
                     ")",
                 )
                 .run(...Object.values(row));
+              if (table === "bots" && item.kind === "bot" && restoredActiveThreadId) {
+                const restoredBotId = typeof row.bot_id === "string" ? row.bot_id : item.resourceId;
+                db.sql
+                  .prepare(
+                    "UPDATE threads SET bot_id=?, archived=0, rollover_retired=0, archive_batch_id=NULL, updated_at=? WHERE thread_id=?",
+                  )
+                  .run(restoredBotId, now(), restoredActiveThreadId);
+              }
             }
           }
           if (item.kind === "thread") {
@@ -397,6 +448,9 @@ export function createRecoveryService(
       if (item.kind === "bot") {
         if (item.attachments?.binding && typeof item.attachments.binding === "object") {
           bots.restoreBinding(key, item.attachments.binding as { projectId?: string | null; useWorktree?: boolean; worktreeBaseBranch?: string | null });
+        }
+        if (restoredActiveThreadId) {
+          bus.emit({ type: "thread-updated", thread: meta.thread(db.thread(restoredActiveThreadId)) });
         }
         bus.emit({ type: "bot-updated", bot: bots.get(key) });
       }

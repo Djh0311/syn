@@ -5,14 +5,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowLeftRight, Check, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { evaluateCandidateEligibility, resolveGatewayCooldownFact } from "../../../shared/contracts/lenny";
-import { LENNY_SOURCES } from "../../../shared/gatewayVaultProtocol";
+import { LEGACY_PLUGIN_SOURCES } from "../../../shared/gatewayVaultProtocol";
 import type { GatewayRoutingResponse, QuotaAccount, QuotaSource } from "../../../shared/protocol";
 import { errorLabel, invokeCapability, loadGatewayQuotas, loadGatewayRouting, switchThreadAccount, useWorkbench } from "../../store/workbenchStore";
 import { AnchoredPopover } from "../../ui";
 import { cn, Tag } from "../../ui";
 
-const SWITCHABLE_ENTRIES = new Set(["agy", "antigravity", "codex", "devin", "devin-cli", "lenny"]);
-const LENNY_SOURCE_SET = new Set<string>(LENNY_SOURCES);
+const SWITCHABLE_ENTRIES = new Set(["agy", "antigravity", "codex", "devin", "devin-cli", "factory", "droid", "cursor", "cursor-agent", "lenny"]);
+const LENNY_SOURCE_SET = new Set<string>(LEGACY_PLUGIN_SOURCES);
 
 export function isThreadAccountSwitchEligible(opts: {
   threadId?: string | null;
@@ -63,8 +63,14 @@ function poolMatchesEntry(source: QuotaSource, entryId: string): boolean {
   if (norm === "devin" || norm === "devin-cli") {
     return id === "devin" || brand === "devin";
   }
+  if (norm === "factory" || norm === "droid") {
+    return id === "factory" || brand === "factory";
+  }
+  if (norm === "cursor" || norm === "cursor-agent") {
+    return id === "cursor" || brand === "cursor";
+  }
   if (norm === "lenny") {
-    return source.kind === "lenny" || LENNY_SOURCE_SET.has(id);
+    return LENNY_SOURCE_SET.has(id) || id.startsWith("apikey");
   }
   return false;
 }
@@ -261,9 +267,12 @@ export function ThreadAccountSwitchRow({
           isApiKeyPool: srcLower.startsWith("apikey"),
           allowApiKeyPool: false,
         });
-        // Manual switching keeps highest authority: only invalid credentials, pay-per-use API key pools, or current account stay disabled.
+        // Manual switching keeps highest authority: only invalid credentials, pay-per-use API key pools,
+        // disabled/removed Factory/Cursor accounts (rejected by prepare-home), or current account stay disabled.
         const authInvalid = Boolean(acc.needsReauth) || elig.reasons.includes("auth_invalid");
-        const blocked = authInvalid || elig.reasons.includes("api_key_isolated");
+        const nativePoolBlocked =
+          (srcLower === "factory" || srcLower === "cursor") && (removedFromPool || acc.state === "off");
+        const blocked = authInvalid || elig.reasons.includes("api_key_isolated") || nativePoolBlocked;
         const quotaLabel = authInvalid
           ? "需重登"
           : pausedSource

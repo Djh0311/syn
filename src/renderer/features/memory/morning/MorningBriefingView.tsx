@@ -32,6 +32,7 @@ import {
   buildProjectAskContext,
   resolveAskContextByKey,
   type MorningAskContext,
+  type MorningPendingFollowUpItem,
   type MorningViewId,
 } from "./morningAdapter";
 import { MorningDecisionCard } from "./MorningDecisionCard";
@@ -111,7 +112,36 @@ export function MorningBriefingView({
   openThread,
   askWithDoc,
 }: MorningBriefingViewProps) {
-  const adapted = useMemo(() => adaptMorningReport(report), [report]);
+  const [overrideReport, setOverrideReport] = useState<{
+    nodeId: string;
+    date: string;
+    report: MorningReport;
+  } | null>(null);
+  const [switchingDate, setSwitchingDate] = useState(false);
+  const [pendingFollowUpsExpanded, setPendingFollowUpsExpanded] = useState(false);
+  const [focusDecisionRequest, setFocusDecisionRequest] = useState<{
+    decisionId: string;
+    seq: number;
+  } | null>(null);
+
+  const effectiveReport = overrideReport && overrideReport.nodeId === nodeId ? overrideReport.report : report;
+  const adapted = useMemo(() => adaptMorningReport(effectiveReport), [effectiveReport]);
+  const reloadCurrent = useCallback(() => {
+    if (overrideReport && overrideReport.nodeId === nodeId) {
+      const targetDate = overrideReport.date;
+      void wb
+        .getMorningReport(nodeId, { date: targetDate })
+        .then((fresh) => {
+          setOverrideReport((cur) =>
+            cur && cur.nodeId === nodeId && cur.date === targetDate ? { nodeId, date: targetDate, report: fresh } : cur,
+          );
+        })
+        .catch((err) => {
+          console.warn("[MorningBriefingView] 刷新历史日期晨报失败:", targetDate, err);
+        });
+    }
+    reload();
+  }, [nodeId, overrideReport, reload]);
   const reportKey = `${nodeId}:${adapted.date}`;
   const sessionSnapshot = useMorningSessionStore((s) => s.sessionsByReportKey[reportKey]);
   const receiptOverrides = useMorningSessionStore((s) => s.receiptOverridesByReportKey[reportKey] ?? EMPTY_RECEIPTS);
@@ -160,6 +190,81 @@ export function MorningBriefingView({
     [adapted.decisionReceipts, receiptOverrides],
   );
 
+  const activePendingFollowUps = useMemo(() => {
+    const byId = new Map(adapted.pendingFollowUps.map((item) => [item.decisionId, item]));
+    for (const [id, rec] of Object.entries(mergedReceipts)) {
+      if (rec.followUp?.phase === "awaiting_confirmation") {
+        const matchedCard = adapted.featuredDecisions.find((d) => d.decisionId === id);
+        const resolvedTitle = matchedCard?.title ?? rec.subQuestionClause ?? rec.sourceText ?? rec.decisionText;
+        if (!byId.has(id)) {
+          byId.set(id, {
+            decisionId: id,
+            reportDate: adapted.date,
+            projectName: rec.projectName ?? matchedCard?.locator.projectName,
+            title: resolvedTitle,
+            followUp: rec.followUp,
+          });
+        } else {
+          const prev = byId.get(id)!;
+          byId.set(id, { ...prev, title: prev.title || resolvedTitle, followUp: rec.followUp });
+        }
+      } else if (byId.has(id) && rec.followUp) {
+        byId.delete(id);
+      }
+    }
+    return [...byId.values()];
+  }, [adapted.date, adapted.featuredDecisions, adapted.pendingFollowUps, mergedReceipts]);
+
+  const jumpToFollowUpCard = useCallback(
+    async (item: MorningPendingFollowUpItem) => {
+      if (view !== "overview") setView("overview");
+      if (item.reportDate && item.reportDate !== adapted.date) {
+        if (item.reportDate === report.date) {
+          setOverrideReport(null);
+        } else {
+          setSwitchingDate(true);
+          try {
+            const targetReport = await wb.getMorningReport(nodeId, { date: item.reportDate });
+            setOverrideReport({ nodeId, date: item.reportDate, report: targetReport });
+          } catch (e) {
+            toast.error(wb.errorLabel(e));
+            setSwitchingDate(false);
+            return;
+          } finally {
+            setSwitchingDate(false);
+          }
+        }
+      }
+      setFocusDecisionRequest((prev) => ({ decisionId: item.decisionId, seq: (prev?.seq ?? 0) + 1 }));
+    },
+    [adapted.date, nodeId, report.date, setView, view],
+  );
+
+  useEffect(() => {
+    if (!focusDecisionRequest || view !== "overview") return;
+    const { decisionId } = focusDecisionRequest;
+    const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(decisionId)
+      : decisionId.replace(/"/g, '\\"');
+    const scrollTarget = () => {
+      const container = overviewScrollRef.current;
+      const target = container?.querySelector<HTMLElement>(`[data-decision-id="${escaped}"]`);
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        return true;
+      }
+      return false;
+    };
+    const raf1 = window.requestAnimationFrame(() => {
+      if (!scrollTarget()) {
+        window.requestAnimationFrame(() => {
+          scrollTarget();
+        });
+      }
+    });
+    return () => window.cancelAnimationFrame(raf1);
+  }, [adapted.date, focusDecisionRequest, view]);
+
   const overviewScrollRef = useRef<HTMLDivElement>(null);
   const projectsScrollRef = useRef<HTMLDivElement>(null);
   const intelScrollRef = useRef<HTMLDivElement>(null);
@@ -183,7 +288,7 @@ export function MorningBriefingView({
     if (Object.keys(patch).length > 0) updateSession(reportKey, patch);
   }, [reportKey, updateSession]);
   const [appliedState, setAppliedState] = useState<{ report: MorningReport; decisions: string[]; entries: string[] }>({
-    report,
+    report: effectiveReport,
     decisions: [],
     entries: [],
   });
@@ -192,8 +297,8 @@ export function MorningBriefingView({
   const [error, setError] = useState("");
   const [receipt, setReceipt] = useState<ActionReceipt>();
 
-  const appliedDecisions = appliedState.report === report ? appliedState.decisions : [];
-  const revertedEntries = appliedState.report === report ? appliedState.entries : [];
+  const appliedDecisions = appliedState.report === effectiveReport ? appliedState.decisions : [];
+  const revertedEntries = appliedState.report === effectiveReport ? appliedState.entries : [];
   const visibleDecisions = useMemo(
     () => adapted.overviewDecisions.filter((i) => !appliedDecisions.includes(i.decisionId)),
     [adapted.overviewDecisions, appliedDecisions],
@@ -234,11 +339,11 @@ export function MorningBriefingView({
       setError("");
       try {
         await task();
-        reload();
+        reloadCurrent();
       } catch (e) {
         if (e && typeof e === "object" && "status" in e && e.status === 409) {
           setError("文件或事项刚被改过，已重新读取报告，请核对后再操作。");
-          reload();
+          reloadCurrent();
         } else {
           setError(wb.errorLabel(e));
         }
@@ -246,7 +351,7 @@ export function MorningBriefingView({
         setBusy(false);
       }
     },
-    [reload],
+    [reloadCurrent],
   );
 
   const submitDecision = useCallback(
@@ -267,9 +372,9 @@ export function MorningBriefingView({
         const isDeferred = result.decisionReceipt?.status === "deferred";
         if (!isDeferred) {
           setAppliedState((prev) => ({
-            report,
-            decisions: prev.report === report ? [...prev.decisions, item.decisionId] : [item.decisionId],
-            entries: prev.report === report ? prev.entries : [],
+            report: effectiveReport,
+            decisions: prev.report === effectiveReport ? [...prev.decisions, item.decisionId] : [item.decisionId],
+            entries: prev.report === effectiveReport ? prev.entries : [],
           }));
           setInlineDecisionId("");
         }
@@ -285,7 +390,7 @@ export function MorningBriefingView({
         if (result.kbSync?.status === "pending") setError("远端知识主本写入结果核对中，连上后将自动确认");
       });
     },
-    [busy, nodeId, report, runMutation],
+    [busy, effectiveReport, nodeId, runMutation],
   );
 
   const undoChange = useCallback(
@@ -294,7 +399,7 @@ export function MorningBriefingView({
       void runMutation(async () => {
         const result = await wb.undoMorningChange(nodeId, {
           entryId: change.entryId,
-          date: report.date,
+          date: effectiveReport.date,
           expectedFileHash: change.currentFileHash,
         });
         if (result.kbSync?.status === "failed") {
@@ -302,15 +407,15 @@ export function MorningBriefingView({
           return;
         }
         setAppliedState((prev) => ({
-          report,
-          decisions: prev.report === report ? prev.decisions : [],
-          entries: prev.report === report ? [...prev.entries, change.entryId] : [change.entryId],
+          report: effectiveReport,
+          decisions: prev.report === effectiveReport ? prev.decisions : [],
+          entries: prev.report === effectiveReport ? [...prev.entries, change.entryId] : [change.entryId],
         }));
         setReceipt({ text: "这一条已撤销", auditId: result.auditId });
         if (result.kbSync?.status === "pending") setError("远端知识主本写入结果核对中，连上后将自动确认");
       });
     },
-    [busy, nodeId, report, runMutation],
+    [busy, effectiveReport, nodeId, runMutation],
   );
 
   const undoReceipt = useCallback(() => {
@@ -320,14 +425,14 @@ export function MorningBriefingView({
       await wb.undoAudit(nodeId, current.auditId);
       if (current.decisionId) {
         setAppliedState((prev) => ({
-          report,
-          decisions: prev.report === report ? prev.decisions.filter((id) => id !== current.decisionId) : [],
-          entries: prev.report === report ? prev.entries : [],
+          report: effectiveReport,
+          decisions: prev.report === effectiveReport ? prev.decisions.filter((id) => id !== current.decisionId) : [],
+          entries: prev.report === effectiveReport ? prev.entries : [],
         }));
       }
       setReceipt({ ...current, text: "已撤销刚才的决定", undoable: false });
     });
-  }, [busy, nodeId, receipt, report, runMutation]);
+  }, [busy, effectiveReport, nodeId, receipt, runMutation]);
 
   const sendToChat = useCallback(
     async (title: string, relPath: string, content: string) => {
@@ -356,13 +461,13 @@ export function MorningBriefingView({
     () => resolveAskContextByKey(adapted, sessionSnapshot?.selectedContextKey ?? null),
     [adapted, sessionSnapshot?.selectedContextKey],
   );
-  const selectedContext = (selectedAskState?.report === report ? selectedAskState.context : null) ?? restoredContext;
+  const selectedContext = (selectedAskState?.report === effectiveReport ? selectedAskState.context : null) ?? restoredContext;
   const setSelectedContext = useCallback(
     (ctx: MorningAskContext | null) => {
-      setSelectedAskState(ctx ? { report, context: ctx } : null);
+      setSelectedAskState(ctx ? { report: effectiveReport, context: ctx } : null);
       updateSession(reportKey, { selectedContextKey: ctx?.key ?? null });
     },
-    [report, reportKey, updateSession],
+    [effectiveReport, reportKey, updateSession],
   );
   const activeAskContext = useMemo(() => {
     if (view === "projects" && activeProject) return buildProjectAskContext(adapted, activeProject);
@@ -408,6 +513,16 @@ export function MorningBriefingView({
             {adapted.greeting}，今日晨报
           </h2>
           <time className="num text-xs text-muted-foreground">{adapted.date}</time>
+          {overrideReport && overrideReport.nodeId === nodeId && overrideReport.date !== report.date && (
+            <Btn
+              size="xs"
+              variant="outline"
+              data-testid="morning-return-latest-date"
+              onClick={() => setOverrideReport(null)}
+            >
+              返回最新 ({report.date})
+            </Btn>
+          )}
           <Seg
             value={view}
             onChange={setView}
@@ -442,8 +557,49 @@ export function MorningBriefingView({
         </div>
       </header>
 
-      {(adapted.legacyLedgerCount > 0 || error || receipt) && (
+      {(activePendingFollowUps.length > 0 || adapted.legacyLedgerCount > 0 || error || receipt) && (
         <div className="shrink-0 space-y-2 px-5 pt-2.5">
+          {activePendingFollowUps.length > 0 && (
+            <div
+              data-testid="morning-pending-followups-banner"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-warn/35 bg-warn/10 px-3.5 py-2 text-xs text-foreground"
+            >
+              <span className="font-medium text-warn">
+                有 {activePendingFollowUps.length} 项拍板存在「开工前待确认」问题，确认后即刻放行继续：
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(pendingFollowUpsExpanded ? activePendingFollowUps : activePendingFollowUps.slice(0, 4)).map((item) => {
+                  const displayTitle = item.title || item.decisionId;
+                  const dateSuffix = item.reportDate && item.reportDate !== adapted.date ? ` (${item.reportDate})` : "";
+                  return (
+                    <button
+                      key={item.decisionId}
+                      type="button"
+                      disabled={switchingDate}
+                      data-testid="morning-pending-followup-jump"
+                      onClick={() => void jumpToFollowUpCard(item)}
+                      className="max-w-[220px] truncate rounded-md hairline bg-card px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-60"
+                      title={`${displayTitle}${dateSuffix}`}
+                    >
+                      {item.projectName ? `${item.projectName} · ` : ""}
+                      {displayTitle}
+                      {dateSuffix}
+                    </button>
+                  );
+                })}
+                {activePendingFollowUps.length > 4 && (
+                  <button
+                    type="button"
+                    data-testid="morning-pending-followups-toggle"
+                    onClick={() => setPendingFollowUpsExpanded((prev) => !prev)}
+                    className="rounded-md hairline bg-card px-2 py-0.5 text-[11px] font-medium text-warn transition-colors hover:bg-accent"
+                  >
+                    {pendingFollowUpsExpanded ? "收起" : `展开其余 ${activePendingFollowUps.length - 4} 项`}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           {adapted.legacyLedgerCount > 0 && (
             <AlertBanner variant="warning" compact data-testid="legacy-ledger-decisions-ignored">
               已忽略 {adapted.legacyLedgerCount} 条旧版节点台账条目；旧版节点台账条目已不再作为依据。
@@ -605,7 +761,7 @@ export function MorningBriefingView({
                 receiptsByDecisionId={mergedReceipts}
                 draftsByKey={draftsByKey}
                 onDraftChange={(k, v) => setSessionDraft(reportKey, k, v)}
-                onDecisionSettled={() => reload()}
+                onDecisionSettled={() => reloadCurrent()}
                 onBeforeJump={saveBeforeJump}
                 selectedContextKey={selectedContext?.key ?? null}
                 onSelectContext={setSelectedContext}
@@ -614,6 +770,7 @@ export function MorningBriefingView({
                 openThread={openThread}
                 stripBriefMarkdown={stripBriefMarkdown}
                 chatBusy={chatBusy}
+                focusDecisionRequest={focusDecisionRequest}
               />
             )}
           </div>
@@ -779,7 +936,7 @@ export function MorningBriefingView({
                               }
                               openKbDoc={openKbDoc}
                               openThread={openThread}
-                              onDecisionSettled={() => reload()}
+                              onDecisionSettled={() => reloadCurrent()}
                               stripBriefMarkdown={stripBriefMarkdown}
                               chatBusy={chatBusy}
                               draftValue={draftsByKey[draftKey] ?? ""}

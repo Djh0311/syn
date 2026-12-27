@@ -386,11 +386,14 @@ import {
   MorningCompanion,
   MorningCompanionDecision,
   MorningCompanionHighlight,
+  MorningDecisionFollowUp,
+  MorningDecisionIntent,
   MorningDecisionOption,
   MorningDecisionReceipt,
   MorningDecisionsDeferredDoc,
   MorningDecisionsLedgerDoc,
   MorningDeferredNote,
+  MorningFollowUpQuestion,
   MorningMissingSource,
   MorningPersistedDecisionReceipt,
   MorningSourceLocator,
@@ -401,11 +404,14 @@ export {
   MorningCompanion,
   MorningCompanionDecision,
   MorningCompanionHighlight,
+  MorningDecisionFollowUp,
+  MorningDecisionIntent,
   MorningDecisionOption,
   MorningDecisionReceipt,
   MorningDecisionsDeferredDoc,
   MorningDecisionsLedgerDoc,
   MorningDeferredNote,
+  MorningFollowUpQuestion,
   MorningMissingSource,
   MorningPersistedDecisionReceipt,
   MorningSourceLocator,
@@ -446,6 +452,16 @@ export const MorningDecideRequest = z.object({
   expectedFileHash: z.string().optional(),
   itemId: id.optional(),
   resolution: z.enum(["confirmed", "rejected", "deferred"]).optional(),
+  intent: MorningDecisionIntent.optional(),
+  confirmFollowUp: z.boolean().optional(),
+  followUpAnswers: z
+    .array(
+      z.object({
+        questionId: z.string().min(1),
+        answer: z.string().min(1).max(2000),
+      }),
+    )
+    .optional(),
   highRiskConfirmed: z.boolean().optional(),
 });
 export const MorningMemoryChange = z.object({
@@ -462,8 +478,11 @@ export const MorningDecisionItem = z.discriminatedUnion("source", [
 export type MorningDecisionItem = z.infer<typeof MorningDecisionItem>;
 export type OverviewMorningDecisionItem = Extract<MorningDecisionItem, { source: "overview_md" }>;
 export const isOverviewMorningDecisionItem = (item: MorningDecisionItem): item is OverviewMorningDecisionItem => item.source === "overview_md";
+export const MorningArtifactVerificationStatus = z.enum(["verified", "changed", "unknown"]);
+export type MorningArtifactVerificationStatus = z.infer<typeof MorningArtifactVerificationStatus>;
 export const MorningArtifactMutation = z.object({
   mutated: z.boolean(),
+  status: MorningArtifactVerificationStatus.optional(),
   reason: z.string().optional(),
   currentSha256: z.string().optional(),
   currentMtimeMs: z.number().optional(),
@@ -481,6 +500,18 @@ export const MorningReport = z.object({
   changes: MorningMemoryChange.array(),
   pendingDecisions: MorningDecisionItem.array(),
   pendingProposals: z.array(z.object({ proposalId: id, reason: id, createdAt: timestamp })).optional(),
+  staleThresholdDays: z.number().int().min(1).optional(),
+  pendingFollowUps: z
+    .array(
+      z.object({
+        decisionId: z.string(),
+        reportDate: z.string().optional(),
+        projectName: z.string().optional(),
+        title: z.string().optional(),
+        followUp: MorningDecisionFollowUp,
+      }),
+    )
+    .optional(),
 });
 export type MorningReport = z.infer<typeof MorningReport>;
 export const MorningUndoResult = z.object({ entryId: id, changeId: id, auditId: id, receipt: ActionReceipt, kbSync: KbSyncPublishResult.optional() });
@@ -494,6 +525,7 @@ export const MorningDecideResult = z.object({
   receipt: ActionReceipt,
   alreadyDecided: z.boolean().optional(),
   decisionReceipt: MorningDecisionReceipt.optional(),
+  followUp: MorningDecisionFollowUp.optional(),
 });
 export type MorningUndoResult = z.infer<typeof MorningUndoResult>;
 export type MorningDecideResult = z.infer<typeof MorningDecideResult>;

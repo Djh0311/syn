@@ -388,7 +388,7 @@ export function getProjectHarnessVerifyState(
   projectCwd: string,
 ): ProjectHarnessVerifyState {
   const persisted = readPersistedStore(dataDir, projectId);
-  const currentFp = computeProjectBusinessFingerprint(projectCwd);
+  const currentFp = computeProjectBusinessFingerprint(projectCwd, dataDir, projectId);
   const runsById = new Map(persisted.runs.map((r) => [r.runId, hydrateRun(r, currentFp)]));
 
   const latestRunsByCommandId: Record<string, ProjectVerifyRunRecord | null> = {};
@@ -592,7 +592,7 @@ export async function runProjectVerifyCommand(
   projectActive.set(cmd.commandId, activeRun);
 
   try {
-    const beforeFp = computeProjectBusinessFingerprint(projectCwd);
+    const beforeFp = computeProjectBusinessFingerprint(projectCwd, dataDir, safeProj);
     const parser = createVerifyOutputParser();
     const sanitizer = createPublicStreamSanitizer();
     const logChunks: Buffer[] = [];
@@ -684,7 +684,7 @@ export async function runProjectVerifyCommand(
     atomicWriteSecretFile(logAbs, Buffer.concat(logChunks).toString("utf8"));
     const logRelPath = `modules/harness-verify/logs/${safeProj}/${logFileName}`;
 
-    const afterFp = computeProjectBusinessFingerprint(projectCwd);
+    const afterFp = computeProjectBusinessFingerprint(projectCwd, dataDir, safeProj);
     const mutatedDuringRun =
       !beforeFp.available ||
       !afterFp.available ||

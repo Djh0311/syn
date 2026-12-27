@@ -4,6 +4,7 @@ import type { KernelContext, DomainRequest } from "./context";
 import { redactSecrets } from "../../shared/redaction";
 import { listRedlines } from "../../infra/gateway/redlineGate";
 import { publishSettings, undoConnectionUpdate } from "./settingsMcp";
+import { resolveUnifiedConfigCallerRole } from "./unifiedConfigRoutes";
 import { invalidateOpsResponseCaches } from "./machinesOpsRead";
 import { docPath as renewalPath } from "../memory/renewals";
 import { getSnapshot } from "../gitSnapshot";
@@ -16,8 +17,29 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import * as P from "../../shared/protocol";
+import type { UnifiedConfigCallerRole } from "../../shared/contracts/unifiedConfig";
 import { httpError } from "../db";
-import { resolveTrustedInboundSource } from "../agent/userOriginPolicy";
+import { assertOwnerPersonalAction } from "../agent/userOriginPolicy";
+import {
+  BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE,
+  isBotOwnedThread,
+  isRolloverRetiredThread,
+} from "../bots/botLifecycleGuard";
+
+const PROTECTED_THREAD_SAFE_ROW_COLUMNS = new Set(["title", "entry_id", "model_id"]);
+const BOT_LIFECYCLE_PROTECTED_ROW_COLUMNS = new Set([
+  "active_thread_id",
+  "previous_thread_id",
+  "suspended_thread_id",
+  "archived",
+  "archive_batch_id",
+  "status",
+  "last_error",
+  "native_compact_count",
+  "last_ratio",
+  "last_used",
+  "last_size",
+]);
 export async function handle(ctx: KernelContext, req: DomainRequest): Promise<any> {
   const {
     mcp,
@@ -73,11 +95,10 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     if (section === "tokens") return config.authStore.listTokens();
   }
   if (method === "POST" && section === "tokens" && id === "issue") {
-    const issueTrusted = Boolean(req.auth?.caller) && resolveTrustedInboundSource({
-      caller: req.auth?.caller,
-      headers: req.headers,
-    }).canAuthorize === true;
-    if (!issueTrusted) throw httpError(403, "请由本人在桌面端签发访问口令");
+    assertOwnerPersonalAction(
+      { caller: req.auth?.caller, headers: req.headers },
+      "签发访问口令",
+    );
     const issued = config.authStore.issueToken(
       P.PublicTokenRecord.pick({ caller: true, label: true }).parse(data),
     );
@@ -85,15 +106,13 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     return { ...issued, token: "[REDACTED]" };
   }
   if (method === "POST" && section === "gavel" && (action === "confirm" || action === "reject")) {
-    const confirmTrusted = Boolean(req.auth?.caller) && resolveTrustedInboundSource({
-      caller: req.auth?.caller,
-      headers: req.headers,
-    }).canAuthorize === true;
-    if (action === "confirm" && !confirmTrusted)
-      throw Object.assign(httpError(403, "落槌只能在桌面界面确认"), {
-        code: "GAVEL_DESKTOP_ONLY",
-        hint: "请前往 Syn 桌面端确认落槌票据",
-      });
+    if (action === "confirm") {
+      assertOwnerPersonalAction(
+        { caller: req.auth?.caller, headers: req.headers },
+        "确认落槌票据",
+        { code: "GAVEL_DESKTOP_ONLY", hint: "请前往 Syn 桌面端确认落槌票据" },
+      );
+    }
     if (action === "reject") {
       const ticket = gavel.rejectTicket(id, auth.tokenId, z.string().optional().parse(data.reason));
       bus.emit({ type: "gavel-resolved", ticket });
@@ -179,13 +198,33 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
   if (section === "audit" && method === "POST" && action === "undo")
     return audit.undo(id, {
       "trash-restore": (s) => restore(s.trashId),
-      "thread-unarchive": (s) =>
-        s.previousArchived
+      "thread-unarchive": (s) => {
+        const live = db.thread(s.threadId);
+        if ((isBotOwnedThread(live) && live.originKind !== "room") || isRolloverRetiredThread(live)) {
+          throw httpError(409, BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE);
+        }
+        return s.previousArchived
           ? updateThread(s.threadId, { archived: true })
-          : ctx.domains.sessions.unarchiveThreads(s.threadId, s.childThreadIds ?? []),
-      "config-restore": (s, record) => {
+          : ctx.domains.sessions.unarchiveThreads(s.threadId, s.childThreadIds ?? []);
+      },
+      "config-restore": async (s, record) => {
         if (record.capabilityId === "update_settings") {
-          const restored = ctx.settings.restore(s.snapshotId);
+          const settingsWithAsync = ctx.settings as typeof ctx.settings & {
+            restoreAsync?: (
+              rawSnapshot: unknown,
+              opts?: {
+                callerRole?: UnifiedConfigCallerRole;
+                headers?: Record<string, string | string[] | undefined>;
+              },
+            ) => Promise<ReturnType<typeof ctx.settings.restore>>;
+          };
+          const callerRole = resolveUnifiedConfigCallerRole(ctx, req);
+          const restored = settingsWithAsync.restoreAsync
+            ? await settingsWithAsync.restoreAsync(s.snapshotId, {
+                callerRole,
+                headers: req.headers,
+              })
+            : ctx.settings.restore(s.snapshotId);
           publishSettings(ctx, true);
           return restored;
         }
@@ -241,7 +280,35 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         db.transaction(() => {
           const live = db.sql.prepare("SELECT * FROM " + table + " WHERE " + key + "=?").get(s.id);
           if (!live) throw httpError(409, "原记录已删除");
-          const columns = Object.keys(s.row).filter((k) => k !== key);
+          const protectThreadLifecycle =
+            kind === "thread" &&
+            (() => {
+              const liveThread = {
+                botId: typeof live.bot_id === "string" ? live.bot_id : null,
+                originKind: typeof live.origin_kind === "string" ? live.origin_kind : null,
+                rolloverRetired: Boolean(live.rollover_retired),
+              };
+              const snapThread = {
+                botId: typeof s.row.bot_id === "string" ? s.row.bot_id : null,
+                originKind: typeof s.row.origin_kind === "string" ? s.row.origin_kind : null,
+                rolloverRetired: Boolean(s.row.rollover_retired),
+              };
+              return (
+                (isBotOwnedThread(liveThread) && liveThread.originKind !== "room") ||
+                isRolloverRetiredThread(liveThread) ||
+                (isBotOwnedThread(snapThread) && snapThread.originKind !== "room") ||
+                isRolloverRetiredThread(snapThread)
+              );
+            })();
+          const columns = Object.keys(s.row).filter(
+            (k) =>
+              k !== key &&
+              (!protectThreadLifecycle || PROTECTED_THREAD_SAFE_ROW_COLUMNS.has(k)) &&
+              (kind !== "bot" || !BOT_LIFECYCLE_PROTECTED_ROW_COLUMNS.has(k)),
+          );
+          if ((protectThreadLifecycle || kind === "bot") && columns.length === 0) {
+            throw httpError(409, BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE);
+          }
           if (!columns.every((k) => /^[a-z_]+$/.test(k) && Object.hasOwn(live, k)))
             throw Error("Invalid restore column");
           const values = columns.map((k) => {
@@ -289,8 +356,12 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
           return;
         }
         if (s.section === "threads") {
+          const live = db.thread(key);
+          if ((isBotOwnedThread(live) && live.originKind !== "room") || isRolloverRetiredThread(live)) {
+            throw httpError(409, BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE);
+          }
           if (ctx.engine.busy(key)) throw httpError(409,"对话运行中，不能撤销");
-          await guardThreadWorktree(ctx.engine.meta,key,{cwd:db.project(db.thread(key).projectId).cwd});
+          await guardThreadWorktree(ctx.engine.meta,key,{cwd:db.project(live.projectId).cwd});
           return updateThread(key, { archived: true });
         }
         if (!["projects", "tools", "bots", "schedules"].includes(String(s.section)))
@@ -306,12 +377,11 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
   if (section === "tokens" && id === "revoke" && !action && method === "POST") {
     const target = P.RevokeTokenRequest.parse(data);
     const selfRevokeOnly = !target.tokenId && !target.token;
-    const revokeTrusted = Boolean(req.auth?.caller) && resolveTrustedInboundSource({
-      caller: req.auth?.caller,
-      headers: req.headers,
-    }).canAuthorize === true;
-    if (!selfRevokeOnly && !revokeTrusted) {
-      throw httpError(403, "请由本人在桌面端吊销访问口令");
+    if (!selfRevokeOnly) {
+      assertOwnerPersonalAction(
+        { caller: req.auth?.caller, headers: req.headers },
+        "吊销访问口令",
+      );
     }
     const result = config.authStore.revokeToken(target.tokenId ?? target.token ?? auth.tokenId);
     for (const [k, v] of tickets) if (v.tokenId === result.tokenId) tickets.delete(k);

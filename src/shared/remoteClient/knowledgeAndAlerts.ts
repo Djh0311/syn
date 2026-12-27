@@ -385,6 +385,26 @@ export class RemoteKernelKnowledgeClient extends RemoteKernelSessionClient {
     return this.request(`/api/overview`, M3.OverviewPayload, { signal });
   }
 
+  getCrossProjectOverview(
+    query: Partial<M3.CrossProjectOverviewQuery> = {},
+    signal?: AbortSignal,
+  ): Promise<M3.CrossProjectOverviewResponse> {
+    const parsed = M3.CrossProjectOverviewQuery.parse(query);
+    const params = new URLSearchParams();
+    if (parsed.questions?.length) params.set("questions", parsed.questions.join(","));
+    params.set("depth", parsed.depth);
+    if (parsed.projectId !== undefined) params.set("projectId", parsed.projectId);
+    if (parsed.machineId !== undefined) params.set("machineId", parsed.machineId);
+    params.set("includeArchived", String(parsed.includeArchived));
+    params.set("includeRemoteNodes", String(parsed.includeRemoteNodes));
+    const qs = params.toString();
+    return this.request(
+      `/api/overview/cross-project${qs ? `?${qs}` : ""}`,
+      M3.CrossProjectOverviewResponse,
+      { signal },
+    );
+  }
+
   refreshOverviewAsync(signal?: AbortSignal) {
     return this.request("/api/overview/refresh?async=true", M3.RefreshOverviewStatus, { signal, method: "POST" });
   }

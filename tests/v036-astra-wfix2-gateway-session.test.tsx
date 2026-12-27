@@ -393,9 +393,10 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
     });
 
     const env = await setupGateway({
-      plugins: { factory: plugin },
-      providersJson: { providers: [{ id: "factory", routing: "order" }], groups: [] },
-      vaultEntries: [{ provider: "factory", accountId: "fac-1", access: "tok-1" }],
+      // [旧预期：factory 插件承载 4 协议静默截断回归 → 新预期：Batch 3 摘除 factory 旧插件后改由唯一插件源 warp 验证 4 协议静默截断 → 依据：Delivery 4]
+      plugins: { warp: plugin },
+      providersJson: { providers: [{ id: "warp", routing: "order" }], groups: [] },
+      vaultEntries: [{ provider: "warp", accountId: "warp-1", access: "tok-1" }],
     });
 
     const cases: Array<{ m: string; endpoint: string; model: string; expectedComplete: boolean; expectedCode?: string }> = [
@@ -420,7 +421,7 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
       await nodeFetch(`${env.url}/api/routing/lenny/uncooldown`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ source: "factory" }),
+        body: JSON.stringify({ source: "warp" }),
       });
       mode = tc.m;
       const body =
@@ -432,6 +433,7 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
               ? { contents: [{ role: "user", parts: [{ text: "hi" }] }] }
               : { model: tc.model, stream: !tc.m.startsWith("json-"), messages: [{ role: "user", content: "hi" }] };
 
+      const beforeCount = readUsageRows(env.stateDir).length;
       const res = await nodeFetch(`${env.url}${tc.endpoint}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -439,7 +441,7 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
       });
       expect(res.status).toBe(200);
       await res.text();
-      await new Promise((r) => setTimeout(r, 25));
+      await vi.waitFor(() => expect(readUsageRows(env.stateDir).length).toBeGreaterThan(beforeCount), { timeout: 2000 });
 
       const lastRow = readUsageRows(env.stateDir).at(-1)!;
       expect(lastRow.complete).toBe(tc.expectedComplete);
@@ -455,7 +457,7 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
     await nodeFetch(`${env.url}/api/routing/lenny/uncooldown`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ source: "factory" }),
+      body: JSON.stringify({ source: "warp" }),
     });
     mode = "openai-eof";
     for (let i = 0; i < 2; i++) {
@@ -467,7 +469,7 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
       await r.text();
     }
     const routingRes = (await (await nodeFetch(`${env.url}/api/routing`)).json()) as GatewayRoutingResponse;
-    expect(routingRes.lennyCooldowns?.some((c) => c.source === "factory" && c.modelId === "gpt-5.3-codex")).toBe(true);
+    expect(routingRes.lennyCooldowns?.some((c) => c.source === "warp" && c.modelId === "gpt-5.3-codex")).toBe(true);
     const blockedRes = await nodeFetch(`${env.url}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -587,13 +589,15 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
       },
     });
 
+    // [旧预期：lenny 入口下展示 factory+warp 账号 → 新预期：Batch 3 摘除 factory 旧插件后 lenny 仅展示 warp 池，由 warp 账号验证冷却/移出/暂停联动 → 依据：Delivery 4 + P1-9]
+    const warpCooldowns = cooldowns.map((c) => (c.source === "factory" ? { ...c, source: "warp" } : c));
     vi.spyOn(store, "loadGatewayQuotas").mockResolvedValue({
       at: new Date(nowMs).toISOString(),
       machine: { machineId: "m1", displayName: "m1", hostname: "localhost", osKind: "linux" },
       sources: [
         {
-          id: "factory",
-          name: "Factory",
+          id: "warp",
+          name: "Warp",
           kind: "lenny",
           health: "ok",
           remainingPct: 80,
@@ -602,16 +606,6 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
             { id: "acc-model-cd", label: "acc-model-cd", available: true, state: "ready", servablePct: 90, windows: [] },
             { id: "acc-excluded", label: "acc-excluded", available: true, state: "ready", servablePct: 85, windows: [] },
             { id: "acc-ok", label: "acc-ok", available: true, state: "ready", servablePct: 80, windows: [] },
-          ],
-        },
-        {
-          id: "warp",
-          name: "Warp",
-          kind: "lenny",
-          health: "ok",
-          remainingPct: 75,
-          pools: [],
-          accounts: [
             { id: "warp-paused", label: "warp-paused", available: true, state: "ready", servablePct: 75, windows: [] },
           ],
         },
@@ -626,9 +620,9 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
       agy: { strategy: "", accounts: [], nextPools: [], nextSummary: null },
       codex: { strategy: "", accounts: [], nextPools: [], nextSummary: null },
       lenny: { routing: "", affinity: "session", groups: 0, multi: 0, mixed: false, sources: [] },
-      lennyCooldowns: cooldowns,
-      lennyPausedSources: ["warp"],
-      poolExcluded: [{ provider: "factory", account: "acc-excluded" }],
+      lennyCooldowns: warpCooldowns,
+      lennyPausedSources: [],
+      poolExcluded: [{ provider: "warp", account: "acc-excluded" }],
       models: [],
       mcpConnections: [],
     });
@@ -644,7 +638,7 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
               threadId: "t-ui-1",
               entryId: "lenny",
               threadStatus: "idle",
-              currentAccount: "factory:other",
+              currentAccount: "warp:other",
               isDraft: false,
             },
           }),
@@ -660,14 +654,11 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
     const items = [...document.querySelectorAll('[role="menuitem"]')] as HTMLButtonElement[];
     const cdItem = items.find((b) => b.textContent?.includes("acc-model-cd"));
     const exItem = items.find((b) => b.textContent?.includes("acc-excluded"));
-    const warpItem = items.find((b) => b.textContent?.includes("warp-paused"));
     const okItem = items.find((b) => b.textContent?.includes("acc-ok"));
     expect(cdItem?.disabled).toBe(false);
     expect(cdItem?.textContent).toContain("冷却中");
     expect(exItem?.disabled).toBe(false);
     expect(exItem?.textContent).toContain("已移出");
-    expect(warpItem?.disabled).toBe(false);
-    expect(warpItem?.textContent).toContain("已暂停");
     expect(okItem?.disabled).toBe(false);
 
     // Also verify ThreadAccountSwitchRow directly respects explicit modelId prop
@@ -735,7 +726,8 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
       }).eligible,
     ).toBe(true);
 
-    // A62-12 live gateway staticFallback (no live discovery): multi-source model has context=1M, only factory declares 1M + image
+    // A62-12 live gateway staticFallback (no live discovery): verified warp offer passes image/500k context, unverified warp offer is blocked
+    // [旧预期：warp+factory 双插件验证静态回退 → 新预期：Batch 3 摘除 factory 旧插件后由 warp 验证已核验与未核验静态能力门禁 → 依据：Delivery 4]
     const routedTo: string[] = [];
     const makePlugin = (name: string) => () => ({
       auth: {
@@ -749,12 +741,9 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
       },
     });
     const env = await setupGateway({
-      plugins: { warp: makePlugin("warp"), factory: makePlugin("factory") },
+      plugins: { warp: makePlugin("warp") },
       providersJson: {
-        providers: [
-          { id: "warp", routing: "order" },
-          { id: "factory", routing: "order" },
-        ],
+        providers: [{ id: "warp", routing: "order" }],
         groups: [],
       },
       unifiedCatalog: {
@@ -765,8 +754,7 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
             name: "Omni Static",
             context: 1_000_000,
             sources: [
-              { provider: "warp", id: "warp-omni" },
-              { provider: "factory", id: "fac-omni", contextLength: 1_000_000, modalities: { input: ["text", "image"] } },
+              { provider: "warp", id: "warp-omni", contextLength: 1_000_000, modalities: { input: ["text", "image"] } },
             ],
           },
           {
@@ -774,7 +762,7 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
             key: "unknown-static",
             name: "Unknown Static",
             context: 1_000_000,
-            sources: [{ provider: "warp", id: "warp-unknown" }, { provider: "factory", id: "fac-unknown" }],
+            sources: [{ provider: "warp", id: "warp-unknown-1" }, { provider: "warp", id: "warp-unknown-2" }],
           },
         ],
       },
@@ -788,7 +776,7 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
     });
     expect(shortRes.status).toBe(200);
 
-    // Image & long-context on unknown-static (neither source has verified image/context) -> 503
+    // Image & long-context on unknown-static (no verified image/context) -> 503
     const imgBlockRes = await nodeFetch(`${env.url}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -806,7 +794,7 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
     });
     expect(ctxBlockRes.status).toBe(503);
 
-    // On omni-static, warp (first in order, unverified) is filtered out and factory (verified) handles image & 500k context
+    // On omni-static, verified warp handles image & 500k context
     routedTo.length = 0;
     const imgPassRes = await nodeFetch(`${env.url}/v1/chat/completions`, {
       method: "POST",
@@ -817,7 +805,7 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
       }),
     });
     expect(imgPassRes.status).toBe(200);
-    expect(routedTo).toEqual(["factory"]);
+    expect(routedTo).toEqual(["warp"]);
 
     routedTo.length = 0;
     const ctxPassRes = await nodeFetch(`${env.url}/v1/chat/completions`, {
@@ -826,7 +814,7 @@ describe("Syn v0.3.6 W-Fix2 (A62-10/11/12/15/20/23)", () => {
       body: JSON.stringify({ model: "lenny/omni-static", messages: [{ role: "user", content: "hi" }] }),
     });
     expect(ctxPassRes.status).toBe(200);
-    expect(routedTo).toEqual(["factory"]);
+    expect(routedTo).toEqual(["warp"]);
   });
 
   it("A62-20 & A62-23: propagates TraceContext on queue/steer/persistent-bot-rollover and rejects partial/duplicate multi-question answers with 400 keeping card pending", async () => {

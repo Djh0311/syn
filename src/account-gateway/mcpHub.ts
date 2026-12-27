@@ -1,10 +1,23 @@
 import { importMcpAuth } from "./mcpImport";
+import {
+  getUnifiedConfigCacheStamp,
+  isUnifiedConfigInitialized,
+  readCommittedUnifiedConfig,
+} from "../infra/config/unifiedConfigStore";
+import { recordExplicitMcpServiceDeletion } from "../infra/gateway/mcpRemoteSyncStore";
 import { loadGatewayRuntimeSettingsWithStatus } from "../infra/gateway/runtimeSettings";
+import {
+  DEFAULT_PERMISSIONS_POLICY,
+  parseSynHubIdentityHeaders,
+  resolveEffectiveAllowWrite,
+  type SynHubCallerIdentity,
+} from "../shared/contracts/synHubAuthz";
 import {
   resolveSynHubCodeModeLimits,
   type SynHubCodeModeSettings,
   type SynHubServiceUsageStats,
 } from "../shared/contracts/synHubCodeMode";
+import type { PermissionsDomain } from "../shared/contracts/unifiedConfig";
 import type { GatewayMcpImportRequest, GatewayMcpProbeAllRequest, GatewayMcpProbeAllResponse } from "../shared/protocol";
 import { GatewayMcpUpdateRequest, GatewayMcpOAuthStartResponse, type GatewayMcpConnection } from "../shared/protocol";
 import { fail, isRow, type Row } from "../infra/gateway/storage";
@@ -89,7 +102,12 @@ export class McpHub {
   private readonly codeModeClient: CodeModeWorkerClient;
   private codeModeLimitsOverride?: Partial<SynHubCodeModeSettings>;
   private readonly rpcHost: McpHubRpcHost;
+  private turnIdentities = new Map<string, { identity: SynHubCallerIdentity; updatedAt: number }>();
+  private baseNonSensitive = new Map<string, { enabled: boolean; url?: string; description?: string; transport: Entry["kind"] }>();
+  private unifiedAppliedIds = new Set<string>();
+  private unifiedMcpStamp = "";
   private static readonly IDLE_RECONNECT_MS = 10 * 60_000;
+  private static readonly TURN_IDENTITY_TTL_MS = 6 * 60 * 60 * 1000;
 
   constructor(
     private lenny: string,
@@ -136,6 +154,14 @@ export class McpHub {
       needsAuth: (e) => this.needsAuth(e),
       connections: () => this.connections(),
       getCodeModeLimits: () => this.getCodeModeLimits(),
+      getPermissionsPolicy: () => this.getPermissionsPolicy(),
+      getServiceAllowWriteOverride: (serviceId) =>
+        Object.hasOwn(this.overridesAllowWrite, serviceId)
+          ? this.overridesAllowWrite[serviceId]
+          : undefined,
+      hasActiveTurnIdentity: (threadId, expectedTurnId) =>
+        this.hasActiveTurnIdentity(threadId, expectedTurnId),
+      resolveLiveCaller: (caller) => this.resolveLiveCaller(caller),
       ensureServiceReadyForCall: async (serviceId) => {
         const target = this.entries.get(serviceId);
         if (target && this.shouldProbeIdleHttpEntry(target)) {
@@ -149,6 +175,123 @@ export class McpHub {
       this.vaultHashes.set(e.info.id, vaultEntryHash(this.vault.get(e.info.id)));
     }
     syncHubLocalCatalog(this.dataDir(), this.entries.values(), this.vault);
+  }
+
+  private captureBaseNonSensitive() {
+    this.baseNonSensitive.clear();
+    for (const [id, e] of this.entries) {
+      this.baseNonSensitive.set(id, {
+        enabled: e.info.enabled,
+        url: e.url,
+        description: e.info.description,
+        transport: e.kind,
+      });
+    }
+  }
+
+  private handleUrlChangedSecurityReset(e: Entry) {
+    const id = e.info.id;
+    e.guard?.close();
+    // Never send previous OAuth tokens or custom headers to a different endpoint URL.
+    this.clearOAuth(id);
+    this.vault.update(id, { headers: undefined, headersBoundUrl: undefined });
+    this.resetGuard(e);
+    e.expectsOAuth = false;
+  }
+
+  /**
+   * Projects shared non-sensitive MCP connection config (`entries-and-connections.mcpConnections`)
+   * from committed unified config onto live entries so commits and rollbacks take effect consistently.
+   * Credentials remain exclusively in `McpVault` (never stored in unified config).
+   */
+  private syncUnifiedMcpConnectionsIfChanged(force = false): void {
+    const resolvedDataDir = this.opts?.dataDir || this.opts?.stateDir ? this.dataDir() : undefined;
+    if (!resolvedDataDir) return;
+    const stamp = getUnifiedConfigCacheStamp(resolvedDataDir);
+    if (!force && stamp === this.unifiedMcpStamp) return;
+    this.unifiedMcpStamp = stamp;
+    if (!isUnifiedConfigInitialized(resolvedDataDir)) return;
+
+    let mcpConnections: ReturnType<typeof readCommittedUnifiedConfig>["domains"]["entries-and-connections"]["mcpConnections"];
+    try {
+      mcpConnections = readCommittedUnifiedConfig(resolvedDataDir).domains["entries-and-connections"].mcpConnections;
+    } catch (err) {
+      console.warn("[McpHub] 读取统一配置 mcpConnections 失败，沿用现有连接状态:", err);
+      return;
+    }
+
+    let changed = false;
+    const nextApplied = new Set<string>();
+    for (const [id, entry] of this.entries) {
+      const shared = mcpConnections[id];
+      const vaultEntry = this.vault.get(id);
+      if (shared) {
+        nextApplied.add(id);
+        const nextUrl =
+          shared.url && (entry.kind === "http" || entry.kind === "sse" || entry.kind === "bridge")
+            ? (() => {
+                try {
+                  return checkedServiceUrl(shared.url);
+                } catch (err) {
+                  console.warn("[McpHub] 忽略统一配置中的非法 MCP URL:", id, err);
+                  return entry.url;
+                }
+              })()
+            : entry.url;
+        const nextDesc = shared.description ?? "";
+        const nextEnabled = shared.enabled;
+        const urlChanged = nextUrl !== entry.url;
+        const descChanged = nextDesc !== (entry.info.description ?? "");
+        const enabledChanged = nextEnabled !== entry.info.enabled;
+        const boundUrlMismatch = Boolean(vaultEntry?.headersBoundUrl && nextUrl && vaultEntry.headersBoundUrl !== nextUrl);
+        if (boundUrlMismatch || (!force && urlChanged)) {
+          this.handleUrlChangedSecurityReset(entry);
+          changed = true;
+        }
+        if (urlChanged || descChanged || enabledChanged) {
+          entry.info.enabled = nextEnabled;
+          applyEntryFields(entry, {
+            ...(urlChanged ? { url: nextUrl } : {}),
+            ...(descChanged ? { description: nextDesc } : {}),
+          });
+          if (urlChanged || enabledChanged) {
+            this.resetGuard(entry);
+          }
+          changed = true;
+        }
+      } else {
+        const base = this.unifiedAppliedIds.has(id) ? this.baseNonSensitive.get(id) : undefined;
+        const targetUrl = base ? base.url : entry.url;
+        const boundUrlMismatch = Boolean(vaultEntry?.headersBoundUrl && targetUrl && vaultEntry.headersBoundUrl !== targetUrl);
+        if (boundUrlMismatch) {
+          this.handleUrlChangedSecurityReset(entry);
+          changed = true;
+        }
+        if (base) {
+          const urlChanged = base.url !== entry.url;
+          const descChanged = (base.description ?? "") !== (entry.info.description ?? "");
+          const enabledChanged = base.enabled !== entry.info.enabled;
+          if (urlChanged || descChanged || enabledChanged) {
+            if (!boundUrlMismatch && !force && urlChanged) {
+              this.handleUrlChangedSecurityReset(entry);
+            }
+            entry.info.enabled = base.enabled;
+            applyEntryFields(entry, {
+              ...(urlChanged ? { url: base.url } : {}),
+              ...(descChanged ? { description: base.description ?? "" } : {}),
+            });
+            if (urlChanged || enabledChanged) {
+              this.resetGuard(entry);
+            }
+            changed = true;
+          }
+        }
+      }
+    }
+    this.unifiedAppliedIds = nextApplied;
+    if (changed) {
+      this.invalidate();
+    }
   }
 
   private dataDir() {
@@ -165,7 +308,10 @@ export class McpHub {
   }
   private hydrateCatalogEntries() {
     const state = this.catalogState();
-    hydrateCatalogEntries(this.lenny, this.opts, state);
+    hydrateCatalogEntries(this.lenny, this.opts, state, () => this.captureBaseNonSensitive());
+    this.unifiedAppliedIds.clear();
+    this.unifiedMcpStamp = "";
+    this.syncUnifiedMcpConnectionsIfChanged(true);
   }
   private persistOverrides() {
     persistOverrides(this.opts?.stateDir, this.catalogState());
@@ -223,12 +369,87 @@ export class McpHub {
     return this.usageStore.getOrEmpty(serviceId);
   }
 
+  private pruneTurnIdentities(now = Date.now()): void {
+    for (const [threadId, entry] of this.turnIdentities) {
+      if (now - entry.updatedAt > McpHub.TURN_IDENTITY_TTL_MS) {
+        this.turnIdentities.delete(threadId);
+      }
+    }
+  }
+
+  setTurnIdentity(threadId: string, identity: SynHubCallerIdentity): void {
+    const cleanId = threadId.trim();
+    if (!cleanId) return;
+    const now = Date.now();
+    this.pruneTurnIdentities(now);
+    this.turnIdentities.set(cleanId, {
+      identity: { ...identity, threadId: identity.threadId ?? cleanId },
+      updatedAt: now,
+    });
+  }
+
+  clearTurnIdentity(threadId: string, turnId?: string): boolean {
+    const cleanId = threadId.trim();
+    if (!cleanId) return false;
+    const existing = this.turnIdentities.get(cleanId);
+    if (!existing) return false;
+    const cleanTurnId = turnId?.trim();
+    if (cleanTurnId && existing.identity.turnId !== cleanTurnId) return false;
+    return this.turnIdentities.delete(cleanId);
+  }
+
+  hasActiveTurnIdentity(threadId: string, expectedTurnId?: string): boolean {
+    const cleanId = threadId.trim();
+    if (!cleanId) return false;
+    this.pruneTurnIdentities();
+    const live = this.turnIdentities.get(cleanId);
+    if (!live) return false;
+    const cleanTurnId = expectedTurnId?.trim();
+    if (cleanTurnId) return live.identity.turnId === cleanTurnId;
+    return true;
+  }
+
+  resolveLiveCaller(caller: SynHubCallerIdentity): SynHubCallerIdentity {
+    const cleanId = caller.threadId?.trim();
+    if (!cleanId) return caller;
+    this.pruneTurnIdentities();
+    const live = this.turnIdentities.get(cleanId);
+    if (!live) return caller;
+    return {
+      ...caller,
+      ...live.identity,
+      projectId: live.identity.projectId ?? caller.projectId,
+      machineId: live.identity.machineId ?? caller.machineId,
+      threadId: live.identity.threadId ?? cleanId,
+    };
+  }
+
+  resolveCallerIdentity(
+    headers?: Record<string, string | string[] | undefined>,
+  ): SynHubCallerIdentity {
+    const parsed = parseSynHubIdentityHeaders(headers ?? {});
+    return this.resolveLiveCaller({
+      ...parsed,
+      role: parsed.role ?? "main",
+    });
+  }
+
+  getPermissionsPolicy(): PermissionsDomain {
+    const resolvedDataDir = this.opts?.dataDir || this.opts?.stateDir ? this.dataDir() : undefined;
+    if (!resolvedDataDir) {
+      return DEFAULT_PERMISSIONS_POLICY;
+    }
+    return readCommittedUnifiedConfig(resolvedDataDir).domains.permissions;
+  }
+
   private needsAuth(e: Entry) {
     return e.guard instanceof HttpMcpGuard && e.guard.needsAuth;
   }
 
   connections(): McpHubConnection[] {
+    this.syncUnifiedMcpConnectionsIfChanged();
     const conflicts = readHubConflicts(this.dataDir());
+    const permissions = this.getPermissionsPolicy();
     return [...this.entries.values()].map((e) => {
       const auth = this.vault.hasAuth(e.info.id);
       const vaultEntry = this.vault.get(e.info.id);
@@ -286,7 +507,14 @@ export class McpHub {
         custom: e.source === "custom",
         hasHeaders: auth.headerKeys.length > 0,
         hasEnv: auth.envKeys.length > 0,
-        allowWrite: Boolean(e.info.allowWrite),
+        allowWrite: resolveEffectiveAllowWrite({
+          sharedAllowWrite: Object.hasOwn(permissions.allowWrite, e.info.id)
+            ? permissions.allowWrite[e.info.id]
+            : undefined,
+          legacyCodeModeAllowWrite: Object.hasOwn(this.overridesAllowWrite, e.info.id)
+            ? this.overridesAllowWrite[e.info.id]
+            : e.info.allowWrite,
+        }).displayAllowWrite,
         hadAuthHistory,
         authExpired,
         ...(usageStats ? { usageStats } : {}),
@@ -300,6 +528,7 @@ export class McpHub {
 
   close() {
     this.closed = true;
+    this.turnIdentities.clear();
     this.codeModeClient.close();
     this.usageStore.close();
     for (const guard of this.temporaryGuards.values()) guard.close();
@@ -455,6 +684,7 @@ export class McpHub {
   }
 
   updateService(id: string, patch: GatewayMcpUpdateRequest): McpHubConnection {
+    this.syncUnifiedMcpConnectionsIfChanged();
     const e = this.entries.get(id);
     if (!e) fail("Unknown service", 404);
     const { url: rawUrl, description, enabled, allowWrite, headers, env } = GatewayMcpUpdateRequest.parse(patch);
@@ -470,19 +700,31 @@ export class McpHub {
       this.oauthAttempts.delete(id);
     }
     const fields = { ...(url !== undefined && { url }), ...(description !== undefined && { description }) };
-    if (url !== undefined || description !== undefined || enabled !== undefined || allowWrite !== undefined) {
+    const resolvedDataDir = this.opts?.dataDir || this.opts?.stateDir ? this.dataDir() : undefined;
+    const unifiedOwnsNonSensitive = Boolean(resolvedDataDir && isUnifiedConfigInitialized(resolvedDataDir));
+    const shouldPersistNonSensitive = !unifiedOwnsNonSensitive;
+    if (
+      (shouldPersistNonSensitive && (url !== undefined || description !== undefined || enabled !== undefined)) ||
+      allowWrite !== undefined
+    ) {
       const previousFields = this.overridesFields,
         previousEnabled = this.overridesEnabled,
         previousAllowWrite = this.overridesAllowWrite,
         previousConfigs = this.customConfigs;
       if (e.source === "custom") {
         this.customConfigs = this.customConfigs.map((c) =>
-          c.id === id ? { ...c, ...fields, ...(allowWrite !== undefined ? { allowWrite } : {}) } : c,
+          c.id === id
+            ? {
+                ...c,
+                ...(shouldPersistNonSensitive ? fields : {}),
+                ...(allowWrite !== undefined ? { allowWrite } : {}),
+              }
+            : c,
         );
-      } else if (Object.keys(fields).length) {
+      } else if (shouldPersistNonSensitive && Object.keys(fields).length) {
         this.overridesFields = { ...this.overridesFields, [id]: { ...this.overridesFields[id], ...fields } };
       }
-      if (enabled !== undefined) this.overridesEnabled = { ...this.overridesEnabled, [id]: enabled };
+      if (shouldPersistNonSensitive && enabled !== undefined) this.overridesEnabled = { ...this.overridesEnabled, [id]: enabled };
       if (allowWrite !== undefined) this.overridesAllowWrite = { ...this.overridesAllowWrite, [id]: allowWrite };
       try { this.persistOverrides(); } catch (error) {
         this.overridesFields = previousFields;
@@ -494,13 +736,7 @@ export class McpHub {
       }
     }
     if (moved) {
-      e.guard?.close();
-      // A URL edit must not send previous credentials to a different resource,
-      // even when the host is unchanged. New headers can accompany this edit.
-      this.clearOAuth(id);
-      this.vault.update(id, { headers: undefined });
-      this.resetGuard(e);
-      e.expectsOAuth = false;
+      this.handleUrlChangedSecurityReset(e);
     }
     const toggled = enabled !== undefined && e.info.enabled !== enabled;
     if (enabled !== undefined) e.info.enabled = enabled;
@@ -542,7 +778,11 @@ export class McpHub {
     e.guard = undefined;
     this.entries.delete(id);
     this.vaultHashes.delete(id);
-    syncHubLocalCatalog(this.dataDir(), this.entries.values(), this.vault);
+    const resolvedDataDir = this.dataDir();
+    if (resolvedDataDir) {
+      recordExplicitMcpServiceDeletion(resolvedDataDir, id);
+    }
+    syncHubLocalCatalog(resolvedDataDir, this.entries.values(), this.vault);
     this.invalidate();
     return { ok: true };
   }
@@ -571,8 +811,11 @@ export class McpHub {
 
   private writeServiceSecrets(id: string, secrets: McpSealedSecrets) {
     const patch: Partial<McpVaultEntry> = {};
-    if (secrets.headers !== undefined)
-      patch.headers = Object.keys(secrets.headers).length ? secrets.headers : undefined;
+    if (secrets.headers !== undefined) {
+      const hasHeaders = Object.keys(secrets.headers).length > 0;
+      patch.headers = hasHeaders ? secrets.headers : undefined;
+      patch.headersBoundUrl = hasHeaders ? this.entries.get(id)?.url : undefined;
+    }
     if (secrets.env !== undefined)
       patch.env = Object.keys(secrets.env).length ? secrets.env : undefined;
     this.vault.update(id, patch);
@@ -591,6 +834,12 @@ export class McpHub {
       .concat([s]);
     this.persistOverrides();
     const e = this.entries.get(s.id)!;
+    this.baseNonSensitive.set(s.id, {
+      enabled: e.info.enabled,
+      url: e.url,
+      description: e.info.description,
+      transport: e.kind,
+    });
     this.buildGuard(e);
     this.vaultHashes.set(s.id, vaultEntryHash(this.vault.get(s.id)));
     syncHubLocalCatalog(this.dataDir(), this.entries.values(), this.vault);
@@ -761,19 +1010,21 @@ export class McpHub {
     return task;
   }
 
-  async rpc(body: Row): Promise<Row> {
+  async rpc(body: Row, caller?: SynHubCallerIdentity): Promise<Row> {
+    this.syncUnifiedMcpConnectionsIfChanged();
     const entry = this.resolveCallToolEntry(body, false);
     if (entry && this.shouldProbeIdleHttpEntry(entry)) {
       await this.ensureHttpReadyForCall(entry, false);
     }
-    return executeMcpRpc(this.rpcHost, body);
+    return executeMcpRpc(this.rpcHost, body, caller);
   }
 
-  async rpcHub(body: Row): Promise<Row> {
+  async rpcHub(body: Row, caller?: SynHubCallerIdentity): Promise<Row> {
+    this.syncUnifiedMcpConnectionsIfChanged();
     const entry = this.resolveCallToolEntry(body, true);
     if (entry && this.shouldProbeIdleHttpEntry(entry)) {
       await this.ensureHttpReadyForCall(entry, false);
     }
-    return executeMcpHubRpc(this.rpcHost, body);
+    return executeMcpHubRpc(this.rpcHost, body, caller);
   }
 }

@@ -660,17 +660,19 @@ describe("v0.2.9 B2 right dock, FileDrawer, BotsView, CapabilitiesView, and sche
     const filterGroup = host.querySelector('[data-testid="bot-sidebar-node-filter"]')!;
     expect([...filterGroup.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["全部", "WSL", "Mac"]);
 
-    // Bot row: ModelVendorIcon + two-line preview (最近对话：...) + meta wrapper fades on hover/focus
+    // [旧预期：第二行带 "最近对话：" 前缀且单机有数据时仍显示 "MacBook" → 新预期：去掉 "最近对话：" 复读前缀，且仅单台机器有 bot 数据时隐藏设备标签 → 依据：W4-B 老板 14:04 拍板]
     const botRow = host.querySelector('[data-bot-row="b-mac"]')!;
     expect(botRow.querySelector("svg")).toBeTruthy();
     expect(botRow.textContent).toContain("Mac 巡检助手");
-    expect(botRow.textContent).toContain("最近对话：晨间巡检摘要");
+    expect(botRow.textContent).toContain("晨间巡检摘要");
+    expect(botRow.textContent).not.toContain("最近对话：");
     expect(botRow.querySelector("button")?.className).not.toContain("border-l-2");
     const botMeta = botRow.querySelector("[data-bot-row-meta]")!;
     expect(botMeta).toBeTruthy();
     expect(botMeta.className).toContain("group-hover/row:opacity-0");
     expect(botMeta.className).toContain("group-focus-within/row:opacity-0");
-    expect(botMeta.textContent).toContain("MacBook");
+    expect(botMeta.textContent).not.toContain("MacBook");
+    expect(botMeta.textContent).not.toContain("Mac");
     const botHoverActions = botRow.querySelector('button[aria-label="编辑助手 Mac 巡检助手"]')?.parentElement;
     expect(botHoverActions?.className).toContain("pointer-events-none");
     expect(botHoverActions?.className).toContain("group-hover/row:pointer-events-auto");

@@ -39,21 +39,22 @@ it("accepts harmless cache extensions and preserves a damaged generation before 
   expect(() => cache.update([{provider:"claude",accountId:"x",readAt:new Date().toISOString(),windows:[]}])).toThrow();
 });
 it("collects into the durable cache and immediately refreshes quota and compatibility views", async () => {
+  // [旧预期：cursor 插件采集 → 新预期：Batch 3 摘除 cursor 旧插件后改由唯一现役插件源 warp 验证插件额度采集链 → 依据：Delivery 4]
   const root = fixture(), accountId = "fixture-quota-user";
-  fs.writeFileSync(join(root, "providers.json"), JSON.stringify({ providers: [{ id: "cursor", accounts: [{ accountId }] }] }));
-  fs.writeFileSync(join(root, "quotas.json"), JSON.stringify({ ["cursor/" + accountId]: { at: "2025-01-01T00:00:00.000Z", quota: { user: accountId, windows: [{ name: "Cursor Models", remainingPct: 5 }] } } }));
+  fs.writeFileSync(join(root, "providers.json"), JSON.stringify({ providers: [{ id: "warp", accounts: [{ accountId }] }] }));
+  fs.writeFileSync(join(root, "quotas.json"), JSON.stringify({ ["warp/" + accountId]: { at: "2025-01-01T00:00:00.000Z", quota: { user: accountId, windows: [{ name: "Warp Credits", remainingPct: 5 }] } } }));
   const gw = await startGateway({ port: 0, mcpPort: 0, stateDir: root, configHome: root, lennyHome: root, onLog() {},
-    getAuth: async () => ({ accountId }), plugins: { cursor: () => ({ auth: { async usage(get) { await get(); return { windows: [{ name: "Cursor Models", remainingPct: 80 }] }; } } }) } });
+    getAuth: async () => ({ accountId }), plugins: { warp: () => ({ auth: { async usage(get) { await get(); return { windows: [{ name: "Warp Credits", remainingPct: 80 }] }; } } }) } });
   try {
     const url = "http://127.0.0.1:" + gw.port;
-    const view = async () => (await (await fetch(url + "/api/quotas")).json()).sources.find((s: { id: string }) => s.id === "cursor");
+    const view = async () => (await (await fetch(url + "/api/quotas")).json()).sources.find((s: { id: string }) => s.id === "warp");
     expect((await view()).accounts[0].windows[0].remainingPct).toBe(5);
-    const reply = await fetch(url + "/api/plugins/usage/collect", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sources: ["cursor"] }) });
+    const reply = await fetch(url + "/api/plugins/usage/collect", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sources: ["warp"] }) });
     expect(reply.status).toBe(200);
     expect((await view()).accounts[0].windows[0].remainingPct).toBe(80);
     expect(await (await fetch(url + "/api/vault/status")).json()).toMatchObject({ quotaRevision: 1 });
-    expect(await (await fetch(url + "/v1/magpie/quotas?kept=1")).json()).toMatchObject({ data: [{ provider: "cursor", user: accountId, windows: [{ used: 20 }] }] });
-    expect(await (await fetch(url + "/api/quotas/cache")).json()).toMatchObject({ ["cursor/" + accountId]: { quota: { windows: [{ remainingPct: 80 }] } } });
+    expect(await (await fetch(url + "/v1/magpie/quotas?kept=1")).json()).toMatchObject({ data: [{ provider: "warp", user: accountId, windows: [{ used: 20 }] }] });
+    expect(await (await fetch(url + "/api/quotas/cache")).json()).toMatchObject({ ["warp/" + accountId]: { quota: { windows: [{ remainingPct: 80 }] } } });
   } finally { await gw.close(); }
 });
 
@@ -61,15 +62,15 @@ it("F19/F18: targets a nonpreferred account and distinguishes writes, unchanged 
   const root = fixture();
   const vault = new AccountVault({ stateDir: root, dataDir: root });
   for (const [accountId, preferred] of [["fixture-first", true], ["fixture-second", false]] as const)
-    vault.upsert({ provider: "cursor", accountId, preferred }, { access: "fixture-access-" + accountId, expires: Date.now() + 300_000 });
+    vault.upsert({ provider: "warp", accountId, preferred }, { access: "fixture-access-" + accountId, expires: Date.now() + 300_000 });
   vi.useFakeTimers({toFake:["Date"]});
   onTestFinished(()=>{vi.useRealTimers();});
   let empty = false;
   const cache = new QuotaCache(root);
-  cache.update(normalizePluginQuota("cursor", { accountId: "fixture-first", readAt: "2027-01-01T00:00:00Z", remaining: 55 }));
+  cache.update(normalizePluginQuota("warp", { accountId: "fixture-first", readAt: "2027-01-01T00:00:00Z", remaining: 55 }));
   const gw = await startGateway({ port: 0, mcpPort: 0, stateDir: root, configHome: root, lennyHome: root, onLog() {},
     redeemAccountDelete: async () => ({ ok: true }),
-    plugins: { cursor: () => ({ auth: { async usage(get) {
+    plugins: { warp: () => ({ auth: { async usage(get) {
       const auth = await get();
       expect(auth.accountId).toBe("fixture-second");
       return empty ? { pid: 123 } : { remaining: 0, readAt: "2027-01-02T00:00:00Z" };
@@ -79,21 +80,21 @@ it("F19/F18: targets a nonpreferred account and distinguishes writes, unchanged 
     const collect = (sources: string[]) => fetch(url, { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ sources, accountId: "fixture-second" }) });
     expect((await collect(["cursor", "warp"])).status).toBe(400);
-    const result = await collect(["cursor"]);
+    const result = await collect(["warp"]);
     expect(result.status).toBe(200);
-    expect(await result.json()).toMatchObject({ quotaRevision: 2, results: [{ source: "cursor", accountId: "fixture-second", ok: true, wrote: true }] });
+    expect(await result.json()).toMatchObject({ quotaRevision: 2, results: [{ source: "warp", accountId: "fixture-second", ok: true, wrote: true }] });
     expect(cache.read().entries).toMatchObject([
       { accountId: "fixture-first", windows: [{ remainingPct: 55 }] },
       { accountId: "fixture-second", windows: [{ remainingPct: 0 }] },
     ]);
     vi.setSystemTime(Date.now()+45_000);
-    expect(await (await collect(["cursor"])).json()).toMatchObject({ quotaRevision: 2, results: [{ wrote: false, ok: true }] });
+    expect(await (await collect(["warp"])).json()).toMatchObject({ quotaRevision: 2, results: [{ wrote: false, ok: true }] });
     empty = true;
     vi.setSystemTime(Date.now()+45_000);
-    expect(await (await collect(["cursor"])).json()).toMatchObject({ quotaRevision: 2, results: [{ wrote: false, ok: true }] });
+    expect(await (await collect(["warp"])).json()).toMatchObject({ quotaRevision: 2, results: [{ wrote: false, ok: true }] });
     const base = "http://127.0.0.1:" + gw.port;
     const { storageId } = await (await fetch(base + "/status")).json() as { storageId: string };
-    const account = base + "/api/accounts/cursor/fixture-second";
+    const account = base + "/api/accounts/warp/fixture-second";
     const disabled = await fetch(account, { method: "PATCH", headers: { "content-type": "application/json" }, body: '{"on":false}' });
     expect(disabled.status).toBe(200);
     expect((await fetch(account, {
@@ -101,7 +102,7 @@ it("F19/F18: targets a nonpreferred account and distinguishes writes, unchanged 
       headers: { "content-type": "application/json", "X-Syn-Storage-Id": storageId },
       body: JSON.stringify({
         ticketId: randomUUID(),
-        input: { agent: "cursor", email: "fixture-second" },
+        input: { agent: "warp", email: "fixture-second" },
         target: `${base} · storageId=${storageId}`,
       }),
     })).status).toBe(200);

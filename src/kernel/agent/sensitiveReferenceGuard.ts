@@ -3,6 +3,7 @@ import { httpError } from "../db";
 import fs from "node:fs";
 import path from "node:path";
 import type { ProjectRecord, QueueMessageRequest, ThreadRecord, TranscriptItem } from "../../shared/protocol";
+import { deriveTurnCallerRole } from "../../shared/contracts/synHubAuthz";
 import type { Entry } from "../acpEntries";
 import {
   assertEntryModelEnabled, isPureLaborCatalogModel, evaluateResolvedProjectSensitivity,
@@ -551,15 +552,31 @@ export function buildThreadGuardOptions(
   thread: ThreadRecord,
   effort?: string | null,
   referenced?: readonly ThreadRecord[],
+  opts?: { creationSource?: string | null; account?: string | null },
 ): ModelEnablementCheckOptions {
   const proj = readProjectSafe(ctx, thread.projectId);
   const additionalSources = collectThreadSensitiveSources(ctx, thread, referenced);
+  const metaThread = ctx.meta?.read?.()?.threads?.[thread.threadId];
+  const accountOverride = (ctx.meta as { getAccountOverride?: (id: string) => { account?: string | null } | undefined } | undefined)
+    ?.getAccountOverride?.(thread.threadId)?.account;
+  const resolvedAccount = opts?.account ?? accountOverride ?? undefined;
   return {
     dir: ctx.dir,
     effort,
+    projectId: thread.projectId,
     projectName: proj?.name,
     projectCwd: proj?.cwd,
     kbDir: resolveKbDir(ctx),
+    caller: {
+      role: deriveTurnCallerRole({
+        originKind: thread.originKind,
+        parentThreadId: metaThread?.parentThreadId ?? thread.parentThreadId,
+        creationSource: opts?.creationSource,
+      }),
+      projectId: thread.projectId,
+      ...(thread.botId ? { botId: thread.botId } : {}),
+    },
+    ...(resolvedAccount ? { account: resolvedAccount } : {}),
     ...(additionalSources.length ? { additionalSources } : {}),
   };
 }
@@ -640,9 +657,15 @@ export function assertNewThreadModelAllowed(
   assertEntryModelEnabled(params.entry, params.modelId ?? params.entry.defaultModelId, {
     dir: ctx.dir,
     effort: params.effort,
+    projectId: params.projectId,
     projectName: targetProject?.name,
     projectCwd: targetProject?.cwd,
     kbDir: resolveKbDir(ctx),
+    caller: {
+      role: params.parentThreadId?.trim() ? "subagent" : "main",
+      projectId: params.projectId,
+      ...(params.botId ? { botId: params.botId } : {}),
+    },
     ...(collector.sources.length ? { additionalSources: collector.sources } : {}),
   });
 }

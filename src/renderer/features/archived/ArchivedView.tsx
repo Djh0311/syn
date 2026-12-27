@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Archive, ArchiveRestore, ChevronDown, ChevronRight, Clock, Folder, Settings, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
 import { normalizeBrandId } from "../../../shared/brandCatalog";
+import { isBotOwnedThread, isRolloverRetiredThread } from "../../../shared/contracts/botLifecycle";
 import type { DiscussionRoomSummary } from "../../../shared/contracts/rooms";
 import { formatRelativeTime } from "../../../shared/format";
 import type { ProjectRecord } from "../../../shared/protocol";
@@ -156,7 +157,13 @@ export function ArchivedView({
 
       for (const proj of nonSystemProjects) {
         if (!proj.archived) continue;
-        const threadCount = snap.threads.filter((t) => t.projectId === proj.projectId && t.originKind !== "room").length;
+        const threadCount = snap.threads.filter(
+          (t) =>
+            t.projectId === proj.projectId &&
+            t.originKind !== "room" &&
+            !isRolloverRetiredThread(t) &&
+            !isBotOwnedThread(t),
+        ).length;
         projItems.push({
           nodeId: n.config.nodeId,
           nodeLabel: n.config.label,
@@ -167,7 +174,7 @@ export function ArchivedView({
       }
 
       for (const t of snap.threads) {
-        if (!t.archived || t.originKind === "room") continue;
+        if (!t.archived || t.originKind === "room" || isRolloverRetiredThread(t) || isBotOwnedThread(t)) continue;
         const proj = projects.get(t.projectId);
         if (!proj) continue;
         const projectKey = `${n.config.nodeId}::${proj.projectId}`;
@@ -188,7 +195,7 @@ export function ArchivedView({
           online: n.status === "online",
           threadId: t.threadId,
           parentThreadId: t.parentThreadId ?? undefined,
-          isSubagent: Boolean(t.parentThreadId && !t.botId && t.originKind !== "bot"),
+          isSubagent: Boolean(t.parentThreadId && !isBotOwnedThread(t)),
           title: t.title,
           projectKey,
           projectName: proj.name,

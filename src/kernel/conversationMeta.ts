@@ -6,6 +6,14 @@ import * as P from "../shared/protocol";
 import { resolveDefaultOpeningDocs } from "../shared/openingDocsDefaults";
 import { ThreadAccountOverride } from "../shared/contracts/threadAccountSwitch";
 import { createModuleStorage } from "../infra/gateway/moduleStorage";
+import {
+  getUnifiedConfigCacheStamp,
+  hasUnifiedConfigLocal,
+  isUnifiedConfigInitialized,
+  projectSafeSettingsFromUnifiedConfig,
+  readCommittedUnifiedConfig,
+  readUnifiedConfigLocal,
+} from "../infra/config/unifiedConfigStore";
 import { withModuleFileLock } from "./moduleHost";
 import { httpError } from "./db";
 import { SettingsManager } from "./settingsManager";
@@ -89,6 +97,7 @@ const viewSchema = schema.extend({
 });
 const file = "preferences.json";
 export class ConversationMeta {
+  private dir: string;
   private storage;
   private settings;
   private settingsFile: string;
@@ -97,9 +106,24 @@ export class ConversationMeta {
   private threadProjectResolver?: (threadId: string) => string | undefined;
   private knownThreadProjects = new Map<string, string>();
   constructor(dir: string) {
+    this.dir = path.resolve(dir);
     this.storage = createModuleStorage(dir, "conversations");
     this.settings = new SettingsManager(dir);
     this.settingsFile = path.resolve(dir, "settings.json");
+  }
+  private resolveMachineId(): string {
+    const machineFile = path.join(this.dir, "machine.json");
+    if (fs.existsSync(machineFile)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(machineFile, "utf8")) as { machineId?: unknown };
+        if (typeof parsed?.machineId === "string" && parsed.machineId.trim()) {
+          return parsed.machineId.trim();
+        }
+      } catch (err) {
+        console.warn("[ConversationMeta] 读取 machine.json 失败，使用默认主写机 ID:", err);
+      }
+    }
+    return readCommittedUnifiedConfig(this.dir).current?.primaryWriterMachineId ?? "local";
   }
   setThreadProjectResolver(resolver: (threadId: string) => string | undefined) {
     this.threadProjectResolver = resolver;
@@ -335,18 +359,59 @@ export class ConversationMeta {
     });
   }
   safeSettings() {
-    const stamp = this.fileStamp(this.settingsFile);
+    const initialized = isUnifiedConfigInitialized(this.dir);
+    const machineId = this.resolveMachineId();
+    const hasLocal = hasUnifiedConfigLocal(this.dir, machineId);
+    if (initialized) {
+      const stamp = `unified:${getUnifiedConfigCacheStamp(this.dir, machineId)}`;
+      if (this.safeSettingsCache && this.safeSettingsCache.stamp === stamp) {
+        return this.safeSettingsCache.value;
+      }
+      const projected = projectSafeSettingsFromUnifiedConfig(
+        readCommittedUnifiedConfig(this.dir),
+        readUnifiedConfigLocal(this.dir, machineId),
+      );
+      const result: Record<string, unknown> = {};
+      for (const [key, field] of Object.entries(P.SafeSettings.shape)) {
+        const parsed = field.safeParse((projected as Record<string, unknown>)[key]);
+        if (parsed.success && parsed.data !== undefined) result[key] = parsed.data;
+      }
+      const parsed = P.SafeSettings.parse(result);
+      this.safeSettingsCache = {
+        stamp: `unified:${getUnifiedConfigCacheStamp(this.dir, machineId)}`,
+        value: parsed,
+      };
+      return parsed;
+    }
+    const legacyStamp = this.fileStamp(this.settingsFile);
+    const stamp = hasLocal
+      ? `hybrid:${legacyStamp}:${getUnifiedConfigCacheStamp(this.dir, machineId)}`
+      : `legacy:${legacyStamp}`;
     if (this.safeSettingsCache && this.safeSettingsCache.stamp === stamp) {
       return this.safeSettingsCache.value;
     }
-    const raw = this.settings.read();
+    const raw: Record<string, unknown> = { ...this.settings.read() };
+    if (hasLocal) {
+      const localProjected = projectSafeSettingsFromUnifiedConfig(
+        readCommittedUnifiedConfig(this.dir),
+        readUnifiedConfigLocal(this.dir, machineId),
+      );
+      for (const [k, v] of Object.entries(localProjected)) {
+        if (v !== undefined) raw[k] = v;
+      }
+    }
     const result: Record<string, unknown> = {};
     for (const [key, field] of Object.entries(P.SafeSettings.shape)) {
       const parsed = field.safeParse(raw[key]);
       if (parsed.success && parsed.data !== undefined) result[key] = parsed.data;
     }
     const parsed = P.SafeSettings.parse(result);
-    this.safeSettingsCache = { stamp: this.fileStamp(this.settingsFile), value: parsed };
+    this.safeSettingsCache = {
+      stamp: hasLocal
+        ? `hybrid:${this.fileStamp(this.settingsFile)}:${getUnifiedConfigCacheStamp(this.dir, machineId)}`
+        : `legacy:${this.fileStamp(this.settingsFile)}`,
+      value: parsed,
+    };
     return parsed;
   }
   project(
@@ -356,9 +421,15 @@ export class ConversationMeta {
   ) {
     const mode = state.projects[p.projectId] ?? null;
     const projectMeta = state.projectMeta[p.projectId];
+    const archived =
+      p.archiveState !== undefined && p.archiveState !== "active"
+        ? true
+        : p.archiveState === "active" && (p.archiveEpoch ?? 0) > 0
+          ? false
+          : Boolean(p.archived || state.archivedProjects[p.projectId]);
     return {
       ...p,
-      archived:!!state.archivedProjects[p.projectId],
+      archived,
       ...(projectMeta?.assistantDisabled ? { assistantDisabled: true } : {}),
       defaultPermissionMode: mode,
       effectivePermissionMode: state.unreadable ? ("ask" as const) : (mode ?? global),

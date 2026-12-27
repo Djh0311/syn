@@ -72,8 +72,22 @@ export const ApiKeyProviderModel = z.object({
   vendor: z.string().trim().min(1).max(64).optional(),
   enabled: z.boolean().optional(),
   userToggled: z.boolean().optional(),
+  allowPaid: z.boolean().optional(),
+  pricing: z.object({
+    prompt: z.union([z.string(), z.number()]).nullable().optional(),
+    completion: z.union([z.string(), z.number()]).nullable().optional(),
+    isFree: z.boolean().optional(),
+  }).nullable().optional(),
 });
 export type ApiKeyProviderModel = z.infer<typeof ApiKeyProviderModel>;
+
+export const API_KEY_PAID_CONSENT_REQUIRED = "API_KEY_PAID_CONSENT_REQUIRED" as const;
+export const PURE_LABOR_ERROR_CODES = {
+  PROJECT_INELIGIBLE: "PURE_LABOR_PROJECT_INELIGIBLE",
+  SANDBOX_UNAVAILABLE: "PURE_LABOR_SANDBOX_UNAVAILABLE",
+  PROVIDER_UNAVAILABLE: "PURE_LABOR_PROVIDER_UNAVAILABLE",
+} as const;
+export type PureLaborFailureCategory = "project_ineligible" | "sandbox_unavailable" | "provider_unavailable";
 
 export const ApiKeyProviderHeaders = z.record(
   z.string().trim().min(1).max(128),
@@ -93,6 +107,7 @@ export const ApiKeyProviderPublic = z.object({
   urgencyTier: optionalForwardCompatEnum(ApiKeyUrgencyTier),
   requiresNonUsNode: z.boolean().optional(),
   skipReason: optionalForwardCompatEnum(ApiKeySkipReason),
+  allowPaid: z.boolean().optional(),
   keys: z.array(ApiKeyEntryPublic).optional(),
   keyCount: z.number().int().nonnegative().optional(),
   activeKeyCount: z.number().int().nonnegative().optional(),
@@ -120,6 +135,7 @@ export const ApiKeyProviderUpsertInput = z.object({
   urgencyTier: ApiKeyUrgencyTier.optional(),
   requiresNonUsNode: z.boolean().optional(),
   skipReason: ApiKeySkipReason.nullable().optional(),
+  allowPaid: z.boolean().optional(),
   models: z.array(ApiKeyProviderModel).optional(),
   defaultHeaders: ApiKeyProviderHeaders.optional(),
 });
@@ -132,6 +148,7 @@ export const ApiKeyProviderVerifyInput = z.object({
   probeIds: z.array(z.string().trim().min(1).max(64)).max(10).optional(),
   customProbes: z.array(ModelBlindProbeDefinitionSchema).max(10).optional(),
   protocol: z.enum(["responses", "chat_completions"]).optional(),
+  allowPaid: z.boolean().optional(),
 });
 export type ApiKeyProviderVerifyInput = z.infer<typeof ApiKeyProviderVerifyInput>;
 

@@ -29,6 +29,7 @@ export { type KernelOptions } from "./modules/context";
 export { createContextFreeAcpRunner } from "./modules/memory";
 import { ModuleHost } from "./moduleHost";
 import { createRouter,readRequestBody } from "./modules/router";
+import { parseCatalogQuery } from "./modules/routerCapabilities";
 import {
   createRedactionExit,
   getRedactionSecretsVersion,
@@ -338,7 +339,9 @@ async function listen(
                   ? payload.body.error
                   : http.STATUS_CODES[status],
               code: payload.body.code ?? error.code,
-              ...(payload.body.category ? { category: payload.body.category } : {}),
+              ...(payload.body.category || error.category ? { category: payload.body.category ?? error.category } : {}),
+              ...(typeof error.retryable === "boolean" ? { retryable: error.retryable } : {}),
+              ...(typeof error.suggestion === "string" && error.suggestion ? { suggestion: error.suggestion } : {}),
               ...(payload.body.hint ? { hint: payload.body.hint } : {}),
               ticket: error.ticket,
               ruleId: error.ruleId,
@@ -586,6 +589,7 @@ function createObserverRoute(dir:string, options:KernelOptions, origin:()=>strin
     "list_redlines",
     "list_capabilities",
     "list_capability_catalog",
+    "get_cross_project_overview",
     "kb_read",
     "kb_search",
     "list_distill_materials",
@@ -802,22 +806,23 @@ function createObserverRoute(dir:string, options:KernelOptions, origin:()=>strin
       case "/api/capabilities": return capabilities;
       case "/api/capabilities/catalog": {
         const localNodeId = nodes.nodeConfigs()[0]?.nodeId ?? "local";
-        const query = {
-          ...(url.searchParams.get("kind") ? { kind: url.searchParams.get("kind") as P.CapabilityCatalogKind } : {}),
-          ...(url.searchParams.get("machine") ? { machine: url.searchParams.get("machine")! } : {}),
-          ...(url.searchParams.get("mutating") !== null ? { mutating: url.searchParams.get("mutating") === "true" } : {}),
-          ...(url.searchParams.get("query") ? { query: url.searchParams.get("query")! } : {}),
-        };
+        const query = P.CapabilityCatalogQuery.parse({
+          ...parseCatalogQuery(url),
+          includeRemoteNodes: false,
+        });
         const userEnv = resolveUserEnvConfig(dir);
         return buildCapabilityCatalog(
           {
             localNodeId,
             localMachine: machine.machineId,
+            localMachineId: machine.machineId,
+            dataDir: dir,
             readOnlyObserver: true,
             remoteServices: userEnv.ops.remoteServices,
             configuredMachines: [...collectAllowedOpsHosts(dir)],
             listCapabilities: () => capabilities,
             listTools: () => withIndex((db) => db?.tools() ?? []),
+            listProjects: () => withIndex((db) => db?.projects() ?? []),
           },
           query,
         );

@@ -1,5 +1,6 @@
 import { Pin, Star } from "lucide-react";
 import { toast } from "sonner";
+import { isBotOwnedThread } from "../../../shared/contracts/botLifecycle";
 import { AnchoredPopover } from "../../ui";
 import type { SidebarThreadRecord } from "./SidebarSections";
 
@@ -134,7 +135,7 @@ export function SidebarThreadContextMenu({
       >
         复制对话 ID
       </button>
-      {!thread.botId && (
+      {!isBotOwnedThread(thread) && (
         <button
           type="button"
           role="menuitem"

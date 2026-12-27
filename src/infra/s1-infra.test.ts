@@ -80,9 +80,11 @@ describe("S1-0 L2 Infra Fixes", () => {
     expect(models.map((m) => m.familyId)).toEqual(["qwen-max", "gemini-ultra", "claude-opus-4-max"]);
     expect(models.every((m) => m.variantEffort === undefined)).toBe(true);
 
+    // [旧预期：cursor 为 plugin(75m) → 新预期：Batch 3 切原生后 cursor 为 native(45m)，warp 保持 plugin(75m) → 依据：Delivery 4]
     const fiftyMinAgo = new Date(Date.now() - 50 * 60_000).toISOString();
     expect(isStale(fiftyMinAgo, "agy")).toBe(true);
-    expect(isStale(fiftyMinAgo, "cursor")).toBe(false);
+    expect(isStale(fiftyMinAgo, "cursor")).toBe(true);
+    expect(isStale(fiftyMinAgo, "warp")).toBe(false);
 
     // When all measurable accounts in a source are stale, keep values AND explicitly mark stale: true
     const sources = quotaSources(

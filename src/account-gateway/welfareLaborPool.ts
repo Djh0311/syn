@@ -16,8 +16,12 @@ import {
   isPureLaborAutoModel,
   resolveOrderedPureLaborModels,
 } from "./pureLaborCascade";
+import {
+  isEligibleAutoPureLaborProvider,
+  isFakeFreeSuperBalanceProvider,
+} from "../shared/contracts/paidBillingPolicy";
 
-const FAKE_FREE_SUPER_BALANCE_RE = /\bsuper[-_ ]?balance\b/i;
+export { isEligibleAutoPureLaborProvider, isFakeFreeSuperBalanceProvider };
 
 const RESPONSES_UNSUPPORTED_TTL_MS = 30 * 60 * 1000;
 const AUTH_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
@@ -54,11 +58,14 @@ export function clearWelfarePoolRuntimeStateForTests(): void {
   responsesUnsupportedMap.clear();
 }
 
-export function isFakeFreeSuperBalanceProvider(
-  provider: Pick<ApiKeyProviderPublic, "skipReason" | "baseUrl" | "displayName">,
+export function isPureLaborProviderUsableForAutoPool(provider: ApiKeyProviderPublic): boolean {
+  return isEligibleAutoPureLaborProvider(provider);
+}
+
+export function hasUsablePureLaborPoolProvider(
+  providers: readonly ApiKeyProviderPublic[],
 ): boolean {
-  if (provider.skipReason === "fake_free_super_balance") return true;
-  return FAKE_FREE_SUPER_BALANCE_RE.test(`${provider.displayName} ${provider.baseUrl}`);
+  return providers.some(isPureLaborProviderUsableForAutoPool);
 }
 
 export function isProviderMarkedResponsesUnsupported(
@@ -420,6 +427,31 @@ function stripOrder<T extends ApiKeyExecutionCandidate>(list: readonly T[]): Api
   }));
 }
 
+function selectPrimaryCandidatesWithPreferredKey(
+  collected: {
+    ready: readonly ApiKeyExecutionCandidate[];
+    cooled: readonly ApiKeyExecutionCandidate[];
+  },
+  preferredKeyId?: string,
+  includeOnlyReadyFallback = false,
+): ApiKeyExecutionCandidate[] {
+  const ready = stripOrder(collected.ready);
+  const cooled = stripOrder(collected.cooled);
+  const wanted = preferredKeyId?.trim();
+  if (!wanted) {
+    return includeOnlyReadyFallback ? ready : ready.length > 0 ? ready : cooled.slice(0, 1);
+  }
+  const readyIdx = ready.findIndex((c) => c.keyId === wanted);
+  if (readyIdx >= 0) {
+    return [ready[readyIdx], ...ready.slice(0, readyIdx), ...ready.slice(readyIdx + 1)];
+  }
+  const cooledHit = cooled.find((c) => c.keyId === wanted);
+  if (cooledHit) {
+    return [cooledHit, ...ready];
+  }
+  return includeOnlyReadyFallback ? ready : ready.length > 0 ? ready : cooled.slice(0, 1);
+}
+
 export function resolveApiKeyExecutionPlan(params: {
   dataDir: string;
   parsedModel: { providerId: string; modelId: string };
@@ -427,9 +459,10 @@ export function resolveApiKeyExecutionPlan(params: {
   providers: readonly ApiKeyProviderPublic[];
   secretEntriesByProvider: Readonly<Record<string, readonly StoredApiKeySecretEntry[]>>;
   groupPolicies?: Readonly<Record<string, ApiKeyGroupPolicy>>;
+  preferredKeyId?: string;
   nowMs?: number;
 }): ApiKeyExecutionPlan {
-  const { dataDir, parsedModel, protocol, providers, secretEntriesByProvider, groupPolicies } = params;
+  const { dataDir, parsedModel, protocol, providers, secretEntriesByProvider, groupPolicies, preferredKeyId } = params;
   const nowMs = params.nowMs ?? Date.now();
 
   const collectPureLaborModelReady = (
@@ -576,10 +609,7 @@ export function resolveApiKeyExecutionPlan(params: {
       : { ready: [], cooled: [] };
 
     if (!allowFallback) {
-      const chosen =
-        primaryCollected.ready.length > 0
-          ? stripOrder(primaryCollected.ready)
-          : stripOrder(primaryCollected.cooled.slice(0, 1));
+      const chosen = selectPrimaryCandidatesWithPreferredKey(primaryCollected, preferredKeyId);
       if (!chosen.length) {
         return {
           ok: false,
@@ -624,7 +654,10 @@ export function resolveApiKeyExecutionPlan(params: {
       isPureLaborTarget: true,
       isVirtualPoolRequest: false,
       hasPoolFailover: true,
-      candidates: [...stripOrder(primaryCollected.ready), ...stripOrder(otherPoolReady)],
+      candidates: [
+        ...selectPrimaryCandidatesWithPreferredKey(primaryCollected, preferredKeyId, true),
+        ...stripOrder(otherPoolReady),
+      ],
     };
   }
 
@@ -657,8 +690,7 @@ export function resolveApiKeyExecutionPlan(params: {
     isPoolFailover: false,
     nowMs,
   });
-  const chosen =
-    collected.ready.length > 0 ? stripOrder(collected.ready) : stripOrder(collected.cooled.slice(0, 1));
+  const chosen = selectPrimaryCandidatesWithPreferredKey(collected, preferredKeyId);
   if (!chosen.length) {
     return {
       ok: false,

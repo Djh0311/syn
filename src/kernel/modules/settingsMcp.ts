@@ -19,7 +19,19 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import * as P from "../../shared/protocol";
 import { createModuleStorage } from "../../infra/gateway/moduleStorage";
-import { triggerActiveCredentialSyncPush } from "../credentialSync";
+import {
+  SharedMcpConnectionConfigSchema,
+  findPlaintextSecretViolation,
+  type UnifiedConfigDomains,
+} from "../../shared/contracts/unifiedConfig";
+import { UnifiedConfigError } from "../../infra/config/unifiedConfigStore";
+import {
+  assertUnifiedConfigSharedWriteReady,
+  commitOrForwardSharedUnifiedConfig,
+  handleUnifiedConfigRoute,
+  resolveUnifiedConfigCallerRole,
+} from "./unifiedConfigRoutes";
+import { recordExplicitMcpSecretDeletion, triggerActiveCredentialSyncPush } from "../credentialSync";
 import { registerRedactionSecrets } from "../../shared/redaction";
 import { httpError } from "../db";
 function isolateMcpGatewayFailure(error: unknown): OperationFailure | undefined {
@@ -70,20 +82,30 @@ export function publishSettings(ctx: KernelContext, refreshPermissions: boolean)
     for (const thread of ctx.db.threads()) ctx.bus.emit({ type:"thread-updated", thread });
   }
 }
+
 export async function handle(ctx: KernelContext, req: DomainRequest): Promise<any> {
   const { section, id, action, sub, method, data } = req;
   if (section === "settings" && !id) {
     if (method === "GET") return ctx.settings.read();
     if (method === "PATCH") {
-      const saved = ctx.settings.update(data);
-      req.setUndo({ kind: "config-restore", snapshotId: saved.snapshotId });
-      req.versions(saved.before, saved.after, "settings.json");
-      if ((data as { claudeOfficialStopped?: unknown })?.claudeOfficialStopped !== undefined) {
-        ctx.invalidateClaudeStatusCache?.();
+      try {
+        const callerRole = resolveUnifiedConfigCallerRole(ctx, req);
+        const saved = await ctx.settings.updateAsync(data, { callerRole, headers: req.headers });
+        req.setUndo({ kind: "config-restore", snapshotId: saved.snapshotId });
+        req.versions(saved.before, saved.after, "settings.json");
+        if ((data as { claudeOfficialStopped?: unknown })?.claudeOfficialStopped !== undefined) {
+          ctx.invalidateClaudeStatusCache?.();
+        }
+        publishSettings(ctx, data.defaultPermissionMode !== undefined);
+        return saved.after;
+      } catch (error) {
+        if (error instanceof UnifiedConfigError) return new OperationFailure(error);
+        throw error;
       }
-      publishSettings(ctx, data.defaultPermissionMode !== undefined);
-      return saved.after;
     }
+  }
+  if (section === "settings" && id === "unified-config" && !sub) {
+    return handleUnifiedConfigRoute(ctx, req);
   }
   if (section === "mcp" && id === "gateway") {
     const { control } = ctx;
@@ -120,8 +142,171 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       let result;
       let shouldPushSync = false;
       if (!sub && method === "PATCH") {
-        result = await control.updateMcpService(serviceId, P.GatewayMcpUpdateRequest.parse(data));
-        shouldPushSync = true;
+        const parsedPatch = P.GatewayMcpUpdateRequest.parse(data);
+        const { allowWrite, headers: secretHeaders, env: secretEnv, ...nonSensitivePatch } = parsedPatch;
+        const hasAllowWrite = allowWrite !== undefined;
+        const hasNonSensitiveConnChange =
+          nonSensitivePatch.enabled !== undefined ||
+          nonSensitivePatch.url !== undefined ||
+          nonSensitivePatch.description !== undefined;
+        const secretPatch = {
+          ...(secretHeaders !== undefined ? { headers: secretHeaders } : {}),
+          ...(secretEnv !== undefined ? { env: secretEnv } : {}),
+        };
+        const hasSecretPatch = Object.keys(secretPatch).length > 0;
+        const hasGatewayPatch = hasNonSensitiveConnChange || hasSecretPatch;
+
+        // 1. Confirm target serviceId exists BEFORE any write (404 -> zero writes)
+        const connections = (await ctx.listGatewayConnections()) as P.GatewayMcpConnection[];
+        const existingConn = connections.find((c) => c.id === serviceId);
+        if (!existingConn) {
+          throw httpError(404, `Unknown MCP service: ${serviceId}`);
+        }
+
+        // Validate non-sensitive URL/transport constraints before committing unified config.
+        if (nonSensitivePatch.url !== undefined) {
+          if (existingConn.transport === "stdio") {
+            throw httpError(409, "Only HTTP/SSE services can update their URL");
+          }
+          const trimmedUrl = nonSensitivePatch.url.trim();
+          let parsedUrl: URL;
+          try {
+            parsedUrl = new URL(trimmedUrl);
+          } catch {
+            throw httpError(400, "Invalid service URL");
+          }
+          if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+            throw httpError(400, "Invalid service URL");
+          }
+          if (findPlaintextSecretViolation(trimmedUrl, `mcpConnections.${serviceId}.url`) !== null) {
+            throw new UnifiedConfigError("PLAINTEXT_SECRET_FORBIDDEN", "MCP 连接地址不可包含明文密钥或凭据参数", 400);
+          }
+        }
+        if (
+          nonSensitivePatch.description !== undefined &&
+          findPlaintextSecretViolation(nonSensitivePatch.description, `mcpConnections.${serviceId}.description`) !== null
+        ) {
+          throw new UnifiedConfigError("PLAINTEXT_SECRET_FORBIDDEN", "MCP 描述不可包含明文密钥或凭据", 400);
+        }
+
+        // 2. Preflight unified-config callerRole & primary-writer reachability BEFORE touching gateway
+        //    so unauthorized (403) or offline-secondary (503) requests never leave partial gateway writes.
+        const shouldCommitUnified = hasAllowWrite || hasNonSensitiveConnChange;
+        const callerRole = shouldCommitUnified ? resolveUnifiedConfigCallerRole(ctx, req) : "main";
+        if (shouldCommitUnified) {
+          await assertUnifiedConfigSharedWriteReady(ctx, callerRole);
+        }
+
+        // 3. Apply gateway update (local sealed secrets + live transport state sync); if gateway rejects/502s,
+        //    abort before committing unified config so there is zero unified-config residue.
+        let updatedConn: P.GatewayMcpConnection = existingConn;
+        if (hasGatewayPatch) {
+          updatedConn = await control.updateMcpService(serviceId, {
+            ...nonSensitivePatch,
+            ...secretPatch,
+          });
+          shouldPushSync = true;
+        }
+
+        // 4. Commit non-sensitive MCP config (`allowWrite`, `enabled`, `url`, `description`) into unified config SSOT
+        //    (McpHub projects committed unified config on read/rollback so rollbacks always take effect consistently).
+        if (shouldCommitUnified) {
+          try {
+            await commitOrForwardSharedUnifiedConfig(ctx, {
+              callerRole,
+              headers: req.headers,
+              buildInput: (committed) => {
+                const domains: Partial<UnifiedConfigDomains> = {};
+                if (hasAllowWrite) {
+                  domains.permissions = {
+                    ...committed.domains.permissions,
+                    allowWrite: {
+                      ...committed.domains.permissions.allowWrite,
+                      [serviceId]: allowWrite,
+                    },
+                  };
+                }
+                if (hasNonSensitiveConnChange) {
+                  const prevConn = committed.domains["entries-and-connections"].mcpConnections[serviceId];
+                  const nextEnabled =
+                    nonSensitivePatch.enabled !== undefined
+                      ? nonSensitivePatch.enabled
+                      : (updatedConn.enabled ?? prevConn?.enabled ?? true);
+                  const rawNextUrl =
+                    nonSensitivePatch.url !== undefined
+                      ? nonSensitivePatch.url.trim()
+                      : (prevConn?.url?.trim() ?? updatedConn.url?.trim());
+                  const safeUrl =
+                    rawNextUrl &&
+                    rawNextUrl.length <= 512 &&
+                    findPlaintextSecretViolation(rawNextUrl, `mcpConnections.${serviceId}.url`) === null
+                      ? rawNextUrl
+                      : prevConn?.url;
+                  const rawNextDesc =
+                    nonSensitivePatch.description !== undefined
+                      ? nonSensitivePatch.description.trim()
+                      : (prevConn?.description?.trim() ?? updatedConn.description?.trim());
+                  const safeDesc =
+                    rawNextDesc &&
+                    rawNextDesc.length <= 240 &&
+                    findPlaintextSecretViolation(rawNextDesc, `mcpConnections.${serviceId}.description`) === null
+                      ? rawNextDesc
+                      : undefined;
+                  const transport =
+                    updatedConn.transport === "http" ||
+                    updatedConn.transport === "sse" ||
+                    updatedConn.transport === "stdio"
+                      ? updatedConn.transport
+                      : (prevConn?.transport ?? "http");
+                  const { description: _prevDesc, ...prevConnWithoutDesc } = prevConn ?? {};
+                  const parsedConn = SharedMcpConnectionConfigSchema.safeParse({
+                    ...prevConnWithoutDesc,
+                    id: serviceId,
+                    enabled: nextEnabled,
+                    transport,
+                    ...(safeUrl ? { url: safeUrl } : {}),
+                    ...(safeDesc ? { description: safeDesc } : {}),
+                  });
+                  if (
+                    parsedConn.success &&
+                    findPlaintextSecretViolation(parsedConn.data, `mcpConnections.${serviceId}`) === null
+                  ) {
+                    domains["entries-and-connections"] = {
+                      ...committed.domains["entries-and-connections"],
+                      mcpConnections: {
+                        ...committed.domains["entries-and-connections"].mcpConnections,
+                        [serviceId]: parsedConn.data,
+                      },
+                    };
+                  }
+                }
+                return {
+                  baseRev: committed.current?.currentRev ?? 0,
+                  domains,
+                  summary: hasAllowWrite
+                    ? `Update MCP allowWrite for ${serviceId}: ${allowWrite}`
+                    : `Update MCP connection ${serviceId}`,
+                };
+              },
+            });
+          } catch (commitErr) {
+            if (hasNonSensitiveConnChange) {
+              const revertPatch: Partial<P.GatewayMcpUpdateRequest> = {
+                ...(nonSensitivePatch.enabled !== undefined ? { enabled: existingConn.enabled } : {}),
+                ...(nonSensitivePatch.url !== undefined && existingConn.url ? { url: existingConn.url } : {}),
+                ...(nonSensitivePatch.description !== undefined ? { description: existingConn.description ?? "" } : {}),
+              };
+              if (Object.keys(revertPatch).length > 0) {
+                await control.updateMcpService(serviceId, revertPatch).catch((revertErr) => {
+                  console.warn("[settingsMcp] unified config commit failed; revert gateway non-sensitive fields failed:", serviceId, revertErr);
+                });
+              }
+            }
+            throw commitErr;
+          }
+        }
+
+        result = hasAllowWrite ? { ...updatedConn, allowWrite } : updatedConn;
       } else if (method === "POST") {
         if (sub === "oauth-start") {
           const body = P.GatewayMcpOAuthStartRequest.parse(data ?? {});
@@ -135,6 +320,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         }
         if (sub === "logout") {
           result = await control.logoutMcpService(serviceId);
+          recordExplicitMcpSecretDeletion(ctx.dir, serviceId);
           shouldPushSync = true;
         }
         if (sub === "probe") result = await control.probeMcpService(serviceId);
@@ -157,6 +343,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         return result;
       }
     } catch (error) {
+      if (error instanceof UnifiedConfigError) return new OperationFailure(error);
       const isolated = isolateMcpGatewayFailure(error);
       if (isolated) return isolated;
       throw error;

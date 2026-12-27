@@ -3,43 +3,21 @@ import type http from "node:http";
 import path from "node:path";
 import { z } from "zod";
 import {
-  applyApiKeyProvidersSyncBundle,
-  applyMcpVaultSyncBundle,
-  buildExportApiKeyProviderCandidate,
-  canonicalHash,
-  CREDENTIAL_BUNDLE_VERSION,
-  FORBIDDEN_APIKEY_PROVIDER_RE,
-  FORBIDDEN_CREDENTIAL_ID_RE,
-  hasExtendedApiKeySyncFields,
-  isForbiddenTopLevelCredentialKey,
-  isNewerTimestamp,
-  isSafeMcpPayload,
-  IsoTimestampSchema,
-  MCP_SERVICE_ID_RE,
-  McpVaultEntrySchema,
-  nextMonotonicIso,
-  readApiKeyProviderStoreSnapshot,
-  readMcpVaultStoreSnapshot,
-  stripApiKeyProvidersToLegacy9Fields,
-  stripMcpEntryEnv,
-  SyncItemMetaSchema,
-  type BundleApplyResult,
-  type McpVaultEntryPayload,
-  type SyncedApiKeyProviderItem,
-  type SyncedMcpSecretItem,
-  type SyncItemMeta,
+  applyApiKeyProvidersSyncBundle, applyMcpVaultSyncBundle, buildExportApiKeyProviderCandidate,
+  canonicalHash, CREDENTIAL_BUNDLE_VERSION, FORBIDDEN_APIKEY_PROVIDER_RE, FORBIDDEN_CREDENTIAL_ID_RE,
+  hasExtendedApiKeySyncFields, isForbiddenTopLevelCredentialKey, isNewerTimestamp, isSafeMcpPayload,
+  IsoTimestampSchema, MCP_SERVICE_ID_RE, McpVaultEntrySchema, nextMonotonicIso,
+  readApiKeyProviderStoreSnapshot, readMcpVaultStoreSnapshot, stripApiKeyProvidersToLegacy9Fields,
+  stripMcpEntryEnv, SyncItemMetaSchema,
+  type BundleApplyResult, type McpVaultEntryPayload, type SyncedApiKeyProviderItem,
+  type SyncedMcpSecretItem, type SyncItemMeta,
 } from "../infra/gateway/credentialBundleOwner";
 import { createModuleStorage, withBoundedFileLock, type SyncOnlyResult } from "../infra/gateway/moduleStorage";
+import { isUnifiedConfigInitialized } from "../infra/config/unifiedConfigStore";
+import { mutateMcpRemoteSyncRecord, readMcpOverrides, readMcpRemoteSyncRecord } from "../infra/gateway/mcpRemoteSyncStore";
 import {
-  mutateMcpRemoteSyncRecord,
-  readMcpOverrides,
-  readMcpRemoteSyncRecord,
-} from "../infra/gateway/mcpRemoteSyncStore";
-import {
-  SyncedMcpRemoteServiceItemSchema,
-  validateSyncableRemoteMcpUrl,
-  type McpRemoteSyncRecord,
-  type SyncedMcpRemoteServiceItem,
+  SyncedMcpRemoteServiceItemSchema, validateSyncableRemoteMcpUrl,
+  type McpRemoteSyncRecord, type SyncedMcpRemoteServiceItem,
 } from "../shared/contracts/mcpRemoteSync";
 import { redactSecrets } from "../shared/redaction";
 import { isReadOnlyMachine } from "./config";
@@ -193,18 +171,49 @@ function markMissingTombstones(
   seenIds: Set<string>,
   skipIds?: ReadonlySet<string>,
   forbiddenRe: RegExp = FORBIDDEN_CREDENTIAL_ID_RE,
-): { ids: Array<[string, string]>; dirty: boolean } {
-  const ids: Array<[string, string]> = [];
+  opts?: { explicitDeletedIds?: ReadonlySet<string>; guardImplicitDeletion?: boolean },
+): { ids: Array<[string, string, boolean]>; dirty: boolean; skippedImplicitDeletions: number } {
+  const ids: Array<[string, string, boolean]> = [];
   let dirty = false;
+  let skippedImplicitDeletions = 0;
+  const explicitDeleted = opts?.explicitDeletedIds;
+  const liveUnseenWithoutExplicit = Object.entries(metaMap).filter(
+    ([id, meta]) =>
+      !meta.deleted &&
+      !seenIds.has(id) &&
+      !skipIds?.has(id) &&
+      !forbiddenRe.test(id) &&
+      !explicitDeleted?.has(id),
+  );
+  const suddenEmptyRead = seenIds.size === 0 && liveUnseenWithoutExplicit.length > 0;
+  const blockImplicit = Boolean(opts?.guardImplicitDeletion || suddenEmptyRead);
+
   for (const [id, meta] of Object.entries(metaMap)) {
     if (seenIds.has(id) || skipIds?.has(id) || forbiddenRe.test(id)) continue;
-    if (!meta.deleted) {
-      metaMap[id] = { updatedAt: nextMonotonicIso(meta.updatedAt), deleted: true };
-      dirty = true;
+    const isExplicit = Boolean(meta.explicit || explicitDeleted?.has(id));
+    if (meta.deleted) {
+      if (isExplicit && !meta.explicit) {
+        metaMap[id] = { ...meta, explicit: true };
+        dirty = true;
+      }
+      ids.push([id, meta.updatedAt, isExplicit]);
+      continue;
     }
-    ids.push([id, metaMap[id].updatedAt]);
+    if (isExplicit) {
+      metaMap[id] = { updatedAt: nextMonotonicIso(meta.updatedAt), deleted: true, explicit: true };
+      dirty = true;
+      ids.push([id, metaMap[id].updatedAt, true]);
+      continue;
+    }
+    if (blockImplicit) {
+      skippedImplicitDeletions += 1;
+      continue;
+    }
+    metaMap[id] = { updatedAt: nextMonotonicIso(meta.updatedAt), deleted: true };
+    dirty = true;
+    ids.push([id, metaMap[id].updatedAt, false]);
   }
-  return { ids, dirty };
+  return { ids, dirty, skippedImplicitDeletions };
 }
 
 export function recordDeletedApiKeyProviderTombstone(dataDir: string, providerId: string): void {
@@ -215,7 +224,22 @@ export function recordDeletedApiKeyProviderTombstone(dataDir: string, providerId
       ...state,
       apiKeyProviders: {
         ...state.apiKeyProviders,
-        [normId]: { updatedAt: nextMonotonicIso(state.apiKeyProviders[normId]?.updatedAt), deleted: true },
+        [normId]: { updatedAt: nextMonotonicIso(state.apiKeyProviders[normId]?.updatedAt), deleted: true, explicit: true },
+      },
+    },
+    value: undefined,
+  }));
+}
+
+export function recordExplicitMcpSecretDeletion(dataDir: string, serviceId: string): void {
+  const normId = serviceId.trim();
+  if (!MCP_SERVICE_ID_RE.test(normId) || FORBIDDEN_CREDENTIAL_ID_RE.test(normId)) return;
+  withSyncStateLock(dataDir, (state) => ({
+    nextState: {
+      ...state,
+      mcpSecrets: {
+        ...state.mcpSecrets,
+        [normId]: { updatedAt: nextMonotonicIso(state.mcpSecrets[normId]?.updatedAt), deleted: true, explicit: true },
       },
     },
     value: undefined,
@@ -234,6 +258,9 @@ export function exportCredentialSyncEnvelope(dataDir: string, sourceMachineId: s
     ...syncRec.localCatalog.filter((c) => c.transport !== "http" && c.transport !== "sse").map((c) => c.id),
     ...overrides.services.filter((s) => s.transport !== "http" && s.transport !== "sse").map((s) => s.id),
   ]);
+
+  const unifiedConfigActive = isUnifiedConfigInitialized(dataDir);
+  const explicitApiDeletedIds = new Set<string>(Object.keys(tombstones));
 
   return withSyncStateLock(dataDir, (state) => {
     let dirty = false;
@@ -263,16 +290,26 @@ export function exportCredentialSyncEnvelope(dataDir: string, sourceMachineId: s
     for (const [providerId, deletedAt] of Object.entries(tombstones)) {
       if (seenApiIds.has(providerId) || FORBIDDEN_APIKEY_PROVIDER_RE.test(providerId)) continue;
       const prev = nextApiMeta[providerId];
-      if (!prev || !prev.deleted || isNewerTimestamp(deletedAt, prev.updatedAt)) {
-        nextApiMeta[providerId] = { updatedAt: deletedAt, deleted: true };
+      if (!prev || !prev.deleted || !prev.explicit || isNewerTimestamp(deletedAt, prev.updatedAt)) {
+        nextApiMeta[providerId] = { updatedAt: prev?.deleted && isNewerTimestamp(prev.updatedAt, deletedAt) ? prev.updatedAt : deletedAt, deleted: true, explicit: true };
         dirty = true;
       }
     }
 
-    const apiTombs = markMissingTombstones(nextApiMeta, seenApiIds, undefined, FORBIDDEN_APIKEY_PROVIDER_RE);
+    const explicitApiAll = new Set<string>([
+      ...explicitApiDeletedIds,
+      ...Object.entries(nextApiMeta).filter(([, m]) => m.explicit === true).map(([id]) => id),
+    ]);
+    const apiTombs = markMissingTombstones(nextApiMeta, seenApiIds, undefined, FORBIDDEN_APIKEY_PROVIDER_RE, {
+      explicitDeletedIds: explicitApiAll,
+      guardImplicitDeletion: unifiedConfigActive,
+    });
     if (apiTombs.dirty) dirty = true;
-    for (const [providerId, updatedAt] of apiTombs.ids) {
-      apiKeyProviders.push({ providerId, displayName: "", baseUrl: "", enabled: false, models: [], updatedAt, deleted: true });
+    for (const [providerId, updatedAt, explicit] of apiTombs.ids) {
+      apiKeyProviders.push({
+        providerId, displayName: "", baseUrl: "", enabled: false, models: [], updatedAt, deleted: true,
+        ...(explicit ? { explicit: true } : {}),
+      } as SyncedApiKeyProviderItem);
     }
 
     for (const [serviceId, entry] of mcpEntries.entries()) {
@@ -295,13 +332,25 @@ export function exportCredentialSyncEnvelope(dataDir: string, sourceMachineId: s
       mcpSecrets.push({ serviceId, secretPayload: shareable, updatedAt: updatedAt! });
     }
 
-    const mcpTombs = markMissingTombstones(nextMcpMeta, seenMcpIds, localStdioIds);
+    const explicitMcpDeletedIds = new Set<string>(
+      Object.entries(nextMcpMeta).filter(([, m]) => m.explicit === true).map(([id]) => id),
+    );
+    const mcpTombs = markMissingTombstones(nextMcpMeta, seenMcpIds, localStdioIds, FORBIDDEN_CREDENTIAL_ID_RE, {
+      explicitDeletedIds: explicitMcpDeletedIds,
+      guardImplicitDeletion: unifiedConfigActive,
+    });
     if (mcpTombs.dirty) dirty = true;
-    for (const [serviceId, updatedAt] of mcpTombs.ids) {
-      mcpSecrets.push({ serviceId, updatedAt, deleted: true });
+    for (const [serviceId, updatedAt, explicit] of mcpTombs.ids) {
+      mcpSecrets.push({ serviceId, updatedAt, deleted: true, ...(explicit ? { explicit: true } : {}) });
+    }
+    const skippedTotal = apiTombs.skippedImplicitDeletions + mcpTombs.skippedImplicitDeletions;
+    if (skippedTotal > 0) {
+      console.warn(
+        `[credential-sync] 隐式删除保护已跳过 ${skippedTotal} 条凭据 tombstone 合成（apiKeys=${apiTombs.skippedImplicitDeletions}, mcp=${mcpTombs.skippedImplicitDeletions}）`,
+      );
     }
 
-    const remoteServices = exportRemoteMcpServices(dataDir, syncRec, localStdioIds, overrides);
+    const remoteServices = exportRemoteMcpServices(dataDir, syncRec, localStdioIds, overrides, unifiedConfigActive);
     return {
       ...(dirty ? { nextState: { version: 1, apiKeyProviders: nextApiMeta, mcpSecrets: nextMcpMeta } } : {}),
       value: {
@@ -321,6 +370,7 @@ function exportRemoteMcpServices(
   syncRec: McpRemoteSyncRecord,
   localStdioIds: ReadonlySet<string>,
   overrides = readMcpOverrides(dataDir),
+  guardImplicitDeletion = isUnifiedConfigInitialized(dataDir),
 ): SyncedMcpRemoteServiceItem[] {
   if (!syncRec.localCatalog.length && !overrides.services.length && !Object.keys(syncRec.remoteMeta).length) {
     return [];
@@ -393,13 +443,33 @@ function exportRemoteMcpServices(
       }
       out.push({ ...payload, updatedAt: updatedAt! });
     }
+    const liveUnseenRemoteCount = Object.entries(nextMeta).filter(
+      ([id, meta]) => !meta.deleted && !meta.explicit && !seenIds.has(id) && !localStdioIds.has(id) && !FORBIDDEN_CREDENTIAL_ID_RE.test(id),
+    ).length;
+    const blockImplicitRemote = guardImplicitDeletion || (seenIds.size === 0 && liveUnseenRemoteCount > 0);
+    let skippedImplicitRemote = 0;
     for (const [id, meta] of Object.entries(nextMeta)) {
       if (seenIds.has(id) || localStdioIds.has(id) || FORBIDDEN_CREDENTIAL_ID_RE.test(id)) continue;
-      if (!meta.deleted) {
-        nextMeta[id] = { updatedAt: nextMonotonicIso(meta.updatedAt), deleted: true };
-        dirty = true;
+      if (meta.deleted) {
+        out.push({ serviceId: id, updatedAt: meta.updatedAt, deleted: true, ...(meta.explicit ? { explicit: true } : {}) });
+        continue;
       }
+      if (meta.explicit) {
+        nextMeta[id] = { updatedAt: nextMonotonicIso(meta.updatedAt), deleted: true, explicit: true };
+        dirty = true;
+        out.push({ serviceId: id, updatedAt: nextMeta[id].updatedAt, deleted: true, explicit: true });
+        continue;
+      }
+      if (blockImplicitRemote) {
+        skippedImplicitRemote += 1;
+        continue;
+      }
+      nextMeta[id] = { updatedAt: nextMonotonicIso(meta.updatedAt), deleted: true };
+      dirty = true;
       out.push({ serviceId: id, updatedAt: nextMeta[id].updatedAt, deleted: true });
+    }
+    if (skippedImplicitRemote > 0) {
+      console.warn(`[credential-sync] 隐式删除保护已跳过 ${skippedImplicitRemote} 条远端 MCP 服务 tombstone 合成`);
     }
     return { ...(dirty ? { next: { ...current, remoteMeta: nextMeta } } : {}), value: out };
   });
@@ -850,6 +920,25 @@ function afterLocalMerge(ctx: CredentialSyncContext, result: CredentialSyncMerge
   }
 }
 
+function downgradeOutboundEnvelope(
+  env: Omit<CredentialSyncEnvelope, "mcpRemoteServices"> & { mcpRemoteServices?: SyncedMcpRemoteServiceItem[] },
+  opts: { legacyApiKeys: boolean; extItems?: SyncedApiKeyProviderItem[] },
+) {
+  const stripExp = <T extends Record<string, unknown>>(items: readonly T[]): T[] =>
+    items.map((it) => ("explicit" in it ? (({ explicit: _e, ...rest }) => rest as T)(it) : it));
+  const apiSource = opts.legacyApiKeys && opts.extItems?.length ? opts.extItems : env.apiKeyProviders;
+  return {
+    ...env,
+    apiKeyProviders: opts.legacyApiKeys
+      ? stripApiKeyProvidersToLegacy9Fields(apiSource)
+      : (stripExp(env.apiKeyProviders as unknown as Record<string, unknown>[]) as unknown as SyncedApiKeyProviderItem[]),
+    mcpSecrets: stripExp(env.mcpSecrets as unknown as Record<string, unknown>[]) as unknown as SyncedMcpSecretItem[],
+    ...(env.mcpRemoteServices
+      ? { mcpRemoteServices: stripExp(env.mcpRemoteServices as unknown as Record<string, unknown>[]) as unknown as SyncedMcpRemoteServiceItem[] }
+      : {}),
+  };
+}
+
 export async function syncCredentialsWithPeers(
   ctx: CredentialSyncContext,
   opts: CredentialSyncPeerOptions = {},
@@ -875,11 +964,16 @@ export async function syncCredentialsWithPeers(
         let pushed: CredentialSyncMergeResult | undefined;
         let pulled: CredentialSyncMergeResult | undefined;
         if (direction !== "pull" && localEnvelope) {
+          const hasExplicitFlag =
+            localEnvelope.apiKeyProviders.some((i) => (i as { explicit?: boolean }).explicit === true) ||
+            localEnvelope.mcpSecrets.some((i) => i.explicit === true) ||
+            Boolean(localEnvelope.mcpRemoteServices?.some((i) => i.explicit === true));
           const hasApiExt = hasExtendedApiKeySyncFields(localEnvelope.apiKeyProviders);
           let sentEnvelope: Omit<CredentialSyncEnvelope, "mcpRemoteServices"> & {
             mcpRemoteServices?: SyncedMcpRemoteServiceItem[];
           } = localEnvelope;
           let usedLegacyApiKeys = false;
+          let strippedExplicit = false;
           const postEnvelope = (payload: unknown, backoff: boolean) =>
             bridge.fetch(peer, CREDENTIAL_SYNC_PATH, {
               method: "POST",
@@ -895,20 +989,16 @@ export async function syncCredentialsWithPeers(
               const { mcpRemoteServices: _ignored, ...noRemote } = sentEnvelope;
               sentEnvelope = noRemote;
               res = await postEnvelope(sentEnvelope, false);
-              if (!res.ok && res.status === 400 && hasApiExt && !usedLegacyApiKeys) {
-                usedLegacyApiKeys = true;
-                sentEnvelope = {
-                  ...sentEnvelope,
-                  apiKeyProviders: stripApiKeyProvidersToLegacy9Fields(sentEnvelope.apiKeyProviders),
-                };
+              if (!res.ok && res.status === 400 && (hasApiExt || hasExplicitFlag) && !usedLegacyApiKeys) {
+                usedLegacyApiKeys = hasApiExt;
+                strippedExplicit = true;
+                sentEnvelope = downgradeOutboundEnvelope(sentEnvelope, { legacyApiKeys: hasApiExt });
                 res = await postEnvelope(sentEnvelope, false);
               }
-            } else if (hasApiExt && !usedLegacyApiKeys) {
-              usedLegacyApiKeys = true;
-              sentEnvelope = {
-                ...sentEnvelope,
-                apiKeyProviders: stripApiKeyProvidersToLegacy9Fields(sentEnvelope.apiKeyProviders),
-              };
+            } else if ((hasApiExt || hasExplicitFlag) && !usedLegacyApiKeys) {
+              usedLegacyApiKeys = hasApiExt;
+              strippedExplicit = true;
+              sentEnvelope = downgradeOutboundEnvelope(sentEnvelope, { legacyApiKeys: hasApiExt });
               res = await postEnvelope(sentEnvelope, false);
             } else {
               const { detail } = parseErrorPayloadText(errText);
@@ -917,26 +1007,16 @@ export async function syncCredentialsWithPeers(
           }
           if (!res.ok) throw new Error(`HTTP ${res.status} on push`);
           pushed = (await res.json()) as CredentialSyncMergeResult;
-          if (hasApiExt && !usedLegacyApiKeys && pushed.rejected > 0) {
+          if (((hasApiExt && !usedLegacyApiKeys) || (hasExplicitFlag && !strippedExplicit)) && pushed.rejected > 0) {
             usedLegacyApiKeys = true;
-            const extItems = sentEnvelope.apiKeyProviders.filter((item) =>
-              hasExtendedApiKeySyncFields([item]),
-            );
-            const downgraded = {
-              ...sentEnvelope,
-              apiKeyProviders: stripApiKeyProvidersToLegacy9Fields(
-                extItems.length > 0 ? extItems : sentEnvelope.apiKeyProviders,
-              ),
-            };
+            strippedExplicit = true;
+            const extItems = hasApiExt ? sentEnvelope.apiKeyProviders.filter((item) => hasExtendedApiKeySyncFields([item])) : [];
+            const downgraded = downgradeOutboundEnvelope(sentEnvelope, { legacyApiKeys: hasApiExt, extItems });
             const retryRes = await postEnvelope(downgraded, false);
             if (!retryRes.ok) {
               const retryErrText = await retryRes.text().catch(() => "");
               const { detail } = parseErrorPayloadText(retryErrText);
-              throw new Error(
-                detail
-                  ? `HTTP ${retryRes.status} on push retry: ${detail}`
-                  : `HTTP ${retryRes.status} on push retry`,
-              );
+              throw new Error(detail ? `HTTP ${retryRes.status} on push retry: ${detail}` : `HTTP ${retryRes.status} on push retry`);
             }
             const retryPushed = (await retryRes.json()) as CredentialSyncMergeResult;
             const appliedMcpServices = (pushed.appliedMcpServices ?? 0) + (retryPushed.appliedMcpServices ?? 0);
@@ -1039,11 +1119,8 @@ export function createCredentialSyncHandler(
     })
       .then((result) => {
         for (const peerRes of result.results) {
-          if (peerRes.ok) {
-            pendingRetryPeers.delete(peerRes.nodeId);
-          } else {
-            pendingRetryPeers.add(peerRes.nodeId);
-          }
+          if (peerRes.ok) pendingRetryPeers.delete(peerRes.nodeId);
+          else pendingRetryPeers.add(peerRes.nodeId);
         }
         return result;
       })
@@ -1053,10 +1130,7 @@ export function createCredentialSyncHandler(
           const next = pendingFollowup;
           pendingFollowup = null;
           void runSync(next.direction, { respectBackoff: next.respectBackoff }).catch((err) => {
-            console.warn(
-              "[CredentialSync] 尾部补推同步失败:",
-              redactSecrets(err instanceof Error ? err.message : String(err)),
-            );
+            console.warn("[CredentialSync] 尾部补推同步失败:", redactSecrets(err instanceof Error ? err.message : String(err)));
           });
         }
       });
@@ -1066,10 +1140,7 @@ export function createCredentialSyncHandler(
     if (stopped || ctx.closing || isReadOnlyMachine(ctx.dir)) return;
     if (!info.wasBackedOff && !pendingRetryPeers.has(nodeId)) return;
     void runSync("both", { respectBackoff: true }).catch((err) => {
-      console.warn(
-        "[CredentialSync] 节点上线补推同步失败:",
-        redactSecrets(err instanceof Error ? err.message : String(err)),
-      );
+      console.warn("[CredentialSync] 节点上线补推同步失败:", redactSecrets(err instanceof Error ? err.message : String(err)));
     });
   });
   const pushTrigger: PushTrigger = async (event) => {
@@ -1110,10 +1181,7 @@ export function createCredentialSyncHandler(
       timer = setInterval(() => {
         if (ctx.closing) return;
         void runSync("both", { respectBackoff: true }).catch((err) => {
-          console.warn(
-            "[CredentialSync] 定时对账同步失败:",
-            redactSecrets(err instanceof Error ? err.message : String(err)),
-          );
+          console.warn("[CredentialSync] 定时对账同步失败:", redactSecrets(err instanceof Error ? err.message : String(err)));
         });
       }, opts.intervalMs ?? DEFAULT_CREDENTIAL_SYNC_INTERVAL_MS);
       timer.unref?.();
@@ -1125,10 +1193,7 @@ export function createCredentialSyncHandler(
       pendingRetryPeers.clear();
       offPeerOnline();
       activePushTriggers.delete(pushTrigger);
-      if (timer) {
-        clearInterval(timer);
-        timer = undefined;
-      }
+      if (timer) { clearInterval(timer); timer = undefined; }
     },
   };
 }

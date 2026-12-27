@@ -1,7 +1,7 @@
 import type { ProjectRecord } from "../../shared/protocol";
 
 export const PROJECT_ASSISTANT_RECIPE_MARKER = "[syn-role:project-assistant]";
-export const PROJECT_ASSISTANT_MANAGED_BEGIN = "<!-- SYN-ASSISTANT-MANAGED:BEGIN (v2) -->";
+export const PROJECT_ASSISTANT_MANAGED_BEGIN = "<!-- SYN-ASSISTANT-MANAGED:BEGIN (v3) -->";
 export const PROJECT_ASSISTANT_MANAGED_END = "<!-- SYN-ASSISTANT-MANAGED:END -->";
 
 export type ProjectAssistantRecipeSyncMode =
@@ -115,9 +115,37 @@ function isStandardManagedV2Lines(rawLines: readonly string[]): boolean {
   return true;
 }
 
+const V3_WAKE_LINE =
+  "- 唤醒原则：仅在每日晨报取材、晨报拍板承接、讨论组正式拍板派发或用户本人主动发消息时工作；不主动打扰。";
+const V3_MEMORY_LINE =
+  "- 记忆与交接：沿用 8 KiB 薄记忆本、自动压缩与 2 小时空闲自动交接（仅整理自身会话），只留结论、卡点与证据路径。";
+const V3_PLAN_LINE_RE =
+  /^2\. \*\*按需读项目计划与待办\*\*：涉及当前计划、待办或最近交接时调用 `get_project_harness_plan\(\{ projectId: "[a-zA-Z0-9_.:-]+" \}\)`，不凭旧记忆猜进度。$/;
+const V3_EXACT_LINES: ReadonlyMap<number, string> = new Map([
+  [0, ROLE_MARKER_LINE],
+  [3, V3_WAKE_LINE],
+  [4, V3_MEMORY_LINE],
+  [5, ""],
+  [6, "## 项目助手专属职责"],
+  [7, "1. **未授权禁止主动派工，授权内可以分工**：严禁未经用户/老板授权擅自开启新任务；授权内可拆解分工给子代理（子代理权限严格不超过当前主管）。"],
+  [9, "3. **派发与正式文档边界**：收到晨报拍板承接或讨论组派发（`[讨论组拍板派发]`）时，仅执行已拍板交办项；不代写知识库《总览.md》《项目卡-*.md》《最近动态.md》中的正式拍板结论。"],
+]);
+
+function isStandardManagedV3Lines(rawLines: readonly string[]): boolean {
+  const lines = trimBlankEdgeLines(rawLines).map((line) => line.trim());
+  if (lines.length !== 10) return false;
+  if (!BIND_PROJECT_LINE_RE.test(lines[1]!)) return false;
+  if (!PROJECT_CWD_LINE_RE.test(lines[2]!)) return false;
+  if (!V3_PLAN_LINE_RE.test(lines[8]!)) return false;
+  for (const [idx, expected] of V3_EXACT_LINES) {
+    if (lines[idx] !== expected) return false;
+  }
+  return true;
+}
+
 function isKnownStandardManagedBody(innerBody: string): boolean {
   const lines = innerBody.replace(/\r\n/g, "\n").split("\n");
-  return isStandardLegacyV1Lines(lines) || isStandardManagedV2Lines(lines);
+  return isStandardLegacyV1Lines(lines) || isStandardManagedV2Lines(lines) || isStandardManagedV3Lines(lines);
 }
 
 function findStrictLegacyV1Range(normalizedExisting: string): { startOffset: number; endOffset: number } | null {
@@ -161,25 +189,25 @@ function normalizeManagedBlock(nextManaged: string): string {
   return [PROJECT_ASSISTANT_MANAGED_BEGIN, normalized, PROJECT_ASSISTANT_MANAGED_END].join("\n");
 }
 
-/** Build the managed generic section for a project assistant recipe (v2). */
+/**
+ * Build the lean Layer-4 managed section for a project assistant recipe (v3).
+ * Global baseline rules & workflow procedures live in Layer 2/3 and are NOT duplicated here.
+ */
 export function buildProjectAssistantManagedSection(
   project: Pick<ProjectRecord, "projectId" | "name" | "cwd">,
 ): string {
   return [
     PROJECT_ASSISTANT_MANAGED_BEGIN,
-    `- 角色标识：\`${PROJECT_ASSISTANT_RECIPE_MARKER}\``,
+    ROLE_MARKER_LINE,
     `- 绑定项目：${project.name}（\`${project.projectId}\`）`,
     `- 项目根目录：\`${project.cwd}\``,
-    "- 唤醒原则：仅在每日晨报取材、讨论组正式拍板派发或用户本人主动发消息时工作；不主动打扰。",
-    "- 记忆与交接：沿用现有 8 KiB 薄记忆本、自动压缩与 2 小时空闲自动交接能力（仅整理自身会话）。",
+    V3_WAKE_LINE,
+    V3_MEMORY_LINE,
     "",
-    "## 严守边界与协作纪律",
-    DELEGATION_BOUNDARY,
-    `2. **按需读对项目计划与待办**：涉及当前计划、总纲定位、待办清单或最近交接时，按需调用只读工具 \`get_project_harness_plan({ projectId: "${project.projectId}" })\`，严禁凭旧记忆猜进度。`,
-    "3. **读全本人原话与执行「以最新想法为准」**：涉及历史要求、临时改口或超过 500 字的用户消息，必须按 `threadId` / `itemId` 调用 `read_thread({ threadId, userOnly: true })` 回跳读取完整本人原话；同一议题前后变化时一律执行「以最新想法为准」。",
-    "4. **讨论组派发边界与禁止代写正式决定**：收到讨论组派发（`[讨论组拍板派发]`）时，仅执行已拍板且明确交办的部分；方向认可、待拍板与仅建议条目严格只读参考，严禁越界开工；不得擅自修改《总览.md》《项目卡-*.md》《最近动态.md》中的正式拍板/授权结论。",
-    "5. **调查与证据纪律**：必须区分“普通对话 / 已归档对话 / 文件与测试实态 / 失败教训与被否决方案”，所有结论与完成汇报以真实运行与文件证据为准。",
-    ...PROJECT_ASSISTANT_DELEGATION_LINES,
+    "## 项目助手专属职责",
+    "1. **未授权禁止主动派工，授权内可以分工**：严禁未经用户/老板授权擅自开启新任务；授权内可拆解分工给子代理（子代理权限严格不超过当前主管）。",
+    `2. **按需读项目计划与原话证据**：涉及当前计划、待办或最近交接时调用 \`get_project_harness_plan({ projectId: "${project.projectId}" })\`，核查本人原话或长消息按 \`itemId\` 回读，不凭旧记忆猜进度。`,
+    "3. **派发边界与禁止代写正式决定**：收到晨报拍板承接或讨论组派发（`[讨论组拍板派发]`）时，仅执行已拍板交办项；禁止代写正式决定（不代写知识库《总览.md》《项目卡-*.md》《最近动态.md》中的正式拍板结论）。",
     PROJECT_ASSISTANT_MANAGED_END,
   ].join("\n");
 }

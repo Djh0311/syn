@@ -3,6 +3,7 @@ import { isRow, type Row } from "../infra/gateway/storage";
 import {
   ApiKeyProviderVerifyInput,
   ApiKeyProviderVerifyResult,
+  PURE_LABOR_POOL_PROVIDER_ID,
   isApiKeyModelEnabled,
 } from "../shared/contracts/apiKeyProviders";
 import {
@@ -20,6 +21,10 @@ import {
   maskProviderText,
   normalizeAndValidateProviderBaseUrl,
 } from "./apiKeyProviderProxy";
+import {
+  assertCandidatePaidAllowed,
+  type ManualSelectedApiKeyTarget,
+} from "./paidBillingGate";
 import { registerAccountSecrets } from "./mcpVault";
 
 const DEFAULT_VERIFY_PROBE_TIMEOUT_MS = 45_000;
@@ -198,7 +203,12 @@ async function executeSingleBlindProbe(params: {
 export async function verifyApiKeyProviderModels(
   dataDir: string,
   rawInput: ApiKeyProviderVerifyInput | unknown,
-  opts?: { fetchImpl?: typeof fetch; timeoutMs?: number },
+  opts?: {
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+    manualSelectedTarget?: ManualSelectedApiKeyTarget;
+    ownerManualVerify?: boolean;
+  },
 ): Promise<ApiKeyProviderVerifyResult> {
   const input = ApiKeyProviderVerifyInput.parse(rawInput);
   const normProviderId = input.providerId.trim().toLowerCase();
@@ -225,6 +235,7 @@ export async function verifyApiKeyProviderModels(
   }
 
   let chosenSecret: string | undefined;
+  let chosenKeyId: string | undefined;
   if (input.keyId?.trim()) {
     const wantedKeyId = input.keyId.trim();
     const hit = entries.find((e) => e.id === wantedKeyId);
@@ -232,17 +243,40 @@ export async function verifyApiKeyProviderModels(
       throw httpErr(`未找到指定的密钥 ID: ${wantedKeyId}`, 404, "key_not_found");
     }
     chosenSecret = hit.apiKey;
+    chosenKeyId = hit.id;
   } else if (provider.keys?.length && entries.length > 0) {
     const byId = new Map(entries.map((e) => [e.id, e.apiKey]));
     const activePub =
       provider.keys.find((k) => k.enabled && !k.skipReason && byId.has(k.id)) ??
       provider.keys.find((k) => k.enabled && byId.has(k.id));
     chosenSecret = (activePub ? byId.get(activePub.id) : undefined) ?? entries[0]?.apiKey;
+    chosenKeyId = activePub && byId.has(activePub.id) ? activePub.id : entries[0]?.id;
   } else {
     chosenSecret = entries[0]?.apiKey;
+    chosenKeyId = entries[0]?.id ?? (provider.hasApiKey ? undefined : "keyless");
   }
 
   const keyHint = chosenSecret ? maskKeyHint(chosenSecret) : undefined;
+  const effectiveManualSelectedTarget: ManualSelectedApiKeyTarget | undefined =
+    opts?.manualSelectedTarget ??
+    (opts?.ownerManualVerify === true && normProviderId !== PURE_LABOR_POOL_PROVIDER_ID
+      ? {
+          providerId: normProviderId,
+          upstreamModelId: modelId,
+          ...(chosenKeyId ? { keyId: chosenKeyId } : {}),
+        }
+      : undefined);
+  assertCandidatePaidAllowed({
+    provider,
+    upstreamModelId: modelId,
+    apiKey: chosenSecret,
+    keyId: chosenKeyId,
+    explicitPaidConsent: input.allowPaid === true,
+    ...(effectiveManualSelectedTarget ? { manualSelectedTarget: effectiveManualSelectedTarget } : {}),
+    isFallbackCandidate: false,
+    isAutoRouted: !effectiveManualSelectedTarget,
+  });
+
   const mergedProbes = mergeModelBlindProbes(input.customProbes);
   const selectedProbes = input.probeIds?.length
     ? input.probeIds

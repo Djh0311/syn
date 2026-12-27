@@ -6,16 +6,21 @@ export interface PermissionOptionChoice {
   description?: string;
 }
 
-const PERMISSION_OPTION_ID_RE = /^(?:mode|session[_-]?mode|permission(?:[_-]?mode)?|approval(?:[_-]?mode|[_-]?policy)?|autonomy(?:[_-]?mode)?|sandbox(?:[_-]?mode)?)$/i;
+const PERMISSION_OPTION_ID_RE = /^(?:mode|session[_-]?mode|permission(?:[_-]?mode)?|approval(?:[_-]?mode|[_-]?policy)?|autonomy(?:[_-]?(?:mode|level))?|sandbox(?:[_-]?mode)?)$/i;
 
 const PERMISSION_TOKEN_SET = new Set([
   "default",
+  "normal",
+  "spec",
   "ask",
   "manual",
   "prompt",
   "accept-edits",
   "acceptedits",
   "auto",
+  "auto-low",
+  "auto-medium",
+  "auto-high",
   "auto-edit",
   "auto-approve",
   "smart",
@@ -139,12 +144,14 @@ export function translateSynPermissionToAgentValue(
       "danger-full-access",
       "agent-full-access",
       "full-access",
+      "auto-high",
       "yolo",
       "dont-ask",
       "dontask",
       "never",
       "full-auto",
       "auto",
+      "auto-medium",
       "smart",
       "accept-edits",
       "acceptedits",
@@ -155,6 +162,8 @@ export function translateSynPermissionToAgentValue(
     auto: [
       "accept-edits",
       "acceptedits",
+      "auto-medium",
+      "auto-low",
       "auto-edit",
       "auto",
       "smart",
@@ -164,8 +173,8 @@ export function translateSynPermissionToAgentValue(
       "default",
     ],
     ask: askIsReadOnly
-      ? ["default", "manual", "prompt", "on-request", "untrusted", "accept-edits", "acceptedits", "ask"]
-      : ["default", "ask", "manual", "prompt", "on-request", "untrusted", "accept-edits", "acceptedits", "read-only", "readonly"],
+      ? ["default", "normal", "manual", "prompt", "on-request", "untrusted", "accept-edits", "acceptedits", "ask"]
+      : ["default", "normal", "ask", "manual", "prompt", "on-request", "untrusted", "accept-edits", "acceptedits", "read-only", "readonly"],
   };
 
   for (const candidate of preferenceOrder[synMode]) {
@@ -177,7 +186,7 @@ export function translateSynPermissionToAgentValue(
 
 export function isFullPermissionValue(value?: string) {
   return ["agent-full-access", "danger-full-access", "full-access", "bypass", "bypass-permissions",
-    "bypasspermissions", "dangerously-skip-permissions", "yolo"].includes(normalizeToken(value ?? ""));
+    "bypasspermissions", "dangerously-skip-permissions", "auto-high", "yolo"].includes(normalizeToken(value ?? ""));
 }
 
 export function nativePermissionHint(mode: PermissionMode, options?: readonly AcpConfigOption[]) {

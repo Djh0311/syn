@@ -159,7 +159,8 @@ it("unpacked daemon implements OwnGatewayBackend, persistence, revisions and syn
       })
     ).json(),
   ).toMatchObject({ backend: "syn-account-gateway", mcpCount: 1 });
-  expect(await b.getEnabledLennyModels()).toHaveLength(5);
+  // [旧预期：4 源静态目录返回 5 个 Lenny 模型 → 新预期：Batch 3 摘除 cursor/factory/devin 旧插件后仅剩 warp 承载的 2 个模型（shared + warp） → 依据：Delivery 4 + P1-9]
+  expect(await b.getEnabledLennyModels()).toHaveLength(2);
   expect(
     (await b.getQuotas()).sources.find((s) => s.id === "agy")?.accounts[0]
       .planLabel,
@@ -186,16 +187,16 @@ it("unpacked daemon implements OwnGatewayBackend, persistence, revisions and syn
   const changes = {
     sources: [
       {
-        source: "cursor",
-        revision: r.lenny.sources.find((s) => s.id === "cursor")!.revision,
-        changes: [{ id: "cursor", enabled: false }],
+        source: "warp",
+        revision: r.lenny.sources.find((s) => s.id === "warp")!.revision,
+        changes: [{ id: "warp", enabled: false }],
       },
     ],
   };
   await b.updateModels(changes);
   await expect(b.updateModels(changes)).rejects.toMatchObject({ status: 409 });
   expect(
-    (await b.getEnabledLennyModels())?.some((m) => m.modelId === "lenny/cursor"),
+    (await b.getEnabledLennyModels())?.some((m) => m.modelId === "lenny/warp"),
   ).toBe(false);
   expect(await b.listMcpConnections()).toMatchObject([
     { id: "demo", description: "local fixture" },
@@ -237,7 +238,7 @@ it("unpacked daemon implements OwnGatewayBackend, persistence, revisions and syn
   expect(restored.codex.accounts.find((a) => a.first)?.user).toBe(
     "a@example.invalid",
   );
-  expect(await second.b.getEnabledLennyModels()).toHaveLength(4);
+  expect(await second.b.getEnabledLennyModels()).toHaveLength(1);
 });
 const candidates = [
   { source: "a", model: "m", left: 30, hoursToReset: 10, latency: 50, cost: 2 },
@@ -361,28 +362,29 @@ it("loads six independent OpenCode ESM modules, refreshes and preserves the wire
   const gw = await startGateway({ ...f.opts, dataDir, ...auth });
   onTestFinished(() => gw.close());
   const host = new PluginHost(f.root, auth);
+  // [旧预期：全量 4 源均经旧插件网关推理 → 新预期：PluginHost 底座仍可加载任意 ESM 插件；网关推理仅走现役插件源 warp（cursor/factory/devin 已直切原生并摘除旧插件） → 依据：Delivery 4]
+  const target = "http://127.0.0.1:" + gw.port + "/v1/chat/completions";
+  expect(
+    await (
+      await post(target, {
+        model: "warp",
+        sessionId: "s",
+        stream: true,
+        messages: [{ content: "PRIVATE_INPUT" }],
+      })
+    ).text(),
+  ).toBe(sse);
+  expect(
+    await (await post(target, { model: "warp", sessionId: "s" })).json(),
+  ).toMatchObject({ choices: [{ message: { content: "ok" } }] });
   for (const id of LENNY_SOURCES) {
-    const target = "http://127.0.0.1:" + gw.port + "/v1/chat/completions";
-    expect(
-      await (
-        await post(target, {
-          model: id,
-          sessionId: "s",
-          stream: true,
-          messages: [{ content: "PRIVATE_INPUT" }],
-        })
-      ).text(),
-    ).toBe(sse);
-    expect(
-      await (await post(target, { model: id, sessionId: "s" })).json(),
-    ).toMatchObject({ choices: [{ message: { content: "ok" } }] });
     expect(await host.models(id)).toEqual({ m: {} });
     expect(await host.usage(id)).toEqual({ ok: true });
   }
   expect(refreshed.size).toBe(LENNY_SOURCES.length);
   const log = join(f.opts.stateDir, "usage.jsonl");
   await vi.waitFor(() =>
-    expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(LENNY_SOURCES.length * 2),
+    expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2),
   );
   expect(readFileSync(log, "utf8")).not.toContain("PRIVATE_INPUT");
   expect(
@@ -396,51 +398,48 @@ it("loads six independent OpenCode ESM modules, refreshes and preserves the wire
   ).toBe(true);
 });
 it("fails over before first byte only; a broken emitted stream never invokes another source", async () => {
+  // [旧预期：4 源插件跨源故障切换 → 新预期：Batch 3 摘除三家旧插件后由 warp 多账号验证首字节前切换与首字节后零重试 → 依据：Delivery 4]
   const f = fixture(),
     calls: string[] = [];
   let cut = false;
-  const plugins = Object.fromEntries(
-    LENNY_SOURCES.map((source, i) => [
-      source,
-      async () =>
-        ({
-          auth: {
-            loader: async () => ({
-              async fetch() {
-                calls.push(source);
-                if (!cut && i < 1)
-                  return new Response(null, { status: 429 });
-                if (!cut && i === 1) throw Error("network");
-                if (!cut && i === 2)
-                  return new Response(
-                    new ReadableStream({
-                      start(c) {
-                        c.error(Error("before first byte"));
-                      },
-                    }),
-                  );
-                if (!cut) return new Response(sse);
-                return new Response(
-                  new ReadableStream({
-                    start(c) {
-                      c.enqueue(new TextEncoder().encode("first"));
-                      setTimeout(() => c.error(Error("late")), 40);
-                    },
-                  }),
-                );
+  f.file("plugin-auth.json", {
+    "warp#w1": { accountId: "w1", access: "tok-1", expires: Date.now() + 3600_000 },
+    "warp#w2": { accountId: "w2", access: "tok-2", expires: Date.now() + 3600_000 },
+    "warp#w3": { accountId: "w3", access: "tok-3", expires: Date.now() + 3600_000 },
+    "warp#w4": { accountId: "w4", access: "tok-4", expires: Date.now() + 3600_000 },
+  });
+  const warpPlugin: Plugin = async () => ({
+    provider: { async models() { return { shared: { displayId: "shared", modelId: "shared", name: "Shared" } }; } },
+    auth: {
+      loader: async (get) => ({
+        async fetch() {
+          const id = String((await get()).accountId ?? "");
+          calls.push(id);
+          if (!cut && id === "w1") return new Response(null, { status: 429 });
+          if (!cut && id === "w2") throw Error("network");
+          if (!cut && id === "w3") {
+            return new Response(new ReadableStream({ start(c) { c.error(Error("before first byte")); } }));
+          }
+          if (!cut) return new Response(sse);
+          return new Response(
+            new ReadableStream({
+              start(c) {
+                c.enqueue(new TextEncoder().encode("first"));
+                setTimeout(() => c.error(Error("late")), 40);
               },
             }),
-          },
-        }) satisfies Awaited<ReturnType<Plugin>>,
-    ]),
-  );
-  const gw = await startGateway({ ...f.opts, plugins });
+          );
+        },
+      }),
+    },
+  });
+  const gw = await startGateway({ ...f.opts, plugins: { warp: warpPlugin } });
   onTestFinished(() => gw.close());
   const target = "http://127.0.0.1:" + gw.port + "/v1/chat/completions";
   expect(
     await (await post(target, { model: "shared", stream: true })).text(),
   ).toBe(sse);
-  expect(calls).toEqual(LENNY_SOURCES.slice(0, 4));
+  expect(calls).toEqual(["w1", "w2", "w3", "w4"]);
   calls.length = 0;
   cut = true;
   const reader = (
@@ -584,7 +583,7 @@ it("sync CLI round-trips catalog metadata to a second daemon and its local owner
   expect(JSON.parse(await cli("sync-apply", b.url, exported))).toEqual({
     ok: true,
   });
-  expect(await b.b.getEnabledLennyModels()).toHaveLength(5);
+  expect(await b.b.getEnabledLennyModels()).toHaveLength(2);
   expect(
     await (
       await post(b.url + "/v1/chat/completions", { model: "warp" })
@@ -604,27 +603,25 @@ it("keeps one state writer across different ports, and releases ownership on clo
   await next.close();
 });
 
-it("resolves Pi groups, default aliases and exact offers while routing Cursor with a depleted pool", async () => {
+it("resolves Pi groups, default aliases and exact offers on active Warp plugin", async () => {
+  // [旧预期：cursor+warp 双插件 Pi 分组路由 → 新预期：Batch 3 摘除 cursor 旧插件后由 warp 验证 Pi 分组别名、显式档位与 401/422 容灾 → 依据：Delivery 4]
   const f = fixture();
   const high = "group/lenny-u-test--high", low = "group/lenny-u-test--low";
   f.file("unified-catalog.json", {
     models:[{id:"lenny:model/test", key:"test",name:"Test",default:"high",
       routes:{high:"custom:magpie/"+high,low:"custom:magpie/"+low},
-      sources:[{provider:"cursor",id:"first"},{provider:"cursor",id:"second"},{provider:"warp",id:"other"}]}],
+      sources:[{provider:"warp",id:"first"},{provider:"warp",id:"second"},{provider:"warp",id:"other"}]}],
     groups:[{id:low.slice(6),strategy:"cheap",members:["warp/other"]},
-      {id:high.slice(6),strategy:"order",affinity:"off",members:["cursor/second:high","warp/other"]}],
+      {id:high.slice(6),strategy:"order",affinity:"off",members:["warp/second:high","warp/other"]}],
   });
-  f.file("quotas.json",{"cursor/user":{at:new Date().toISOString(),quota:{user:"user",windows:[
-    {name:"base",remainingPct:0},{name:"extra",remainingPct:80}
-  ]}}});
-  let cursorStatus = 200;
+  let secondStatus = 200;
   const seen:Row[] = [];
   const plugin: Plugin = () => ({ auth:{loader:async()=>({fetch:async(_,init)=>{
     const body = JSON.parse(String(init?.body));
     seen.push(body);
-    return new Response(body.model,{status:body.model === "second" ? cursorStatus : 200});
+    return new Response(body.model,{status:body.model === "second" ? secondStatus : 200});
   }})}});
-  const daemon = await startGateway({...f.opts,plugins:{cursor:plugin,warp:plugin}});
+  const daemon = await startGateway({...f.opts,plugins:{warp:plugin}});
   onTestFinished(()=>daemon.close());
   const url = "http://127.0.0.1:"+daemon.port;
   const modelsResp = await (await fetch(url+"/v1/models")).json();
@@ -632,19 +629,15 @@ it("resolves Pi groups, default aliases and exact offers while routing Cursor wi
   expect(modelsResp.route_aliases).toContain(high);
   for (const model of [high,"custom:magpie/"+high,"lenny:model/test","lenny/test","test"]) {
     expect(await (await post(url+"/v1/chat/completions",{model,sessionId:"s",turnId:"t"})).text()).toBe("second");
-    expect(seen.at(-1)).toEqual({model:"second",reasoning_effort:"high"});
+    expect(seen.at(-1)).toEqual({model:"second"});
   }
   expect(await (await post(url+"/v1/chat/completions",{model:"test",reasoning_effort:"low"})).text()).toBe("other");
   await post(url+"/api/routing/strategy",{engine:"lenny",routing:""});
-  cursorStatus = 401;
+  secondStatus = 422;
   seen.length=0;
   expect(await (await post(url+"/v1/chat/completions",{model:high})).text()).toBe("other");
   expect(seen.map(m=>m.model)).toEqual(["second","other"]);
-  cursorStatus=422;
-  seen.length=0;
-  await post(url+"/api/routing/lenny/uncooldown",{source:"cursor"});
-  expect(await (await post(url+"/v1/chat/completions",{model:high})).text()).toBe("other");
-  await post(url+"/api/routing/lenny/uncooldown",{source:"cursor"});
+  await post(url+"/api/routing/lenny/uncooldown",{source:"warp"});
   expect((await fetch(url+"/v1/chat/completions",{method:"POST",headers:{"content-type":"application/json","x-syn-no-failover":"1"},body:JSON.stringify({model:high})})).status).toBe(422);
 });
 
@@ -686,13 +679,13 @@ it("samples unmeasured fast sources and refuses rotating refresh without persist
 it("streams past the first-chunk deadline and validates forwarded loopback authorities", async () => {
   const f = fixture();
   const gw = await startGateway({...f.opts,firstChunkMs:60,streamIdleMs:1000,
-    plugins:{cursor:()=>({auth:{loader:async()=>({fetch:async()=>new Response(new ReadableStream({
+    plugins:{warp:()=>({auth:{loader:async()=>({fetch:async()=>new Response(new ReadableStream({
       start(c){c.enqueue(new Uint8Array([65]));setTimeout(()=>{c.enqueue(new Uint8Array([66]));c.close()},140);}
     }))})}})}
   });
   onTestFinished(()=>gw.close());
   const url="http://127.0.0.1:"+gw.port;
-  expect(await (await post(url+"/v1/chat/completions",{model:"cursor"})).text()).toBe("AB");
+  expect(await (await post(url+"/v1/chat/completions",{model:"warp"})).text()).toBe("AB");
   // node:http sends the supplied Host verbatim, including the forwarding port.
   const status=(host:string,origin:string)=>new Promise(resolve=>{
     http.get(url+"/status",{headers:{host,origin}},r=>{r.resume();resolve(r.statusCode)}).on("error",e=>resolve(e));

@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { isNonBusinessForVerifyFingerprint } from "./harnessPathClassifier";
+import { createVerifyFingerprintNonBusinessMatcher } from "./harnessPathClassifier";
 
 const GIT_MAX_BUFFER = 64 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 15_000;
@@ -59,7 +59,11 @@ function compareAscii(a: string, b: string): number {
  * committed versions of identical business code produce the exact same fingerprint, and pure
  * docs commits or attachment uploads never invalidate verification results.
  */
-export function computeProjectBusinessFingerprint(cwd: string): ProjectBusinessFingerprint {
+export function computeProjectBusinessFingerprint(
+  cwd: string,
+  dataDir?: string,
+  projectId?: string,
+): ProjectBusinessFingerprint {
   if (!cwd) return { available: false, gitHead: null, worktreeFingerprint: null };
   let realCwd: string;
   try {
@@ -102,6 +106,7 @@ export function computeProjectBusinessFingerprint(cwd: string): ProjectBusinessF
   }
 
   const entries = new Map<string, { mode: string; sha1: string }>();
+  const isNonBusiness = createVerifyFingerprintNonBusinessMatcher(realCwd, dataDir, projectId);
 
   // 1. Committed business files from HEAD within current --show-prefix scope (no 2000-entry truncation)
   if (gitHead) {
@@ -118,7 +123,7 @@ export function computeProjectBusinessFingerprint(cwd: string): ProjectBusinessF
         const repoRel = rec.slice(tabIdx + 1);
         if (!mode || !sha1 || !repoRel) continue;
         const projRel = toProjectRelPath(repoRel, showPrefix);
-        if (!projRel || isNonBusinessForVerifyFingerprint(projRel)) continue;
+        if (!projRel || isNonBusiness(projRel)) continue;
         entries.set(projRel, { mode, sha1 });
       }
     } catch (err) {
@@ -145,13 +150,13 @@ export function computeProjectBusinessFingerprint(cwd: string): ProjectBusinessF
 
       if (origRepoRel && (x === "R" || y === "R")) {
         const origProjRel = toProjectRelPath(origRepoRel, showPrefix);
-        if (origProjRel && !isNonBusinessForVerifyFingerprint(origProjRel)) {
+        if (origProjRel && !isNonBusiness(origProjRel)) {
           entries.delete(origProjRel);
         }
       }
 
       const projRel = toProjectRelPath(repoRel, showPrefix);
-      if (!projRel || isNonBusinessForVerifyFingerprint(projRel)) continue;
+      if (!projRel || isNonBusiness(projRel)) continue;
 
       const absPath = path.resolve(realToplevel, repoRel);
       if (!isInsideOrEqual(realToplevel, absPath)) continue;

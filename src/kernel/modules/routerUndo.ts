@@ -6,6 +6,12 @@ import type { UndoSpec } from "../auditStore";
 import { httpError, type IndexDb } from "../db";
 import { atAccountTarget } from "../gavelGate";
 import { guardThreadWorktree } from "../gitWorktree";
+import {
+  BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE,
+  BOT_THREAD_DELETE_FORBIDDEN_MESSAGE,
+  isBotOwnedThread,
+  isRolloverRetiredThread,
+} from "../bots/botLifecycleGuard";
 import type { KernelContext } from "./context";
 import { updateProject } from "./conversations";
 import { invalidateGatewayReadCache } from "./gateway";
@@ -38,7 +44,36 @@ export function buildPatchRowUndoSpec(opts: {
     }
   }
   const preimage: Record<string, unknown> = { ...row };
-  for (const [column, value] of Object.entries(row)) {
+  if (section === "threads") {
+    const liveThread = {
+      botId: typeof row.bot_id === "string" ? row.bot_id : null,
+      originKind: typeof row.origin_kind === "string" ? row.origin_kind : null,
+      rolloverRetired: Boolean(row.rollover_retired),
+    };
+    if ((isBotOwnedThread(liveThread) && liveThread.originKind !== "room") || isRolloverRetiredThread(liveThread)) {
+      for (const col of ["archived", "rollover_retired", "archive_batch_id", "bot_id", "origin_kind", "origin_id"]) {
+        delete preimage[col];
+      }
+    }
+  }
+  if (section === "bots") {
+    for (const col of [
+      "active_thread_id",
+      "previous_thread_id",
+      "suspended_thread_id",
+      "archived",
+      "archive_batch_id",
+      "status",
+      "last_error",
+      "native_compact_count",
+      "last_ratio",
+      "last_used",
+      "last_size",
+    ]) {
+      delete preimage[col];
+    }
+  }
+  for (const [column, value] of Object.entries(preimage)) {
     if (typeof value === "string" && redactSecrets(value) !== value) {
       preimage[column] = { masked: true, sha256: createHash("sha256").update(value).digest("hex") };
     }
@@ -81,10 +116,18 @@ export async function handleCustomAuditUndo(
           throw httpError(409, "请通过对话设置重新确认此项修改");
         }
         if (patch.entryId) ctx.entry(patch.entryId);
+        const protectedBotOrRetired =
+          (isBotOwnedThread(thread) && thread.originKind !== "room") || isRolloverRetiredThread(thread);
         if (applied.archived === true && patch.archived === false) {
+          if (protectedBotOrRetired) throw httpError(409, BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE);
           const childThreadIds = z.array(z.string()).optional().parse(s.childThreadIds) ?? [];
           const { archived: _archived, ...restPatch } = patch;
           return ctx.domains.sessions.unarchiveThreads(key, childThreadIds, restPatch);
+        }
+        if (protectedBotOrRetired && patch.archived !== undefined) {
+          const { archived: _archived, ...safePatch } = patch;
+          if (Object.keys(safePatch).length === 0) throw httpError(409, BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE);
+          return ctx.updateThread(key, safePatch);
         }
         return ctx.updateThread(key, patch);
       },
@@ -148,6 +191,9 @@ export async function handleCustomAuditUndo(
       custom: async (s) => {
         const childId = z.string().parse(s.id);
         const child = db.thread(childId);
+        if (isBotOwnedThread(child) && child.originKind !== "room") {
+          throw httpError(409, BOT_THREAD_DELETE_FORBIDDEN_MESSAGE);
+        }
         if (ctx.engine.busy(childId) || child.acpSessionId || ctx.engine.items(childId).length || child.queuedCount) {
           throw httpError(409, "子对话已有消息或运行记录，不能撤销");
         }

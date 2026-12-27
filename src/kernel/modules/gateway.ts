@@ -6,6 +6,14 @@ import { guardAccount, assertNotClaudeTeamSource } from "../../infra/gateway/red
 import { OperationFailure, defineDomain } from "./domain";
 import type { KernelContext, DomainRequest } from "./context";
 import { registerPreSerializedJson } from "./core";
+import {
+  ApiKeyProviderUpsertInput,
+  ApiKeyProviderVerifyInput,
+} from "../../shared/contracts/apiKeyProviders";
+import {
+  executeApiKeyProviderUpsert,
+  executeApiKeyProviderVerify,
+} from "../gateway/apiKeyProviderCapabilities";
 import { legacyStatus } from "../gateway/gatewayService";
 import { probeClaudeUsageQuota, setClaudeMode, splitModelEffort } from "../claudeAdapter";
 import * as P from "../../shared/protocol";
@@ -115,6 +123,46 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       if (failure) return failure;
       throw error;
     }
+  }
+  if (
+    section === "gateway" &&
+    (id === "apikey-providers" || id === "api-key-providers") &&
+    !req.rest.length
+  ) {
+    const apiKeyDeps = {
+      getGatewayBaseUrl: () =>
+        (gateway as { ownGatewayUrl?: string }).ownGatewayUrl ??
+        control.ownGatewayUrl ??
+        process.env.SYN_OWN_GATEWAY_URL ??
+        "http://127.0.0.1:3460",
+      onProvidersChanged: async () => {
+        invalidateGatewayReadCache(ctx);
+        await syncLenny();
+        bus.emit({ type: "entries-updated", entries: descriptors() });
+      },
+    };
+    const authCtx = { caller: req.auth?.caller, headers: req.headers, viaCapability: false };
+    try {
+      if (method === "POST" && !action && !sub) {
+        const input = ApiKeyProviderUpsertInput.parse(data);
+        return await executeApiKeyProviderUpsert(apiKeyDeps, input, authCtx);
+      }
+      if (method === "PUT" && action && !sub) {
+        const providerId = decodeURIComponent(action);
+        const input = ApiKeyProviderUpsertInput.parse({ ...(data ?? {}), providerId });
+        return await executeApiKeyProviderUpsert(apiKeyDeps, input, authCtx);
+      }
+      if (method === "POST" && action && sub === "verify") {
+        const providerId = decodeURIComponent(action);
+        const input = ApiKeyProviderVerifyInput.parse({ ...(data ?? {}), providerId });
+        return await executeApiKeyProviderVerify(apiKeyDeps, input, authCtx);
+      }
+    } catch (error) {
+      const failure = upstreamGatewayFailure(error);
+      if (failure) return failure;
+      throw error;
+    }
+    throw httpError(404, "Not found");
   }
   if (section === "gateway" && id === "plugins" && !sub) {
     try {

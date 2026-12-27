@@ -9,8 +9,19 @@ export const DEPRECATED_LENNY_SOURCES = ["grok", "chatgpt-web"] as const;
 export function isDeprecatedLennySource(value: unknown): boolean {
   return typeof value === "string" && (DEPRECATED_LENNY_SOURCES as readonly string[]).includes(value.toLowerCase().replace(/^plugin:/, ""));
 }
-export const NATIVE_RENEWABLE_PROVIDERS = ["codex", "antigravity"] as const;
-export const SYN_RENEWABLE_PROVIDERS = [...LENNY_SOURCES, ...NATIVE_RENEWABLE_PROVIDERS] as const;
+export const CORE_NATIVE_PROVIDERS = ["codex", "antigravity"] as const;
+export type CoreNativeProviderId = (typeof CORE_NATIVE_PROVIDERS)[number];
+export function isCoreNativeProvider(provider: string): provider is CoreNativeProviderId {
+  return (CORE_NATIVE_PROVIDERS as readonly string[]).includes(provider.toLowerCase());
+}
+export const NATIVE_RENEWABLE_PROVIDERS = ["codex", "antigravity", "devin", "factory", "cursor"] as const;
+export const SYN_NATIVE_PROVIDER_IDS = NATIVE_RENEWABLE_PROVIDERS;
+/** Only Warp remains on a third-party OpenCode plugin; Devin, Factory, and Cursor are natively managed in Syn. */
+export const LEGACY_PLUGIN_SOURCES = ["warp"] as const;
+export function isLegacyPluginSource(value: unknown): value is (typeof LEGACY_PLUGIN_SOURCES)[number] {
+  return typeof value === "string" && (LEGACY_PLUGIN_SOURCES as readonly string[]).includes(value.toLowerCase().replace(/^plugin:/, ""));
+}
+export const SYN_RENEWABLE_PROVIDERS = ["cursor", "factory", "devin", "warp", "codex", "antigravity"] as const;
 const publicId = z.string().min(1).max(300);
 const publicText = publicId.refine(s => !containsSyncCredential(s));
 export const GatewayNativeIdentity = z.strictObject({ provider: z.string().regex(/^[a-z][a-z0-9-]{0,60}$/),

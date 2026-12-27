@@ -12,6 +12,7 @@ import {
 } from "../../shared/protocol";
 import type { RpcData } from "../acpRpc";
 import { now } from "../db";
+import { isProjectArchived } from "../projectLifecycle";
 import type { GatewayService } from "../gateway/gatewayService";
 import { LennyAutoResume, isSupportedAutoResumeEntry, quotaFailure } from "../lennyAutoResume";
 import { applyAutoSwitchForNativeThread, threadSelectorPath } from "./accountSwitch";
@@ -206,6 +207,7 @@ export function enableAutoResumeOnEngine(host: EngineHost, gateway: GatewayServi
         if (host.isDisposed() || host.sessions.get(id)?.task || host.sessions.get(id)?.closing) return false;
         try {
           const t = host.db.thread(id);
+          if (isProjectArchived(host.db, t.projectId)) return false;
           const latest = lastUser(id);
           if (latest?.type === "user" && latest.createdBy === "harness_closeout_auto") return false;
           return isSupportedAutoResumeEntry(t.entryId) && !t.archived && latest?.itemId === requestId;
@@ -236,6 +238,7 @@ export function enableAutoResumeOnEngine(host: EngineHost, gateway: GatewayServi
       },
       resume: async (p, targetAccount) => {
         const currentThread = host.db.thread(p.threadId);
+        if (currentThread.archived || isProjectArchived(host.db, currentThread.projectId)) return;
         const isNativeSwitch =
           currentThread.entryId === "codex" ||
           currentThread.entryId === "agy" ||

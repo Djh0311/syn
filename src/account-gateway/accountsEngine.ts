@@ -11,6 +11,7 @@ import {
   isAgyNativeRefreshEnabled,
 } from "./agyNativeRefresh";
 import { QuotaCache } from "./quotaCache";
+import { mergeQuotaCacheRow } from "./devinTierReconcile";
 import { accountCutoverPhase } from "./magpieCutover";
 import { atomicWriteSync, withSyncLock } from "./mcpVault";
 import { liveFeed } from "../adapters/legacy-magpie/liveFeed";
@@ -47,7 +48,7 @@ import {
   safeGroup,
   type State,
 } from "../infra/gateway/preferences";
-import { isDeprecatedLennySource } from "../shared/gatewayVaultProtocol";
+import { isDeprecatedLennySource, isLegacyPluginSource, LEGACY_PLUGIN_SOURCES } from "../shared/gatewayVaultProtocol";
 import type { CapabilityOffer, CapabilitySource } from "../shared/protocol";
 import {
   CapabilityCatalog,
@@ -537,7 +538,7 @@ export class AccountsEngine {
     }
     const externalCredentialSlots = new Map<CapabilitySource, Set<string>>();
     if (this.extraSlotsProvider) {
-      for (const src of LENNY_SOURCES) {
+      for (const src of LEGACY_PLUGIN_SOURCES) {
         const slotIds = this.extraSlotsProvider(src) ?? [];
         externalCredentialSlots.set(src, new Set(slotIds.map(id => id.toLowerCase())));
         if (slotIds.length && !providers.some(p => p.id === src)) providers.push({ id: src });
@@ -589,22 +590,9 @@ export class AccountsEngine {
       const key = accountKey(quota.provider, quota.accountId);
       const prior = keyed.get(key);
       const owned = vaultKeys.has(key) || (policy && resolveAccountRenewalOwner(policy, quota.provider, quota.accountId).owner === "syn-gateway");
-      if (owned || !prior?.readAt || Date.parse(quota.readAt) >= (Date.parse(prior.readAt) || 0)) {
-        keyed.set(key, {
-          ...prior,
-          agent: quota.provider,
-          user: prior?.user ?? quota.accountId,
-          readAt: quota.readAt,
-          windows: quota.windows,
-          resets: owned ? quota.resetCards : (quota.resetCards ?? prior?.resets),
-          plan: quota.plan ?? prior?.plan,
-          models: quota.models ?? prior?.models,
-          ...(quota.authState !== undefined ? { authState: quota.authState } : {}),
-          ...(quota.lastErrorCode !== undefined ? { lastErrorCode: quota.lastErrorCode } : {}),
-          ...(quota.lastAttemptAt !== undefined ? { lastAttemptAt: quota.lastAttemptAt } : {}),
-          ...(quota.lastError !== undefined ? { lastError: quota.lastError } : {}),
-          ...(quota.needsReauth === true ? { needsReauth: true, needsLogin: true } : quota.authState === "ok" ? { needsReauth: false } : {}),
-        });
+      const devinPlanOverride = quota.provider === "devin" && Boolean(quota.plan);
+      if (owned || devinPlanOverride || !prior?.readAt || Date.parse(quota.readAt) >= (Date.parse(prior.readAt) || 0)) {
+        keyed.set(key, mergeQuotaCacheRow(prior, quota, Boolean(owned)));
       }
     }
     const tombstones = readTombstones({ dataDir: this.dataDir });
@@ -744,7 +732,7 @@ export class AccountsEngine {
         m.sources.filter((o) => {
           const source = o.provider as (typeof LENNY_SOURCES)[number];
           if (
-            !LENNY_SOURCES.includes(source) ||
+            !isLegacyPluginSource(source) ||
             !providers.some((p) => p.id === source && !p.off)
           )
             return false;
@@ -775,7 +763,7 @@ export class AccountsEngine {
     const eligibleAccountsBySource = new Map<CapabilitySource, string[]>();
     const eligibleSlotKeys = new Set<string>();
     const nowForEligibility = Date.now();
-    for (const src of LENNY_SOURCES) {
+    for (const src of LEGACY_PLUGIN_SOURCES) {
       if (providers.some((p) => p.id === src && p.off) || pausedLennySet.has(src)) continue;
       const lockedId = lockedAccount(selector, src);
       const activeRows = accounts.filter((a) => {

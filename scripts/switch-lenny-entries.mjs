@@ -200,11 +200,14 @@ function runCli() {
     if (mode==="status") return result;
     if (kinds.includes("modified")) throw Error("Entry changed since backup; refusing to overwrite: "+entries.filter((_,i)=>kinds[i]==="modified").join(", "));
     if (mode==="syn" && manifest && gateway!==manifest.gateway) throw Error("Use the original gateway URL for this backup generation");
+    const hasLatestCodexAgentsPatch = (text) =>
+      text.includes("SYN_CODEX_SKIP_GLOBAL_AGENTS_MD") &&
+      text.includes("SYN_CODEX_MANAGED_GLOBAL_RULES_FILE");
     const needsCodexAgentsPatchUpgrade = (file, i) =>
       mode === "syn" &&
       file === "scripts/start_codex.py" &&
       kinds[i] === "syn" &&
-      !current[i].data.toString("utf8").includes("SYN_CODEX_SKIP_GLOBAL_AGENTS_MD");
+      !hasLatestCodexAgentsPatch(current[i].data.toString("utf8"));
     const hasCodexUpgrade = entries.some((file, i) => needsCodexAgentsPatchUpgrade(file, i));
     if (active===mode && !hasCodexUpgrade) return result;
     const upgradedManifestSyn = new Map();
@@ -219,7 +222,7 @@ function runCli() {
       }
       const patched=enableSyn(row,gateway,entries[i]), saved=records.get(entries[i]);
       if (saved && hash(patched.data)!==saved.record.syn) {
-        if (entries[i] === "scripts/start_codex.py" && patched.data.toString("utf8").includes("SYN_CODEX_SKIP_GLOBAL_AGENTS_MD")) {
+        if (entries[i] === "scripts/start_codex.py" && hasLatestCodexAgentsPatch(patched.data.toString("utf8"))) {
           upgradedManifestSyn.set(entries[i], hash(patched.data));
           return patched;
         }

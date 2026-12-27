@@ -22,6 +22,7 @@ import {
   type WorkflowItem,
 } from "../shared/protocol";
 import type { TraceContext } from "../shared/contracts/trace";
+import { deriveTurnCallerRole, type SynHubCallerIdentity } from "../shared/contracts/synHubAuthz";
 import type { Entry } from "./acpEntries";
 import type { Rpc, RpcData } from "./acpRpc";
 import { ClaudeCliRunner } from "./claudeAdapter";
@@ -52,7 +53,7 @@ import {
   syncSessionPermissionConfig,
 } from "./agent/configOptions";
 import { awaitPendingAttribution } from "./agent/workspaceAttribution";
-import { maybeTriggerHarnessCloseout } from "./harness/closeoutEvaluator";
+import { maybeTriggerHarnessCloseout, runHarnessToolsOnChangeBackfill } from "./harness/closeoutEvaluator";
 import { isAsyncContinuationTurn } from "./agent/asyncContinuation";
 import { invalidateContextUsage, type ContextUsageInvalidateReason } from "./agent/contextUsageState";
 import {
@@ -102,6 +103,7 @@ import {
   type Session,
   type SessionRpc,
   type StartupContextProvider,
+  type TurnIdentityListener,
   type TurnRequest,
   type TurnSettledMeta,
 } from "./agent/types";
@@ -139,9 +141,12 @@ export class AcpEngine {
   private routesCompatProxy?: Partial<Record<string, z.infer<typeof RouteAttribution>>>;
   private claudeAccountLabel?: string;
   private devinAccountLabel?: string;
+  private devinAccountTier?: string;
   private autoResume?: LennyAutoResume;
   private routePaths?: GatewayService["routeMetadataPaths"];
   private ownGatewayUrl?: string;
+  private machineId?: string;
+  private turnIdentityListener?: TurnIdentityListener;
   readonly meta: ConversationMeta;
   private envProvider?: (thread: ThreadRecord) => NodeJS.ProcessEnv;
   private mcpProvider?: (thread?: ThreadRecord) => unknown[];
@@ -284,6 +289,15 @@ export class AcpEngine {
       setClaudeAccountLabel: (label) => { this.claudeAccountLabel = label; },
       getDevinAccountLabel: () => this.devinAccountLabel,
       setDevinAccountLabel: (label) => { this.devinAccountLabel = label; },
+      getDevinAccountTier: () => this.devinAccountTier,
+      setDevinAccountTier: (tier) => { this.devinAccountTier = tier; },
+      getMachineId: () => this.machineId,
+      notifyTurnIdentity: async (identity, threadId, turnId, mountedManagedHubUrl) => {
+        if (!this.turnIdentityListener) return true;
+        const url = mountedManagedHubUrl !== undefined ? mountedManagedHubUrl : this.getMountedManagedHubUrl(threadId);
+        const res = await this.turnIdentityListener(identity, threadId, turnId, url);
+        return typeof res === "boolean" ? res : res && typeof res === "object" && "ok" in res ? Boolean(res.ok || res.skipped) : true;
+      },
       busy: (id) => this.busy(id),
       pending: (id) => this.pending(id),
       pendingQuestion: (id) => this.pendingQuestion(id),
@@ -386,8 +400,11 @@ export class AcpEngine {
     }
     const parentId = this.meta.read().threads[thread.threadId]?.parentThreadId;
     if (parentId) syncThreadBackgroundWait(this.host, parentId);
+    const liveSession = this.sessions.get(thread.threadId);
+    const settledRunId = liveSession?.turn?.runId ?? liveSession?.lastSettledRunId;
     const settlementTask = (async () => {
       await awaitPendingAttribution(thread.threadId);
+      runHarnessToolsOnChangeBackfill(this.host, thread, outcome, settledRunId);
       const willContinueCloseout = maybeTriggerHarnessCloseout(this, this.host, thread, outcome);
       const settleMeta: TurnSettledMeta | undefined = willContinueCloseout ? { willContinueCloseout: true } : undefined;
       const tasks: Promise<void>[] = [];
@@ -445,7 +462,7 @@ export class AcpEngine {
 
   sendMessage(
     id: string,
-    input: QueueMessageRequest & { hidden?: boolean },
+    input: QueueMessageRequest & { hidden?: boolean; canAuthorize?: boolean },
     allowQueue = false,
     interruptedTask?: string,
     trace?: TraceContext,
@@ -476,11 +493,11 @@ export class AcpEngine {
     return mutateQueue(this.host, id, mutation);
   }
 
-  queueMessage(id: string, req: QueueMessageRequest, trace?: TraceContext) {
+  queueMessage(id: string, req: QueueMessageRequest & { canAuthorize?: boolean }, trace?: TraceContext) {
     return this.sendMessage(id, req, true, undefined, trace);
   }
 
-  steerMessage(id: string, input: QueueMessageRequest, trace?: TraceContext) {
+  steerMessage(id: string, input: QueueMessageRequest & { canAuthorize?: boolean }, trace?: TraceContext) {
     return steerMessage(this.host, id, input, trace);
   }
 
@@ -729,8 +746,32 @@ export class AcpEngine {
     this.bus.emit(safe.type === "tool_call" ? { type: "tool-call-update", item: safe } : { type: "transcript-item", item: safe });
   }
 
-  setMcpServersProvider(provider: (thread?: ThreadRecord) => unknown[]) {
-    this.mcpProvider = provider;
+  setMcpServersProvider(provider: (thread?: ThreadRecord) => unknown[]) { this.mcpProvider = provider; }
+  setMachineId(machineId: string) { this.machineId = machineId; }
+  setTurnIdentityListener(fn: TurnIdentityListener | undefined) { this.turnIdentityListener = fn; }
+  getMountedManagedHubUrl(threadId: string): string | null { return this.sessions.get(threadId)?.mountedManagedHubUrl ?? null; }
+  getLiveRunningTurnIdentity(threadId: string): SynHubCallerIdentity | null {
+    const turn = this.sessions.get(threadId)?.turn;
+    return turn?.turnId && turn.turnIdentity ? turn.turnIdentity : null;
+  }
+
+  getActiveTurnIdentity(threadId: string): SynHubCallerIdentity | null {
+    const active = this.sessions.get(threadId)?.turn?.turnIdentity;
+    if (active) return active;
+    try {
+      const thread = this.meta.thread(this.db.thread(threadId));
+      return {
+        role: deriveTurnCallerRole({ originKind: thread.originKind, parentThreadId: thread.parentThreadId }),
+        projectId: thread.projectId,
+        threadId: thread.threadId,
+        ...(thread.botId ? { botId: thread.botId } : {}),
+        ...(this.machineId ? { machineId: this.machineId } : {}),
+        verifiedManagedHub: true,
+      };
+    } catch (err) {
+      console.warn("[AcpEngine] getActiveTurnIdentity fallback failed:", threadId, err);
+      return null;
+    }
   }
 
   probe(entry: Entry, cwd: string) {

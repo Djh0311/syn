@@ -8,7 +8,7 @@ import { hasTombstone, readTombstones } from "../../adapters/legacy-magpie/tombs
 import { canonicalAgent, readSelector, type Selector } from "../../infra/gateway/selector";
 import { atomic } from "../../infra/gateway/storage";
 import type { SwitchThreadAccountResponse, ThreadAccountOverride } from "../../shared/contracts/threadAccountSwitch";
-import { LENNY_SOURCES } from "../../shared/gatewayVaultProtocol";
+import { LEGACY_PLUGIN_SOURCES, LENNY_SOURCES } from "../../shared/gatewayVaultProtocol";
 import {
   attachmentDisplayName,
   foldUserAttachmentMarkers,
@@ -376,16 +376,27 @@ function resolveTargetAccount(
   const candidates = normalizeGatewayAccounts(gatewayAccounts);
   const selector = readSelectorSafe(dir);
   const tombstones = readTombstones(dir);
-  const lennySet = new Set<string>(LENNY_SOURCES);
+  const lennySet = new Set<string>(LEGACY_PLUGIN_SOURCES);
 
   if (
     entryId === "agy" ||
     entryId === "antigravity" ||
     entryId === "codex" ||
     entryId === "devin" ||
-    entryId === "devin-cli"
+    entryId === "devin-cli" ||
+    entryId === "factory" ||
+    entryId === "droid" ||
+    entryId === "cursor" ||
+    entryId === "cursor-agent"
   ) {
-    const expectedProvider = entryId === "devin-cli" ? "devin" : canonicalAgent(entryId);
+    const expectedProvider =
+      entryId === "devin-cli"
+        ? "devin"
+        : entryId === "droid"
+          ? "factory"
+          : entryId === "cursor-agent"
+            ? "cursor"
+            : canonicalAgent(entryId);
     let targetId = trimmed;
     const colon = trimmed.indexOf(":");
     if (colon > 0) {
@@ -417,6 +428,9 @@ function resolveTargetAccount(
     }
     if (isAccountBlockedBySelectorOrTombstone(dir, selector, tombstones, expectedProvider, matched.accountId)) {
       throw httpError(400, `目标账号 ${matched.accountId} 已删除`);
+    }
+    if ((expectedProvider === "factory" || expectedProvider === "cursor") && (matched.state === "off" || matched.poolRemoved === true)) {
+      throw httpError(409, `目标账号 ${matched.accountId} 已停用或移出号池，请先重新启用`);
     }
     if (isCandidateAuthInvalid(matched)) {
       throw httpError(409, "目标账号登录凭据已失效，请先重新登录");
@@ -493,7 +507,7 @@ export async function executeThreadAccountSwitch(
   if (thread.entryId === "claude" || thread.entryId === "claude-cli") {
     throw httpError(400, "该入口不经过账号网关，不支持手动换号");
   }
-  if (!["agy", "antigravity", "codex", "lenny", "devin", "devin-cli"].includes(thread.entryId)) {
+  if (!["agy", "antigravity", "codex", "lenny", "devin", "devin-cli", "factory", "droid", "cursor", "cursor-agent"].includes(thread.entryId)) {
     throw httpError(400, "当前入口不支持手动换号");
   }
   const autoResume = host.getAutoResume?.();
@@ -543,10 +557,14 @@ export async function executeThreadAccountSwitch(
     };
   }
 
-  const canonicalProvider =
+  const canonicalProvider: "devin" | "factory" | "cursor" | "antigravity" | "codex" =
     thread.entryId === "devin" || thread.entryId === "devin-cli"
       ? "devin"
-      : (canonicalAgent(thread.entryId) as "antigravity" | "codex");
+      : thread.entryId === "factory" || thread.entryId === "droid"
+        ? "factory"
+        : thread.entryId === "cursor" || thread.entryId === "cursor-agent"
+          ? "cursor"
+          : (canonicalAgent(thread.entryId) as "antigravity" | "codex");
   return bootstrapSwitchedThread(host, threadId, canonicalProvider, resolved.accountId, previousAccount, readItems());
 }
 
@@ -591,7 +609,7 @@ export async function applyAutoSwitchForNativeThread(
 function bootstrapSwitchedThread(
   host: EngineHost,
   threadId: string,
-  canonicalProvider: "devin" | "omp" | "antigravity" | "codex",
+  canonicalProvider: "devin" | "factory" | "cursor" | "omp" | "antigravity" | "codex",
   targetAccount: string,
   previousAccount: string | null,
   items: TranscriptItem[],
@@ -603,7 +621,7 @@ function bootstrapSwitchedThread(
     targetAccount,
     mode: opts?.mode ?? "manual",
   });
-  const official = canonicalProvider === "devin" || canonicalProvider === "omp";
+  const official = canonicalProvider === "devin" || canonicalProvider === "factory" || canonicalProvider === "cursor" || canonicalProvider === "omp";
   if (!official) writeThreadSelectorOverride(host.dir, threadId, canonicalProvider, targetAccount);
   host.meta.setAccountOverride(threadId, {
     provider: canonicalProvider,

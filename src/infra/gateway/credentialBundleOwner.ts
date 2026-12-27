@@ -9,44 +9,20 @@ import {
   type ApiKeyGroupPolicy,
 } from "../../shared/contracts/apiKeyProviders";
 import {
-  buildExportApiKeyProviderCandidate,
-  buildSyncedProviderStorageState,
-  canCompleteDegradedLegacy9Provider,
-  collectAllStoredSecretValues,
-  extractPrimarySecretMap,
-  findCarriedOverCredentialHeaders,
-  FORBIDDEN_APIKEY_PROVIDER_RE,
-  FORBIDDEN_CREDENTIAL_VALUE_RE,
-  FORBIDDEN_URL_HOST_RE,
-  hasExtendedApiKeySyncFields,
-  isCredentialLikeCustomHeader,
-  isLegacy9FieldSyncInput,
-  isSameProviderOrigin,
-  IsoTimestampFieldSchema,
-  maskApiKeyHint,
-  mergeApiKeyMetadataStoreWithPreserved,
-  mergeLegacy9FieldStorageState,
-  normalizeProviderBaseUrlOrigin,
-  parseStoredApiKeyGroupPolicies,
-  parseStoredApiKeySecretEntries,
-  parseStoredApiKeySecretEntriesWithPreserved,
-  resolveEffectiveApiKeyGroupPolicies,
-  serializeStoredApiKeySecretEntries,
-  stripApiKeyProvidersToLegacy9Fields,
-  stripCarriedOverCredentialHeaders,
-  SyncedApiKeyProviderItemSchema,
-  validateApiKeyProviderItem,
-  type PreservedUnknownApiKeySecrets,
-  type StoredApiKeySecretEntry,
-  type SyncedApiKeyEntry,
-  type SyncedApiKeyProviderItem,
+  buildExportApiKeyProviderCandidate, buildSyncedProviderStorageState, canCompleteDegradedLegacy9Provider,
+  collectAllStoredSecretValues, extractPrimarySecretMap, findCarriedOverCredentialHeaders,
+  FORBIDDEN_APIKEY_PROVIDER_RE, FORBIDDEN_CREDENTIAL_VALUE_RE, FORBIDDEN_URL_HOST_RE,
+  hasExtendedApiKeySyncFields, isCredentialLikeCustomHeader, isLegacy9FieldSyncInput, isSameProviderOrigin,
+  IsoTimestampFieldSchema, maskApiKeyHint, mergeApiKeyMetadataStoreWithPreserved, mergeLegacy9FieldStorageState,
+  normalizeProviderBaseUrlOrigin, parseStoredApiKeyGroupPolicies, parseStoredApiKeySecretEntries,
+  parseStoredApiKeySecretEntriesWithPreserved, resolveEffectiveApiKeyGroupPolicies, serializeStoredApiKeySecretEntries,
+  stripApiKeyProvidersToLegacy9Fields, stripCarriedOverCredentialHeaders, SyncedApiKeyProviderItemSchema,
+  validateApiKeyProviderItem, type PreservedUnknownApiKeySecrets, type StoredApiKeySecretEntry,
+  type SyncedApiKeyEntry, type SyncedApiKeyProviderItem,
 } from "./apiKeyBundleHelpers";
-import {
-  SyncedMcpRemoteServiceItemSchema,
-  validateSyncableRemoteMcpUrl,
-  type SyncedMcpRemoteServiceItem,
-} from "../../shared/contracts/mcpRemoteSync";
+import { SyncedMcpRemoteServiceItemSchema, validateSyncableRemoteMcpUrl, type SyncedMcpRemoteServiceItem } from "../../shared/contracts/mcpRemoteSync";
 import { isSensitiveKey, registerRedactionSecrets } from "../../shared/redaction";
+import { isUnifiedConfigInitialized } from "../config/unifiedConfigStore";
 import { sealGcm, unsealGcm } from "../secretBox";
 import { ProtectedKeyStore, protectedDirectory, readProtectedFile } from "../secretStore";
 import { mutateMcpOverrides, mutateMcpRemoteSyncRecord, readMcpOverrides, readMcpRemoteSyncRecord } from "./mcpRemoteSyncStore";
@@ -66,24 +42,12 @@ const FORBIDDEN_TOP_LEVEL_KEYS = new Set([
 export const FORBIDDEN_CREDENTIAL_ID_RE =
   /(?:^|[^a-z0-9])(?:claude(?:[-_]?team|[-_]?code|[-_]?pro|[-_]?max|[-_]?auth|[-_]?oauth|[-_]?session)?|agy|antigravity|codex|cookie|cookies|browser[-_]?cookie|session[-_]?cookie|subscription|subscriptions|refresh[-_]?token[-_]?pool)(?:$|[^a-z0-9])|(?:claude|codex|cookie|antigravity|browser[_-]?cookie|refresh[_-]?token[_-]?pool|^agy)/i;
 export {
-  buildExportApiKeyProviderCandidate,
-  canCompleteDegradedLegacy9Provider,
-  findCarriedOverCredentialHeaders,
-  FORBIDDEN_APIKEY_PROVIDER_RE,
-  FORBIDDEN_CREDENTIAL_VALUE_RE,
-  FORBIDDEN_URL_HOST_RE,
-  hasExtendedApiKeySyncFields,
-  isCredentialLikeCustomHeader,
-  isSameProviderOrigin,
-  normalizeProviderBaseUrlOrigin,
-  stripApiKeyProvidersToLegacy9Fields,
-  stripCarriedOverCredentialHeaders,
-  SyncedApiKeyProviderItemSchema,
-  validateApiKeyProviderItem,
-  type PreservedUnknownApiKeySecrets,
-  type StoredApiKeySecretEntry,
-  type SyncedApiKeyEntry,
-  type SyncedApiKeyProviderItem,
+  buildExportApiKeyProviderCandidate, canCompleteDegradedLegacy9Provider, findCarriedOverCredentialHeaders,
+  FORBIDDEN_APIKEY_PROVIDER_RE, FORBIDDEN_CREDENTIAL_VALUE_RE, FORBIDDEN_URL_HOST_RE,
+  hasExtendedApiKeySyncFields, isCredentialLikeCustomHeader, isSameProviderOrigin,
+  normalizeProviderBaseUrlOrigin, stripApiKeyProvidersToLegacy9Fields, stripCarriedOverCredentialHeaders,
+  SyncedApiKeyProviderItemSchema, validateApiKeyProviderItem,
+  type PreservedUnknownApiKeySecrets, type StoredApiKeySecretEntry, type SyncedApiKeyEntry, type SyncedApiKeyProviderItem,
 };
 const FORBIDDEN_MCP_HEADERS = new Set(["cookie", "set-cookie", "cookie2"]);
 
@@ -106,6 +70,7 @@ export const McpVaultEntrySchema = z.strictObject({
   registrationEndpoint: OptStr(2048),
   registeredRedirectUri: OptStr(2048),
   resource: OptStr(2048),
+  headersBoundUrl: OptStr(2048),
   headers: z.record(z.string().min(1).max(256), z.string().max(16_384)).optional(),
   env: z.record(z.string().min(1).max(256), z.string().max(16_384)).optional(),
 });
@@ -116,6 +81,7 @@ export const SyncedMcpSecretItemSchema = z.strictObject({
   secretPayload: McpVaultEntrySchema.optional(),
   updatedAt: IsoTimestampSchema,
   deleted: z.boolean().optional(),
+  explicit: z.boolean().optional(),
 });
 export type SyncedMcpSecretItem = z.infer<typeof SyncedMcpSecretItemSchema>;
 
@@ -123,6 +89,7 @@ export const SyncItemMetaSchema = z.object({
   updatedAt: IsoTimestampSchema,
   hash: OptStr(64),
   deleted: z.boolean().optional(),
+  explicit: z.boolean().optional(),
 });
 export type SyncItemMeta = z.infer<typeof SyncItemMetaSchema>;
 
@@ -251,7 +218,9 @@ export function validateMcpSecretItem(raw: unknown): SyncedMcpSecretItem | null 
   const item = parsed.data;
   const serviceId = item.serviceId.trim();
   if (FORBIDDEN_CREDENTIAL_ID_RE.test(serviceId)) return null;
-  if (item.deleted) return { serviceId, updatedAt: item.updatedAt, deleted: true };
+  if (item.deleted) {
+    return { serviceId, updatedAt: item.updatedAt, deleted: true, ...(item.explicit ? { explicit: true } : {}) };
+  }
   if (!item.secretPayload || !Object.keys(item.secretPayload).length || !isSafeMcpPayload(item.secretPayload)) {
     return null;
   }
@@ -740,14 +709,16 @@ export function readMcpVaultStoreSnapshot(
 export function applyApiKeyProvidersSyncBundle(
   dataDir: string,
   rawBundle: unknown,
+  opts?: { migrationGuard?: boolean },
 ): BundleApplyResult {
   const bundle = ApiKeyProvidersSyncBundleSchema.parse(rawBundle);
-  const validItems: Array<{ item: SyncedApiKeyProviderItem; isLegacy9: boolean }> = [];
+  const migrationGuard = opts?.migrationGuard ?? isUnifiedConfigInitialized(dataDir);
+  const validItems: Array<{ item: SyncedApiKeyProviderItem; isLegacy9: boolean; explicit: boolean }> = [];
   let rejected = 0;
   for (const raw of bundle.items) {
     const validated = validateApiKeyProviderItem(raw);
     if (!validated) rejected += 1;
-    else validItems.push({ item: validated, isLegacy9: isLegacy9FieldSyncInput(raw) });
+    else validItems.push({ item: validated, isLegacy9: isLegacy9FieldSyncInput(raw), explicit: isPlainObject(raw) && raw.explicit === true });
   }
   const p = resolveCredentialStorePaths(dataDir);
   fs.mkdirSync(p.gatewayDir, { recursive: true, mode: 0o700 });
@@ -762,7 +733,7 @@ export function applyApiKeyProvidersSyncBundle(
       const byId = new Map(providers.map((row) => [row.providerId, row]));
       let storeDirty = false;
       let tombstonesDirty = false;
-      for (const { item, isLegacy9 } of validItems) {
+      for (const { item, isLegacy9, explicit } of validItems) {
         const existing = byId.get(item.providerId);
         const existingSecrets = multiSecrets[item.providerId] ?? [];
         const tombstoneTs = tombstones[item.providerId];
@@ -780,20 +751,26 @@ export function applyApiKeyProvidersSyncBundle(
           });
         if (!isNewer && !canCompleteDegraded) {
           if (tombstoneTs && (!existing || isNewerTimestamp(tombstoneTs, existing.updatedAt)) && isNewerTimestamp(tombstoneTs, nextMeta[item.providerId]?.updatedAt)) {
-            nextMeta[item.providerId] = { updatedAt: tombstoneTs, deleted: true };
+            nextMeta[item.providerId] = { updatedAt: tombstoneTs, deleted: true, explicit: true };
           }
           skipped += 1;
           continue;
         }
         if (item.deleted) {
-          if (existing || Object.hasOwn(multiSecrets, item.providerId)) {
+          const hasLiveLocal = Boolean(existing || Object.hasOwn(multiSecrets, item.providerId));
+          if (migrationGuard && !explicit && hasLiveLocal) {
+            console.warn(`[CredentialBundleOwner] 迁移保护已忽略非显式 API Key 删除墓碑: ${item.providerId}`);
+            skipped += 1;
+            continue;
+          }
+          if (hasLiveLocal) {
             byId.delete(item.providerId);
             delete multiSecrets[item.providerId];
             storeDirty = true;
           }
           tombstones[item.providerId] = item.updatedAt;
           tombstonesDirty = true;
-          nextMeta[item.providerId] = { updatedAt: item.updatedAt, deleted: true };
+          nextMeta[item.providerId] = { updatedAt: item.updatedAt, deleted: true, ...(explicit ? { explicit: true } : {}) };
           applied += 1;
           continue;
         }
@@ -889,7 +866,9 @@ function validateMcpRemoteServiceItem(raw: unknown): {
   if (FORBIDDEN_CREDENTIAL_ID_RE.test(serviceId) || (item.name && FORBIDDEN_CREDENTIAL_ID_RE.test(item.name))) {
     return null;
   }
-  if (item.deleted) return { item: { serviceId, updatedAt: item.updatedAt, deleted: true } };
+  if (item.deleted) {
+    return { item: { serviceId, updatedAt: item.updatedAt, deleted: true, ...(item.explicit ? { explicit: true } : {}) } };
+  }
   if (!item.transport || !item.url) return null;
   const checked = validateSyncableRemoteMcpUrl(item.url);
   if (!checked.ok) return null;
@@ -903,7 +882,7 @@ function validateMcpRemoteServiceItem(raw: unknown): {
 function applyRemoteMcpServicesMerge(
   dataDir: string,
   rawServices: unknown[],
-  opts?: { mcpDir?: string },
+  opts?: { mcpDir?: string; migrationGuard?: boolean },
 ): {
   remoteRejected: number;
   remoteSkipped: number;
@@ -911,6 +890,7 @@ function applyRemoteMcpServicesMerge(
   mcpConflicts: number;
   crossOriginClearedIds: string[];
 } {
+  const migrationGuard = opts?.migrationGuard ?? isUnifiedConfigInitialized(dataDir);
   let remoteRejected = 0;
   let remoteSkipped = 0;
   let appliedMcpServices = 0;
@@ -936,6 +916,7 @@ function applyRemoteMcpServicesMerge(
       (overrides) => {
         const nextOverrides = {
           enabled: { ...overrides.enabled },
+          ...(overrides.allowWrite ? { allowWrite: { ...overrides.allowWrite } } : {}),
           fields: { ...overrides.fields },
           services: [...overrides.services],
         };
@@ -944,6 +925,11 @@ function applyRemoteMcpServicesMerge(
           const id = item.serviceId;
           const prevMeta = nextMeta[id];
           if (!isNewerTimestamp(item.updatedAt, prevMeta?.updatedAt)) {
+            remoteSkipped += 1;
+            continue;
+          }
+          if (item.deleted && migrationGuard && !item.explicit) {
+            console.warn(`[CredentialBundleOwner] 迁移保护已忽略非显式远端 MCP 服务删除墓碑: ${id}`);
             remoteSkipped += 1;
             continue;
           }
@@ -959,7 +945,7 @@ function applyRemoteMcpServicesMerge(
                 delete nextConflicts[id];
                 syncDirty = true;
               }
-              nextMeta[id] = { updatedAt: item.updatedAt, deleted: true };
+              nextMeta[id] = { updatedAt: item.updatedAt, deleted: true, ...(item.explicit ? { explicit: true } : {}) };
             } else {
               nextConflicts[id] = {
                 localTransport: "stdio",
@@ -1006,7 +992,12 @@ function applyRemoteMcpServicesMerge(
               delete nextOverrides.fields[id];
               ovDirty = true;
             }
-            nextMeta[id] = { updatedAt: item.updatedAt, deleted: true };
+            if (nextOverrides.allowWrite && Object.hasOwn(nextOverrides.allowWrite, id)) {
+              delete nextOverrides.allowWrite[id];
+              if (Object.keys(nextOverrides.allowWrite).length === 0) delete nextOverrides.allowWrite;
+              ovDirty = true;
+            }
+            nextMeta[id] = { updatedAt: item.updatedAt, deleted: true, ...(item.explicit ? { explicit: true } : {}) };
           } else {
             if (localItem && localItem.source !== "custom") {
               nextOverrides.fields[id] = {
@@ -1019,16 +1010,18 @@ function applyRemoteMcpServicesMerge(
               ovDirty = true;
             } else {
               const nextSvc = {
+                ...(existingCustom ?? {}),
                 id,
-                name: item.name || (existingCustomIdx >= 0 ? nextOverrides.services[existingCustomIdx].name : id),
+                name: item.name || (existingCustom ? existingCustom.name : id),
                 ...(item.description !== undefined
                   ? { description: item.description }
-                  : existingCustomIdx >= 0 && nextOverrides.services[existingCustomIdx].description !== undefined
-                    ? { description: nextOverrides.services[existingCustomIdx].description }
+                  : existingCustom?.description !== undefined
+                    ? { description: existingCustom.description }
                     : {}),
                 transport: item.transport!,
                 url: item.url!,
-                enabled: item.enabled ?? (existingCustomIdx >= 0 ? nextOverrides.services[existingCustomIdx].enabled : true),
+                enabled: item.enabled ?? (existingCustom ? existingCustom.enabled : true),
+                ...(existingCustom?.allowWrite !== undefined ? { allowWrite: existingCustom.allowWrite } : {}),
               };
               if (existingCustomIdx >= 0) nextOverrides.services[existingCustomIdx] = nextSvc;
               else nextOverrides.services.push(nextSvc);
@@ -1074,11 +1067,12 @@ function applyRemoteMcpServicesMerge(
 export function applyMcpVaultSyncBundle(
   dataDir: string,
   rawBundle: unknown,
-  opts?: { mcpDir?: string },
+  opts?: { mcpDir?: string; migrationGuard?: boolean },
 ): BundleApplyResult {
   const bundle = McpVaultSyncBundleSchema.parse(rawBundle);
+  const migrationGuard = opts?.migrationGuard ?? isUnifiedConfigInitialized(dataDir);
   const remoteRes = bundle.remoteServices?.length
-    ? applyRemoteMcpServicesMerge(dataDir, bundle.remoteServices, opts)
+    ? applyRemoteMcpServicesMerge(dataDir, bundle.remoteServices, { ...opts, migrationGuard })
     : { remoteRejected: 0, remoteSkipped: 0, appliedMcpServices: 0, mcpConflicts: 0, crossOriginClearedIds: [] as string[] };
   const validItems: SyncedMcpSecretItem[] = [];
   let rejected = 0;
@@ -1154,8 +1148,13 @@ export function applyMcpVaultSyncBundle(
           continue;
         }
         if (item.deleted) {
+          if (migrationGuard && !item.explicit) {
+            console.warn(`[CredentialBundleOwner] 迁移保护已忽略非显式 MCP 凭据删除墓碑: ${item.serviceId}`);
+            skipped += 1;
+            continue;
+          }
           if (entries.delete(item.serviceId)) vaultDirty = true;
-          nextMeta[item.serviceId] = { updatedAt: item.updatedAt, deleted: true };
+          nextMeta[item.serviceId] = { updatedAt: item.updatedAt, deleted: true, ...(item.explicit ? { explicit: true } : {}) };
           applied += 1;
           continue;
         }

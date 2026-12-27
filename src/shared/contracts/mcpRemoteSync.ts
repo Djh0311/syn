@@ -11,6 +11,7 @@ export const SyncedMcpRemoteServiceItemSchema = z.strictObject({
   enabled: z.boolean().optional(),
   updatedAt: z.string().datetime({ offset: true }),
   deleted: z.boolean().optional(),
+  explicit: z.boolean().optional(),
 });
 export type SyncedMcpRemoteServiceItem = z.infer<typeof SyncedMcpRemoteServiceItemSchema>;
 
@@ -34,11 +35,19 @@ export const McpLocalCatalogItemSchema = z.object({
 });
 export type McpLocalCatalogItem = z.infer<typeof McpLocalCatalogItemSchema>;
 
+export const McpRemoteSyncMetaEntrySchema = z.object({
+  updatedAt: z.string(),
+  hash: z.string().optional(),
+  deleted: z.boolean().optional(),
+  explicit: z.boolean().optional(),
+});
+export type McpRemoteSyncMetaEntry = z.infer<typeof McpRemoteSyncMetaEntrySchema>;
+
 export const McpRemoteSyncRecordSchema = z.object({
   version: z.literal(1).default(1),
   localCatalog: z.array(McpLocalCatalogItemSchema).max(500).default([]),
   conflicts: z.record(z.string(), GatewayMcpTransportConflictSchema).default({}),
-  remoteMeta: z.record(z.string(), z.object({ updatedAt: z.string(), hash: z.string().optional(), deleted: z.boolean().optional() })).default({}),
+  remoteMeta: z.record(z.string(), McpRemoteSyncMetaEntrySchema).default({}),
   updatedAt: z.string().optional(),
 });
 export type McpRemoteSyncRecord = z.infer<typeof McpRemoteSyncRecordSchema>;

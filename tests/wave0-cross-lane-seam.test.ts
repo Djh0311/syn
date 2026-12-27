@@ -72,10 +72,10 @@ createInterface({input:process.stdin}).on("line", line => {
     );
     const vault = new AccountVault({ dataDir: gwDir, stateDir: gwStateDir });
     vault.upsert(
-      { provider: "factory", accountId: "fac@example.com", on: true, preferred: true },
-      { type: "oauth", access: "tok-fac", refresh: "rt-fac", expires: Date.now() + 3600_000 },
+      { provider: "warp", accountId: "warp@example.com", on: true, preferred: true },
+      { type: "oauth", access: "tok-warp", refresh: "rt-warp", expires: Date.now() + 3600_000 },
     );
-    setAccountRenewalOwner(gwDir, { provider: "factory", accountId: "fac@example.com", owner: "syn-gateway" });
+    setAccountRenewalOwner(gwDir, { provider: "warp", accountId: "warp@example.com", owner: "syn-gateway" });
     vault.close();
 
     const gw = await startGateway({
@@ -89,7 +89,7 @@ createInterface({input:process.stdin}).on("line", line => {
       isolate: false,
       onLog() {},
       plugins: {
-        factory: async () => ({
+        warp: async () => ({
           provider: {
             models: async () => ({
               "claude-opus-5-5": {
@@ -109,7 +109,7 @@ createInterface({input:process.stdin}).on("line", line => {
             }),
           },
           auth: {
-            loader: async () => ({ baseURL: "http://127.0.0.1:9/v1", apiKey: "tok-fac" }),
+            loader: async () => ({ baseURL: "http://127.0.0.1:9/v1", apiKey: "tok-warp" }),
           },
         }),
       },
@@ -154,17 +154,17 @@ createInterface({input:process.stdin}).on("line", line => {
         models?: Array<{ id: string }>;
       };
       const fableRow = routingBody.models?.find((m) => m.id.includes("claude-fable-5-1"));
-      const factoryRev = routingBody.lenny?.sources?.find((s) => s.id === "factory")?.revision;
+      const warpRev = routingBody.lenny?.sources?.find((s) => s.id === "warp")?.revision;
       expect(fableRow).toBeDefined();
-      expect(factoryRev).toBeDefined();
+      expect(warpRev).toBeDefined();
       const disableModelRes = await fetch(`${f.url}/api/gateway/models`, {
         method: "POST",
         headers,
         body: JSON.stringify({
           sources: [
             {
-              source: "factory",
-              revision: factoryRev!,
+              source: "warp",
+              revision: warpRev!,
               changes: [{ id: fableRow!.id, enabled: false }],
             },
           ],

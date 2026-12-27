@@ -80,7 +80,7 @@ it("proxies the MCP lifecycle and plugin isolation through Kernel, CLI and stdio
   mkdirSync(configHome);
   writeFileSync(join(lennyHome, "mcp/services/web.json"), JSON.stringify({ name: "网页登录服务", url: web + "/stream", transport: "http" }));
   const gateway = await startGateway({ configHome, lennyHome, stateDir, port: 0, mcpPort: 0, onLog: (_level, message) => logs.push(message),
-    plugins: { cursor: async () => ({ auth: { async usage() { return { remaining: 90, arbitrary: plugin, auth: { access: plugin } }; } } }) } });
+    plugins: { warp: async () => ({ auth: { async usage() { return { remaining: 90, arbitrary: plugin, auth: { access: plugin } }; } } }) } });
   stops.push(gateway.close);
   const own = new OwnGatewayBackend(base(gateway.port), base(gateway.mcpPort));
   const service = new GatewayService({ dataDir, machine, backend: own, magpieConfigDir: configHome, lennyDir: lennyHome });
@@ -130,8 +130,8 @@ it("proxies the MCP lifecycle and plugin isolation through Kernel, CLI and stdio
   const unavailable = vi.spyOn(own, "getPluginStatuses").mockRejectedValueOnce(Object.assign(new Error("账号网关未能返回有效结果"), { status: 502 }));
   expect(await raw("/api/gateway/plugins/status", "GET", undefined, 502)).toMatchObject({ error: "账号网关未能返回有效结果" });
   unavailable.mockRestore();
-  expect(await raw("/api/gateway/plugins/status")).toMatchObject({ plugins: expect.arrayContaining([expect.objectContaining({ source: "cursor", state: "idle" })]) });
-  expect(await raw("/api/gateway/plugins/collect", "POST", { sources: ["cursor"] })).toMatchObject({ results: [{ source: "cursor", ok: true, data: { remaining: 90 } }] });
+  expect(await raw("/api/gateway/plugins/status")).toMatchObject({ plugins: expect.arrayContaining([expect.objectContaining({ source: "warp", state: "idle" })]) });
+  expect(await raw("/api/gateway/plugins/collect", "POST", { sources: ["warp"] })).toMatchObject({ results: [{ source: "warp", ok: true, data: { remaining: 90 } }] });
   expect(await raw("/api/gateway/plugins/collect", "POST", { sources: ["claude-team"] }, 403)).toMatchObject({ ruleId: "claude_team" });
   const catalog = await client.listCapabilities();
   for (const [id, spec] of Object.entries(gatewayControlCapabilities))
@@ -159,7 +159,7 @@ it("proxies the MCP lifecycle and plugin isolation through Kernel, CLI and stdio
   vi.useFakeTimers({toFake:["Date"]});
   vi.setSystemTime(Date.now()+45_000);
   try {
-    expect(await cli("gateway", "plugins-collect", "--sources", "cursor")).toMatchObject({ results: [{ ok: true }] });
+    expect(await cli("gateway", "plugins-collect", "--sources", "warp")).toMatchObject({ results: [{ ok: true }] });
   } finally { vi.useRealTimers(); }
   const mcp = spawn(process.execPath, ["dist/main/syn-mcp.cjs"], { env: childEnv, stdio: ["pipe", "pipe", "pipe"] });
   const eof = once(mcp, "close");
@@ -188,7 +188,7 @@ it("proxies the MCP lifecycle and plugin isolation through Kernel, CLI and stdio
   expect(mcpCatalog.items.map((item: { id: string }) => item.id)).toEqual(
     expect.arrayContaining(Object.keys(gatewayControlCapabilities)),
   );
-  expect(await call("gateway_plugins_status")).toMatchObject({ plugins: expect.arrayContaining([expect.objectContaining({ source: "cursor" })]) });
+  expect(await call("gateway_plugins_status")).toMatchObject({ plugins: expect.arrayContaining([expect.objectContaining({ source: "warp" })]) });
   const second = await call("gateway_mcp_oauth_start", { serviceId: "web", idempotencyKey: "fresh-browser-flow" });
   noEcho(second);
   expect(second.authUrl).not.toBe(auth.authUrl);

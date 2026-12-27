@@ -16,13 +16,24 @@ import {
   type ThreadRecord,
 } from "../../shared/protocol";
 import { redactSecrets } from "../../shared/redaction";
+import { SYN_HUB_HEADER_THREAD_ID } from "../../shared/contracts/synHubAuthz";
 import { isSameBaseModelId, normalizeBaseModelId } from "../../shared/modelIdentity";
 import type { LennyTurnGatewayReceipt } from "./routeAttribution";
-import { startLennySessionProxy, type ActiveTurnTrace, type LennySessionProxy } from "./lennySessionProxy";
+import {
+  startLennySessionProxy,
+  type ActiveTurnTrace,
+  type LennySessionProxy,
+} from "./lennySessionProxy";
 import { isPureLaborThreadModel, PURE_LABOR_IDLE_TTL_MS, PureLaborSession } from "./pureLaborSession";
 import { isThreadSensitive } from "./sensitiveReferenceGuard";
-import { isOfficialDevinEntry, type Entry } from "../acpEntries";
+import { isOfficialCursorEntry, isOfficialDevinEntry, isOfficialFactoryEntry, type Entry } from "../acpEntries";
 import { DevinAccountRpc } from "./devinAuth";
+import {
+  assertDevinSessionAuthenticated,
+  CursorAccountRpc,
+  FactoryAccountRpc,
+  withCursorAntiHangEnv,
+} from "./nativeAcpAuth";
 import { Rpc, type RpcData } from "../acpRpc";
 import { ClaudeCliRunner } from "../claudeAdapter";
 import { httpError, now } from "../db";
@@ -167,6 +178,9 @@ class LennyRpc {
         runId: typeof meta?.runId === "string" ? meta.runId : liveTurn?.runId,
         callId: typeof meta?.callId === "string" ? meta.callId : liveTurn?.callId,
         recordCallId: liveTurn?.recordCallId,
+        ...(liveTurn?.manualSelectedTarget
+          ? { manualSelectedTarget: liveTurn.manualSelectedTarget }
+          : {}),
       };
     }
     try {
@@ -351,6 +365,7 @@ export async function reclaimIdle(host: EngineHost, state: LifecycleState, all =
     if (!all && !overLimit && Date.now() - s.lastActiveAt < ttl) continue;
     if (!hibernatable(host, id, s)) continue;
     s.closing = true;
+    s.mountedManagedHubUrl = null;
     host.sessions.delete(id);
     const close = Promise.resolve()
       .then(() => s.rpc.close())
@@ -540,7 +555,8 @@ export function createSessionRpc(
     const s = getSession();
     if (!s.task && !s.closing) void host.cancel(id).catch(() => {});
   };
-  const getActiveTurn = () => {
+  const isPureLabor = isPureLaborThreadModel(host.dir, thread, entry);
+  const getActiveTurn = (): ActiveTurnTrace | undefined => {
     const turn = getSession().turn;
     if (!turn) return undefined;
     return {
@@ -548,9 +564,12 @@ export function createSessionRpc(
       runId: turn.runId,
       callId: [...turn.callIds].at(-1),
       recordCallId: (cid: string) => { turn.callIds.add(cid); },
+      ...(turn.manualSelectedTarget
+        ? { manualSelectedTarget: turn.manualSelectedTarget }
+        : {}),
     };
   };
-  if (isPureLaborThreadModel(host.dir, thread, entry)) {
+  if (isPureLabor) {
     return new PureLaborSession({ host, thread, entry, cwd, getActiveTurn, receive, onExit: exit });
   }
   const envProvider = host.getEnvProvider();
@@ -584,7 +603,13 @@ export function createSessionRpc(
   if (isOfficialDevinEntry(entry) && override?.provider === "devin" && override.account) {
     return new DevinAccountRpc(entry, cwd, host.dir, receive, exit, childEnv, host.getOwnGatewayUrl(), override.account);
   }
-  return new Rpc(entry, cwd, host.dir, receive, exit, childEnv);
+  if (isOfficialFactoryEntry(entry) && override?.provider === "factory" && override.account) {
+    return new FactoryAccountRpc(entry, cwd, host.dir, receive, exit, childEnv, host.getOwnGatewayUrl(), override.account);
+  }
+  if (isOfficialCursorEntry(entry) && override?.provider === "cursor" && override.account) {
+    return new CursorAccountRpc(entry, cwd, host.dir, receive, exit, childEnv, host.getOwnGatewayUrl(), override.account);
+  }
+  return new Rpc(entry, cwd, host.dir, receive, exit, withCursorAntiHangEnv(entry, childEnv));
 }
 
 function applyInitResultToSession(s: Session, entry: Entry, initResult: RpcData) {
@@ -610,6 +635,35 @@ function applyInitResultToSession(s: Session, entry: Entry, initResult: RpcData)
     !!(caps.loadSession ?? entry.capabilities.loadSession) ||
     !!caps.sessionCapabilities?.resume;
   return caps;
+}
+
+function detectMountedManagedHubUrl(mcpServers: readonly unknown[]): string | null {
+  let namedSynHubUrl: string | null = null;
+  for (const raw of mcpServers) {
+    if (!raw || typeof raw !== "object") continue;
+    const srv = raw as {
+      type?: unknown;
+      name?: unknown;
+      url?: unknown;
+      headers?: unknown;
+    };
+    if (srv.type !== "http" && srv.type !== "sse") continue;
+    if (typeof srv.url !== "string" || !srv.url.trim()) continue;
+    const url = srv.url.trim();
+    const headers = Array.isArray(srv.headers) ? srv.headers : [];
+    const hasSynThreadHeader = headers.some(
+      (h) =>
+        h &&
+        typeof h === "object" &&
+        typeof (h as { name?: unknown }).name === "string" &&
+        (h as { name: string }).name.toLowerCase() === SYN_HUB_HEADER_THREAD_ID,
+    );
+    if (hasSynThreadHeader) return url;
+    if (srv.name === "syn-hub" && namedSynHubUrl === null) {
+      namedSynHubUrl = url;
+    }
+  }
+  return namedSynHubUrl;
 }
 
 function bindStickyAgyOnConnect(host: EngineHost, id: string, entry: Entry, sid: string, internal?: InternalResult) {
@@ -653,6 +707,7 @@ export async function ensureSessionConnected(
     if (s.closing) return { loading, newAcpSession, combinedTask, text, aborted: true };
     s.rpc = createSessionRpc(host, id, thread, entry, s.cwd, () => s);
     s.sid = undefined;
+    s.mountedManagedHubUrl = null;
     s.reloadOfficialAccount = false;
     rebuiltLiveSession = true;
     loading = !!thread.acpSessionId && !allowFresh;
@@ -695,6 +750,7 @@ export async function ensureSessionConnected(
   const params = isolated ? { cwd: "/workspace", mcpServers: [] } : buildMcpSessionParams(
     builtinServers, entry, s.cwd, managed, available, disabled, thread, () => host.getEnvProvider()?.(thread),
   );
+  s.mountedManagedHubUrl = detectMountedManagedHubUrl(params.mcpServers);
   if (isolated) s.restorable = false;
   if (s.rpc instanceof ClaudeCliRunner) {
     s.rpc.setManagedMcpServers(managed.filter((m) => params.mcpServers.includes(m)));
@@ -753,6 +809,7 @@ export async function ensureSessionConnected(
     }
   }
 
+  let mcpDowngradeNotice: string | undefined;
   if (!restored) {
     newAcpSession = !isolated && entry.transport !== "claude-cli";
     try {
@@ -761,16 +818,23 @@ export async function ensureSessionConnected(
       const local = params.mcpServers.filter(
         (m) => !m || typeof m !== "object" || !("type" in m) || (m.type !== "http" && m.type !== "sse"),
       );
+      const errText = String(error);
+      const isMcpTransportUnsupported =
+        /(?:mcp\s+(?:server|transport)\s+(?:is\s+)?(?:not\s+supported|unsupported)|(?:http|sse)\s+(?:mcp\s+)?(?:server|transport)\s+(?:is\s+)?(?:not\s+supported|unsupported)|unsupported\s+(?:mcp\s+)?(?:server\s+)?(?:type|transport)\s*[:=]?\s*["']?(?:http|sse)|unknown\s+mcp\s+(?:server\s+)?(?:type|transport))/i.test(
+          errText,
+        );
       if (
         s.closing ||
         local.length === params.mcpServers.length ||
-        !/mcp|http|sse/i.test(String(error)) ||
+        !isMcpTransportUnsupported ||
         [-32000, "timeout", "process-exit"].includes((error as RpcData).code)
       ) {
         throw error;
       }
       console.warn("[AcpEngine] HTTP/SSE MCP 挂载失败，已降级仅保留本地 stdio MCP 重试:", error);
-      host.update(id, { loadErrorMessage: "部分远端 HTTP/SSE MCP 挂载失败，本轮已降级仅使用本地 stdio MCP" });
+      mcpDowngradeNotice = "部分远端 HTTP/SSE MCP 挂载失败，本轮已降级仅使用本地 stdio MCP";
+      host.update(id, { loadErrorMessage: mcpDowngradeNotice });
+      s.mountedManagedHubUrl = detectMountedManagedHubUrl(local);
       settings = await s.rpc.call("session/new", { ...params, mcpServers: local });
     }
     if (typeof settings.sessionId !== "string" || !settings.sessionId) {
@@ -779,6 +843,8 @@ export async function ensureSessionConnected(
     s.sid = settings.sessionId;
     bindStickyAgyOnConnect(host, id, entry, s.sid, internal);
   }
+
+  assertDevinSessionAuthenticated(entry, settings.configOptions);
 
   if (s.closing) return { loading, newAcpSession, combinedTask, text, aborted: true };
 
@@ -852,7 +918,7 @@ export async function ensureSessionConnected(
     ...(fresh && !restored && thread.acpSessionId ? { acpSessionId: null } : {}),
     ...(backfillModelId ? { modelId: backfillModelId } : {}),
     loadErrorCode: null,
-    loadErrorMessage: null,
+    loadErrorMessage: mcpDowngradeNotice ?? null,
     errorMessage: null,
   });
 
@@ -925,6 +991,7 @@ async function stopSession(host: EngineHost, id: string, s: Session | undefined,
     host.item({ type: "system_error", threadId: id, itemId: randomUUID(), createdAt: now(), message });
     throw error;
   } finally {
+    s.mountedManagedHubUrl = null;
     host.sessions.delete(id);
     s.stopping = undefined;
     clearThreadCommandWait(host, id);

@@ -154,6 +154,33 @@ export function recordTurn(
           (cacheWriteTokens ?? 0) * price.cacheWritePerM) /
         1e6
       : null;
+  const tokenMathFailed = rawInput !== null && inputTokens === null;
+  const hasTokens =
+    !tokenMathFailed && (inputTokens !== null || billedOutput !== null || totalTokens !== null);
+  const usageStatus: TurnUsageRecord["usageStatus"] = hasTokens
+    ? usage.estimated === true
+      ? "estimated"
+      : "measured"
+    : "unknown";
+  const priceStatus: NonNullable<TurnUsageRecord["priceStatus"]> =
+    estimatedUsd !== null || price !== null ? "known" : "unknown";
+  const priceKnown = priceStatus === "known";
+  const rawBillingMode = usage.billingMode;
+  const billingMode: NonNullable<TurnUsageRecord["billingMode"]> =
+    rawBillingMode === "free" ||
+    rawBillingMode === "subscription" ||
+    rawBillingMode === "metered" ||
+    rawBillingMode === "unknown"
+      ? rawBillingMode
+      : route?.accessMode === "official-cli" || route?.accessMode === "lenny-pool"
+        ? "subscription"
+        : "unknown";
+  const rawQuotaStatus = usage.quotaStatus;
+  const quotaStatus: NonNullable<TurnUsageRecord["quotaStatus"]> =
+    rawQuotaStatus === "reported" || rawQuotaStatus === "stale" || rawQuotaStatus === "unknown"
+      ? rawQuotaStatus
+      : "unknown";
+  const requestObserved = typeof usage.requestObserved === "boolean" ? usage.requestObserved : true;
   const { roomAccount, ...turnCtx } = ctx;
   const resolvedAccount = publicField(route?.account) ?? publicField(roomAccount);
   const optField = (value: unknown) => publicField(value) ?? undefined;
@@ -193,7 +220,12 @@ export function recordTurn(
     cacheWriteTokens: nativeComplete ? cacheWriteTokens ?? 0 : cacheWriteTokens,
     reasoningTokens,
     totalTokens,
-    usageStatus: estimatedUsd === null ? "unknown" : usage.estimated === true ? "estimated" : "measured",
+    usageStatus,
+    priceKnown,
+    priceStatus,
+    billingMode,
+    quotaStatus,
+    requestObserved,
     unitPrice: price,
     estimatedUsd,
     ...(roomId ? { roomId } : {}),
@@ -320,12 +352,12 @@ export function readCachedDirectRows(filePath: string): { rows: CachedDirectRow[
           if (callId && Number.isFinite(time)) {
             const { t, gatewayExecutionId, synCallId, requestId, requestIds, runId, turnId, threadId, sessionKey, sessionId, session_id, session,
               model, upstreamModel, provider, status, requestObserved, complete, usage, unitPrice, account, effort,
-              accountKey, why, failoverFrom, durationMs, attempts, chargedUsd, billingMode, upstreamAttempt,
+              accountKey, why, failoverFrom, durationMs, attempts, chargedUsd, billingMode, quotaStatus, upstreamAttempt,
               upstreamAttempts, upstreamReceiptId, upstreamReceiptIds } = raw;
             out.push({ callId, time, turnId: callIdOf(turnId), raw: {
               t, callId, gatewayExecutionId, synCallId, requestId, requestIds, runId, turnId, threadId, sessionKey, sessionId, session_id, session,
               model, upstreamModel, provider, status, requestObserved, complete, usage, unitPrice, account, effort,
-              accountKey, why, failoverFrom, durationMs, attempts, chargedUsd, billingMode, upstreamAttempt,
+              accountKey, why, failoverFrom, durationMs, attempts, chargedUsd, billingMode, quotaStatus, upstreamAttempt,
               upstreamAttempts, upstreamReceiptId, upstreamReceiptIds,
             } });
           } else {
@@ -445,7 +477,39 @@ export function gatewayRow(raw: Row, time: number, callId: string, fallbackPrice
         (cacheWriteTokens ?? 0) * price.cacheWritePerM) / 1e6
     : null;
   const cost = estimate !== null && Number.isFinite(estimate) && estimate >= 0 ? estimate : null;
-  return { ...parsed.data, ...correlationOf(raw.turnId, undefined), source: "account-gateway", callId, estimatedUsd: cost, usageStatus: cost === null ? "unknown" : "measured" };
+  const tokenMathFailed =
+    (usage?.totalTokens != null && totalTokens === null) ||
+    (rawInput !== null && inputTokens === null);
+  const hasTokens =
+    !tokenMathFailed && (inputTokens !== null || outputTokens !== null || totalTokens !== null);
+  const usageStatus: TurnUsageRecord["usageStatus"] = hasTokens
+    ? usage?.estimated === true
+      ? "estimated"
+      : "measured"
+    : "unknown";
+  const priceStatus: NonNullable<TurnUsageRecord["priceStatus"]> =
+    cost !== null || price !== null ? "known" : "unknown";
+  const priceKnown = priceStatus === "known";
+  const billingMode: NonNullable<TurnUsageRecord["billingMode"]> =
+    raw.billingMode === "free" || raw.billingMode === "subscription" || raw.billingMode === "metered"
+      ? raw.billingMode
+      : "unknown";
+  const quotaStatus: NonNullable<TurnUsageRecord["quotaStatus"]> =
+    raw.quotaStatus === "reported" || raw.quotaStatus === "stale" ? raw.quotaStatus : "unknown";
+  const requestObserved = typeof raw.requestObserved === "boolean" ? raw.requestObserved : true;
+  return {
+    ...parsed.data,
+    ...correlationOf(raw.turnId, undefined),
+    source: "account-gateway",
+    callId,
+    estimatedUsd: cost,
+    usageStatus,
+    priceKnown,
+    priceStatus,
+    billingMode,
+    quotaStatus,
+    requestObserved,
+  };
 }
 
 const duplicateMs = 5000;

@@ -262,7 +262,11 @@ export async function handleProjectHarnessRoute(
 
       const touched = ctx.db.touched(threadId);
       const businessFiles = Array.from(
-        new Set(touched.map((t) => t.relPath).filter((rel) => isBusinessFileForCloseout(rel))),
+        new Set(
+          touched
+            .map((t) => t.relPath)
+            .filter((rel) => isBusinessFileForCloseout(rel, project.cwd, ctx.dir, project.projectId)),
+        ),
       );
       const attribution = readThreadAttribution(ctx.dir, threadId);
       const ambiguousPaths = attribution?.ambiguousPaths ?? [];

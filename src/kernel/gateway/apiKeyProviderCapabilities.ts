@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  API_KEY_PAID_CONSENT_REQUIRED,
   ApiKeyGroupPolicyUpdateInput,
   ApiKeyGroupPolicyUpdateResult,
   ApiKeyProviderFetchModelsResult,
@@ -12,6 +13,10 @@ import {
   ApiKeyProviderVerifyResult,
 } from "../../shared/contracts/apiKeyProviders";
 import { redactSecrets } from "../../shared/redaction";
+import {
+  assertOwnerPersonalAction,
+  isOwnerPersonalActionAuthorized,
+} from "../agent/userOriginPolicy";
 import type { CapabilityDefinition } from "../capabilityRegistry";
 import { triggerActiveCredentialSyncPush } from "../credentialSync";
 import { httpError } from "../db";
@@ -25,7 +30,14 @@ export interface ApiKeyProviderCapabilityDeps {
   onCredentialSyncPush?: (event: { reason: "upsert" | "delete"; providerId?: string }) => Promise<void> | void;
 }
 
-async function notifyProvidersChanged(deps: ApiKeyProviderCapabilityDeps): Promise<void> {
+type ApiKeyProviderCallDeps = Pick<
+  ApiKeyProviderCapabilityDeps,
+  "getGatewayBaseUrl" | "getGatewayToken" | "fetchImpl"
+>;
+
+type ApiKeyProviderMutationDeps = Omit<ApiKeyProviderCapabilityDeps, "definitions">;
+
+async function notifyProvidersChanged(deps: Pick<ApiKeyProviderCapabilityDeps, "onProvidersChanged">): Promise<void> {
   if (!deps.onProvidersChanged) return;
   try {
     await deps.onProvidersChanged();
@@ -35,7 +47,7 @@ async function notifyProvidersChanged(deps: ApiKeyProviderCapabilityDeps): Promi
 }
 
 function triggerCredentialSyncPush(
-  deps: ApiKeyProviderCapabilityDeps,
+  deps: Pick<ApiKeyProviderCapabilityDeps, "onCredentialSyncPush">,
   event: { reason: "upsert" | "delete"; providerId?: string },
 ): void {
   const push = deps.onCredentialSyncPush ?? triggerActiveCredentialSyncPush;
@@ -72,9 +84,14 @@ function resolveGatewayOrigin(getGatewayBaseUrl?: () => string): string {
 }
 
 async function callGatewayJson(
-  deps: ApiKeyProviderCapabilityDeps,
+  deps: ApiKeyProviderCallDeps,
   path: string,
-  opts: { method: "GET" | "POST" | "PUT" | "DELETE"; body?: unknown; timeoutMs?: number },
+  opts: {
+    method: "GET" | "POST" | "PUT" | "DELETE";
+    body?: unknown;
+    timeoutMs?: number;
+    extraHeaders?: Record<string, string>;
+  },
 ): Promise<unknown> {
   const origin = resolveGatewayOrigin(deps.getGatewayBaseUrl);
   const fetchFn = deps.fetchImpl ?? fetch;
@@ -87,6 +104,7 @@ async function callGatewayJson(
         accept: "application/json",
         ...(opts.body !== undefined ? { "content-type": "application/json" } : {}),
         ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(opts.extraHeaders ?? {}),
       },
       ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
       redirect: "error",
@@ -135,6 +153,106 @@ function upsertDefinition<S extends z.ZodType, R>(
   else definitions.push(boxed);
 }
 
+export async function isApiKeyUpsertExpandingPaidConsent(
+  deps: ApiKeyProviderCallDeps,
+  input: ApiKeyProviderUpsertInput,
+): Promise<boolean> {
+  const wantsProviderPaid = input.allowPaid === true;
+  const paidModelIds = (input.models ?? [])
+    .filter((m) => m.allowPaid === true)
+    .map((m) => m.id.trim().toLowerCase());
+  if (!wantsProviderPaid && paidModelIds.length === 0) return false;
+  const targetId = input.providerId?.trim().toLowerCase();
+  if (!targetId) return true;
+  try {
+    const data = await callGatewayJson(deps, "/api/api-key-providers", { method: "GET" });
+    const parsed = ApiKeyProviderListResponse.parse(data);
+    const existing = parsed.providers.find((p) => p.providerId === targetId);
+    if (!existing) return true;
+    try {
+      const prevOrigin = new URL(existing.baseUrl).origin.toLowerCase();
+      const nextOrigin = new URL(input.baseUrl).origin.toLowerCase();
+      if (prevOrigin !== nextOrigin) return true;
+    } catch {
+      return true;
+    }
+    if (wantsProviderPaid && existing.allowPaid !== true) return true;
+    if (paidModelIds.length > 0) {
+      const existingPaidModels = new Set(
+        existing.models.filter((m) => m.allowPaid === true).map((m) => m.id.trim().toLowerCase()),
+      );
+      if (paidModelIds.some((id) => !existingPaidModels.has(id))) return true;
+    }
+    return false;
+  } catch {
+    // Fail-closed: require owner personal authorization if existing paid state cannot be verified.
+    return true;
+  }
+}
+
+export async function executeApiKeyProviderUpsert(
+  deps: ApiKeyProviderMutationDeps,
+  input: ApiKeyProviderUpsertInput,
+  authCtx: {
+    caller?: string | null;
+    headers?: Record<string, string | string[] | undefined>;
+    viaCapability?: boolean;
+  },
+): Promise<{ provider: ApiKeyProviderPublic }> {
+  const expandsPaid = await isApiKeyUpsertExpandingPaidConsent(deps, input);
+  if (expandsPaid) {
+    assertOwnerPersonalAction(
+      { caller: authCtx.caller, headers: authCtx.headers, viaCapability: authCtx.viaCapability },
+      "开启按量付费许可",
+      { code: API_KEY_PAID_CONSENT_REQUIRED },
+    );
+  }
+  const extraHeaders = expandsPaid ? { "x-syn-desktop-ui": "1" } : undefined;
+  const data = input.providerId
+    ? await callGatewayJson(
+        deps,
+        `/api/api-key-providers/${encodeURIComponent(input.providerId)}`,
+        { method: "PUT", body: input, extraHeaders },
+      )
+    : await callGatewayJson(deps, "/api/api-key-providers", { method: "POST", body: input, extraHeaders });
+  const parsed = z.object({ provider: ApiKeyProviderPublic }).parse(data);
+  await notifyProvidersChanged(deps);
+  triggerCredentialSyncPush(deps, { reason: "upsert", providerId: parsed.provider.providerId });
+  return parsed;
+}
+
+export async function executeApiKeyProviderVerify(
+  deps: ApiKeyProviderCallDeps,
+  input: ApiKeyProviderVerifyInput,
+  authCtx: {
+    caller?: string | null;
+    headers?: Record<string, string | string[] | undefined>;
+    viaCapability?: boolean;
+  },
+): Promise<ApiKeyProviderVerifyResult> {
+  if (input.allowPaid === true) {
+    assertOwnerPersonalAction(
+      { caller: authCtx.caller, headers: authCtx.headers, viaCapability: authCtx.viaCapability },
+      "执行按量付费模型验真",
+      { code: API_KEY_PAID_CONSENT_REQUIRED },
+    );
+  }
+  const isOwnerPersonal =
+    !authCtx.viaCapability &&
+    isOwnerPersonalActionAuthorized({
+      caller: authCtx.caller,
+      headers: authCtx.headers,
+      viaCapability: authCtx.viaCapability,
+    });
+  const extraHeaders = isOwnerPersonal ? { "x-syn-desktop-ui": "1" } : undefined;
+  const data = await callGatewayJson(
+    deps,
+    `/api/api-key-providers/${encodeURIComponent(input.providerId)}/verify`,
+    { method: "POST", body: input, timeoutMs: VERIFY_TIMEOUT_MS, extraHeaders },
+  );
+  return ApiKeyProviderVerifyResult.parse(data);
+}
+
 export function registerApiKeyProviderCapabilities(deps: ApiKeyProviderCapabilityDeps): void {
   upsertDefinition(deps.definitions, {
     id: "gateway_apikey_providers_list",
@@ -171,19 +289,11 @@ export function registerApiKeyProviderCapabilities(deps: ApiKeyProviderCapabilit
     inputSchema: ApiKeyProviderUpsertInput,
     permission: "normal",
     mutating: true,
-    handler: async (input) => {
-      const data = input.providerId
-        ? await callGatewayJson(
-            deps,
-            `/api/api-key-providers/${encodeURIComponent(input.providerId)}`,
-            { method: "PUT", body: input },
-          )
-        : await callGatewayJson(deps, "/api/api-key-providers", { method: "POST", body: input });
-      const parsed = z.object({ provider: ApiKeyProviderPublic }).parse(data);
-      await notifyProvidersChanged(deps);
-      triggerCredentialSyncPush(deps, { reason: "upsert", providerId: parsed.provider.providerId });
-      return parsed;
-    },
+    handler: async (input, ctx) =>
+      executeApiKeyProviderUpsert(deps, input, {
+        caller: ctx?.authCaller ?? ctx?.caller,
+        viaCapability: true,
+      }),
   });
 
   upsertDefinition(deps.definitions, {
@@ -262,14 +372,11 @@ export function registerApiKeyProviderCapabilities(deps: ApiKeyProviderCapabilit
     inputSchema: ApiKeyProviderVerifyInput,
     permission: "normal",
     mutating: false,
-    handler: async (input) => {
-      const data = await callGatewayJson(
-        deps,
-        `/api/api-key-providers/${encodeURIComponent(input.providerId)}/verify`,
-        { method: "POST", body: input, timeoutMs: VERIFY_TIMEOUT_MS },
-      );
-      return ApiKeyProviderVerifyResult.parse(data);
-    },
+    handler: async (input, ctx) =>
+      executeApiKeyProviderVerify(deps, input, {
+        caller: ctx?.authCaller ?? ctx?.caller,
+        viaCapability: true,
+      }),
   });
 
   upsertDefinition(deps.definitions, {

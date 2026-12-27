@@ -1,4 +1,5 @@
 import { isPureLaborThreadModel } from "../agent/pureLaborSession";
+import { runPureLaborPreflightForProject } from "../agent/pureLaborPreflight";
 import { randomUUID } from "node:crypto";
 import { isOfficialAccountEntry } from "../../shared/contracts/officialAccounts";
 import { cleanupWorktree, createWorktree, guardThreadWorktree, worktreeStatus, mergeWorktree, discardWorktree, abortWorktreeMerge } from "../gitWorktree";
@@ -28,17 +29,30 @@ import fs from "node:fs";
 import * as P from "../../shared/protocol";
 import { extractTraceHeaders } from "../../shared/contracts/trace";
 import { httpError, now } from "../db";
+import {
+  archiveProjectCascade,
+  assertProjectRunnable,
+  isProjectArchived,
+  isProjectRecordArchived,
+  unarchiveProjectCascade,
+} from "../projectLifecycle";
 import { SwitchThreadAccountRequest } from "../../shared/contracts/threadAccountSwitch";
 import { cleanupThreadSelectorOverride } from "../agent/accountSwitch";
 import { filesRoot } from "../projectFilesRoot";
 import { readProjectFile } from "../filePreview";
 import { PROJECT_ASSISTANT_ENTRY_ID, PROJECT_ASSISTANT_MODEL_ID, buildProjectAssistantRecipe, findCachedProjectAssistantBot, invalidateProjectAssistantCache, syncProjectAssistantRecipeIfNeeded } from "../memory/projectAssistantFleet";
 import { EXTERNAL_FORBIDDEN_CREATED_BY } from "../../shared/protocol/core";
-import { resolveTrustedInboundSource } from "../agent/userOriginPolicy";
+import { assertOwnerPersonalAction, resolveTrustedInboundSource } from "../agent/userOriginPolicy";
 import { buildMessageSourceOrigin, installMessageOriginStamping, stampAttachmentsSourceOrigin } from "../fileLinkCrossResolve";
 import { handleNodeFilesRoute, handleProjectFilesRoute, serveProjectMedia, verifiedProjectMedia } from "./projectFilesRoutes";
 import { handleHarnessSectionRoute, handleProjectHarnessRoute } from "./projectHarnessRoutes";
 import { prepareThreadArchiveScope } from "../domains/sessionsDomain";
+import {
+  BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE,
+  BOT_THREAD_DELETE_FORBIDDEN_MESSAGE,
+  isBotOwnedThread,
+  isRolloverRetiredThread,
+} from "../bots/botLifecycleGuard";
 export { serveProjectMedia, verifiedProjectMedia };
 
 type ValidateParentThreadLinkWithMode = (
@@ -50,6 +64,7 @@ type ValidateParentThreadLinkWithMode = (
   childPermissionMode?: P.PermissionMode | null,
 ) => void;
 function findProjectAssistantBot(ctx: KernelContext, projectId: string): P.BotRecord | undefined {
+  if (isProjectArchived(ctx.db, projectId)) return undefined;
   const bots = ctx.bots?.list?.();
   return bots ? findCachedProjectAssistantBot(bots, projectId) : undefined;
 }
@@ -57,11 +72,13 @@ function projectWithAssistantBot<T extends P.ProjectRecord>(
   ctx: KernelContext,
   project: T,
 ): T & { assistantBotId: string | null } {
-  const bot = project.isSystem ? undefined : findProjectAssistantBot(ctx, project.projectId);
+  const bot = project.isSystem || isProjectRecordArchived(project)
+    ? undefined
+    : findProjectAssistantBot(ctx, project.projectId);
   return { ...project, assistantBotId: bot ? bot.botId : null };
 }
 function ensureProjectAssistantBot(ctx: KernelContext, project: P.ProjectRecord): void {
-  if (project.isSystem || !ctx.bots) return;
+  if (project.isSystem || !ctx.bots || isProjectArchived(ctx.db, project.projectId)) return;
   const existing = findProjectAssistantBot(ctx, project.projectId);
   if (existing) {
     syncProjectAssistantRecipeIfNeeded({ project, botId: existing.botId, getRecipe: (botId) => ctx.bots.getRecipe(botId), saveRecipe: (botId, content) => ctx.bots.saveRecipe(botId, content) });
@@ -74,7 +91,7 @@ function ensureProjectAssistantBot(ctx: KernelContext, project: P.ProjectRecord)
 }
 const metaWithAssistant = new WeakSet<object>();
 
-export function updateProject(ctx: KernelContext, id: string, patch: P.UpdateProjectRequest) {
+export async function updateProject(ctx: KernelContext, id: string, patch: P.UpdateProjectRequest) {
   const { db, engine, bus } = ctx;
   const previous = db.project(id);
   if (previous.isSystem && patch.archived !== undefined) throw httpError(403, "系统项目不支持归档");
@@ -86,23 +103,34 @@ export function updateProject(ctx: KernelContext, id: string, patch: P.UpdatePro
       beforeModes.set(t.threadId, engine.meta.thread(t, beforeState, beforeGlobal).effectivePermissionMode);
     }
   }
-  db.transaction(() => {
-    db.sql
-      .prepare("UPDATE projects SET name=?,updated_at=? WHERE project_id=?")
-      .run(patch.name ?? previous.name, now(), id);
-    if (patch.defaultPermissionMode !== undefined || patch.archived !== undefined) engine.meta.setProject(id, patch.defaultPermissionMode, patch.archived);
-  });
+  if (patch.archived === false) {
+    await unarchiveProjectCascade(ctx, id);
+  }
+  if (patch.name !== undefined || patch.defaultPermissionMode !== undefined) {
+    db.transaction(() => {
+      if (patch.name !== undefined) {
+        db.sql.prepare("UPDATE projects SET name=?,updated_at=? WHERE project_id=?").run(patch.name, now(), id);
+      }
+      if (patch.defaultPermissionMode !== undefined) {
+        engine.meta.setProject(id, patch.defaultPermissionMode);
+      }
+    });
+  }
   if (!previous.isSystem) {
     if (patch.enableProjectAssistant === false) {
       engine.meta.setProjectAssistantDisabled(id, true);
-    } else if (patch.enableProjectAssistant === true) {
+    } else if (patch.enableProjectAssistant === true && patch.archived !== true) {
+      assertProjectRunnable(db, id, undefined, "启用项目助手");
       engine.meta.setProjectAssistantDisabled(id, false);
       ensureProjectAssistantBot(ctx, db.project(id));
     }
   }
+  if (patch.archived === true) {
+    await archiveProjectCascade(ctx, id);
+  }
   const project = projectWithAssistantBot(ctx, engine.meta.project(db.project(id)));
   bus.emit({ type: "project-updated", project });
-  if (patch.defaultPermissionMode !== undefined) {
+  if (patch.defaultPermissionMode !== undefined && patch.archived !== true) {
     const state = engine.meta.read();
     const global = engine.meta.safeSettings().defaultPermissionMode ?? "ask";
     for (const t of db.threads()) {
@@ -447,14 +475,21 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         }
       });
       if (existing) {
-        if (p.enableProjectAssistant === false && !existing.isSystem) {
-          engine.meta.setProjectAssistantDisabled(existing.projectId, true);
-        } else if (p.enableProjectAssistant === true && !existing.isSystem) {
-          engine.meta.setProjectAssistantDisabled(existing.projectId, false);
-          ensureProjectAssistantBot(ctx, existing);
+        const wasArchived =
+          isProjectArchived(db, existing.projectId) || Boolean(engine.meta.project(existing).archived);
+        if (wasArchived) {
+          await unarchiveProjectCascade(ctx, existing.projectId);
         }
-        const project = projectWithAssistantBot(ctx, engine.meta.project(existing));
-        return project.archived ? updateProject(ctx, existing.projectId, {archived:false}) : project;
+        const latestExisting = db.project(existing.projectId);
+        if (p.enableProjectAssistant === false && !latestExisting.isSystem) {
+          engine.meta.setProjectAssistantDisabled(latestExisting.projectId, true);
+        } else if (p.enableProjectAssistant === true && !latestExisting.isSystem) {
+          engine.meta.setProjectAssistantDisabled(latestExisting.projectId, false);
+          ensureProjectAssistantBot(ctx, latestExisting);
+        }
+        const project = projectWithAssistantBot(ctx, engine.meta.project(db.project(existing.projectId)));
+        if (wasArchived) bus.emit({ type: "project-updated", project });
+        return project;
       }
       let raw!: P.ProjectRecord;
       db.transaction(() => {
@@ -595,7 +630,20 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         undefined;
       t.modelId = entryModelId(targetEntry, requestedModelId);
       const targetProject = db.project(t.projectId);
+      assertProjectRunnable(db, t.projectId, undefined, "新建对话");
       assertNewThreadModelAllowed(ctx, { entry: targetEntry, modelId: t.modelId ?? targetEntry.defaultModelId, projectId: t.projectId, effort: t.effort, botId: t.botId, parentThreadId: t.parentThreadId });
+      const pureLaborRequested = isPureLaborThreadModel(ctx.dir, { modelId: t.modelId ?? undefined }, targetEntry);
+      if (pureLaborRequested) {
+        if (t.entryId !== "lenny") throw httpError(400, "纯苦力模型仅支持 lenny 入口");
+        await runPureLaborPreflightForProject({
+          projectDir: targetProject.cwd,
+          projectName: targetProject.name,
+          dataDir: ctx.dir,
+          kbDir: engine.meta.safeSettings().kbDir,
+          checkSandbox: Boolean(first),
+          checkProviderPool: Boolean(first),
+        });
+      }
       if (deleting.has(t.projectId)) throw httpError(409, "Project being deleted");
       if (t.parentThreadId) {
         (ctx.validateParentThreadLink as ValidateParentThreadLinkWithMode)(null, t.projectId, t.originKind, t.botId, t.parentThreadId, t.permissionMode);
@@ -628,7 +676,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
           if (pureLabor && t.entryId !== "lenny") throw httpError(400, "纯苦力模型仅支持 lenny 入口");
           const sent = engine.sendMessage(raw.threadId, {
             text: first.text, requestId: first.requestId, workflowIds: t.workflowIds,
-            creationSource: trusted.creationSource, createdBy: trusted.createdBy,
+            creationSource: trusted.creationSource, createdBy: trusted.createdBy, canAuthorize: trusted.canAuthorize,
           }, false, undefined, extractTraceHeaders(req.headers));
           return { ...sent, pureLabor };
         }
@@ -762,11 +810,20 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     }
     if (!action && method === "PATCH") {
       const patch = P.UpdateThreadRequest.omit({ queuedCount: true }).parse(data);
+      if (
+        patch.archived !== undefined &&
+        (isRolloverRetiredThread(thread) || (isBotOwnedThread(thread) && thread.originKind !== "room"))
+      ) {
+        throw httpError(409, BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE);
+      }
       if (patch.entryId && patch.entryId !== thread.entryId && thread.acpSessionId)
         throw httpError(409, "Existing session belongs to another entry");
       if (engine.busy(id) && (patch.entryId !== undefined || patch.modelId !== undefined || patch.effort !== undefined))
         throw httpError(409, "Thread busy");
       let verifiedArchiveChildIds: string[] | null = null;
+      if (patch.archived === false) {
+        assertProjectRunnable(db, thread.projectId, undefined, "解档对话");
+      }
       if (patch.archived) {
         verifiedArchiveChildIds = await prepareThreadArchiveScope(
           { db, engine, dir: ctx.dir },
@@ -827,6 +884,9 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       return updateThread(id, patch);
     }
     if (!action && method === "DELETE") {
+      if (isBotOwnedThread(thread) && thread.originKind !== "room") {
+        throw httpError(409, BOT_THREAD_DELETE_FORBIDDEN_MESSAGE);
+      }
       const project = db.project(thread.projectId);
       if (project.isSystem && thread.originKind !== "bot" && !thread.botId) {
         throw httpError(400, "不支持直接删除系统项目对话");
@@ -901,6 +961,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     }
     if (method === "POST") {
       if (action === "approvals" && sub) {
+        assertOwnerPersonalAction({ caller: req.auth?.caller, headers: req.headers }, "一次性高危审批");
         const approvalAuth = resolveTrustedInboundSource({
           caller: req.auth?.caller, headers: req.headers,
           requestedSource: typeof data?.creationSource === "string" ? data.creationSource : undefined,
@@ -956,6 +1017,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         return db.thread(id);
       }
       if (action === "retry-load") {
+        assertProjectRunnable(db, thread.projectId, undefined, "重试加载对话");
         const { mode } = P.RetryLoadRequest.parse(data);
         if ((thread.entryId === "agy" || thread.entryId === "antigravity") && mode === "fresh" && thread.acpSessionId)
           throw httpError(409, "AGY 会话已绑定唯一账号，不支持在当前对话内新开会话换号续聊，请新建对话");
@@ -976,6 +1038,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         return engine.switchThreadAccount(id, account, sources);
       }
       if (action === "compact") {
+        assertProjectRunnable(db, thread.projectId, undefined, "压缩对话");
         if (engine.busy(id) || thread.archived) throw httpError(409, "Thread unavailable");
         const adapter = entry(thread.entryId);
         const supported =
@@ -988,6 +1051,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         return engine.runInternalCompact(id);
       }
       if (action === "steer" || action === "messages" || action === "queue") {
+        assertProjectRunnable(db, thread.projectId, undefined, "发送消息");
         const parsed = action === "queue" ? P.QueueMessageRequest.parse(data) : P.SendMessageRequest.parse(data);
         if (parsed.createdBy && EXTERNAL_FORBIDDEN_CREATED_BY.has(parsed.createdBy.trim())) {
           throw httpError(400, "系统保留来源不可由外部消息入口指定");
@@ -1000,6 +1064,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
               throw httpError(400, "该入口未开放后台自动化");
           }
           const botId = thread.botId;
+          ctx.bots.assertEnabled?.(botId);
           if (ctx.bots.isMaintaining(botId)) await ctx.bots.waitMaintenance(botId);
           const latestBot = (() => {
             try { return ctx.bots.get(botId); }
@@ -1007,13 +1072,18 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
           })();
           const latestThread = db.thread(id);
           if (
-            latestBot?.mode === "persistent" &&
+            latestBot &&
+            !latestBot.archived &&
+            latestBot.mode === "persistent" &&
             latestThread.archived &&
             latestBot.activeThreadId &&
             latestBot.activeThreadId !== id
           ) {
             const replacement = db.thread(latestBot.activeThreadId);
-            if (!replacement.archived) targetThreadId = replacement.threadId;
+            if (!replacement.archived) {
+              assertProjectRunnable(db, replacement.projectId, undefined, "发送消息");
+              targetThreadId = replacement.threadId;
+            }
           }
         }
         const targetOrigin = buildMessageSourceOrigin(ctx, targetThreadId, targetThreadId === id ? thread.projectId : undefined);
@@ -1022,6 +1092,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
           ...parsed,
           creationSource: trusted.creationSource,
           createdBy: trusted.createdBy,
+          canAuthorize: trusted.canAuthorize,
           ...(parsed.attachments?.length ? { attachments: stampAttachmentsSourceOrigin(parsed.attachments, targetOrigin) } : {}),
         };
         const trace = extractTraceHeaders(req.headers);

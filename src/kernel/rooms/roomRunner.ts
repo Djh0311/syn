@@ -1,4 +1,5 @@
 import { classifyRoomError } from "../bots/botSubchannel";
+import { assertRoomRoundNotArchived, resolveRunnableRoomParticipants } from "./roomArchiveGuard";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import type { Entry } from "../acpEntries";
@@ -93,6 +94,7 @@ export interface RoomRunnerDeps {
   subchannels?: RoomSubchannelExecutor;
   botMemory?: RoomBotMemoryWriter;
   getEntry?: (entryId: string) => Entry | undefined;
+  db?: import("../db").IndexDb; findBot?: (botId: string) => import("../../shared/protocol").BotRecord | undefined;
   checkBotExecution?: (botId: string) => void;
   emitEvent?: (event: RoomUpdatedWsEvent | RoomStreamWsEvent) => void;
   resolveManagedModel?: ManagedModelResolver;
@@ -732,8 +734,12 @@ export class RoomRunner {
     if (room.archived) {
       throw httpError(409, p.mode === "blind" ? "讨论组已归档，请先恢复后再发起会诊" : "讨论组已归档，请先恢复后再发起追问");
     }
-    const participants = p.resolveParticipants(room);
-    if (!participants.length && !p.includeSteward) throw httpError(400, "请至少开启 1 位发言成员");
+    const requestedParticipants = p.resolveParticipants(room);
+    if (!requestedParticipants.length && !p.includeSteward) throw httpError(400, "请至少开启 1 位发言成员");
+    const { active: participants, skipped: skippedArchivedMembers, notice } = resolveRunnableRoomParticipants(
+      this.deps, room, requestedParticipants,
+      { includeSteward: p.includeSteward, stewardMember: p.includeSteward ? resolveStewardHostMember(room) : undefined, actionLabel: "发起本轮讨论" },
+    );
     const meta = this.roomService.getRoomMeta(p.roomId);
     const stagedBlockedIds = this.collectStagedMessageIds(meta);
     if (p.quotedRoundId && meta.unrevealedRoundIds.includes(p.quotedRoundId)) throw httpError(403, "盲评尚未开牌，不能引用未开牌的轮次");
@@ -814,12 +820,13 @@ export class RoomRunner {
       }
     })();
 
+    const archiveNotice = skippedArchivedMembers.length > 0 ? { ...(notice ? { notice } : {}), skippedArchivedMembers } : {};
     if (p.asyncMode) {
       void roundPromise.catch((err) => console.warn(`[RoomRunner] async ${p.mode} round failed:`, err));
-      return { room: roomWithUser, roundId, newMessages: appended, streaming: true, activeMemberIds: participants.map((m) => m.memberId) };
+      return { room: roomWithUser, roundId, newMessages: appended, streaming: true, activeMemberIds: participants.map((m) => m.memberId), ...archiveNotice };
     }
     const { room: finalRoom, replyMsgs } = await roundPromise;
-    return { room: finalRoom, roundId, newMessages: [...appended, ...replyMsgs] };
+    return { room: finalRoom, roundId, newMessages: [...appended, ...replyMsgs], ...archiveNotice };
   }
 
   async runBlindRound(roomId: string, rawInput: BlindRoundRequest, canAuthorize = false): Promise<RoomRoundResponse> {
@@ -879,6 +886,7 @@ export class RoomRunner {
       memberId: input.memberId,
       activeSeatIds,
     });
+    assertRoomRoundNotArchived(this.deps, room, targets.map((t) => t.member), "重试失败席位");
     const userSeqLimit = question.seq ? question.seq - 1 : undefined;
 
     const isUnrevealed = question.mode === "blind" && meta.unrevealedRoundIds.includes(input.roundId);
@@ -945,6 +953,7 @@ export class RoomRunner {
     if (room.archived) throw httpError(409, "讨论组已归档，请先恢复后再执行裁判综合");
     const judge = room.members.find((m) => m.memberId === input.judgeMemberId);
     if (!judge || judge.enabled === false) throw httpError(400, `裁判成员不存在：${input.judgeMemberId}`);
+    assertRoomRoundNotArchived(this.deps, room, [judge], "执行裁判综合");
 
     const roundMsgs = room.messages.filter((m) => m.roundId === input.roundId);
     const answers = roundMsgs.filter((m) => (m.kind === "blind_answer" || m.kind === "mention_reply") && m.status === "ok" && m.content.trim());
@@ -997,6 +1006,7 @@ export class RoomRunner {
     const meta = this.roomService.getRoomMeta(roomId);
     const targetRoundId = input.roundId ?? findLatestSummarizableRoundId(room, { partial: input.partial, unrevealedRoundIds: meta.unrevealedRoundIds, stagedBlindAnswers: meta.stagedBlindAnswers }) ?? (allowEmpty ? randomUUID() : undefined);
     if (!targetRoundId) throw httpError(400, "还没有可汇总的成员发言，请先让群成员回复后再喊 AI 大管家");
+    assertRoomRoundNotArchived(this.deps, room, [resolveStewardHostMember(room, input.stewardMemberId)], "执行 AI 管家汇总");
     const targetMessages = room.messages.filter((m) => m.roundId === targetRoundId);
     const hasAnyAnswer = targetMessages.some(
       (m) => (m.kind === "blind_answer" || m.kind === "mention_reply") && m.status === "ok" && m.content.trim(),

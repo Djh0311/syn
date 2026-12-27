@@ -65,7 +65,7 @@ export function enrichLennyCatalogAndOpenAiModels(params: {
     const acct = qSrc?.accounts.find((a) => a.id.toLowerCase() === o.accountKey.toLowerCase());
     const cb = params.circuitBreaker.getCooldownState({ source: o.source, accountId: o.accountKey, modelId: o.modelId, nowMs });
     const coolingUntil = cb.cooldownUntilMs && !cb.probeAllowed ? new Date(cb.cooldownUntilMs).toISOString() : null;
-    const quota = resolveAccountModelQuota({ source: o.source, account: acct, sourceRemainingPct: qSrc?.remainingPct });
+    const quota = resolveAccountModelQuota({ source: o.source, account: acct, sourceRemainingPct: qSrc?.remainingPct, modelId: o.modelId });
     const authState = acct?.needsReauth && !acct?.authState ? "expired" : acct?.authState;
     const elig = evaluateCandidateEligibility({
       source: o.source,

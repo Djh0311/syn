@@ -11,10 +11,13 @@ import { parseApiKeyModelId, PURE_LABOR_POOL_PROVIDER_ID } from "../../shared/co
 import { createBlackboxLogger } from "../../shared/blackbox";
 import { splitHyphenEffortSuffix, splitLegacyModelEffort, stripModelEffortSuffix } from "../../shared/modelIdentity";
 import { sanitizeErrorText, type AcpModelDescriptor, type ErrorEnvelope, type ThreadRecord } from "../../shared/protocol";
-import { isOfficialDevinEntry, isOfficialOpenCodeEntry, type Entry } from "../acpEntries";
+import { isOfficialCursorEntry, isOfficialDevinEntry, isOfficialFactoryEntry, isOfficialOpenCodeEntry, type Entry } from "../acpEntries";
+import { assertDevinSessionAuthenticated, withCursorAntiHangEnv, withFactorySafeArgs } from "./nativeAcpAuth";
+import { probeDevinAuth, withDevinInProcessArgs } from "./devinAuth";
 import {
   assertEntryModelEnabled,
   isEntryModelDisabled,
+  type ModelEnablementCheckOptions,
   type SensitiveSourceDescriptor,
 } from "../gateway/modelEnablementGuard";
 import { buildThreadGuardOptions } from "./sensitiveReferenceGuard";
@@ -25,7 +28,6 @@ import {
   type ExecFileLike,
   type OpenCodeAuthStatusSnapshot,
 } from "./opencodeAuth";
-import { probeDevinAuth } from "./devinAuth";
 import { Rpc, type RpcData } from "../acpRpc";
 import { ClaudeCliRunner, entryModelId, isCodexEntry, normalizeModelId, probeClaudeAuth, probeClaudeCapabilities, splitModelEffort } from "../claudeAdapter";
 import { loadRuntimeSettings } from "../config";
@@ -333,30 +335,38 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
       probeEnv.SYN_PROBE_TRACELESS = "1";
     }
     const isDevin = isOfficialDevinEntry(entry);
+    const isFactory = isOfficialFactoryEntry(entry);
+    const isCursor = isOfficialCursorEntry(entry);
+    const probeEntrySpec: Entry = isDevin
+      ? { ...entry, args: withDevinInProcessArgs(entry.args) }
+      : isFactory
+        ? { ...entry, args: withFactorySafeArgs(entry.args) }
+        : entry;
+    const effectiveProbeEnv = withCursorAntiHangEnv(probeEntrySpec, probeEnv);
     const devinAuthPromise = isDevin ? probeDevinAuth(entry.command) : undefined;
     const devinModelsPromise = isDevin
       ? probeDevinModelsQuick({
           bin: entry.command,
-          env: { ...process.env, ...probeEnv, ...entry.env },
+          env: { ...process.env, ...effectiveProbeEnv, ...entry.env },
         })
       : undefined;
     const isOpenCode = isOfficialOpenCodeEntry(entry);
     opencodeAuthPromise = isOpenCode
       ? probeOpenCodeAuthStatus({
           bin: entry.command,
-          env: { ...process.env, ...probeEnv, ...entry.env },
+          env: { ...process.env, ...effectiveProbeEnv, ...entry.env },
           timeoutMs: 4000,
         })
       : undefined;
     rpc = new Rpc(
-      entry,
+      probeEntrySpec,
       cwd,
       host.dir,
       (m) => {
         if (m.id != null) rpc?.send({ id: m.id, error: { code: -32601, message: "Unsupported" } });
       },
       () => {},
-      probeEnv,
+      effectiveProbeEnv,
     );
     host.probes.add(rpc);
     const initResult = await rpc.init();
@@ -364,7 +374,8 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
     const agentCaps = initResult?.agentCapabilities ?? {};
     const observedCapabilities = { ...entry.capabilities };
     if (typeof agentCaps.loadSession === "boolean") observedCapabilities.loadSession = agentCaps.loadSession;
-    const result = await rpc.call("session/new", buildMcpSessionParams(host.servers, entry, cwd));
+    const result = await rpc.call("session/new", buildMcpSessionParams(host.servers, entry, cwd), isCursor ? 20_000 : undefined);
+    assertDevinSessionAuthenticated(entry, result.configOptions);
     const normalized = result.configOptions !== undefined ? normalizeConfigOptions(result.configOptions) : undefined;
     const projected = projectModelsFromConfigOptions(normalized, result.models);
     // Publication is atomic: a partial handshake from a failed probe never leaks
@@ -437,6 +448,13 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
       next.authDetail = undefined;
       const devinAuth = await (devinAuthPromise ?? probeDevinAuth(entry.command));
       if (devinAuth.email) host.setDevinAccountLabel(devinAuth.email);
+      if (devinAuth.tier) {
+        next.authDetail = devinAuth.email ? `${devinAuth.email} · ${devinAuth.tier}` : devinAuth.tier;
+        host.setDevinAccountTier?.(devinAuth.tier);
+      }
+    } else if ((isOfficialFactoryEntry(entry) || isOfficialCursorEntry(entry)) && next.models.length > 0) {
+      next.authState = "ready";
+      next.authDetail = undefined;
     }
     if (opencodeAuthPromise) {
       await applyOpenCodeAuthStatus(next, opencodeAuthPromise);
@@ -462,9 +480,19 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
     next.capabilitySource = preserveStaticCatalog ? "static_seed" : "probe_failed";
     if (isOfficialDevinEntry(entry)) {
       const env = (error as { errorEnvelope?: ErrorEnvelope })?.errorEnvelope;
-      if (env?.category === "login_expired" || /not logged in|auth login|unauthorized|\b401\b/i.test(String(error))) {
+      if (env?.category === "login_expired" || (error as { code?: unknown })?.code === "login_expired" || /not logged in|auth login|unauthorized|\b401\b/i.test(String(error))) {
         next.authState = "logged_out";
-        next.authDetail = "请在本机终端执行 devin auth login 完成官方登录";
+        next.authDetail = "请前往用量页一键重新登录或在本机终端执行 devin auth login";
+      }
+    } else if (isOfficialFactoryEntry(entry)) {
+      if ((error as { code?: unknown })?.code === -32000 || /authentication required|FACTORY_API_KEY/i.test(String(error))) {
+        next.authState = "logged_out";
+        next.authDetail = "请前往用量页一键重新登录或运行 droid 完成官方登录";
+      }
+    } else if (isOfficialCursorEntry(entry)) {
+      if ((error as { code?: unknown })?.code === -32000 || (error as { code?: unknown })?.code === "login_expired" || /authentication required|cursor_login|agent login/i.test(String(error))) {
+        next.authState = "logged_out";
+        next.authDetail = "请前往用量页一键重新登录或执行 agent login";
       }
     }
     if (opencodeAuthPromise) {
@@ -651,16 +679,21 @@ export async function negotiateTurnModelAndEffort(
   entry: Entry,
   s: Session,
   requestedEffortInput: string | undefined,
+  baseGuardOverride?: ModelEnablementCheckOptions,
 ): Promise<void> {
   let requestedEffort = requestedEffortInput;
-  const baseGuard = buildThreadGuardOptions(host, thread, requestedEffort);
-  const projectContext: TurnProjectGuardContext = {
+  const baseGuard = baseGuardOverride ?? buildThreadGuardOptions(host, thread, requestedEffort);
+  const sharedGuardContext: ModelEnablementCheckOptions = {
+    dir: baseGuard.dir ?? host.dir,
     projectName: baseGuard.projectName,
     projectCwd: baseGuard.projectCwd,
     kbDir: baseGuard.kbDir,
     ...(baseGuard.additionalSources ? { additionalSources: baseGuard.additionalSources } : {}),
+    ...(baseGuard.projectId ? { projectId: baseGuard.projectId } : {}),
+    ...(baseGuard.caller ? { caller: baseGuard.caller } : {}),
+    ...(baseGuard.account !== undefined ? { account: baseGuard.account } : {}),
   };
-  const guardOpts = (effort?: string) => ({ dir: host.dir, effort, ...projectContext });
+  const guardOpts = (effort?: string): ModelEnablementCheckOptions => ({ ...sharedGuardContext, effort });
   if (!thread.modelId && s.needsDefaultProbe) {
     s.needsDefaultProbe = false;
     if (!entry.defaultModelId) {
@@ -682,7 +715,7 @@ export async function negotiateTurnModelAndEffort(
       requestedEffort,
       thread.modelId ?? entry.id,
       entry,
-      projectContext,
+      sharedGuardContext,
     );
     resolved = step.resolution;
     requestedEffort = step.requestedEffort;

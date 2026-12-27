@@ -296,9 +296,10 @@ test("a schedule slot keeps its thread and message across a worker crash after d
       name: "durable slot",
       autoArchiveOnSuccess: false,
     });
+  // [旧预期：dedupeKey 为 "schedule:${scheduleId}:${slot}" → 新预期：W1-D 升级为 "schedule:${machineId}:${scheduleId}:${timezone}:${slot}" → 依据：W1-D 定时认领跨机/时区去重契约]
   const launched = async () =>
     (await f.client.listJobs()).find(
-      (j) => j.kind === "schedule.run" && j.dedupeKey.startsWith("schedule:" + schedule.scheduleId + ":"),
+      (j) => j.kind === "schedule.run" && j.dedupeKey.startsWith("schedule:") && j.dedupeKey.includes(":" + schedule.scheduleId + ":"),
     );
   await expect.poll(async () => (await launched())?.status, { timeout: 12000 }).toBe("completed");
   const job = (await launched())!,
@@ -487,8 +488,14 @@ test("a delayed scan recovers the missed minute once while a different job kind 
     await scheduler.tick(after);
     await queue.tick();
     const jobs = await f.client.listJobs();
+    // [旧预期：dedupeKey 为 "schedule:${scheduleId}:2026-11-01T08:00" → 新预期：W1-D 升级为 "schedule:${machineId}:${scheduleId}:${timezone}:2026-11-01T08:00" → 依据：W1-D 定时认领契约]
     expect(jobs.filter((j) => j.kind === "schedule.run")).toMatchObject([
-      { status: "completed", dedupeKey: "schedule:" + s.scheduleId + ":2026-11-01T08:00" },
+      {
+        status: "completed",
+        dedupeKey: expect.stringMatching(
+          new RegExp(`^schedule:[^:]+:${s.scheduleId.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\$&")}:[^:]+:2026-11-01T08:00$`),
+        ),
+      },
     ]);
     expect(jobs.find((j) => j.kind === "memory.distill")?.status).toBe("running");
     expect(fs.existsSync(path.join(f.dataDir, "modules/automation/last-scan.json"))).toBe(true);

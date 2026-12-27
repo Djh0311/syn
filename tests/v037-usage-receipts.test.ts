@@ -208,7 +208,7 @@ it("网关回执补齐 Claude 写缓存（含 SSE）与 Gemini 思考/工具明�
   const configHome = join(root, "config");
   const lennyHome = join(root, "lenny");
   for (const d of [dataDir, stateDir, configHome, lennyHome]) mkdirSync(d, { recursive: true });
-  writeFileSync(join(configHome, "providers.json"), JSON.stringify({ providers: [{ id: "factory", routing: "order" }], groups: [] }));
+  writeFileSync(join(configHome, "providers.json"), JSON.stringify({ providers: [{ id: "warp", routing: "order" }], groups: [] }));
   let claudeCalls = 0;
   const mockFetch: typeof fetch = async (input) => {
     const url = String(input);
@@ -250,7 +250,7 @@ it("网关回执补齐 Claude 写缓存（含 SSE）与 Gemini 思考/工具明�
     isolate: false,
     fetch: mockFetch,
     plugins: {
-      factory: async () => ({
+      warp: async () => ({
         provider: {
           models: async () => ({
             "claude-opus-4-6": { id: "claude-opus-4-6", name: "Claude Opus 4.6", context_length: 200_000, max_output_tokens: 16_000 },
@@ -260,8 +260,8 @@ it("网关回执补齐 Claude 写缓存（含 SSE）与 Gemini 思考/工具明�
         },
         auth: {
           loader: async () => ({
-            baseURL: "https://mock-factory.invalid/v1",
-            apiKey: "factory-key",
+            baseURL: "https://mock-warp.invalid/v1",
+            apiKey: "warp-key",
             fetch: mockFetch,
           }),
         },
@@ -269,7 +269,7 @@ it("网关回执补齐 Claude 写缓存（含 SSE）与 Gemini 思考/工具明�
     },
   });
   try {
-    writeFileSync(join(configHome, "plugin-auth.json"), JSON.stringify({ "factory#fac-1": { accountId: "fac-1", access: "fac-tok", expires: Date.now() + 3600_000 } }));
+    writeFileSync(join(configHome, "plugin-auth.json"), JSON.stringify({ "warp#warp-1": { accountId: "warp-1", access: "warp-tok", expires: Date.now() + 3600_000 } }));
     const r1 = await fetch(`http://127.0.0.1:${gw.port}/v1/messages`, {
       method: "POST",
       headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },

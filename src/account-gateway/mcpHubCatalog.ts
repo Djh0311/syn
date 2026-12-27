@@ -520,6 +520,7 @@ export function hydrateCatalogEntries(
   lenny: string,
   opts: McpHubOptions | undefined,
   state: CatalogState,
+  onBeforeOverrides?: (entries: ReadonlyMap<string, Entry>) => void,
 ) {
   loadOverrides(opts?.stateDir, state);
   loadDisk(lenny, state.entries);
@@ -531,6 +532,7 @@ export function hydrateCatalogEntries(
     // Discovered services must remain present even if a stale custom id collides.
     if (!state.entries.has(config.id)) addCustomService(state.entries, config);
   }
+  onBeforeOverrides?.(state.entries);
   for (const e of state.entries.values()) {
     if (Object.hasOwn(state.overridesEnabled, e.info.id))
       e.info.enabled = state.overridesEnabled[e.info.id];

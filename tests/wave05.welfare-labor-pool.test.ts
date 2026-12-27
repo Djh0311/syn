@@ -176,6 +176,7 @@ describe("Wave 0.5: Pure API Key /v1/responses passthrough, welfare labor pool, 
       baseUrl: legacyUpstream.baseUrl,
       apiKey: "sk-test-fake-0101",
       group: "standard",
+      allowPaid: true,
       models: [{ id: "gpt-5", enabled: true }],
     });
 
@@ -186,6 +187,7 @@ describe("Wave 0.5: Pure API Key /v1/responses passthrough, welfare labor pool, 
       baseUrl: legacyUpstream.baseUrl,
       group: "pure_labor",
       autoRotate: true,
+      allowPaid: true,
       urgencyTier: "24h_trial",
       apiKeys: [
         { id: "k1", apiKey: "sk-test-fake-0201", enabled: true },
@@ -199,6 +201,7 @@ describe("Wave 0.5: Pure API Key /v1/responses passthrough, welfare labor pool, 
       baseUrl: responsesRelay.baseUrl,
       group: "pure_labor",
       autoRotate: true,
+      allowPaid: true,
       urgencyTier: "daily_bucket",
       apiKey: "sk-test-fake-0301",
       defaultHeaders: { "x-openai-actor-authorization": "actor-fake-999" },
@@ -341,6 +344,7 @@ describe("Wave 0.5: Pure API Key /v1/responses passthrough, welfare labor pool, 
       providerId: "stream-station",
       displayName: "Stream Station",
       baseUrl: streamUpstream.baseUrl,
+      allowPaid: true,
       apiKey: "sk-test-fake-0401",
       models: [{ id: "gpt-5", enabled: true }],
     });
@@ -448,6 +452,7 @@ describe("Wave 0.5: Pure API Key /v1/responses passthrough, welfare labor pool, 
       baseUrl: welfareUpstream.baseUrl,
       group: "pure_labor",
       autoRotate: true,
+      allowPaid: true,
       urgencyTier: "24h_trial",
       skipReason: "fake_free_super_balance",
       apiKey: "sk-test-fake-superbal",
@@ -459,6 +464,7 @@ describe("Wave 0.5: Pure API Key /v1/responses passthrough, welfare labor pool, 
       baseUrl: welfareUpstream.baseUrl,
       group: "pure_labor",
       autoRotate: true,
+      allowPaid: true,
       urgencyTier: "long_term",
       apiKey: "sk-test-fake-longterm",
       models: [{ id: "gpt-5", enabled: true }],
@@ -469,6 +475,7 @@ describe("Wave 0.5: Pure API Key /v1/responses passthrough, welfare labor pool, 
       baseUrl: welfareUpstream.baseUrl,
       group: "pure_labor",
       autoRotate: true,
+      allowPaid: true,
       urgencyTier: "7d_keepalive",
       apiKeys: [
         { id: "k7d", apiKey: "sk-test-fake-7dkeep", urgencyTier: "7d_keepalive", enabled: true },
@@ -482,6 +489,7 @@ describe("Wave 0.5: Pure API Key /v1/responses passthrough, welfare labor pool, 
       baseUrl: welfareUpstream.baseUrl,
       group: "pure_labor",
       autoRotate: true,
+      allowPaid: true,
       urgencyTier: "daily_bucket",
       apiKey: "sk-test-fake-dailybkt",
       models: [{ id: "gpt-5", enabled: true }],
@@ -495,10 +503,11 @@ describe("Wave 0.5: Pure API Key /v1/responses passthrough, welfare labor pool, 
       apiKeyGroup: "pure_labor",
     });
 
-    // Seed local paid subscription account (factory) for one-way fallback & reverse isolation verification
+    // Seed local paid subscription account (warp) for reverse isolation verification
+    // [旧预期：factory 插件模拟付费订阅 → 新预期：Batch 3 摘除 factory 旧插件后改由 warp 验证反向隔离红线 → 依据：Delivery 4]
     const vault = new AccountVault(f.paths);
     vault.upsert(
-      { provider: "factory", accountId: "paid-sub@example.com", on: true },
+      { provider: "warp", accountId: "paid-sub@example.com", on: true },
       { access: "paid-sub-access-tok", expires: Date.now() + 300_000 },
     );
     let paidPluginCalls = 0;
@@ -541,7 +550,7 @@ describe("Wave 0.5: Pure API Key /v1/responses passthrough, welfare labor pool, 
       },
     });
 
-    const gw = await f.start({ plugins: { factory: paidPlugin } });
+    const gw = await f.start({ plugins: { warp: paidPlugin } });
     try {
       // 3a) Urgency rotation: skips fake_free_super_balance, tries 24h_trial -> daily_bucket -> 7d_keepalive -> succeeds on long_term (0 paid calls!)
       const rotRes = await fetch(`${gw.url}/v1/responses`, {
@@ -622,6 +631,7 @@ describe("Wave 0.5: Pure API Key /v1/responses passthrough, welfare labor pool, 
       baseUrl: upstream.baseUrl,
       group: "pure_labor",
       autoRotate: true,
+      allowPaid: true,
       requiresNonUsNode: true,
       apiKey: "sk-test-fake-0501",
       models: [{ id: "gpt-5", enabled: true }],
@@ -631,6 +641,7 @@ describe("Wave 0.5: Pure API Key /v1/responses passthrough, welfare labor pool, 
       displayName: "Own Standard API",
       baseUrl: upstream.baseUrl,
       group: "standard",
+      allowPaid: true,
       apiKey: "sk-test-fake-0502",
       models: [{ id: "deepseek-chat", enabled: true }],
     });
@@ -935,6 +946,7 @@ describe("Wave 0.5: Pure API Key /v1/responses passthrough, welfare labor pool, 
       displayName: "Verify Welfare Station",
       baseUrl: verifyUpstream.baseUrl,
       group: "pure_labor",
+      allowPaid: true,
       apiKey: "sk-test-fake-verify-99",
       models: [{ id: "gpt-5", enabled: true }],
     });

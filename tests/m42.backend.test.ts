@@ -120,7 +120,7 @@ rl.on("line", (line) => {
             levels: ["low", "medium", "high", "xhigh", "max"],
             default: "medium",
             sources: [
-              { provider: "cursor", id: "c1", levels: ["low", "medium", "high"] },
+              { provider: "warp", id: "w1", levels: ["low", "medium", "high"] },
               { provider: "devin", id: "d1", levels: ["low", "medium", "high", "xhigh", "max"] },
             ],
           },
@@ -131,7 +131,7 @@ rl.on("line", (line) => {
       path.join(dir, "providers.json"),
       JSON.stringify({
         providers: [
-          { id: "cursor", noModels: false },
+          { id: "warp", noModels: false },
           { id: "devin", noModels: true },
         ],
       }),

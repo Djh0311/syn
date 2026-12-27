@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -848,6 +848,26 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
     expect(inboxReSurfaced.items.some((i) => i.sourceKind === "overview_acceptance" && i.title.includes("v2"))).toBe(true);
 
     // Accepting v1 suppresses that receipt's version while a later v2 still surfaces for acceptance.
+    // [旧预期：未落盘成品文件即通过 HTTP accept_artifact → 新预期：成品核验 unknown 硬门拦截 409，须先在真实项目工作区落盘成品文件 → 依据：W1-D 成品核验硬门禁]
+    const socialProjDir = path.join(root, "ws-social-chess");
+    fs.mkdirSync(path.join(socialProjDir, "out"), { recursive: true });
+    fs.writeFileSync(path.join(socialProjDir, "out/accepted-board-v1.png"), "png-accepted-v1", "utf8");
+    await f.client.createProject({ name: "社交棋", cwd: socialProjDir });
+
+    // Negative check: missing artifact file (unknown) is blocked with 409.
+    await expect(
+      f.client.decideMorningItem({
+        source: "companion",
+        reportDate,
+        decisionId: "acc-social-missing-v1",
+        kind: "accept_artifact",
+        decision: "验收通过缺失文件 v1",
+        artifactRelPath: "out/does-not-exist-v1.png",
+        artifactVersion: "v1",
+        projectName: "社交棋",
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+
     const acceptedItemId = "acc-social-accepted-v1";
     acceptedLedgerItem = P.LedgerItem.parse({
       ...currentLedgerItem,
@@ -862,6 +882,7 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
       decisionId: acceptedItemId,
       kind: "accept_artifact",
       decision: "验收通过棋盘动画 v1",
+      artifactRelPath: "out/accepted-board-v1.png",
       artifactVersion: "v1",
       projectName: "社交棋",
     });
@@ -1024,8 +1045,21 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
     const { root, kbDir, store } = isolatedKb("p1-34-artifact-identity-");
     const reportDate = "2026-12-14";
     const seeded = buildSocialChessFixtures(kbDir, reportDate);
-    const shaA = "a".repeat(64);
-    const baseArtifact = buildArtifactDecision("artifact-v1-original", { artifactSha256: shaA });
+    // [旧预期：虚拟 nodeId/projectId/sha256 未落盘成品文件直接通过验收 → 新预期：在真实工作区写入成品文件并匹配本机 nodeId/projectId/sha256 → 依据：W1-D 成品核验 unknown 409 硬门]
+    const f = await fixture({ kbDir });
+    const localMachineId = (await f.client.health()).machine.machineId;
+    const wsDir = path.join(root, "ws-artifact-6");
+    fs.mkdirSync(path.join(wsDir, "out"), { recursive: true });
+    const bytesA = Buffer.from("board-v1-bytes-a");
+    fs.writeFileSync(path.join(wsDir, "out/board-v1.png"), bytesA);
+    const shaA = createHash("sha256").update(bytesA).digest("hex");
+    const proj = await f.client.createProject({ name: "社交棋", cwd: wsDir });
+
+    const baseArtifact = buildArtifactDecision("artifact-v1-original", {
+      nodeId: localMachineId,
+      projectId: proj.projectId,
+      artifactSha256: shaA,
+    });
     const originalCard = {
       ...baseArtifact,
       subQuestionId: "sq-artifact-primary",
@@ -1050,7 +1084,6 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
       featuredDecisions: [...seeded.companion.featuredDecisions, originalCard, coveredChildCard],
     };
     fs.writeFileSync(path.join(kbDir, seeded.companionRel), JSON.stringify(companionWithArtifact, null, 2), "utf8");
-    const f = await fixture({ kbDir });
 
     const accepted = await f.client.decideMorningItem({
       source: "companion",
@@ -1063,18 +1096,22 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
       projectCardPath: "项目卡-社交棋.md",
       artifactRelPath: "out/board-v1.png",
       artifactVersion: "v1",
-      targetNodeId: "artifact-node",
+      targetNodeId: localMachineId,
     });
     expect(accepted.decisionReceipt).toMatchObject({
       decisionId: originalCard.decisionId,
       status: "artifact_accepted",
       projectName: "社交棋",
-      sourceNodeId: "artifact-node",
+      sourceNodeId: localMachineId,
       artifactRelPath: "out/board-v1.png",
       artifactVersion: "v1",
     });
 
-    const renamedBase = buildArtifactDecision("artifact-v1-renamed", { artifactSha256: shaA });
+    const renamedBase = buildArtifactDecision("artifact-v1-renamed", {
+      nodeId: localMachineId,
+      projectId: proj.projectId,
+      artifactSha256: shaA,
+    });
     const renamedCard = { ...renamedBase, subQuestionId: originalCard.subQuestionId };
     const renamedCompanion = {
       ...companionWithArtifact,
@@ -1089,7 +1126,7 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
       decisionId: originalCard.decisionId,
       status: "artifact_accepted",
       projectName: "社交棋",
-      sourceNodeId: "artifact-node",
+      sourceNodeId: localMachineId,
       artifactRelPath: "out/board-v1.png",
       artifactVersion: "v1",
     });
@@ -1111,7 +1148,12 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
         decisionReceipts: answerState.decisionReceipts,
       });
     const sameQuestionArtifact = (locator: Partial<MorningCompanion["featuredDecisions"][number]["locator"]>) => ({
-      ...buildArtifactDecision(originalCard.decisionId, locator),
+      ...buildArtifactDecision(originalCard.decisionId, {
+        nodeId: localMachineId,
+        projectId: proj.projectId,
+        artifactSha256: shaA,
+        ...locator,
+      }),
       subQuestionId: originalCard.subQuestionId,
       options: originalCard.options,
     });
@@ -1122,29 +1164,46 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
     expect(sanitize(sameQuestionArtifact({ artifactRelPath: "out/other-board-v1.png" })).featuredDecisions).toHaveLength(1);
     expect(sanitize(sameQuestionArtifact({ projectId: "other-project" })).featuredDecisions).toHaveLength(1);
     expect(sanitize(sameQuestionArtifact({ artifactSha256: "b".repeat(64) })).featuredDecisions).toHaveLength(1);
-    expect(sanitize(buildArtifactDecision("artifact-other-project", { projectName: "另一项目" })).featuredDecisions).toHaveLength(1);
-    expect(sanitize(buildArtifactDecision("same-name-other-project", { projectId: "other-project" })).featuredDecisions).toHaveLength(1);
-    expect(sanitize(buildArtifactDecision("other-node", { nodeId: "other-node" })).featuredDecisions).toHaveLength(1);
-    expect(sanitize(buildArtifactDecision("artifact-other-path", { artifactRelPath: "out/other-board-v1.png" })).featuredDecisions).toHaveLength(1);
-    expect(sanitize(buildArtifactDecision("artifact-other-version", { artifactVersion: "v2" })).featuredDecisions).toHaveLength(1);
+    expect(sanitize(buildArtifactDecision("artifact-other-project", { nodeId: localMachineId, projectId: proj.projectId, projectName: "另一项目" })).featuredDecisions).toHaveLength(1);
+    expect(sanitize(buildArtifactDecision("same-name-other-project", { nodeId: localMachineId, projectId: "other-project" })).featuredDecisions).toHaveLength(1);
+    expect(sanitize(buildArtifactDecision("other-node", { nodeId: "other-node", projectId: proj.projectId })).featuredDecisions).toHaveLength(1);
+    expect(sanitize(buildArtifactDecision("artifact-other-path", { nodeId: localMachineId, projectId: proj.projectId, artifactRelPath: "out/other-board-v1.png" })).featuredDecisions).toHaveLength(1);
+    expect(sanitize(buildArtifactDecision("artifact-other-version", { nodeId: localMachineId, projectId: proj.projectId, artifactVersion: "v2" })).featuredDecisions).toHaveLength(1);
   });
 
   it.each([
-    { label: "path", changedIdentity: { artifactRelPath: "out/board-v1-replaced.png" } },
-    { label: "valid SHA", changedIdentity: { artifactSha256: "b".repeat(64) } },
-    { label: "project ID", changedIdentity: { projectId: "artifact-project-replaced" } },
-  ])("7. same decisionId and v1 with changed $label stays actionable and writes a new receipt", async ({ changedIdentity }) => {
+    { label: "path" as const },
+    { label: "valid SHA" as const },
+    { label: "project ID" as const },
+  ])("7. same decisionId and v1 with changed $label stays actionable and writes a new receipt", async ({ label }) => {
     const { root, kbDir, store } = isolatedKb("p1-34-artifact-replacement-");
     const reportDate = "2026-12-14";
     const seeded = buildSocialChessFixtures(kbDir, reportDate);
-    const shaA = "a".repeat(64);
-    const originalCard = buildArtifactDecision("artifact-v1-stable-id", { artifactSha256: shaA });
+    // [旧预期：未落盘成品文件直接通过验收 → 新预期：写入真实匹配成品文件并按变更类型同步更新磁盘成品 → 依据：W1-D 成品核验硬门禁]
+    const f = await fixture({ kbDir });
+    const localMachineId = (await f.client.health()).machine.machineId;
+    const wsA = path.join(root, "ws-a");
+    const wsB = path.join(root, "ws-b");
+    fs.mkdirSync(path.join(wsA, "out"), { recursive: true });
+    fs.mkdirSync(path.join(wsB, "out"), { recursive: true });
+    const bytesA = Buffer.from("board-v1-content-a");
+    const bytesB = Buffer.from("board-v1-content-b");
+    const shaA = createHash("sha256").update(bytesA).digest("hex");
+    const shaB = createHash("sha256").update(bytesB).digest("hex");
+    fs.writeFileSync(path.join(wsA, "out/board-v1.png"), bytesA);
+    const projA = await f.client.createProject({ name: "社交棋", cwd: wsA });
+    const projB = await f.client.createProject({ name: "社交棋-替换项目", cwd: wsB });
+
+    const originalCard = buildArtifactDecision("artifact-v1-stable-id", {
+      nodeId: localMachineId,
+      projectId: projA.projectId,
+      artifactSha256: shaA,
+    });
     const originalCompanion = {
       ...seeded.companion,
       featuredDecisions: [...seeded.companion.featuredDecisions, originalCard],
     };
     fs.writeFileSync(path.join(kbDir, seeded.companionRel), JSON.stringify(originalCompanion, null, 2), "utf8");
-    const f = await fixture({ kbDir });
 
     const first = await f.client.decideMorningItem({
       source: "companion", reportDate, decisionId: originalCard.decisionId, kind: "accept_artifact",
@@ -1152,10 +1211,27 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
     });
     expect(first.alreadyDecided).toBeUndefined();
     expect(readMorningDecisionReceipts(store)[originalCard.decisionId]).toMatchObject({
-      artifactRelPath: "out/board-v1.png", artifactSha256: shaA, sourceProjectId: "artifact-project",
+      artifactRelPath: "out/board-v1.png", artifactSha256: shaA, sourceProjectId: projA.projectId,
     });
 
-    const changedCard = buildArtifactDecision(originalCard.decisionId, { artifactSha256: shaA, ...changedIdentity });
+    let changedIdentity: Partial<MorningCompanion["featuredDecisions"][number]["locator"]>;
+    if (label === "path") {
+      fs.writeFileSync(path.join(wsA, "out/board-v1-replaced.png"), bytesA);
+      changedIdentity = { artifactRelPath: "out/board-v1-replaced.png" };
+    } else if (label === "valid SHA") {
+      fs.writeFileSync(path.join(wsA, "out/board-v1.png"), bytesB);
+      changedIdentity = { artifactSha256: shaB };
+    } else {
+      fs.writeFileSync(path.join(wsB, "out/board-v1.png"), bytesA);
+      changedIdentity = { projectId: projB.projectId };
+    }
+
+    const changedCard = buildArtifactDecision(originalCard.decisionId, {
+      nodeId: localMachineId,
+      projectId: projA.projectId,
+      artifactSha256: shaA,
+      ...changedIdentity,
+    });
     const changedCompanion = {
       ...originalCompanion,
       featuredDecisions: originalCompanion.featuredDecisions.map((decision) =>
@@ -1192,18 +1268,36 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
   });
 
   it.each([
-    { label: "path", changedIdentity: { artifactRelPath: "out/board-v1-replaced.png" } },
-    { label: "valid SHA", changedIdentity: { artifactSha256: "b".repeat(64) } },
-    { label: "project ID", changedIdentity: { projectId: "artifact-project-replaced" } },
-  ])("8. next-day v1 card with changed $label is actionable under a shared overviewDecisionId, while a renamed same artifact stays suppressed", async ({ changedIdentity }) => {
+    { label: "path" as const },
+    { label: "valid SHA" as const },
+    { label: "project ID" as const },
+  ])("8. next-day v1 card with changed $label is actionable under a shared overviewDecisionId, while a renamed same artifact stays suppressed", async ({ label }) => {
     const { root, kbDir, store } = isolatedKb("p1-34-artifact-overview-replacement-");
     const v1Date = "2026-12-14";
     const v2Date = "2026-12-15";
     const seeded = buildSocialChessFixtures(kbDir, v1Date);
     const overviewDecisionId = "artifact-overview-shared";
-    const shaA = "a".repeat(64);
+    // [旧预期：未落盘成品文件直接通过验收 → 新预期：写入真实匹配成品文件并按变更类型同步更新磁盘成品 → 依据：W1-D 成品核验硬门禁]
+    const f = await fixture({ kbDir });
+    const localMachineId = (await f.client.health()).machine.machineId;
+    const wsA = path.join(root, "ws-ov-a");
+    const wsB = path.join(root, "ws-ov-b");
+    fs.mkdirSync(path.join(wsA, "out"), { recursive: true });
+    fs.mkdirSync(path.join(wsB, "out"), { recursive: true });
+    const bytesA = Buffer.from("board-ov-v1-a");
+    const bytesB = Buffer.from("board-ov-v1-b");
+    const shaA = createHash("sha256").update(bytesA).digest("hex");
+    const shaB = createHash("sha256").update(bytesB).digest("hex");
+    fs.writeFileSync(path.join(wsA, "out/board-v1.png"), bytesA);
+    const projA = await f.client.createProject({ name: "社交棋", cwd: wsA });
+    const projB = await f.client.createProject({ name: "社交棋-替换项目", cwd: wsB });
+
     const originalCard = {
-      ...buildArtifactDecision("artifact-v1-A", { artifactSha256: shaA }),
+      ...buildArtifactDecision("artifact-v1-A", {
+        nodeId: localMachineId,
+        projectId: projA.projectId,
+        artifactSha256: shaA,
+      }),
       overviewDecisionId,
     };
     const dayOneCompanion = {
@@ -1211,7 +1305,6 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
       featuredDecisions: [...seeded.companion.featuredDecisions, originalCard],
     };
     fs.writeFileSync(path.join(kbDir, seeded.companionRel), JSON.stringify(dayOneCompanion, null, 2), "utf8");
-    const f = await fixture({ kbDir });
 
     const acceptedA = await f.client.decideMorningItem({
       source: "companion", reportDate: v1Date, decisionId: originalCard.decisionId, kind: "accept_artifact",
@@ -1225,8 +1318,25 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
       artifactSha256: shaA,
     });
 
+    let changedIdentity: Partial<MorningCompanion["featuredDecisions"][number]["locator"]>;
+    if (label === "path") {
+      fs.writeFileSync(path.join(wsA, "out/board-v1-replaced.png"), bytesA);
+      changedIdentity = { artifactRelPath: "out/board-v1-replaced.png" };
+    } else if (label === "valid SHA") {
+      fs.writeFileSync(path.join(wsA, "out/board-v1.png"), bytesB);
+      changedIdentity = { artifactSha256: shaB };
+    } else {
+      fs.writeFileSync(path.join(wsB, "out/board-v1.png"), bytesA);
+      changedIdentity = { projectId: projB.projectId };
+    }
+
     const changedCard = {
-      ...buildArtifactDecision("artifact-v1-B", { artifactSha256: shaA, ...changedIdentity }),
+      ...buildArtifactDecision("artifact-v1-B", {
+        nodeId: localMachineId,
+        projectId: projA.projectId,
+        artifactSha256: shaA,
+        ...changedIdentity,
+      }),
       overviewDecisionId,
     };
     const renamedSameArtifact = {

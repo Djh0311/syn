@@ -277,8 +277,19 @@ button:disabled {opacity:.45}
 .markdown-code-copy:disabled {opacity:.45;cursor:not-allowed}
 .markdown-code-block pre {margin:0;padding:.8em .95em;max-width:100%;overflow-x:hidden;font-family:var(--font-mono);font-size:.84em;line-height:1.62;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
 .markdown-code-block pre code {display:block;min-width:0;max-width:100%;white-space:inherit;overflow-wrap:inherit}
-.mermaid-diagram-svg {width:max-content;min-width:100%}
-.mermaid-diagram-svg svg {display:block;margin-inline:auto;max-width:none;height:auto}
+.mermaid-diagram-stage[data-zoom-mode="fit"] {overflow-x:hidden}
+.mermaid-diagram-stage[data-zoom-mode="manual"] {overflow:auto}
+.mermaid-diagram-svg[data-zoom-mode="fit"] {width:100%;max-width:100%;display:flex;justify-content:center;align-items:center}
+.mermaid-diagram-svg[data-zoom-mode="fit"] svg {display:block;margin-inline:auto;max-width:100%;max-height:560px;height:auto}
+.mermaid-diagram-svg[data-zoom-mode="manual"] {width:max-content;min-width:100%;display:flex;justify-content:center}
+.mermaid-diagram-svg[data-zoom-mode="manual"] svg {display:block;margin-inline:auto;max-width:none;height:auto}
+.mermaid-diagram-svg[data-zoom-mode="manual"][data-has-size="true"] svg {width:calc(var(--mermaid-svg-w) * var(--mermaid-zoom, 1));height:calc(var(--mermaid-svg-h) * var(--mermaid-zoom, 1))}
+.mermaid-diagram-svg[data-zoom-mode="manual"][data-has-size="false"] svg {transform:scale(var(--mermaid-zoom, 1));transform-origin:top center}
+.mermaid-modal-svg[data-zoom-mode="fit"] {display:flex;align-items:center;justify-content:center;max-width:100%;max-height:100%}
+.mermaid-modal-svg[data-zoom-mode="fit"] svg {display:block;max-width:86vw;max-height:76vh;height:auto}
+.mermaid-modal-svg[data-zoom-mode="manual"] svg {display:block;max-width:none;height:auto}
+.mermaid-modal-svg[data-zoom-mode="manual"][data-has-size="true"] svg {width:calc(var(--mermaid-svg-w) * var(--mermaid-zoom, 1));height:calc(var(--mermaid-svg-h) * var(--mermaid-zoom, 1))}
+.mermaid-modal-svg[data-zoom-mode="manual"][data-has-size="false"] svg {transform:scale(var(--mermaid-zoom, 1));transform-origin:center center}
 .markdown-table-wrap {max-width:100%;overflow-x:auto;margin:.95em 0;border:1px solid var(--markdown-row-border);border-radius:10px}
 .markdown table {width:max-content;min-width:100%;border-collapse:collapse;font-size:.9em}
 .markdown thead {background:color-mix(in oklab,var(--muted) 55%,transparent)}

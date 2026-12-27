@@ -20,6 +20,7 @@ import type {
 import type { BotMemoryStoreApi } from "../shared/contracts/botMemory";
 import type { RoomLedgerTag } from "../shared/contracts/rooms";
 import { httpError, IndexDb, now } from "./db";
+import { assertProjectRunnable, isProjectArchived } from "./projectLifecycle";
 import type { EventBus } from "./eventBus";
 import type { TranscriptStore } from "./transcriptStore";
 import { safeId } from "./bots/botContextBuilder";
@@ -45,6 +46,7 @@ import {
 import { BotMemoryStore } from "./bots/botMemoryStore";
 import { BotSubchannelService } from "./bots/botSubchannel";
 import { invalidateProjectAssistantCache, isDedicatedProjectAssistantBot } from "./memory/projectAssistantFleet";
+import { PROTECTED_BOT_DELETE_FORBIDDEN_MESSAGE, isProtectedBuiltinOrProjectBot, reconcileLegacyBotThreads, retireBotRolloverThread } from "./bots/botLifecycleGuard";
 import type { RoomSubchannelExecutor } from "./rooms/roomSubchannelTypes";
 
 export {
@@ -244,9 +246,10 @@ export class BotManager {
         !boundProject?.isSystem &&
         isDedicatedProjectAssistantBot({ ...base, isProjectAssistant: undefined }, boundProject),
     );
+    const hydrated: BotRecord = { ...base, isProjectAssistant };
     return {
-      ...base,
-      isProjectAssistant,
+      ...hydrated,
+      isProtected: isProtectedBuiltinOrProjectBot({ ...hydrated, isProtected: undefined }, this.db),
     };
   }
 
@@ -279,6 +282,7 @@ export class BotManager {
       isThreadBusy: (threadId) => this.deps.isThreadBusy(threadId),
       publish,
     });
+    reconcileLegacyBotThreads(this.db, this, this.bus, { isThreadBusy: (tid) => this.deps.isThreadBusy(tid), publish, hydrateThread: this.deps.hydrateThread });
     const bindings = this.bindings.read();
     upgradeLegacyBotDefaults(this.db, this.bus, (bot) => this.hydrate(bot, bindings), publish);
   }
@@ -366,7 +370,7 @@ export class BotManager {
     fs.writeFileSync(file, content, { mode: 0o600 });
     invalidateProjectAssistantCache();
     const result = this.getRecipe(id);
-    if (result.bot.isProjectAssistant !== prev.isProjectAssistant) {
+    if (result.bot.isProjectAssistant !== prev.isProjectAssistant || result.bot.isProtected !== prev.isProtected) {
       this.bus.emit({ type: "bot-updated", bot: result.bot });
     }
     return result;
@@ -374,9 +378,15 @@ export class BotManager {
 
   delete(id: string) {
     const bot = this.get(id);
+    if (isProtectedBuiltinOrProjectBot(bot, this.db)) throw httpError(409, PROTECTED_BOT_DELETE_FORBIDDEN_MESSAGE);
     const boundThreads = this.db
       .threads()
-      .filter((t) => t.botId === id || (t.originKind === "bot" && t.originId === id));
+      .filter((t) => t.originKind !== "room" && (t.botId === id || (t.originKind === "bot" && t.originId === id)));
+    const activePrimaryThreadId =
+      bot.activeThreadId &&
+      boundThreads.some((t) => t.threadId === bot.activeThreadId && t.originKind === "bot" && !t.archived && !t.rolloverRetired)
+        ? bot.activeThreadId
+        : null;
     if (
       this.botStateLocks.has(id) ||
       bot.status === "running" ||
@@ -391,7 +401,7 @@ export class BotManager {
       const unboundAt = now();
       for (const thread of boundThreads) {
         this.db.sql
-          .prepare("UPDATE threads SET bot_id=NULL, updated_at=? WHERE thread_id=?")
+          .prepare("UPDATE threads SET bot_id=NULL, archived=1, rollover_retired=1, archive_batch_id=NULL, updated_at=? WHERE thread_id=?")
           .run(unboundAt, thread.threadId);
       }
     });
@@ -405,11 +415,13 @@ export class BotManager {
     }
     cleanupDeletedBotFiles(this.root, id, this.recipe(id));
     this.bus.emit({ type: "bot-deleted", botId: id });
+    return { activeThreadId: activePrimaryThreadId };
   }
 
   markRunning(botId: string, threadId?: string) {
     const bot = this.findBot(botId);
-    if (!bot || (threadId && bot.activeThreadId !== threadId) || bot.status === "maintaining") return;
+    if (!bot || bot.archived || (bot.projectId && isProjectArchived(this.db, bot.projectId))) return;
+    if ((threadId && bot.activeThreadId !== threadId) || bot.status === "maintaining") return;
     if (bot.status === "running" && bot.lastError == null) return;
     return this.patch(botId, { status: "running", lastError: null });
   }
@@ -512,6 +524,7 @@ export class BotManager {
       listBots: () => this.list(),
       findBot: (id) => this.findBot(id),
       findThread: (id) => this.findThread(id),
+      isProjectArchived: (projectId) => isProjectArchived(this.db, projectId),
       hasBotStateLock: (id) => this.botStateLocks.has(id),
       hasThreadLock: (id) => this.threadLocks.has(id),
       queues: this.queues,
@@ -533,6 +546,8 @@ export class BotManager {
 
   async resetSession(botId: string, opts?: { clearPrevious?: boolean }): Promise<BotRecord> {
     const precheck = this.get(botId);
+    if (precheck.archived) throw httpError(409, `助手「${precheck.name}」所属项目已归档，无法重置会话`);
+    if (precheck.projectId) assertProjectRunnable(this.db, precheck.projectId, undefined, "重置助手会话");
     const isBusy = (b: BotRecord) =>
       b.status === "running" ||
       b.status === "maintaining" ||
@@ -544,9 +559,11 @@ export class BotManager {
     const clearPrevious = opts?.clearPrevious !== false;
     return this.serialBotState(botId, async () => {
       const bot = this.get(botId);
+      if (bot.archived) throw httpError(409, `助手「${bot.name}」所属项目已归档，无法重置会话`);
+      if (bot.projectId) assertProjectRunnable(this.db, bot.projectId, undefined, "重置助手会话");
       if (isBusy(bot)) throw httpError(409, "请等本轮结束后再新开对话");
       const activeThread = bot.activeThreadId ? this.findThread(bot.activeThreadId) : undefined;
-      if (activeThread && !activeThread.archived) await this.deps.archiveThread(activeThread.threadId);
+      if (activeThread && (!activeThread.archived || !activeThread.rolloverRetired)) await this.retireBotThread(activeThread.threadId);
       return this.patch(botId, {
         previousThreadId: clearPrevious ? null : (bot.activeThreadId ?? bot.previousThreadId ?? null),
         activeThreadId: null,
@@ -604,10 +621,14 @@ export class BotManager {
     return this.serialOnMap(this.botStateLocks, botId, action);
   }
 
+  private async retireBotThread(threadId: string) {
+    await this.deps.archiveThread(threadId);
+    await retireBotRolloverThread({ db: this.db, bus: this.bus, hydrateThread: this.deps.hydrateThread }, threadId);
+  }
   private archiveSupersededThread(threadId: string | null | undefined, publish = true) {
     const prev = threadId ? this.findThread(threadId) : undefined;
-    if (prev && !prev.archived && !this.deps.isThreadBusy(prev.threadId)) {
-      const archived = this.db.update(prev.threadId, { archived: true });
+    if (prev && (!prev.archived || !prev.rolloverRetired) && !this.deps.isThreadBusy(prev.threadId)) {
+      const archived = this.db.update(prev.threadId, { archived: true, rolloverRetired: true, archiveBatchId: null });
       if (publish) this.bus.emit({ type: "thread-updated", thread: archived });
     }
   }
@@ -866,7 +887,9 @@ export class BotManager {
   assertEnabled(id: string) {
     const bot = this.findBot(id);
     if (!bot) throw httpError(404, "绑定的助手已不存在，请恢复原助手或重新选择成员");
+    if (bot.archived) throw httpError(409, `助手「${bot.name}」所属项目已归档，无法执行`);
     if (bot.enabled === false) throw httpError(409, "助手已停用，无法开始新任务");
+    if (bot.projectId) assertProjectRunnable(this.db, bot.projectId, undefined, "运行助手");
   }
 
   async sendMessage(id: string, req: SendBotMessageRequest, trace?: TraceContext): Promise<SendBotMessageResponse> {
@@ -1093,8 +1116,9 @@ export class BotManager {
           outcome: out,
           source: "bot",
         }),
-      archiveThread: (tid) => this.deps.archiveThread(tid),
+      retireThread: (tid) => this.retireBotThread(tid),
       isThreadBusy: (tid) => this.deps.isThreadBusy(tid),
+      isProjectArchived: (projectId) => isProjectArchived(this.db, projectId),
       store: this.store,
       getEntry: (eid) => this.deps.getEntry(eid),
       hasRuntimeCompactCommand: this.deps.hasRuntimeCompactCommand,
@@ -1106,7 +1130,14 @@ export class BotManager {
   }
 
   private async rollover(bot: BotRecord, thread: ThreadRecord, opts?: { isIdle?: boolean; canWrite?: () => boolean }) {
-    const canWrite = opts?.canWrite ?? this.idleCanWrite;
+    const baseCanWrite = opts?.canWrite ?? this.idleCanWrite;
+    const canWrite = () => {
+      if (!baseCanWrite()) return false;
+      const latest = this.findBot(bot.botId);
+      if (!latest || latest.archived) return false;
+      if (latest.projectId && isProjectArchived(this.db, latest.projectId)) return false;
+      return !isProjectArchived(this.db, thread.projectId);
+    };
     await performBotRollover({
       bot,
       thread,
@@ -1115,7 +1146,7 @@ export class BotManager {
       getEntry: (eid) => this.deps.getEntry(eid),
       summarizeHandoff: this.deps.summarizeHandoff,
       botMemory: this.deps.botMemory,
-      archiveThread: (tid) => this.deps.archiveThread(tid),
+      retireThread: (tid) => this.retireBotThread(tid),
       patchBot: (bid, vals) => this.patch(bid, vals),
       ensureIdleDoneEntry: (bid, th) => {
         try {

@@ -496,7 +496,7 @@ describe("v0.2.5 A4 (WP-4 + Contract C5 + N-8 + N-9 + P-15..P-17)", () => {
     expect(catalogOmitted.get("devin")).toMatchObject({
       id: "devin",
       label: "Devin（官方 CLI）",
-      args: ["acp"],
+      args: ["acp", "--process-model", "in-process"],
       isolated: true,
       automationAllowed: false,
     });

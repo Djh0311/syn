@@ -4,6 +4,11 @@ import { createBlackboxLogger, installCrashHandlers, mirrorProcessOutput } from 
 import { isReadOnlyMachine, defaultDataDir } from "./config";
 import { parseArgs } from "node:util";
 import { startKernel } from "./server";
+import {
+  formatOfflineMaintenanceRecoverSummary,
+  runOfflineMaintenanceRecover,
+  type EmptyBotPruneMode,
+} from "./bots/maintenanceRecover";
 let logger: ReturnType<typeof createBlackboxLogger> | undefined;
 async function main() {
   const { values } = parseArgs({
@@ -12,11 +17,53 @@ async function main() {
       port: { type: "string" },
       host: { type: "string" },
       "data-dir": { type: "string" },
+      "maintenance-recover": { type: "boolean" },
+      "dry-run": { type: "boolean" },
+      apply: { type: "boolean" },
+      "stale-lenny-days": { type: "string" },
+      "prune-empty-bots": { type: "boolean" },
+      "prune-empty-bots-mode": { type: "string" },
+      "prune-bot-ids": { type: "string" },
+      json: { type: "boolean" },
       help: { type: "boolean" },
     },
   });
   if (values.help) {
-    console.log("syn-v2 kernel [--host HOST] [--port PORT] [--data-dir DIR] [--print-service systemd|launchd] [--version VERSION] [--home DIR] [--path PATH] [--node-bin FILE] [--script-path FILE]");
+    console.log("syn-v2 kernel [--host HOST] [--port PORT] [--data-dir DIR] [--print-service systemd|launchd] [--maintenance-recover --dry-run|--apply [--stale-lenny-days N] [--prune-empty-bots] [--prune-bot-ids ID1,ID2] [--json]] [--version VERSION] [--home DIR] [--path PATH] [--node-bin FILE] [--script-path FILE]");
+    return;
+  }
+  if (values["maintenance-recover"]) {
+    if (values.apply && values["dry-run"]) {
+      throw new Error("--dry-run 与 --apply 不能同时指定");
+    }
+    const dataDir = path.resolve(values["data-dir"] ?? defaultDataDir());
+    const staleLennyDays =
+      values["stale-lenny-days"] !== undefined ? Number(values["stale-lenny-days"]) : 2;
+    if (!Number.isFinite(staleLennyDays) || staleLennyDays < 0) {
+      throw new Error("--stale-lenny-days 必须为非负数字");
+    }
+    const rawPruneMode = values["prune-empty-bots-mode"];
+    const pruneEmptyBots: EmptyBotPruneMode =
+      rawPruneMode === "all" || rawPruneMode === "obsolete" || rawPruneMode === "none"
+        ? rawPruneMode
+        : values["prune-empty-bots"]
+          ? "obsolete"
+          : "none";
+    const pruneBotIds = values["prune-bot-ids"]
+      ? values["prune-bot-ids"].split(",").map((s) => s.trim()).filter(Boolean)
+      : [];
+    const report = runOfflineMaintenanceRecover({
+      dataDir,
+      apply: Boolean(values.apply),
+      staleLennyDays,
+      pruneEmptyBots,
+      pruneBotIds,
+    });
+    if (values.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatOfflineMaintenanceRecoverSummary(report));
+    }
     return;
   }
   if (values["print-service"] !== undefined) {
@@ -53,13 +100,24 @@ async function main() {
   process.once("SIGTERM", stop);
 }
 void main().catch(error => {
+  const isMaintenance = process.argv.slice(2).includes("--maintenance-recover");
   if (error instanceof AlreadyRunningError) {
+    if (isMaintenance) {
+      console.error("检测到 Syn 内核正在运行，请先停止内核再执行 --apply 离线维护复原。");
+      process.exitCode = 1;
+      return;
+    }
     logger?.write("info", "Kernel already running");
     process.exitCode = resolveAlreadyRunningExitCode();
     return;
   }
   if (error?.code === "EADDRINUSE") {
     console.error("端口被占用");
+    process.exitCode = 1;
+    return;
+  }
+  if (isMaintenance) {
+    console.error("离线维护执行失败:", error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
     return;
   }

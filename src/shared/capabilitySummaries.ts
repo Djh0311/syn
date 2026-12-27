@@ -39,8 +39,9 @@ export const CAPABILITY_SUMMARIES: Readonly<Record<string, string>> = {
     "查询或维护情报雷达 Intel Radar（位于已配置的远程主机）：支持 status / digest_status / claim_status / candidates / timers 查询，以及 collect 触发采集与 restart_timers 重启定时器",
   doctor: "检查当前机器或目标节点内核与后端健康状态",
   get_startup_context: "读取当前对话开工画像与查证引导",
-  kb_search: "搜索知识库 Markdown 笔记（仅限 .md 文档，支持中文切词与路径匹配，参数：query；图片/PDF 等附件请走文件预览）",
-  kb_read: "读取指定知识库 Markdown 笔记内容（仅限 .md 文档，参数：path；图片/PDF/表格等附件请走文件预览接口）",
+  get_cross_project_overview: "跨项目按需分层只读查询：在干的活、项目现态与产物定位、跨机与项目工具清单、自动化实态与产物健康",
+  kb_search: "搜索知识库 .md 笔记（参数：query；图片/PDF 请走文件预览）",
+  kb_read: "读取知识库 .md 笔记（参数：path；附件请走文件预览）",
   kb_write: "直接写入或更新知识库文档（允许《我是谁.md》等文档；禁止直写《体检.md》《想法台账.md》）",
   workflows_list: "查看知识库工作流清单",
   renewals_list: "查看资产续费台账与到期提醒",
@@ -91,8 +92,7 @@ export const CAPABILITY_SUMMARIES: Readonly<Record<string, string>> = {
   compact_thread: "压缩对话上下文（参数：threadId）",
   handoff_thread: "将对话交接给其他入口/模型继续（参数：threadId）",
   list_threads: "列出对话列表，可按 projectId 过滤",
-  read_thread:
-    "读取对话详情与消息记录；支持 tail + beforeItemId 分页、maxChars 单条限长、itemId + around 邻近回读，或 userOnly=true 提取全部完整用户原话",
+  read_thread: "读取对话详情与消息（支持 tail/beforeItemId、itemId+around 或 userOnly=true）",
   spawn_subagent: "创建受控子代理并立即投递主管任务书；非敏感任务默认使用纯苦力按序池（参数：task，可选 projectId、parentThreadId、workflowIds）",
   create_thread: "在项目中新建对话（参数：projectId, entryId）",
   send_message:
@@ -124,8 +124,7 @@ export const CAPABILITY_SUMMARIES: Readonly<Record<string, string>> = {
   list_commands: "列出内核可用命令清单",
   invoke_command: "按 commandId 调用内核命令",
   list_capabilities: "列出本机内核注册的能力描述符",
-  list_capability_catalog:
-    "按机器、类型、读写属性或关键词检索跨机统一能力目录（含本机与已配对远程节点，每项附一行简洁说明）",
+  list_capability_catalog: "按机器、类型、读写属性或关键词检索跨机统一能力与工具目录",
   invoke_capability: "按 list_capability_catalog 返回的 capability id 与 input 参数调用任意能力",
   list_gavel_tickets: "列出待处理或历史落槌确认单",
   reject_gavel_ticket: "拒绝指定落槌确认单（参数：id）",
@@ -149,6 +148,9 @@ export const CAPABILITY_SUMMARIES: Readonly<Record<string, string>> = {
   cancel_job: "取消排队中的后台任务（参数：id）",
   get_settings: "读取安全设置与运行时偏好",
   update_settings: "更新安全设置与运行时偏好",
+  get_unified_config: "读取统一配置层（4 个共享域、全局规则、本机本地配置与版本历史）",
+  update_unified_config: "提交统一配置层共享域变更（需 baseRev 且主写机在线）或更新本机 local 配置",
+  rollback_unified_config: "将统一配置层回滚至指定历史版本（生成递增新 revision）",
   list_mcp_connections: "列出 Syn 托管的外部 MCP 连接",
   create_mcp_connection: "新增外部 MCP 连接",
   update_mcp_connection: "更新外部 MCP 连接配置（参数：id）",
@@ -230,7 +232,14 @@ export function formatCapabilitySummary(rawDescription: string | undefined, id: 
 export function resolveCapabilityModuleId(id: string): string {
   if (["cloud_compute_tasks", "cloud_task_dispatch", "cloud_task_finish"].includes(id)) return "machines";
   if (id.startsWith("ops_") || ["g4_call", "clip_hub_query", "intel_radar_query"].includes(id)) return "machines";
-  if (id === "doctor" || id === "list_modules" || id === "recover_module") return "core";
+  if (
+    id === "doctor" ||
+    id === "list_modules" ||
+    id === "recover_module" ||
+    id === "get_cross_project_overview"
+  ) {
+    return "core";
+  }
   if (/tool(?:s|_|$)|toolbox/.test(id)) return "toolbox";
   if (/bot|schedule/.test(id)) return "automation";
   if (/workflow|renewal/.test(id)) return "workflows";
@@ -240,7 +249,7 @@ export function resolveCapabilityModuleId(id: string): string {
   if (/notification|notify/.test(id)) return "notifications";
   if (/gateway|entries|entry_model_visibility|opencode_auth|official_account|usage/.test(id)) return "gateway";
   if (/node/.test(id)) return "machines";
-  if (/settings|mcp_connection/.test(id)) return "settingsMcp";
+  if (/settings|mcp_connection|unified_config/.test(id)) return "settingsMcp";
   if (/job/.test(id)) return "jobs";
   return "governance";
 }

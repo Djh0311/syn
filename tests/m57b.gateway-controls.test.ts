@@ -124,7 +124,9 @@ it("F2: Own gateway routes login, import and Syn-owned provider refresh natively
   const execFileImpl=vi.fn(async()=>{throw Error("unexpected CLI call");});
   const service=new GatewayService({backend:"own",machine,dataDir:dir,magpieConfigDir:dir,lennyDir:dir,execFileImpl});
   const {client}=await fixture({gatewayService:service});
-  await expect(client.gatewayAccountLogin({agent:"cursor"})).rejects.toMatchObject({status:400,message:expect.stringContaining("插件")});
+  // [旧预期：cursor 无原生登录报错“插件” → 新预期：Batch 3 接通 Cursor 原生浏览器登录流，返回官方登录 URL；未知/未装插件的 warp 仍返回提示 → 依据：Delivery 2]
+  await expect(client.gatewayAccountLogin({agent:"cursor"})).resolves.toMatchObject({provider:"cursor",url:expect.stringContaining("loginDeepControl")});
+  await expect(client.gatewayAccountLogin({agent:"warp"})).rejects.toMatchObject({status:400,message:expect.stringContaining("插件")});
   // F-030: strictCliDirsOnly rejects non-CLI directory paths with 403, and missing files inside trusted CLI dirs with 400.
   await expect(client.gatewayAccountImport({agent:"plugin:cursor",files:[path.join(dir,"synthetic-missing-file")]})).rejects.toMatchObject({status:403,message:expect.stringContaining("受信任")});
   await expect(client.gatewayAccountImport({agent:"plugin:cursor",files:[path.join(dir,".cursor","synthetic-missing-file")]})).rejects.toMatchObject({status:400,message:expect.stringContaining("找不到凭据文件")});

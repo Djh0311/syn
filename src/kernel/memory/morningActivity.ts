@@ -6,14 +6,35 @@ import { promisify } from "node:util";
 import type { ThreadRecord, TranscriptItem } from "../../shared/protocol";
 import { isHumanDirectTranscriptItem } from "../agent/userOriginPolicy";
 import type { MorningMissingSource } from "../../shared/contracts/morningCompanion";
+import {
+  isDefaultProjectToolsDocRelPath,
+  isManagedProjectToolDocRelPath as isConfiguredProjectToolDocRelPath,
+} from "../harness/projectHarnessTools";
 
 import type { FleetClientLike, LocalFileActivity } from "./projectAssistantFleet";
 
 const execFileAsync = promisify(execFile);
 const IGNORED_DIRS = new Set([
   ".git", "node_modules", "dist", "build", "coverage", ".cache", ".turbo", ".next", ".worktrees",
-  ".syn-memory", "晨报", ".harness", ".agents", ".claude", ".vscode", ".idea", "cache", "tmp", "temp",
+  ".syn", ".syn-memory", "晨报", ".harness", ".agents", ".claude", ".vscode", ".idea", "cache", "tmp", "temp",
 ]);
+const MANAGED_PROJECT_TOOL_DOC_PATHS = new Set([
+  "tools.md",
+  "tools/readme.md",
+  "scripts/readme.md",
+  ".syn/tools.json",
+]);
+export function isManagedProjectToolDocRelPath(
+  relPath: string,
+  projectCwd?: string,
+  dataDir?: string,
+  projectId?: string,
+): boolean {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase();
+  if (normalized.startsWith(".syn/") || MANAGED_PROJECT_TOOL_DOC_PATHS.has(normalized)) return true;
+  if (isDefaultProjectToolsDocRelPath(relPath)) return true;
+  return projectCwd ? isConfiguredProjectToolDocRelPath(projectCwd, relPath, dataDir, projectId) : false;
+}
 const IGNORED_BASENAMES = new Set([
   "agents.md", "claude.md", ".rgignore",
   "tsconfig.json", ".editorconfig", ".gitignore", ".gitattributes", ".npmrc",
@@ -49,20 +70,27 @@ function inWindow(value: string | number | undefined, window: MorningActivityWin
   const ms = typeof value === "number" ? value : Date.parse(value ?? "");
   return Number.isFinite(ms) && ms >= window.startMs && ms < window.endMs;
 }
-function ignoredFilePath(relPath: string): boolean {
+interface ToolDocCheckContext {
+  projectCwd?: string;
+  dataDir?: string;
+  projectId?: string;
+}
+
+function ignoredFilePath(relPath: string, docCtx?: ToolDocCheckContext): boolean {
   const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
   if (!normalized) return true;
   const parts = normalized.split("/");
   const basename = parts.at(-1)?.toLowerCase() ?? "";
   return parts.some((part) => IGNORED_DIRS.has(part.toLowerCase()) || part.startsWith(".tmp."))
+    || isManagedProjectToolDocRelPath(normalized, docCtx?.projectCwd, docCtx?.dataDir, docCtx?.projectId)
     || /^(?:modules\/morning\/|docs\/harness(?:\/|$))/i.test(normalized)
     || IGNORED_BASENAMES.has(basename)
     || IGNORED_BASENAME_RES.some((re) => re.test(basename))
     || /(?:^|\/)docs\/tech_spec\.md$/i.test(normalized)
     || basename.endsWith(".example.md");
 }
-export function isMorningDeliveryFilePath(relPath: string): boolean {
-  if (ignoredFilePath(relPath)) return false;
+export function isMorningDeliveryFilePath(relPath: string, docCtx?: ToolDocCheckContext): boolean {
+  if (ignoredFilePath(relPath, docCtx)) return false;
   return DELIVERY_EXTENSIONS.has(path.extname(relPath).toLowerCase()) || /(?:^|\/)(?:src|lib|app|tests?|docs?|design|output|artifacts)(?:\/|$)/i.test(relPath);
 }
 function hasValidReply(item: Extract<TranscriptItem, { type: "assistant" }>): boolean {
@@ -100,7 +128,13 @@ export function inspectMorningThreadActivity(thread: ThreadRecord, items: readon
   if (validReplyCount > 0) reasons.push("valid_reply");
   return { reasons, userMessageCount, validReplyCount };
 }
-export async function scanLocalMorningDeliveryFiles(cwd: string, window: MorningActivityWindow, include: (rel: string, at: number) => boolean): Promise<MorningFileActivity> {
+export async function scanLocalMorningDeliveryFiles(
+  cwd: string,
+  window: MorningActivityWindow,
+  include: (rel: string, at: number) => boolean,
+  opts?: { dataDir?: string; projectId?: string },
+): Promise<MorningFileActivity> {
+  const docCtx: ToolDocCheckContext = { projectCwd: cwd, dataDir: opts?.dataDir, projectId: opts?.projectId };
   const paths: string[] = [];
   let latestMtimeMs: number | null = null;
   let scanned = 0;
@@ -118,7 +152,7 @@ export async function scanLocalMorningDeliveryFiles(cwd: string, window: Morning
       let stat: fs.Stats;
       try { stat = await fs.promises.lstat(full); } catch (err) { checked = false; console.warn("[morningActivity] file stat failed:", err); continue; }
       if (stat.isDirectory()) await walk(full, rel, depth + 1);
-      else if (stat.isFile() && isMorningDeliveryFilePath(rel) && include(rel, stat.mtimeMs) && stat.mtimeMs >= window.startMs && stat.mtimeMs < window.endMs) {
+      else if (stat.isFile() && isMorningDeliveryFilePath(rel, docCtx) && include(rel, stat.mtimeMs) && stat.mtimeMs >= window.startMs && stat.mtimeMs < window.endMs) {
         latestMtimeMs = latestMtimeMs === null ? stat.mtimeMs : Math.max(latestMtimeMs, stat.mtimeMs);
         if (paths.length < 40) paths.push(rel);
       }
@@ -131,7 +165,7 @@ export async function scanLocalMorningDeliveryFiles(cwd: string, window: Morning
     let commitMs = NaN;
     for (const line of result.stdout.split(/\r?\n/)) {
       if (/^\d+$/.test(line)) { commitMs = Number(line) * 1000; continue; }
-      if (inWindow(commitMs, window) && isMorningDeliveryFilePath(line) && include(line, commitMs)) {
+      if (inWindow(commitMs, window) && isMorningDeliveryFilePath(line, docCtx) && include(line, commitMs)) {
         latestCommitMs = Math.max(latestCommitMs ?? 0, commitMs);
         if (paths.length < 40 && !paths.includes(line)) paths.push(line);
       }
@@ -185,18 +219,25 @@ export interface DailyScreen {
   missingSources: MorningMissingSource[];
   decisions: MorningDecisionsLedgerDoc;
   readLocal: (id: string) => TranscriptItem[];
+  dataDir?: string;
   remote?: FleetClientLike;
 }
 
 export async function screenMorningProject(
-  screen: DailyScreen, nodeId: string, project: {projectId: string; name: string; cwd: string}, threads: ThreadRecord[],
+  screen: DailyScreen, nodeId: string, project: { projectId: string; name: string; cwd: string; machineId?: string }, threads: ThreadRecord[],
 ): Promise<{ decisionIds: string[]; threads: ThreadRecord[]; files: LocalFileActivity }> {
   const { window, remote } = screen;
+  const matchesNode = (sourceNodeId?: string) =>
+    !sourceNodeId || sourceNodeId === nodeId || (Boolean(project.machineId) && sourceNodeId === project.machineId);
   const decisions = [...Object.values(screen.decisions.receipts), ...Object.values(screen.decisions.deferredNotes ?? {})]
-    .filter(r => r.projectName === project.name && (!r.sourceNodeId || r.sourceNodeId === nodeId) &&
-      (!("sourceProjectId" in r) || !r.sourceProjectId || r.sourceProjectId === project.projectId) &&
-      [r.decidedAt, "amendedAt" in r ? r.amendedAt : undefined, "revokedAt" in r ? r.revokedAt : undefined]
-        .some(at => inWindow(at, window)));
+    .filter((r) => {
+      if (!matchesNode(r.sourceNodeId)) return false;
+      const sourceProjectId = "sourceProjectId" in r ? r.sourceProjectId?.trim() : undefined;
+      const projectMatched = sourceProjectId ? sourceProjectId === project.projectId : r.projectName === project.name;
+      if (!projectMatched) return false;
+      return [r.decidedAt, "amendedAt" in r ? r.amendedAt : undefined, "revokedAt" in r ? r.revokedAt : undefined]
+        .some((at) => inWindow(at, window));
+    });
   const active: ThreadRecord[] = [];
   const closeouts: [number, number][] = [];
   let complete = true;
@@ -228,7 +269,7 @@ export async function screenMorningProject(
   const include = (rel: string, at: number) => !rel.startsWith("docs/harness/") ||
     !closeouts.some(([start, end]) => start <= at && at <= end);
   const scan = remote ? await scanRemoteMorningDeliveryFiles(remote, project.projectId, window, include)
-    : await scanLocalMorningDeliveryFiles(project.cwd, window, include);
+    : await scanLocalMorningDeliveryFiles(project.cwd, window, include, { dataDir: screen.dataDir, projectId: project.projectId });
   if (!complete || (!scan.checked && !active.length && !scan.paths.length)) screen.missingSources.push({
     sourceKind: "project_assistant", nodeId, label: project.name, projectId: project.projectId,
     reason: "部分对话或文件未检查，无法确认全部活动",

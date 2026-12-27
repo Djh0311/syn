@@ -4,13 +4,26 @@ import { buildLennyTurnGatewayReceipt, type LennyTurnGatewayReceipt } from "./ro
 import { generateSafeCorrelationId, sanitizeErrorText, sanitizePublicErrorEnvelope, type ErrorEnvelope } from "../../shared/protocol";
 import { guardPureLaborProxyRequest, type PureLaborProxyPolicy } from "./pureLaborProxyPolicy";
 import { sanitizeTraceId } from "../../shared/contracts/trace";
+import {
+  PURE_LABOR_POOL_PROVIDER_ID,
+  parseApiKeyModelId,
+} from "../../shared/contracts/apiKeyProviders";
+import {
+  MANUAL_SELECTED_TARGET_HEADER,
+  normalizeManualSelectedTarget,
+  serializeManualApiKeySelectionHeader,
+  type ManualSelectedApiKeyTarget,
+} from "../../shared/contracts/paidBillingPolicy";
 import { redactSecrets } from "../../shared/redaction";
+
+export { MANUAL_SELECTED_TARGET_HEADER, type ManualSelectedApiKeyTarget };
 
 export interface ActiveTurnTrace {
   turnId?: string;
   runId?: string;
   callId?: string;
   recordCallId?: (callId: string) => void;
+  manualSelectedTarget?: ManualSelectedApiKeyTarget;
 }
 
 export interface LennySessionProxy {
@@ -73,10 +86,11 @@ export async function startLennySessionProxy(
     }
 
     let body: string | undefined;
+    let pureLaborPolicy: PureLaborProxyPolicy | undefined;
     if (opts.pureLabor) {
       try {
-        const policy = typeof opts.pureLabor === "function" ? opts.pureLabor() : opts.pureLabor;
-        body = await guardPureLaborProxyRequest(req, res, policy, () => !!trace?.turnId && opts.getActiveTrace()?.turnId === trace?.turnId, () => opts.isSensitiveProject?.() ?? false);
+        pureLaborPolicy = typeof opts.pureLabor === "function" ? opts.pureLabor() : opts.pureLabor;
+        body = await guardPureLaborProxyRequest(req, res, pureLaborPolicy, () => !!trace?.turnId && opts.getActiveTrace()?.turnId === trace?.turnId, () => opts.isSensitiveProject?.() ?? false);
       } catch {
         if (!res.headersSent) res.writeHead(403).end();
         return;
@@ -95,7 +109,16 @@ export async function startLennySessionProxy(
     for (const [k, v] of Object.entries(body === undefined ? req.headers : {})) {
       if (v === undefined) continue;
       const lower = k.toLowerCase();
-      if (lower === "host" || lower === "x-syn-thread-account" || lower === "x-syn-sensitive-project") continue;
+      if (
+        lower === "host" ||
+        lower === "x-syn-thread-account" ||
+        lower === "x-syn-sensitive-project" ||
+        lower === MANUAL_SELECTED_TARGET_HEADER ||
+        lower === "x-syn-desktop-ui" ||
+        lower === "x-syn-internal-capability"
+      ) {
+        continue;
+      }
       if (trace?.turnId && lower === "x-syn-turn-id") continue;
       if (trace?.runId && lower === "x-syn-run-id") continue;
       if (opts.threadId && lower === "x-syn-thread-id") continue;
@@ -107,6 +130,26 @@ export async function startLennySessionProxy(
     }
     headers.host = target.host;
     if (!opts.pureLabor && opts.threadAccount) headers["X-Syn-Thread-Account"] = opts.threadAccount;
+    if (trace?.manualSelectedTarget) {
+      const normalizedManual = normalizeManualSelectedTarget(trace.manualSelectedTarget);
+      let allowManualForward = Boolean(normalizedManual && !opts.pureLabor);
+      if (normalizedManual && opts.pureLabor && pureLaborPolicy) {
+        const parsedPolicy = parseApiKeyModelId(pureLaborPolicy.modelId);
+        allowManualForward = Boolean(
+          parsedPolicy &&
+            parsedPolicy.providerId !== PURE_LABOR_POOL_PROVIDER_ID &&
+            normalizedManual.providerId === parsedPolicy.providerId &&
+            normalizedManual.upstreamModelId.toLowerCase() === parsedPolicy.modelId.toLowerCase(),
+        );
+      }
+      if (allowManualForward && normalizedManual) {
+        const encodedManualTarget = serializeManualApiKeySelectionHeader(normalizedManual);
+        if (encodedManualTarget) {
+          headers["X-Syn-Desktop-Ui"] = "1";
+          headers["X-Syn-Manual-Target"] = encodedManualTarget;
+        }
+      }
+    }
     const activeTurnId = trace?.turnId;
     let effectiveCallId = existingCallId;
     if (activeTurnId) {

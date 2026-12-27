@@ -120,6 +120,36 @@ export function collectQuotaPctValues(source: QuotaSource): number[] {
 }
 
 export function effectiveQuotaRemainingPct(source: QuotaSource): number | null {
+  // Cursor uses independent quota pools (e.g., Cursor Models 100%, Other Models 0%):
+  // never flatten across independent pools into a false 0% exhausted alert.
+  const brand = (source.canonicalBrandId ?? source.id ?? "").toLowerCase();
+  if (brand === "cursor") {
+    for (const candidate of [source.servablePct, source.primaryRemainingPct, source.remainingPct, source.bottleneckPct]) {
+      if (typeof candidate === "number" && Number.isFinite(candidate)) return candidate;
+    }
+    const poolVals = (source.familyPools ?? [])
+      .map((p) => p.primaryPct)
+      .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+    if (poolVals.length) {
+      const servable = poolVals.filter((v) => v > 0);
+      return servable.length ? Math.max(...servable) : 0;
+    }
+    const grouped = new Map<string, number[]>();
+    for (const account of source.accounts ?? []) {
+      for (const w of account.windows ?? []) {
+        if (typeof w.remainingPct !== "number" || !Number.isFinite(w.remainingPct)) continue;
+        const gKey = w.group?.trim() || w.label?.trim() || w.id;
+        const list = grouped.get(gKey) ?? [];
+        list.push(w.remainingPct);
+        grouped.set(gKey, list);
+      }
+    }
+    if (grouped.size > 0) {
+      const tightest = [...grouped.values()].map((vs) => Math.min(...vs));
+      const servable = tightest.filter((v) => v > 0);
+      return servable.length ? Math.max(...servable) : 0;
+    }
+  }
   const values = collectQuotaPctValues(source);
   return values.length ? Math.min(...values) : null;
 }

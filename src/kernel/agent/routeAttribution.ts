@@ -17,7 +17,7 @@ import {
   type ErrorEnvelope,
   type ThreadRecord,
 } from "../../shared/protocol";
-import { isOfficialDevinEntry, type Entry } from "../acpEntries";
+import { isOfficialCursorEntry, isOfficialDevinEntry, isOfficialFactoryEntry, type Entry } from "../acpEntries";
 import type { RpcData } from "../acpRpc";
 import { isStickyAgyEntry, safePublicText, type EngineHost, type InternalResult, type Item, type LaunchOptions, type Session, type Turn } from "./types";
 
@@ -418,7 +418,16 @@ export function resolveTurnRouteAttribution(
       ? { ...claudeRouteAttribution(host.getClaudeAccountLabel()), ...(cliVersion ? { cliVersion } : {}), accessMode: "official-cli" }
       : isOfficialDevinEntry(entry)
         ? devinRouteAttribution(s, entry, host.meta.getAccountOverride(id)?.account ?? host.getDevinAccountLabel())
-        : gatewayEntry
+        : isOfficialFactoryEntry(entry) || isOfficialCursorEntry(entry)
+          ? {
+              source: entry.id,
+              account: publicField(host.meta.getAccountOverride(id)?.account) ?? null,
+              alias: safePublicText(entry.label || entry.id).slice(0, 120),
+              why: cliVersion ? `${entry.label || entry.id} 原生 ACP 直连（v${cliVersion}）` : `${entry.label || entry.id} 原生 ACP 直连`,
+              ...(cliVersion ? { cliVersion } : {}),
+              accessMode: "official-cli" as const,
+            }
+          : gatewayEntry
           ? {
               source, account,
               alias: immutableAgy?.alias ?? routingAlias(config, source, account),

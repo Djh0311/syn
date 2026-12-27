@@ -4,6 +4,12 @@ import path from "node:path";
 import { z } from "zod";
 import { SynHubCodeModeSettingsSchema } from "../../shared/contracts/synHubCodeMode";
 import { KbPrimaryConfigSchema, KbWriteMode, OpsSettings } from "../../shared/protocol";
+import {
+  hasUnifiedConfigLocal,
+  isUnifiedConfigInitialized,
+  readCommittedUnifiedConfig,
+  readUnifiedConfigLocal,
+} from "../config/unifiedConfigStore";
 
 export const defaultDataDir = () => process.env.SYN_V2_DATA_DIR || path.join(os.homedir(), ".syn-v2");
 
@@ -56,6 +62,55 @@ export interface GatewayRuntimeSettingsLoadResult {
   invalidFields: string[];
 }
 
+function resolveGatewayMachineId(resolvedDir: string, fallbackPrimaryId?: string): string | undefined {
+  const machineFile = path.join(resolvedDir, "machine.json");
+  if (fs.existsSync(machineFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(machineFile, "utf8")) as { machineId?: unknown };
+      if (typeof parsed?.machineId === "string" && parsed.machineId.trim()) {
+        return parsed.machineId.trim();
+      }
+    } catch (err) {
+      console.warn("[gatewayRuntimeSettings] 读取 machine.json 失败，使用默认主写机 ID:", err);
+    }
+  }
+  return fallbackPrimaryId?.trim() || undefined;
+}
+
+function overlayUnifiedGatewayRuntimeSettings(
+  resolvedDir: string,
+  base: GatewayRuntimeSettings,
+): GatewayRuntimeSettings {
+  const initialized = isUnifiedConfigInitialized(resolvedDir);
+  try {
+    const committed = initialized ? readCommittedUnifiedConfig(resolvedDir) : null;
+    const machineId = resolveGatewayMachineId(resolvedDir, committed?.current?.primaryWriterMachineId);
+    const hasLocal = Boolean(machineId && hasUnifiedConfigLocal(resolvedDir, machineId));
+    if (!initialized && !hasLocal) return base;
+    const out: GatewayRuntimeSettings = { ...base };
+    const codeMode = committed?.domains["runtime-and-automation"].synHubCodeMode;
+    if (codeMode !== undefined) {
+      out.synHubCodeMode = { ...codeMode };
+    }
+    const local = hasLocal && machineId ? readUnifiedConfigLocal(resolvedDir, machineId) : null;
+    if (local) {
+      if (local.kbDir !== undefined) out.kbDir = local.kbDir;
+      if (local.kbWriteMode !== undefined) out.kbWriteMode = local.kbWriteMode;
+      if (local.kbPublishRemote !== undefined) out.kbPublishRemote = local.kbPublishRemote;
+      if (local.claudeOfficialStopped !== undefined) out.claudeOfficialStopped = local.claudeOfficialStopped;
+      if (local.gatewayPrimaryUrl !== undefined) out.gatewayPrimaryUrl = local.gatewayPrimaryUrl;
+      if (local.gatewayRole !== undefined) out.gatewayRole = local.gatewayRole;
+      if (local.gatewayFallbackTimeoutMs !== undefined) {
+        out.gatewayFallbackTimeoutMs = local.gatewayFallbackTimeoutMs;
+      }
+    }
+    return out;
+  } catch (err) {
+    console.warn("[gatewayRuntimeSettings] 读取统一配置覆盖失败，沿用 settings.json:", err);
+    return base;
+  }
+}
+
 export function loadGatewayRuntimeSettingsWithStatus(
   dir: string = defaultDataDir(),
 ): GatewayRuntimeSettingsLoadResult {
@@ -67,7 +122,7 @@ export function loadGatewayRuntimeSettingsWithStatus(
     rawText = fs.readFileSync(file, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return { ok: true, settings: {}, invalidFields: [] };
+      return { ok: true, settings: overlayUnifiedGatewayRuntimeSettings(resolvedDir, {}), invalidFields: [] };
     }
     return {
       ok: false,
@@ -143,7 +198,7 @@ export function loadGatewayRuntimeSettingsWithStatus(
   }
   return {
     ok: true,
-    settings: result as GatewayRuntimeSettings,
+    settings: overlayUnifiedGatewayRuntimeSettings(resolvedDir, result as GatewayRuntimeSettings),
     invalidFields,
   };
 }

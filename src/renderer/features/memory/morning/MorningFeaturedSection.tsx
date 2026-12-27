@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { CheckCircle2, ChevronDown, ChevronUp, Info, RotateCcw, Sparkles } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Archive, CheckCircle2, ChevronDown, ChevronUp, Info, RotateCcw, Sparkles } from "lucide-react";
 import type {
   MorningCompanionDecision,
   MorningCompanionHighlight,
@@ -22,6 +22,52 @@ import {
   type SummarySection,
 } from "./morningAdapter";
 
+const MORNING_GROUP_COLLAPSE_STORAGE_KEY = "syn-ui:morning-top-groups-v1";
+const MORNING_STALE_OPEN_STORAGE_KEY = "syn-ui:morning-stale-open-v1";
+
+function readPersistedGroupMap(): Record<string, boolean> {
+  try {
+    const raw = window.localStorage.getItem(MORNING_GROUP_COLLAPSE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const out: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "boolean") out[k] = v;
+      }
+      return out;
+    }
+  } catch (err) {
+    console.warn("[MorningFeaturedSection] 读取分组折叠状态失败:", err);
+  }
+  return {};
+}
+
+function persistGroupMap(next: Record<string, boolean>): void {
+  try {
+    window.localStorage.setItem(MORNING_GROUP_COLLAPSE_STORAGE_KEY, JSON.stringify(next));
+  } catch (err) {
+    console.warn("[MorningFeaturedSection] 保存分组折叠状态失败:", err);
+  }
+}
+
+function readPersistedStaleOpen(): boolean {
+  try {
+    return window.localStorage.getItem(MORNING_STALE_OPEN_STORAGE_KEY) === "1";
+  } catch (err) {
+    console.warn("[MorningFeaturedSection] 读取老库存展开状态失败:", err);
+    return false;
+  }
+}
+
+function persistStaleOpen(open: boolean): void {
+  try {
+    window.localStorage.setItem(MORNING_STALE_OPEN_STORAGE_KEY, open ? "1" : "0");
+  } catch (err) {
+    console.warn("[MorningFeaturedSection] 保存老库存展开状态失败:", err);
+  }
+}
+
 export interface MorningFeaturedSectionProps {
   reportNodeId: string;
   adapted: AdaptedMorningReport;
@@ -37,6 +83,7 @@ export interface MorningFeaturedSectionProps {
   openThread?: (nodeId: string, threadId: string) => void;
   stripBriefMarkdown: (raw: string) => string;
   chatBusy: boolean;
+  focusDecisionRequest?: { decisionId: string; seq: number } | null;
 }
 
 export function buildDecisionContext(
@@ -177,11 +224,123 @@ export function MorningFeaturedSection({
   openThread,
   stripBriefMarkdown,
   chatBusy,
+  focusDecisionRequest,
 }: MorningFeaturedSectionProps) {
   const [sourceOpen, setSourceOpen] = useState(false);
+  const [groupExpandedMap, setGroupExpandedMap] = useState<Record<string, boolean>>(readPersistedGroupMap);
+  const [staleOpen, setStaleOpen] = useState<boolean>(readPersistedStaleOpen);
+
+  useEffect(() => {
+    const decisionId = focusDecisionRequest?.decisionId;
+    if (!decisionId) return;
+    const ownerGroup = adapted.topProjectGroups.find((g) =>
+      g.decisions.some((d) => d.decisionId === decisionId),
+    );
+    if (ownerGroup) {
+      setGroupExpandedMap((prev) => {
+        if (prev[ownerGroup.groupId] !== false) return prev;
+        const next = { ...prev, [ownerGroup.groupId]: true };
+        persistGroupMap(next);
+        return next;
+      });
+    }
+    if (adapted.staleDecisions.some((d) => d.decisionId === decisionId)) {
+      setStaleOpen((prev) => {
+        if (prev) return prev;
+        persistStaleOpen(true);
+        return true;
+      });
+    }
+  }, [adapted.staleDecisions, adapted.topProjectGroups, focusDecisionRequest]);
+
   const toggleContext = (ctx: MorningAskContext) => {
     onSelectContext(selectedContextKey === ctx.key ? null : ctx);
   };
+
+  const toggleGroup = (groupId: string) => {
+    setGroupExpandedMap((prev) => {
+      const current = prev[groupId] ?? true;
+      const next = { ...prev, [groupId]: !current };
+      persistGroupMap(next);
+      return next;
+    });
+  };
+
+  const toggleStaleSection = () => {
+    setStaleOpen((prev) => {
+      const next = !prev;
+      persistStaleOpen(next);
+      return next;
+    });
+  };
+
+  const renderDecisionCard = (decision: MorningCompanionDecision) => {
+    const ctx = buildDecisionContext(adapted, decision);
+    const selected = selectedContextKey === ctx.key;
+    const draftKey = `decision:${decision.decisionId}`;
+    return (
+      <MorningDecisionCard
+        key={decision.decisionId}
+        reportNodeId={reportNodeId}
+        reportDate={adapted.date}
+        decision={decision}
+        receipt={receiptsByDecisionId[decision.decisionId]}
+        selected={selected}
+        onSelect={() => toggleContext(ctx)}
+        onAskContext={onAskContext ? (optLabel) => onAskContext(buildDecisionContext(adapted, decision, optLabel)) : undefined}
+        openKbDoc={openKbDoc}
+        openThread={openThread}
+        onDecisionSettled={onDecisionSettled}
+        stripBriefMarkdown={stripBriefMarkdown}
+        chatBusy={chatBusy}
+        draftValue={draftsByKey[draftKey] ?? ""}
+        onDraftChange={(val) => onDraftChange(draftKey, val)}
+        onBeforeJump={onBeforeJump}
+      />
+    );
+  };
+
+  const renderHighlightCard = (hl: MorningCompanionHighlight) => {
+    const ctx = buildHighlightContext(adapted, hl);
+    const selected = selectedContextKey === ctx.key;
+    return (
+      <article
+        key={hl.id}
+        onClick={() => toggleContext(ctx)}
+        className={cn(
+          "cursor-pointer rounded-xl hairline bg-secondary/40 px-3 py-2.5 transition-colors hover:bg-secondary/65",
+          selected && "ring-2 ring-ring/60 bg-secondary/75",
+        )}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Tag className="bg-card text-foreground">
+              {COMPANION_HIGHLIGHT_SECTION_LABELS[hl.section]}
+            </Tag>
+            {hl.locator?.projectName && <Tag>{hl.locator.projectName}</Tag>}
+          </div>
+          {onAskContext && (
+            <button
+              type="button"
+              disabled={chatBusy}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                onAskContext(ctx);
+              }}
+              className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+            >
+              问 AI
+            </button>
+          )}
+        </div>
+        <div className="mt-1 break-words text-xs font-medium text-foreground">{stripBriefMarkdown(hl.title)}</div>
+        <p className="mt-0.5 break-words text-xs leading-5 text-muted-foreground">{stripBriefMarkdown(hl.summary)}</p>
+        <MorningCardDetails card={hl} stripBriefMarkdown={stripBriefMarkdown} />
+      </article>
+    );
+  };
+
+  const staleTotal = adapted.staleDecisions.length + adapted.staleHighlights.length;
 
   return (
     <div className="space-y-3.5">
@@ -191,13 +350,13 @@ export function MorningFeaturedSection({
             <div className="flex items-center gap-1.5">
               <Sparkles className="size-3.5 text-warn" aria-hidden />
               <h3 className="text-xs font-semibold text-foreground">
-                今日精选待拍板（{adapted.featuredDecisions.length}）
+                今日精选待拍板与项目动态（{adapted.featuredDecisions.length} 项待拍板）
               </h3>
             </div>
-            <span className="text-[11px] text-muted-foreground">宁空不凑 · 只读定稿</span>
+            <span className="text-[11px] text-muted-foreground">按项目打包 · 只读定稿</span>
           </div>
 
-          {adapted.featuredDecisions.length === 0 ? (
+          {adapted.featuredDecisions.length === 0 && (
             <div
               data-testid="morning-companion-no-decisions"
               className="flex items-center gap-2 rounded-xl bg-ok/10 px-3.5 py-2.5 text-xs text-ok"
@@ -205,81 +364,121 @@ export function MorningFeaturedSection({
               <CheckCircle2 className="size-4 shrink-0" aria-hidden />
               <span>今日精选无需你拍板的事，优先查看下方成果与变化。</span>
             </div>
-          ) : (
-            <div className="space-y-2.5">
-              {adapted.featuredDecisions.map((decision) => {
-                const ctx = buildDecisionContext(adapted, decision);
-                const selected = selectedContextKey === ctx.key;
-                const draftKey = `decision:${decision.decisionId}`;
+          )}
+
+          {adapted.topProjectGroups.length > 0 && (
+            <div className="space-y-2.5" data-testid="morning-top-project-groups">
+              {adapted.topProjectGroups.map((group) => {
+                const isExpanded = groupExpandedMap[group.groupId] ?? true;
+                const pendingCount = group.decisions.filter((d) => {
+                  const r = receiptsByDecisionId[d.decisionId];
+                  return !r || r.status === "revoked" || r.status === "deferred";
+                }).length;
+                const awaitingFollowUpCount = group.decisions.filter(
+                  (d) => receiptsByDecisionId[d.decisionId]?.followUp?.phase === "awaiting_confirmation",
+                ).length;
                 return (
-                  <MorningDecisionCard
-                    key={decision.decisionId}
-                    reportNodeId={reportNodeId}
-                    reportDate={adapted.date}
-                    decision={decision}
-                    receipt={receiptsByDecisionId[decision.decisionId]}
-                    selected={selected}
-                    onSelect={() => toggleContext(ctx)}
-                    onAskContext={onAskContext ? (optLabel) => onAskContext(buildDecisionContext(adapted, decision, optLabel)) : undefined}
-                    openKbDoc={openKbDoc}
-                    openThread={openThread}
-                    onDecisionSettled={onDecisionSettled}
-                    stripBriefMarkdown={stripBriefMarkdown}
-                    chatBusy={chatBusy}
-                    draftValue={draftsByKey[draftKey] ?? ""}
-                    onDraftChange={(val) => onDraftChange(draftKey, val)}
-                    onBeforeJump={onBeforeJump}
-                  />
+                  <section
+                    key={group.groupId}
+                    data-testid="morning-top-project-group"
+                    data-group-id={group.groupId}
+                    className="min-w-0 rounded-xl hairline bg-card/85"
+                  >
+                    <button
+                      type="button"
+                      data-testid="morning-top-project-group-toggle"
+                      aria-expanded={isExpanded}
+                      onClick={() => toggleGroup(group.groupId)}
+                      className="flex w-full min-w-0 items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left transition-colors hover:bg-secondary/50"
+                    >
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <span className="truncate text-xs font-semibold text-foreground">{group.title}</span>
+                        {group.decisions.length > 0 && (
+                          <Tag
+                            className={cn(
+                              pendingCount > 0 ? "bg-warn/15 text-warn" : "bg-ok/15 text-ok",
+                            )}
+                          >
+                            {pendingCount > 0 ? `待拍板 ${pendingCount}/${group.decisions.length}` : `已拍板 ${group.decisions.length}`}
+                          </Tag>
+                        )}
+                        {awaitingFollowUpCount > 0 && (
+                          <Tag className="bg-warn/20 text-warn">开工前待确认 {awaitingFollowUpCount}</Tag>
+                        )}
+                        {group.highlights.length > 0 && (
+                          <Tag className="bg-secondary text-foreground">重点 {group.highlights.length}</Tag>
+                        )}
+                      </div>
+                      {isExpanded ? (
+                        <ChevronUp className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                      ) : (
+                        <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                      )}
+                    </button>
+                    {isExpanded && (
+                      <div className="space-y-2.5 border-t px-3 py-3">
+                        {group.decisions.length > 0 && (
+                          <div className="space-y-2.5">
+                            {group.decisions.map(renderDecisionCard)}
+                          </div>
+                        )}
+                        {group.highlights.length > 0 && (
+                          <div className="space-y-2" data-testid="morning-companion-highlights">
+                            {group.decisions.length > 0 && (
+                              <div className="text-[11px] font-medium text-muted-foreground">重点成果与变化</div>
+                            )}
+                            {group.highlights.map(renderHighlightCard)}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </section>
                 );
               })}
             </div>
           )}
+
+          {staleTotal > 0 && (
+            <section
+              data-testid="morning-stale-inventory-section"
+              className="min-w-0 rounded-xl border border-dashed border-border bg-secondary/25"
+            >
+              <button
+                type="button"
+                data-testid="morning-stale-inventory-toggle"
+                aria-expanded={staleOpen}
+                onClick={toggleStaleSection}
+                className="flex w-full min-w-0 items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left text-xs transition-colors hover:bg-secondary/50"
+              >
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-muted-foreground">
+                  <Archive className="size-3.5 shrink-0" aria-hidden />
+                  <span className="font-medium text-foreground">
+                    历史/老库存（超过 {adapted.staleThresholdDays} 天未更新）
+                  </span>
+                  <Tag>{staleTotal} 项</Tag>
+                </div>
+                {staleOpen ? (
+                  <ChevronUp className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                ) : (
+                  <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                )}
+              </button>
+              {staleOpen && (
+                <div className="space-y-2.5 border-t px-3 py-3">
+                  {adapted.staleDecisions.map(renderDecisionCard)}
+                  {adapted.staleHighlights.map(renderHighlightCard)}
+                </div>
+              )}
+            </section>
+          )}
         </Card>
       )}
 
-      {adapted.companionHighlights.length > 0 && (
+      {adapted.decisionSourceMode !== "companion" && adapted.companionHighlights.length > 0 && (
         <Card data-testid="morning-companion-highlights" className="space-y-2.5 rounded-2xl hairline p-4">
           <h3 className="text-xs font-semibold text-foreground">今日重点成果与变化</h3>
           <div className="space-y-2">
-            {adapted.companionHighlights.map((hl) => {
-              const ctx = buildHighlightContext(adapted, hl);
-              const selected = selectedContextKey === ctx.key;
-              return (
-                <article
-                  key={hl.id}
-                  onClick={() => toggleContext(ctx)}
-                  className={cn(
-                    "cursor-pointer rounded-xl hairline bg-secondary/40 px-3 py-2.5 transition-colors hover:bg-secondary/65",
-                    selected && "ring-2 ring-ring/60 bg-secondary/75",
-                  )}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Tag className="bg-card text-foreground">
-                        {COMPANION_HIGHLIGHT_SECTION_LABELS[hl.section]}
-                      </Tag>
-                      {hl.locator?.projectName && <Tag>{hl.locator.projectName}</Tag>}
-                    </div>
-                    {onAskContext && (
-                      <button
-                        type="button"
-                        disabled={chatBusy}
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          onAskContext(ctx);
-                        }}
-                        className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
-                      >
-                        问 AI
-                      </button>
-                    )}
-                  </div>
-                  <div className="mt-1 text-xs font-medium text-foreground">{stripBriefMarkdown(hl.title)}</div>
-                  <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{stripBriefMarkdown(hl.summary)}</p>
-                  <MorningCardDetails card={hl} stripBriefMarkdown={stripBriefMarkdown} />
-                </article>
-              );
-            })}
+            {adapted.companionHighlights.map(renderHighlightCard)}
           </div>
         </Card>
       )}

@@ -69,6 +69,7 @@ export {
   resolveNotificationSettings,
   CreateProjectRequest,
   UpdateProjectRequest,
+  ProjectArchiveState,
   ProjectRecord,
   CreateWorkflowRequest,
   UpdateWorkflowRequest,
@@ -86,3 +87,4 @@ export * from "./protocol/gateway";
 export * from "./protocol/session";
 export * from "./protocol/memory";
 export * from "./protocol/ops";
+export * from "./protocol/crossProject";

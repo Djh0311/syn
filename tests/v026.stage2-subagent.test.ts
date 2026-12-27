@@ -200,8 +200,11 @@ describe("v026 Stage 2 Subagent backend (S1-S3, S5-S7, MF-1..MF-6)", () => {
     await c.updateThread(normal.threadId, { parentThreadId: null });
     await c.deleteThread(botSub.threadId);
 
-    // F-092: Direct deletion of an idle bot thread is allowed (no permanent 400 zombie lock)
-    await expect(c.deleteThread(botThread.threadId)).resolves.toMatchObject({ ok: true });
+    // [旧预期：F-092 允许直接删除空闲 bot 线程返回 { ok: true } → 新预期：助手会话禁止删除，deleteThread(botThread.threadId) 返 409 "项目助手及助手会话不支持删除" → 依据：W4-A 老板 13:52 拍板]
+    await expect(c.deleteThread(botThread.threadId)).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringContaining("项目助手及助手会话不支持删除"),
+    });
 
     // MF-2 / G7: Non-desktop caller (mcp/cli) calling DELETE /api/threads/:id MUST be blocked by 428 destructive_delete gavel
     const issued = await c.issueToken({ label: "mcp-agent", caller: "mcp" });

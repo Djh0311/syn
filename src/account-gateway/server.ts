@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { warmRouterMetadata } from "../adapters/legacy-magpie/routerStateProjection";
 import { publicField } from "../infra/gateway/publicField";
-import { LENNY_SOURCES } from "../infra/gateway/quotas";
+import { isLegacyPluginSource, LEGACY_PLUGIN_SOURCES } from "../shared/gatewayVaultProtocol";
 import { assertNotClaudeTeamSource, RedlineBlockedError } from "../infra/gateway/redlineGate";
 import { canonicalAgent, lockedAccount, readSelector, removed } from "../infra/gateway/selector";
 import { fail, type Row } from "../infra/gateway/storage";
@@ -35,6 +35,7 @@ import { PluginRefreshScheduler } from "./pluginRefreshScheduler";
 import { detectNativeProtocolEndpoint } from "./lenny/nativeProtocol";
 import { createChatProxyHandler, PROVIDER_USAGE_CAPABILITIES } from "./proxyHandler";
 import { normalizePluginQuota, sanitizeQuotaLastError, type QuotaEntry } from "./quotaCache";
+import { probeAndReconcileDevinAccountTier, syncDevinVaultPlanIfChanged } from "./devinTierReconcile";
 import { SyncUndoJournal } from "./syncBundle";
 
 export const DEFAULT_REFRESH_MS = 300_000;
@@ -106,7 +107,7 @@ async function listenGateway(options: Options) {
 
   const engine = new AccountsEngine(options, async (provider, accountId, leadMs) => {
     if (isNativeProvider(provider)) return native.renew(provider, accountId, leadMs);
-    if (!LENNY_SOURCES.includes(provider as Source)) return;
+    if (!isLegacyPluginSource(provider)) return;
     try {
       await plugins.refreshAuth(provider, accountId, leadMs);
     } catch (error) {
@@ -133,10 +134,40 @@ async function listenGateway(options: Options) {
 
   const native = new NativeAdapters(engine.vault, {
     lennyHome: options.lennyHome,
+    configHome: options.configHome,
     fetch: options.fetch,
     timeoutMs: options.nativeTimeoutMs,
     env: options.nativeEnv,
   });
+
+  const devinTierProbes = new Map<string, Promise<void>>();
+  function scheduleDevinTierReconcile(accountId: string) {
+    const cleanId = accountId.trim();
+    if (!cleanId || shutdown.signal.aborted) return;
+    const key = cleanId.toLowerCase();
+    if (devinTierProbes.has(key)) return;
+    const job = probeAndReconcileDevinAccountTier({
+      dataDir: engine.dataDir,
+      configHome: options.configHome,
+      engine,
+      accountId: cleanId,
+      timeoutMs: 4000,
+      signal: shutdown.signal,
+      env: options.nativeEnv,
+    })
+      .then(() => undefined, (err) => {
+        if (!shutdown.signal.aborted) {
+          options.onLog?.(
+            "warn",
+            `Devin tier reconcile failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      })
+      .finally(() => {
+        devinTierProbes.delete(key);
+      });
+    devinTierProbes.set(key, job);
+  }
 
   function writeQuota(groups: QuotaEntry[][]) {
     const live = groups.some((entries) => entries.some((e) => isNativeProvider(e.provider)))
@@ -145,8 +176,22 @@ async function listenGateway(options: Options) {
     const byResult = groups.map((entries) =>
       entries.filter((e) => !isNativeProvider(e.provider) || live?.has(accountKey(e.provider, e.accountId ?? ""))),
     );
-    const { state, wrote } = engine.quotaCache.updateWithChanges(byResult.flat());
-    if (wrote.size) engine.invalidate();
+    const flatEntries = byResult.flat();
+    const { state, wrote } = engine.quotaCache.updateWithChanges(flatEntries);
+    const acceptedDevinEntries = wrote.size
+      ? state.entries.filter(
+          (e) => e.provider === "devin" && e.accountId && wrote.has(accountKey(e.provider, e.accountId)),
+        )
+      : [];
+    const devinPlanSynced = acceptedDevinEntries.length
+      ? syncDevinVaultPlanIfChanged(engine.vault, acceptedDevinEntries)
+      : false;
+    if (wrote.size || devinPlanSynced) engine.invalidate();
+    for (const entry of flatEntries) {
+      if (entry.provider === "devin" && entry.accountId && !entry.plan) {
+        scheduleDevinTierReconcile(entry.accountId);
+      }
+    }
     return { state, wrote, byResult };
   }
 
@@ -154,11 +199,14 @@ async function listenGateway(options: Options) {
     if (shutdown.signal.aborted) return;
     const canon = canonicalAgent(provider);
     engine.invalidate();
+    if (canon === "devin" && accountId.trim()) {
+      scheduleDevinTierReconcile(accountId);
+    }
     if (isNativeProvider(canon)) {
       void native.collect(canon, accountId).then((entry) => { if (!shutdown.signal.aborted) writeQuota([[entry]]); }).catch((err) => {
         if (!shutdown.signal.aborted) writeQuota([[failedQuotaEntry(canon, accountId, (err as Row)?.statusCode === 504, sanitizeQuotaLastError(err instanceof Error ? err.message : "", "Native quota collection failed"))]]);
       });
-    } else if (LENNY_SOURCES.includes(canon as Source)) {
+    } else if (isLegacyPluginSource(canon)) {
       void plugins.collectAllUsage([canon as Source], accountId, false).then((results) => {
         if (shutdown.signal.aborted) return;
         const entries = results.flatMap((r) => {
@@ -226,7 +274,7 @@ async function listenGateway(options: Options) {
   async function ensureCapabilitiesDiscovered(force = false) {
     if (discoveryFlight && !force) return discoveryFlight;
     const snap = engine.explain();
-    const hasDiscoverable = LENNY_SOURCES.some(
+    const hasDiscoverable = LEGACY_PLUGIN_SOURCES.some(
       (s) => (snap.eligibleAccountsBySource.get(s)?.length ?? 0) > 0 && plugins.hasConfiguredPlugin(s),
     );
     if (!hasDiscoverable) return { discoveredSlots: 0, errors: [] };
@@ -560,7 +608,7 @@ async function listenGateway(options: Options) {
       pluginJobs.add(job);
     }, Math.max(0, previousStart + minutes * 60_000 - Date.now())).unref());
   }
-  if (options.refreshMs !== 0) for (const source of LENNY_SOURCES) schedulePlugin(source, true);
+  if (options.refreshMs !== 0) for (const source of LEGACY_PLUGIN_SOURCES) schedulePlugin(source, true);
 
   let round = 0;
   const eligibleNative = () => {
@@ -640,7 +688,7 @@ async function listenGateway(options: Options) {
                     configHome: options.configHome,
                     async getAuth(source) {
                       assertNotClaudeTeamSource({ source });
-                      if (!LENNY_SOURCES.includes(source)) throw new RenewalPolicyError("未知续期来源");
+                      if (!isLegacyPluginSource(source)) throw new RenewalPolicyError("未知续期来源");
                       const context = contexts.get(source) ?? { opId: randomUUID(), signal, kind: "refresh" as const };
                       contexts.set(source, context);
                       adapterContexts.add(context);
@@ -696,7 +744,7 @@ async function listenGateway(options: Options) {
       ]);
       await Promise.allSettled([...chats, ...cutovers]);
       await Promise.all(logging);
-      await Promise.all([refreshDone, nativeDone, loginDone, warmDone, ...pluginJobs]);
+      await Promise.all([refreshDone, nativeDone, loginDone, warmDone, ...pluginJobs, ...devinTierProbes.values()]);
       engine.vault.close();
     },
   };

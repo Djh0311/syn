@@ -6,6 +6,7 @@ import { digestArgs, GavelGate } from "../infra/gateway/gavelGate";
 import { fail } from "../infra/gateway/storage";
 import { readProtectedFile } from "../infra/secretStore";
 import { buildErrorEnvelope } from "../shared/errorEnvelope";
+import { SynHubCallerIdentitySchema } from "../shared/contracts/synHubAuthz";
 import { GatewayMcpImportRequest, GatewayMcpProbeAllRequest, GatewayMcpUpdateRequest } from "../shared/protocol";
 import { bodyOf, json, optionalBody } from "./adminRoutes";
 import { createGatewayTargetedPayload } from "./gatewayRedactionExit";
@@ -189,7 +190,8 @@ export function createMcpRouteHandler(deps: {
       if (path === "/mcp/hub" && (sessionSaveFailed || now - savedSessionsAt >= 60_000)) persistSessions();
     }
     const body = await bodyOf(req);
-    const reply = await (path === "/mcp/hub" ? hub.rpcHub(body) : hub.rpc(body));
+    const caller = hub.resolveCallerIdentity(req.headers);
+    const reply = await (path === "/mcp/hub" ? hub.rpcHub(body, caller) : hub.rpc(body, caller));
     if (body.id === undefined) return res.writeHead(202).end();
     if (body.method === "initialize" && reply.result) {
       if (!session) {
@@ -223,6 +225,33 @@ export function createMcpRouteHandler(deps: {
         return true;
       }
       if (path === "/mcp/hub" || path === "/mcp") { await mcpRpc(path, req, res); return true; }
+      const turnIdentityMatch = /^\/api\/mcp\/turn-identity\/([^/]+)$/.exec(path);
+      if (turnIdentityMatch) {
+        assertTrustedLoopbackControl(req);
+        if (req.headers["x-syn-storage-id"] !== undefined) {
+          assertStorageIdMatches(req);
+        }
+        let threadId: string;
+        try {
+          threadId = decodeURIComponent(turnIdentityMatch[1]).trim();
+        } catch {
+          fail("Invalid threadId", 400);
+        }
+        if (!threadId || threadId.length > 128) fail("Invalid threadId", 400);
+        if (req.method === "PUT") {
+          const identity = SynHubCallerIdentitySchema.parse(await bodyOf(req));
+          hub.setTurnIdentity(threadId, { ...identity, threadId });
+          json(res, { ok: true });
+          return true;
+        }
+        if (req.method === "DELETE") {
+          const turnId = url.searchParams.get("turnId")?.trim() || undefined;
+          const cleared = hub.clearTurnIdentity(threadId, turnId);
+          json(res, { ok: true, cleared });
+          return true;
+        }
+        fail("Method not allowed", 405);
+      }
       if (path === "/api/mcp/connections" && req.method === "GET") {
         json(res, { connections: hub.connections(), cachedTools: hub.cachedToolsSnapshot() });
         return true;

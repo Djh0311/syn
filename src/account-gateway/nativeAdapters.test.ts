@@ -7,7 +7,13 @@ import { AccountVault, maskAccountSecrets, type NativeProvider } from "./account
 import { detectNativeProtocolEndpoint, extractNativeProtocolMeta } from "./lenny/nativeProtocol";
 import { NativeAdapters } from "./nativeAdapters";
 
-const ids = { codex: "test-codex", antigravity: "test-agy" };
+const ids: Record<NativeProvider, string> = {
+  codex: "test-codex",
+  antigravity: "test-agy",
+  devin: "test-devin",
+  factory: "test-factory",
+  cursor: "test-cursor",
+};
 const endpoints = { SYN_CODEX_OAUTH_URL: "http://localhost/mock/openai", SYN_CODEX_USAGE_URL: "http://localhost/mock/wham",
   SYN_AGY_OAUTH_URL: "http://localhost/mock/google", SYN_AGY_QUOTA_URL: "http://localhost/mock/quota" };
 const jwt = (exp: number) => "e30." + Buffer.from(JSON.stringify({ exp })).toString("base64url") + ".fake-signature";

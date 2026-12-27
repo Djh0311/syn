@@ -111,8 +111,9 @@ async function main() {
         try {
           if (prov && acctId && (SYN_RENEWABLE_PROVIDERS as readonly string[]).includes(prov)) {
             const upsertedAuth = engine.vault.getAuth(prov, acctId);
+            const hasCursorApiKey = prov === "cursor" && Boolean(upsertedAuth?.key);
             const hasRefresh = Boolean(upsertedAuth?.refresh || upsertedAuth?.refresh_token || upsertedAuth?.key);
-            const owner = hasRefresh && !isNonRotatingExternalClient(prov) ? "syn-gateway" : "external";
+            const owner = hasCursorApiKey || (hasRefresh && !isNonRotatingExternalClient(prov)) ? "syn-gateway" : "external";
             setAccountRenewalOwner(engine.dataDir, {
               provider: prov,
               accountId: acctId,

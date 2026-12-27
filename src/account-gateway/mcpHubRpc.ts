@@ -1,9 +1,15 @@
 import { redactExactAndInternalTokens, redactSecrets } from "../shared/redaction";
 import {
+  authorizeToolCall,
+  GLOBAL_CONFIG_WRITE_CAPABILITIES,
+  resolveEffectiveAllowWrite,
+  type SynHubCallerIdentity,
+} from "../shared/contracts/synHubAuthz";
+import {
   classifyToolForCodeMode,
-  isToolReadOnlyByHeuristic,
   type SynHubCodeModeSettings,
 } from "../shared/contracts/synHubCodeMode";
+import type { PermissionsDomain } from "../shared/contracts/unifiedConfig";
 import {
   describeMcpService,
   expandBilingualQueryConceptGroups,
@@ -20,6 +26,24 @@ import { maskAccountSecrets, type McpVault } from "./mcpVault";
 import { McpAuthRequiredError } from "./mcpHttpGuard";
 import { StdioMcpGuard, initFrame } from "./mcpStdioGuard";
 import { HubHttpGuard, type Entry } from "./mcpHubCatalog";
+import {
+  applyExternalToolMetaFailClosed,
+  authzDeniedRpcError,
+  buildToolAuthzContext,
+  captureTurnEntryBinding,
+  extractAnnotations,
+  extractToolMutating,
+  filterAuthorizedListedTools,
+  getEndedTurnWriteError,
+  getHostPermissionsPolicy,
+  isServiceToolMetaWarm,
+  lookupCachedToolMeta,
+  recordServiceToolMeta,
+  resolveServiceAllowWriteInputs,
+  resolveSynLocalToolMeta,
+  turnEndedDeniedRpcError,
+  type CachedToolMeta,
+} from "./mcpHubAuthz";
 import { SYN_LOCAL_SERVICE_ID, type SynHubLocalBridge } from "./synHubLocalBridge";
 import type { SynHubUsageStore } from "./synHubUsageStore";
 
@@ -43,8 +67,18 @@ export interface McpHubRpcHost {
   needsAuth(e: Entry): boolean;
   connections(): GatewayMcpConnection[];
   getCodeModeLimits(): SynHubCodeModeSettings;
+  getPermissionsPolicy?(): PermissionsDomain;
+  getServiceAllowWriteOverride?(serviceId: string): boolean | undefined;
+  hasActiveTurnIdentity?(threadId: string, expectedTurnId?: string): boolean;
+  resolveLiveCaller?(caller: SynHubCallerIdentity): SynHubCallerIdentity;
   ensureServiceReadyForCall(serviceId: string): Promise<void>;
 }
+
+const textToolResult = (id: unknown, text: string, isError = false): Row => ({
+  jsonrpc: "2.0",
+  id,
+  result: { ...(isError ? { isError: true } : {}), content: [{ type: "text", text }] },
+});
 
 export function servicePrefixForName(entries: ReadonlyMap<string, Entry>, name: string) {
   if (name.startsWith(SYN_LOCAL_SERVICE_ID + "__")) return SYN_LOCAL_SERVICE_ID;
@@ -121,6 +155,7 @@ async function listServiceTools(
 }
 
 async function listEntries(host: McpHubRpcHost, targets: Entry[], frame: Row): Promise<Row[]> {
+  const revision = host.getListRevision();
   const lists = await Promise.all(
     targets.map(async (e) => {
       const guard = e.guard;
@@ -133,6 +168,7 @@ async function listEntries(host: McpHubRpcHost, targets: Entry[], frame: Row): P
         e.info.detail = "已连接";
         e.lastError = undefined;
         e.lastCheckedAt = new Date().toISOString();
+        recordServiceToolMeta(host, e.info.id, tools, revision);
         return tools;
       } catch (error) {
         if (host.entries.get(e.info.id) !== e || e.guard !== guard) return [];
@@ -168,16 +204,6 @@ function cachedList(host: McpHubRpcHost, ids: string[], frame: Row): Promise<Row
   }).finally(() => host.listing.delete(key));
   host.listing.set(key, task);
   return task;
-}
-
-function extractAnnotations(tool: Row): { readOnlyHint?: boolean; destructiveHint?: boolean } | null {
-  if (!isRow(tool.annotations)) return null;
-  const readOnlyHint = typeof tool.annotations.readOnlyHint === "boolean" ? tool.annotations.readOnlyHint : undefined;
-  const destructiveHint =
-    typeof tool.annotations.destructiveHint === "boolean" ? tool.annotations.destructiveHint : undefined;
-  return readOnlyHint !== undefined || destructiveHint !== undefined
-    ? { ...(readOnlyHint !== undefined ? { readOnlyHint } : {}), ...(destructiveHint !== undefined ? { destructiveHint } : {}) }
-    : null;
 }
 
 function summarizeInputSchema(schema: unknown): { required?: string[]; fields: Record<string, string> } | undefined {
@@ -342,7 +368,9 @@ function scoreToolAgainstConceptGroups(
   return totalScore;
 }
 
-async function findToolsReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
+async function findToolsReply(host: McpHubRpcHost, frame: Row, caller?: SynHubCallerIdentity): Promise<Row> {
+  const effectiveCaller: SynHubCallerIdentity = caller ?? { role: "main" };
+  const permissions = getHostPermissionsPolicy(host);
   const args = isRow(frame.params?.arguments) ? frame.params.arguments : {};
   const rawQuery = typeof args.query === "string" ? args.query.trim() : "";
   const serverNeedle = typeof args.server === "string" ? args.server.trim().toLowerCase() : "";
@@ -385,6 +413,8 @@ async function findToolsReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
     readOnly: boolean;
     codeModeTier: string;
     codeModeAdmitted: boolean;
+    allowed: boolean;
+    denyReason?: string;
   }
 
   const matched: RankedToolEntry[] = [];
@@ -395,15 +425,29 @@ async function findToolsReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
     if (!sid) continue;
     const bareName = fullName.slice(sid.length + 2);
     const conn = connById.get(sid);
-    const allowWrite = sid === SYN_LOCAL_SERVICE_ID ? false : Boolean(conn?.allowWrite);
     const annotations = extractAnnotations(t);
+    const mutating = extractToolMutating(t);
+    const authzCtx = buildToolAuthzContext(host, effectiveCaller, sid, { annotations, mutating }, permissions);
+    const singleStepAuth = authorizeToolCall(authzCtx, sid, bareName, "find_tools");
+    if (
+      !singleStepAuth.allowed &&
+      (singleStepAuth.code === "GROUP_PERMISSION_DENIED" ||
+        (sid === SYN_LOCAL_SERVICE_ID &&
+          GLOBAL_CONFIG_WRITE_CAPABILITIES.has(bareName.toLowerCase()) &&
+          singleStepAuth.code === "GLOBAL_CONFIG_ROLE_DENIED"))
+    ) {
+      continue;
+    }
+    const codeModeAuth = authorizeToolCall(authzCtx, sid, bareName, "execute_code");
+    const allowWriteResolved = resolveEffectiveAllowWrite(authzCtx);
     const verdict = classifyToolForCodeMode({
       serviceId: sid,
       bareToolName: bareName,
       annotations,
-      serviceAllowWrite: allowWrite,
+      serviceAllowWrite: allowWriteResolved.codeModeAllowWrite,
+      mutating,
     });
-    if (codeModeOnly && !verdict.admitted) continue;
+    if (codeModeOnly && !codeModeAuth.allowed) continue;
 
     const serviceName = sid === SYN_LOCAL_SERVICE_ID ? synLocalMeta.name : (conn?.name ?? sid);
     const zhSummary =
@@ -435,9 +479,11 @@ async function findToolsReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
       serverId: sid,
       bareName,
       score,
-      readOnly: verdict.isReadOnly,
-      codeModeTier: verdict.tier,
-      codeModeAdmitted: verdict.admitted,
+      readOnly: singleStepAuth.isReadOnly,
+      codeModeTier: codeModeAuth.admittedByException ? "write_service_allowed" : verdict.tier,
+      codeModeAdmitted: codeModeAuth.allowed,
+      allowed: singleStepAuth.allowed,
+      ...(singleStepAuth.allowed ? {} : { denyReason: singleStepAuth.reason }),
     });
   }
 
@@ -464,6 +510,9 @@ async function findToolsReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
       readOnly: entry.readOnly,
       codeModeTier: entry.codeModeTier,
       codeModeAdmitted: entry.codeModeAdmitted,
+      allowed: entry.allowed,
+      callerRole: effectiveCaller.role,
+      ...(entry.denyReason ? { denyReason: entry.denyReason } : {}),
     };
     if (includeSchema && isRow(entry.tool.inputSchema)) {
       card.inputSchema = entry.tool.inputSchema;
@@ -499,39 +548,34 @@ async function findToolsReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
       name: synLocalMeta.name,
       status: "connected",
       toolCount: localTools.length,
-      allowWrite: false,
+      allowWrite: resolveEffectiveAllowWrite(
+        resolveServiceAllowWriteInputs(host, SYN_LOCAL_SERVICE_ID, permissions),
+      ).displayAllowWrite,
       summary: synLocalMeta.description,
     });
   }
 
   const hasMore = offset + pageTools.length < total;
-  const result = {
-    tools: pageTools,
-    servers,
-    total,
-    offset,
-    limit,
-    hasMore,
-    nextOffset: hasMore ? offset + pageTools.length : null,
-  };
-
-  return {
-    jsonrpc: "2.0",
-    id: frame.id,
-    result: {
-      content: [{ type: "text", text: JSON.stringify(result) }],
-    },
-  };
+  return textToolResult(frame.id, JSON.stringify({
+    tools: pageTools, servers, total, offset, limit, hasMore, nextOffset: hasMore ? offset + pageTools.length : null,
+  }));
 }
 
-function lookupCachedToolAnnotations(
+async function ensureExternalToolMeta(
   host: McpHubRpcHost,
+  serviceId: string,
   fullToolName: string,
-): { readOnlyHint?: boolean; destructiveHint?: boolean } | null {
-  const cached = host.getListCache()?.tools;
-  const hit = cached?.find((t) => t.name === fullToolName);
-  if (hit) return extractAnnotations(hit);
-  return null;
+  frame: Row,
+): Promise<CachedToolMeta | null> {
+  const existing = lookupCachedToolMeta(host, fullToolName, serviceId);
+  if (existing) return existing;
+  if (!isServiceToolMetaWarm(host, serviceId)) {
+    const entry = host.entries.get(serviceId);
+    if (entry?.guard && entry.info.enabled && !entry.legacyNoTarget) {
+      await listEntries(host, [entry], frame);
+    }
+  }
+  return lookupCachedToolMeta(host, fullToolName, serviceId);
 }
 
 // Business results may contain presigned URLs, cursors and original artifacts.
@@ -548,99 +592,84 @@ function encodeHubResult(host: McpHubRpcHost, value: unknown): string {
   return typeof safe === "string" ? safe : JSON.stringify(safe ?? null);
 }
 
-async function callToolReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
+async function callToolReply(host: McpHubRpcHost, frame: Row, caller?: SynHubCallerIdentity): Promise<Row> {
+  const effectiveCaller: SynHubCallerIdentity = caller ?? { role: "main" };
+  const turnBinding = captureTurnEntryBinding(host, effectiveCaller);
   const args = isRow(frame.params?.arguments) ? frame.params.arguments : {};
   const name = args.name;
-  if (typeof name !== "string" || !name)
-    return {
-      jsonrpc: "2.0",
-      id: frame.id,
-      error: { code: -32602, message: "Invalid params" },
-    };
-
+  if (typeof name !== "string" || !name) {
+    return { jsonrpc: "2.0", id: frame.id, error: { code: -32602, message: "Invalid params" } };
+  }
   const toolArgs = isRow(args.arguments) ? args.arguments : {};
 
   if (name.startsWith(SYN_LOCAL_SERVICE_ID + "__")) {
     const bareId = name.slice(SYN_LOCAL_SERVICE_ID.length + 2);
-    const localTools = await host.localBridge.listTools();
-    const matchedLocal = localTools.find((t) => t.name === name);
-    const isReadOnly = isToolReadOnlyByHeuristic({
-      bareToolName: bareId,
-      annotations: matchedLocal ? extractAnnotations(matchedLocal) : null,
-    });
-    host.usageStore.recordSingleToolCall(SYN_LOCAL_SERVICE_ID, { isReadOnly });
-    const outcome = await host.localBridge.invokeTool(bareId, toolArgs);
-    if (!outcome.ok) {
-      return {
-        jsonrpc: "2.0",
-        id: frame.id,
-        result: {
-          isError: true,
-          content: [{ type: "text", text: host.vault.redact(redactSecrets(outcome.error)).slice(0, 240) }],
-        },
-      };
+    const rawLocalMeta = await resolveSynLocalToolMeta(host, name, effectiveCaller.role, "syn_local", getHostPermissionsPolicy(host));
+    const liveCaller = host.resolveLiveCaller ? host.resolveLiveCaller(effectiveCaller) : effectiveCaller;
+    const livePermissions = getHostPermissionsPolicy(host);
+    const localMeta = applyExternalToolMetaFailClosed(host, SYN_LOCAL_SERVICE_ID, rawLocalMeta, liveCaller.role, "syn_local", livePermissions);
+    const decision = authorizeToolCall(
+      buildToolAuthzContext(host, liveCaller, SYN_LOCAL_SERVICE_ID, localMeta, livePermissions),
+      SYN_LOCAL_SERVICE_ID, bareId, "syn_local",
+    );
+    if (!decision.allowed) {
+      host.usageStore.recordBlockedCall(SYN_LOCAL_SERVICE_ID);
+      return textToolResult(frame.id, decision.reason ?? `工具 ${name} 已被权限策略拦截。`, true);
     }
-    return {
-      jsonrpc: "2.0",
-      id: frame.id,
-      result: {
-        content: [{ type: "text", text: encodeHubResult(host, outcome.value) }],
-      },
-    };
+    const turnEndedErr = getEndedTurnWriteError(host, turnBinding, decision.isReadOnly, name);
+    if (turnEndedErr) {
+      host.usageStore.recordBlockedCall(SYN_LOCAL_SERVICE_ID);
+      return textToolResult(frame.id, turnEndedErr, true);
+    }
+    host.usageStore.recordSingleToolCall(SYN_LOCAL_SERVICE_ID, { isReadOnly: decision.isReadOnly });
+    const outcome = await host.localBridge.invokeTool(bareId, toolArgs, liveCaller);
+    return outcome.ok
+      ? textToolResult(frame.id, encodeHubResult(host, outcome.value))
+      : textToolResult(frame.id, host.vault.redact(redactSecrets(outcome.error)).slice(0, 240), true);
   }
 
+  let dispatchCaller = effectiveCaller;
   const sid = servicePrefixForName(host.entries, name);
   if (sid) {
     const bareName = name.slice(sid.length + 2);
-    const isReadOnly = isToolReadOnlyByHeuristic({
-      bareToolName: bareName,
-      annotations: lookupCachedToolAnnotations(host, name),
-    });
-    host.usageStore.recordSingleToolCall(sid, { isReadOnly });
+    await host.ensureServiceReadyForCall?.(sid);
+    const rawToolMeta = await ensureExternalToolMeta(host, sid, name, frame);
+    const liveCaller = host.resolveLiveCaller ? host.resolveLiveCaller(effectiveCaller) : effectiveCaller;
+    dispatchCaller = liveCaller;
+    const livePermissions = getHostPermissionsPolicy(host);
+    const toolMeta = applyExternalToolMetaFailClosed(host, sid, rawToolMeta, liveCaller.role, "call_tool", livePermissions);
+    const decision = authorizeToolCall(
+      buildToolAuthzContext(host, liveCaller, sid, toolMeta, livePermissions),
+      sid, bareName, "call_tool",
+    );
+    if (!decision.allowed) {
+      host.usageStore.recordBlockedCall(sid);
+      return textToolResult(frame.id, decision.reason ?? `工具 ${name} 已被权限策略拦截。`, true);
+    }
+    const turnEndedErr = getEndedTurnWriteError(host, turnBinding, decision.isReadOnly, name);
+    if (turnEndedErr) {
+      host.usageStore.recordBlockedCall(sid);
+      return textToolResult(frame.id, turnEndedErr, true);
+    }
+    host.usageStore.recordSingleToolCall(sid, { isReadOnly: decision.isReadOnly });
   }
 
   try {
     const reply = await executeMcpRpc(host, {
-      jsonrpc: "2.0",
-      id: 0,
-      method: "tools/call",
-      params: {
-        name,
-        arguments: toolArgs,
-      },
-    });
-    if (reply.error)
-      return {
-        jsonrpc: "2.0",
-        id: frame.id,
-        result: {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text:
-                reply.error.data?.kind === "MCP_AUTH_REQUIRED"
-                  ? "此服务尚未登录，请在 Syn 的 MCP 连接中授权或更新凭据后重试。"
-                  : (typeof reply.error.message === "string" ? host.vault.redact(reply.error.message).split(/[\r\n]/, 1)[0].slice(0, 240) : "工具调用失败"),
-            },
-          ],
-        },
-      };
-    return {
-      jsonrpc: "2.0",
-      id: frame.id,
-      result: reply.result,
-    };
+      jsonrpc: "2.0", id: 0, method: "tools/call", params: { name, arguments: toolArgs },
+    }, dispatchCaller, { skipAuthz: Boolean(sid) });
+    if (reply.error) {
+      const text = reply.error.data?.kind === "MCP_AUTH_REQUIRED"
+        ? "此服务尚未登录，请在 Syn 的 MCP 连接中授权或更新凭据后重试。"
+        : typeof reply.error.message === "string"
+          ? host.vault.redact(reply.error.message).split(/[\r\n]/, 1)[0].slice(0, 240)
+          : "工具调用失败";
+      return textToolResult(frame.id, text, true);
+    }
+    return { jsonrpc: "2.0", id: frame.id, result: reply.result };
   } catch (err) {
     const errMsg = err instanceof Error ? redactSecrets(err.message).split(/[\r\n]/, 1)[0].slice(0, 240) : "工具调用失败";
-    return {
-      jsonrpc: "2.0",
-      id: frame.id,
-      result: {
-        isError: true,
-        content: [{ type: "text", text: errMsg || "工具调用失败" }],
-      },
-    };
+    return textToolResult(frame.id, errMsg || "工具调用失败", true);
   }
 }
 
@@ -697,7 +726,10 @@ function unwrapMcpCallResultForCodeMode(
   return { ok: true, value: res };
 }
 
-async function executeCodeReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
+async function executeCodeReply(host: McpHubRpcHost, frame: Row, caller?: SynHubCallerIdentity): Promise<Row> {
+  const effectiveCaller: SynHubCallerIdentity = caller ?? { role: "main" };
+  const turnBinding = captureTurnEntryBinding(host, effectiveCaller);
+  const permissions = getHostPermissionsPolicy(host);
   const args = isRow(frame.params?.arguments) ? frame.params.arguments : {};
   const code = typeof args.code === "string" ? args.code : "";
   if (!code.trim()) {
@@ -736,7 +768,7 @@ async function executeCodeReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
   const synLocalMeta = host.localBridge.getServiceMetadata();
   const admittedCatalog: WorkerCatalogTool[] = [];
   const blockedCatalog: WorkerBlockedTool[] = [];
-  const toolAnnotationsMap = new Map<string, { readOnlyHint?: boolean; destructiveHint?: boolean } | null>();
+  const toolMetaMap = new Map<string, { annotations: { readOnlyHint?: boolean; destructiveHint?: boolean } | null; mutating?: boolean }>();
 
   for (const t of [...externalTools, ...localTools]) {
     const fullToolName = String(t.name ?? "");
@@ -744,25 +776,31 @@ async function executeCodeReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
     if (!serviceId) continue;
     const bareToolName = fullToolName.slice(serviceId.length + 2);
     const entry = host.entries.get(serviceId);
-    const serviceAllowWrite = serviceId === SYN_LOCAL_SERVICE_ID ? false : Boolean(entry?.info.allowWrite);
+    const allowWriteResolved = resolveEffectiveAllowWrite(
+      resolveServiceAllowWriteInputs(host, serviceId, permissions),
+    );
     const annotations = extractAnnotations(t);
-    toolAnnotationsMap.set(fullToolName, annotations);
+    const mutating = extractToolMutating(t);
+    toolMetaMap.set(fullToolName, { annotations, mutating });
 
-    const verdict = classifyToolForCodeMode({
+    const decision = authorizeToolCall(
+      buildToolAuthzContext(host, effectiveCaller, serviceId, { annotations, mutating }, permissions),
       serviceId,
       bareToolName,
-      annotations,
-      serviceAllowWrite,
-    });
+      "execute_code",
+    );
 
-    if (verdict.admitted) {
+    if (decision.allowed) {
       admittedCatalog.push({
         fullToolName,
         serviceId,
         serviceName: serviceId === SYN_LOCAL_SERVICE_ID ? synLocalMeta.name : entry?.info.name,
         serviceDescription:
           serviceId === SYN_LOCAL_SERVICE_ID ? synLocalMeta.description : entry?.info.description,
-        serviceAllowWrite,
+        serviceAllowWrite:
+          serviceId === SYN_LOCAL_SERVICE_ID ? false : allowWriteResolved.codeModeAllowWrite,
+        ...(decision.admittedByException ? { admittedByException: true } : {}),
+        ...(mutating !== undefined ? { mutating } : {}),
         bareToolName,
         description: typeof t.description === "string" ? t.description : "",
         inputSchema: isRow(t.inputSchema) ? t.inputSchema : { type: "object", properties: {} },
@@ -775,13 +813,14 @@ async function executeCodeReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
         serviceId,
         bareToolName,
         annotations,
-        serviceAllowWrite,
+        serviceAllowWrite: allowWriteResolved.codeModeAllowWrite,
+        ...(mutating !== undefined ? { mutating } : {}),
       });
     }
   }
 
   const limits = host.getCodeModeLimits();
-  const hostBlockedRecorded = new Set<string>();
+  const hostBlockedCallKeys = new Set<string>();
 
   const outcome = await host.codeModeClient.execute({
     code,
@@ -789,81 +828,96 @@ async function executeCodeReply(host: McpHubRpcHost, frame: Row): Promise<Row> {
     catalog: admittedCatalog,
     blockedCatalog,
     onToolCall: async (call) => {
-      const liveEntry = host.entries.get(call.serviceId);
-      const liveAllowWrite =
-        call.serviceId === SYN_LOCAL_SERVICE_ID ? false : Boolean(liveEntry?.info.allowWrite);
-      const verdict = classifyToolForCodeMode({
-        serviceId: call.serviceId,
-        bareToolName: call.bareToolName,
-        annotations: toolAnnotationsMap.get(call.fullToolName) ?? null,
-        serviceAllowWrite: liveAllowWrite,
-      });
-      if (!verdict.admitted) {
-        hostBlockedRecorded.add(call.callKey);
+      // C-06: For external services, ensure connection readiness FIRST so zero wait window exists
+      // between live authorization re-check and the final outbound dispatch.
+      if (call.serviceId !== SYN_LOCAL_SERVICE_ID) {
+        await host.ensureServiceReadyForCall?.(call.serviceId);
+      }
+
+      const liveCaller = host.resolveLiveCaller ? host.resolveLiveCaller(effectiveCaller) : effectiveCaller;
+      const livePermissions = getHostPermissionsPolicy(host);
+      const liveMeta =
+        toolMetaMap.get(call.fullToolName) ??
+        (call.serviceId === SYN_LOCAL_SERVICE_ID
+          ? await resolveSynLocalToolMeta(
+              host,
+              call.fullToolName,
+              liveCaller.role,
+              "execute_code",
+              livePermissions,
+            )
+          : applyExternalToolMetaFailClosed(
+              host,
+              call.serviceId,
+              lookupCachedToolMeta(host, call.fullToolName, call.serviceId),
+              liveCaller.role,
+              "execute_code",
+              livePermissions,
+            ));
+
+      const decision = authorizeToolCall(
+        buildToolAuthzContext(host, liveCaller, call.serviceId, liveMeta, livePermissions),
+        call.serviceId,
+        call.bareToolName,
+        "execute_code",
+      );
+      if (!decision.allowed) {
+        hostBlockedCallKeys.add(call.callKey);
         host.usageStore.recordBlockedCall(call.serviceId);
         return {
           ok: false,
-          error: verdict.reason ?? `工具 ${call.fullToolName} 未获准进入 Code Mode，请改用单步 call_tool。`,
+          error: decision.reason ?? `工具 ${call.fullToolName} 未获准进入 Code Mode，请改用单步 call_tool。`,
         };
+      }
+
+      const turnEndedErr = getEndedTurnWriteError(host, turnBinding, decision.isReadOnly, call.fullToolName);
+      if (turnEndedErr) {
+        hostBlockedCallKeys.add(call.callKey);
+        host.usageStore.recordBlockedCall(call.serviceId);
+        return { ok: false, error: turnEndedErr };
       }
 
       const callArgs = isRow(call.input) ? call.input : {};
       if (call.serviceId === SYN_LOCAL_SERVICE_ID) {
-        return host.localBridge.invokeTool(call.bareToolName, callArgs);
+        return host.localBridge.invokeTool(call.bareToolName, callArgs, liveCaller);
       }
 
-      await host.ensureServiceReadyForCall(call.serviceId);
-      const reply = await executeMcpRpc(host, {
-        jsonrpc: "2.0",
-        id: 0,
-        method: "tools/call",
-        params: {
-          name: call.fullToolName,
-          arguments: callArgs,
+      const reply = await executeMcpRpc(
+        host,
+        {
+          jsonrpc: "2.0",
+          id: 0,
+          method: "tools/call",
+          params: {
+            name: call.fullToolName,
+            arguments: callArgs,
+          },
         },
-      });
+        liveCaller,
+        { skipAuthz: true },
+      );
       return unwrapMcpCallResultForCodeMode(host, call.serviceId, reply);
     },
   });
 
   if (!outcome.ok) {
     // Fail-open circuit breaker: worker crashed, OOM'd, or could not start -> degrade gracefully without crashing Hub
-    const fallbackPayload = {
-      ok: false,
-      degraded: true,
-      fallback: "find_tools_and_call_tool",
-      reason: outcome.reason,
-      message: outcome.message,
-    };
-    return {
-      jsonrpc: "2.0",
-      id: frame.id,
-      result: {
-        isError: true,
-        content: [{ type: "text", text: encodeHubResult(host, fallbackPayload) }],
-      },
-    };
+    return textToolResult(frame.id, encodeHubResult(host, {
+      ok: false, degraded: true, fallback: "find_tools_and_call_tool",
+      reason: outcome.reason, message: outcome.message,
+    }), true);
   }
 
   const report = outcome.report;
-  // Filter out any call already accounted on host-side emergency gate to avoid double counting
-  const workerExecuted = hostBlockedRecorded.size > 0
-    ? report.executedCalls.filter((c) => c.status === "success" || c.status === "failure")
-    : report.executedCalls;
-  host.usageStore.recordCodeModeOutcome({
-    executedCalls: workerExecuted,
-    blockedCalls: report.blockedCalls,
-  });
-
-  const safeText = encodeHubResult(host, report);
-  return {
-    jsonrpc: "2.0",
-    id: frame.id,
-    result: {
-      ...(report.ok ? {} : { isError: true }),
-      content: [{ type: "text", text: safeText }],
-    },
-  };
+  // Exclude failed/rejected calls and any call blocked on host-side gate so blocked writes never increment writeCalls
+  const workerExecuted = report.executedCalls.filter(
+    (ev) =>
+      ev.ok !== false &&
+      ev.status === "success" &&
+      !(ev.callKey && hostBlockedCallKeys.has(ev.callKey)),
+  );
+  host.usageStore.recordCodeModeOutcome({ executedCalls: workerExecuted, blockedCalls: report.blockedCalls });
+  return textToolResult(frame.id, encodeHubResult(host, report), !report.ok);
 }
 
 export async function probeAllMcpServices(
@@ -962,7 +1016,14 @@ export async function probeMcpService(host: McpHubRpcHost, id: string): Promise<
   return host.connections().find((c) => c.id === id)!;
 }
 
-export async function executeMcpRpc(host: McpHubRpcHost, body: Row): Promise<Row> {
+export async function executeMcpRpc(
+  host: McpHubRpcHost,
+  body: Row,
+  caller?: SynHubCallerIdentity,
+  options?: { skipAuthz?: boolean },
+): Promise<Row> {
+  const effectiveCaller: SynHubCallerIdentity = caller ?? { role: "main" };
+  const turnBinding = captureTurnEntryBinding(host, effectiveCaller);
   const { serviceId, ...frame } = body;
   if (
     frame.jsonrpc !== "2.0" ||
@@ -973,15 +1034,10 @@ export async function executeMcpRpc(host: McpHubRpcHost, body: Row): Promise<Row
   if (frame.id === undefined && !/^notifications\/[\w.-]+$/.test(frame.method))
     fail("Invalid RPC");
   if (!serviceId && frame.method === "tools/list") {
-    const targets = [...host.entries.values()].filter(
-      (e) => e.guard && e.info.enabled,
-    );
-    const tools = await listEntries(host, targets, frame);
-    return {
-      jsonrpc: "2.0",
-      id: frame.id,
-      result: { tools },
-    };
+    const targets = [...host.entries.values()].filter((e) => e.guard && e.info.enabled);
+    const rawTools = await listEntries(host, targets, frame);
+    const tools = filterAuthorizedListedTools(host, rawTools, effectiveCaller, (name) => servicePrefixForName(host.entries, name));
+    return { jsonrpc: "2.0", id: frame.id, result: { tools } };
   }
   if (!serviceId && frame.method === "initialize")
     return {
@@ -1010,24 +1066,31 @@ export async function executeMcpRpc(host: McpHubRpcHost, body: Row): Promise<Row
     const bareName = name.startsWith(SYN_LOCAL_SERVICE_ID + "__")
       ? name.slice(SYN_LOCAL_SERVICE_ID.length + 2)
       : name;
-    const outcome = await host.localBridge.invokeTool(
-      bareName,
-      isRow(frame.params?.arguments) ? frame.params.arguments : {},
-    );
-    if (!outcome.ok) {
-      return {
-        jsonrpc: "2.0",
-        id: frame.id,
-        error: { code: -32000, message: host.vault.redact(redactSecrets(outcome.error)).slice(0, 240) },
-      };
+    let liveCaller = effectiveCaller;
+    if (!options?.skipAuthz) {
+      const fullLocalName = `${SYN_LOCAL_SERVICE_ID}__${bareName}`;
+      const rawLocalMeta = await resolveSynLocalToolMeta(host, fullLocalName, effectiveCaller.role, "syn_local", getHostPermissionsPolicy(host));
+      liveCaller = host.resolveLiveCaller ? host.resolveLiveCaller(effectiveCaller) : effectiveCaller;
+      const livePermissions = getHostPermissionsPolicy(host);
+      const localMeta = applyExternalToolMetaFailClosed(host, SYN_LOCAL_SERVICE_ID, rawLocalMeta, liveCaller.role, "syn_local", livePermissions);
+      const decision = authorizeToolCall(
+        buildToolAuthzContext(host, liveCaller, SYN_LOCAL_SERVICE_ID, localMeta, livePermissions),
+        SYN_LOCAL_SERVICE_ID, bareName, "syn_local",
+      );
+      if (!decision.allowed) {
+        host.usageStore.recordBlockedCall(SYN_LOCAL_SERVICE_ID);
+        return authzDeniedRpcError(frame.id, decision, fullLocalName);
+      }
+      const turnEndedErr = getEndedTurnWriteError(host, turnBinding, decision.isReadOnly, fullLocalName);
+      if (turnEndedErr) {
+        host.usageStore.recordBlockedCall(SYN_LOCAL_SERVICE_ID);
+        return turnEndedDeniedRpcError(frame.id, turnEndedErr, decision.callerRole);
+      }
     }
-    return {
-      jsonrpc: "2.0",
-      id: frame.id,
-      result: {
-        content: [{ type: "text", text: encodeHubResult(host, outcome.value) }],
-      },
-    };
+    const outcome = await host.localBridge.invokeTool(bareName, isRow(frame.params?.arguments) ? frame.params.arguments : {}, liveCaller);
+    return outcome.ok
+      ? textToolResult(frame.id, encodeHubResult(host, outcome.value))
+      : { jsonrpc: "2.0", id: frame.id, error: { code: -32000, message: host.vault.redact(redactSecrets(outcome.error)).slice(0, 240) } };
   }
   const entry = host.entries.get(resolvedServiceId);
   if (!entry) fail("Service unavailable", 404);
@@ -1036,15 +1099,41 @@ export async function executeMcpRpc(host: McpHubRpcHost, body: Row): Promise<Row
   if (!guard) fail("Service unavailable", 404);
   if (typeof name === "string") {
     const used = serviceId && name.startsWith(serviceId + "__") ? serviceId : prefix;
-    if (used) frame.params = { ...frame.params, name: name.slice(used.length + 2) };
+    const bareName = used ? name.slice(used.length + 2) : name;
+    if (frame.method === "tools/call" && bareName && !options?.skipAuthz) {
+      const fullToolName = used ? name : `${entry.info.id}__${bareName}`;
+      await host.ensureServiceReadyForCall?.(entry.info.id);
+      const rawToolMeta = await ensureExternalToolMeta(host, entry.info.id, fullToolName, frame);
+      const liveCaller = host.resolveLiveCaller ? host.resolveLiveCaller(effectiveCaller) : effectiveCaller;
+      const livePermissions = getHostPermissionsPolicy(host);
+      const toolMeta = applyExternalToolMetaFailClosed(host, entry.info.id, rawToolMeta, liveCaller.role, "raw_mcp", livePermissions);
+      const decision = authorizeToolCall(
+        buildToolAuthzContext(host, liveCaller, entry.info.id, toolMeta, livePermissions),
+        entry.info.id, bareName, "raw_mcp",
+      );
+      if (!decision.allowed) {
+        host.usageStore.recordBlockedCall(entry.info.id);
+        return authzDeniedRpcError(frame.id, decision, fullToolName);
+      }
+      const turnEndedErr = getEndedTurnWriteError(host, turnBinding, decision.isReadOnly, fullToolName);
+      if (turnEndedErr) {
+        host.usageStore.recordBlockedCall(entry.info.id);
+        return turnEndedDeniedRpcError(frame.id, turnEndedErr, decision.callerRole);
+      }
+    }
+    if (used) frame.params = { ...frame.params, name: bareName };
   }
   try {
     const reply = await guard.request(frame);
     entry.lastError = undefined;
     entry.lastCheckedAt = new Date().toISOString();
+    const filteredResult =
+      frame.method === "tools/list" && isRow(reply.result) && Array.isArray(reply.result.tools)
+        ? { ...reply.result, tools: filterAuthorizedListedTools(host, reply.result.tools as Row[], effectiveCaller, () => entry.info.id) }
+        : reply.result;
     return {
       ...reply,
-      ...(reply.result !== undefined ? { result: maskHubResult(host, reply.result) } : {}),
+      ...(filteredResult !== undefined ? { result: maskHubResult(host, filteredResult) } : {}),
       ...(reply.error !== undefined ? { error: maskHubResult(host, reply.error) } : {}),
     };
   } catch (error) {
@@ -1073,7 +1162,7 @@ export async function executeMcpRpc(host: McpHubRpcHost, body: Row): Promise<Row
   }
 }
 
-export async function executeMcpHubRpc(host: McpHubRpcHost, body: Row): Promise<Row> {
+export async function executeMcpHubRpc(host: McpHubRpcHost, body: Row, caller?: SynHubCallerIdentity): Promise<Row> {
   const { serviceId, ...frame } = body;
   if (
     frame.jsonrpc !== "2.0" ||
@@ -1088,10 +1177,10 @@ export async function executeMcpHubRpc(host: McpHubRpcHost, body: Row): Promise<
       result: { tools: hubTools(host) },
     };
   if (frame.method === "tools/call" && frame.params?.name === "find_tools")
-    return findToolsReply(host, frame);
+    return findToolsReply(host, frame, caller);
   if (frame.method === "tools/call" && frame.params?.name === "call_tool")
-    return callToolReply(host, frame);
+    return callToolReply(host, frame, caller);
   if (frame.method === "tools/call" && frame.params?.name === "execute_code")
-    return executeCodeReply(host, frame);
-  return executeMcpRpc(host, body);
+    return executeCodeReply(host, frame, caller);
+  return executeMcpRpc(host, body, caller);
 }

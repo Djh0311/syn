@@ -264,6 +264,7 @@ describe("Syn v0.3.6 Wave 2 Entire + Cross-Model Adjudication BE Fixes", () => {
     expect(cb.getCooldownState({ source: "cursor", accountId: "acc-2", modelId: "gpt-5", nowMs: t0 + 2001 }).cooldownUntilMs).toBeGreaterThan(t0 + 2000);
 
     // E-18: AccountsEngine cache clamps to 15s cooldown expiry instead of caching empty slots for 60s
+    // [旧预期: cursor 插件 slot → 新预期: warp 插件 slot → 依据: Batch 3 交付4 仅保留 warp 插件]
     vi.useFakeTimers();
     vi.setSystemTime(t0);
     vi.stubEnv("SYN_SECRET_STORE", "file");
@@ -273,7 +274,7 @@ describe("Syn v0.3.6 Wave 2 Entire + Cross-Model Adjudication BE Fixes", () => {
     const configHome = path.join(root, "config");
     const lennyHome = path.join(root, "lenny");
     for (const d of [dataDir, stateDir, configHome, lennyHome]) fs.mkdirSync(d, { recursive: true });
-    fs.writeFileSync(path.join(configHome, "providers.json"), JSON.stringify({ providers: [{ id: "cursor", routing: "order" }], groups: [] }));
+    fs.writeFileSync(path.join(configHome, "providers.json"), JSON.stringify({ providers: [{ id: "warp", routing: "order" }], groups: [] }));
 
     const engine = new AccountsEngine({
       dataDir,
@@ -281,15 +282,15 @@ describe("Syn v0.3.6 Wave 2 Entire + Cross-Model Adjudication BE Fixes", () => {
       configHome,
       lennyHome,
     });
-    engine.vault.upsert({ provider: "cursor", accountId: "acc-short@example.com" }, { access: "tok-short" });
-    engine.circuitBreaker.reportCooldown({ source: "cursor", accountId: "acc-short@example.com", tier: "transient_502", reason: "502", durationMs: 15_000 }, t0);
+    engine.vault.upsert({ provider: "warp", accountId: "acc-short@example.com" }, { access: "tok-short" });
+    engine.circuitBreaker.reportCooldown({ source: "warp", accountId: "acc-short@example.com", tier: "transient_502", reason: "502", durationMs: 15_000 }, t0);
     const snap1 = engine.explain();
     expect([...snap1.eligibleSlotKeys]).toEqual([]);
 
     // Advance 16s (< 60s default cache TTL): cache must have expired at 15s so half-open probe slot is eligible again
     vi.setSystemTime(t0 + 16_000);
     const snap2 = engine.explain();
-    expect([...snap2.eligibleSlotKeys]).toContain(JSON.stringify(["cursor", "acc-short@example.com"]));
+    expect([...snap2.eligibleSlotKeys]).toContain(JSON.stringify(["warp", "acc-short@example.com"]));
   });
 
   it("E-10, E-11, E-16: inline images do not inflate token estimate, anthropic headers forward, and readUsage extracts /v1/responses + Gemini usage", async () => {
@@ -315,6 +316,7 @@ describe("Syn v0.3.6 Wave 2 Entire + Cross-Model Adjudication BE Fixes", () => {
     expect(geminiMeta.requiresContextLength!).toBeLessThan(5_000);
 
     // Live gateway checks for E-11 & E-16
+    // [旧预期: mock factory 插件 → 新预期: mock warp 插件 → 依据: Batch 3 交付4 仅保留 warp 插件]
     vi.stubEnv("SYN_SECRET_STORE", "file");
     const root = makeTempDir("syn-gw-e11-e16-");
     const dataDir = path.join(root, "data");
@@ -322,7 +324,7 @@ describe("Syn v0.3.6 Wave 2 Entire + Cross-Model Adjudication BE Fixes", () => {
     const configHome = path.join(root, "config");
     const lennyHome = path.join(root, "lenny");
     for (const d of [dataDir, stateDir, configHome, lennyHome]) fs.mkdirSync(d, { recursive: true });
-    fs.writeFileSync(path.join(configHome, "providers.json"), JSON.stringify({ providers: [{ id: "factory", routing: "order" }], groups: [] }));
+    fs.writeFileSync(path.join(configHome, "providers.json"), JSON.stringify({ providers: [{ id: "warp", routing: "order" }], groups: [] }));
 
     const capturedHeaders: Record<string, string>[] = [];
     const mockFetch: typeof fetch = async (input, init) => {
@@ -361,7 +363,7 @@ describe("Syn v0.3.6 Wave 2 Entire + Cross-Model Adjudication BE Fixes", () => {
       isolate: false,
       fetch: mockFetch,
       plugins: {
-        factory: async () => ({
+        warp: async () => ({
           provider: {
             models: async () => ({
               "claude-opus-4-6": { id: "claude-opus-4-6", name: "Claude Opus 4.6", context_length: 200_000, max_output_tokens: 16_000, modalities: { input: ["text", "image"] } },
@@ -371,8 +373,8 @@ describe("Syn v0.3.6 Wave 2 Entire + Cross-Model Adjudication BE Fixes", () => {
           },
           auth: {
             loader: async () => ({
-              baseURL: "https://mock-factory.invalid/v1",
-              apiKey: "factory-key",
+              baseURL: "https://mock-warp.invalid/v1",
+              apiKey: "warp-key",
               headers: { "anthropic-beta": "oauth-2025-04-20" },
               fetch: mockFetch,
             }),
@@ -383,7 +385,7 @@ describe("Syn v0.3.6 Wave 2 Entire + Cross-Model Adjudication BE Fixes", () => {
     cleanups.push(() => gw.close());
     fs.writeFileSync(
       path.join(configHome, "plugin-auth.json"),
-      JSON.stringify({ "factory#fac-1": { accountId: "fac-1", access: "fac-tok", expires: Date.now() + 3600_000 } }),
+      JSON.stringify({ "warp#warp-1": { accountId: "warp-1", access: "warp-tok", expires: Date.now() + 3600_000 } }),
     );
 
     // E-11: Anthropic headers forwarded + beta merged with plugin header

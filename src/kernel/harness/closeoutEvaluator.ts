@@ -11,6 +11,9 @@ import type {
 } from "../../shared/protocol";
 import { isPermissionConfigOption } from "../../shared/permissionTranslation";
 import { isAttachmentDirectoryOrFile } from "../attachmentPaths";
+import { hasPureLaborWorkspace } from "../agent/pureLaborReviewStore";
+import { isPureLaborThreadModel, PureLaborSession } from "../agent/pureLaborSession";
+import { maybeBackfillProjectToolsOnChange } from "./projectHarnessTools";
 import { httpError, now } from "../db";
 import type { Entry } from "../acpEntries";
 import type { RpcData } from "../acpRpc";
@@ -482,7 +485,7 @@ export function evaluateHarnessCloseout(
   for (const row of touched) {
     const parsedTs = Date.parse(row.updatedAt);
     const ts = Number.isFinite(parsedTs) ? parsedTs : 0;
-    if (isBusinessFileForCloseout(row.relPath)) {
+    if (isBusinessFileForCloseout(row.relPath, project.cwd, host.dir, project.projectId)) {
       businessFiles.push(row.relPath);
       if (ts > latestConfirmedBusinessUpdatedAt) latestConfirmedBusinessUpdatedAt = ts;
     } else if (isHarnessDocPath(row.relPath)) {
@@ -607,5 +610,40 @@ export function maybeTriggerHarnessCloseout(
     host.meta.rollbackCloseoutReminder(threadId, closeoutRequestId);
     console.warn("[closeoutEvaluator] trigger closeout continuation failed:", threadId, err);
     return false;
+  }
+}
+
+/** Triggers on-change Harness tools backfill only when the settled turn touched a declared tool root. */
+export function runHarnessToolsOnChangeBackfill(
+  host: EngineHost,
+  thread: ThreadRecord,
+  outcome: string,
+  settledRunId?: string,
+): void {
+  try {
+    const liveSession = host.sessions?.get(thread.threadId);
+    const metaThread = typeof host.meta?.read === "function" ? host.meta.read().threads?.[thread.threadId] : undefined;
+    const isReadOnlyOrPlan = isReadOnlyOrPlanMode(
+      metaThread?.runtime,
+      liveSession?.configOptions,
+      metaThread?.permissionMode ?? (thread as { permissionMode?: unknown }).permissionMode,
+    );
+    let isPureLaborModel = false;
+    if (host.dir && typeof host.lookup === "function") {
+      try {
+        isPureLaborModel = isPureLaborThreadModel(host.dir, thread, host.lookup(thread.entryId));
+      } catch (err) {
+        console.warn("[closeoutEvaluator] pure-labor check skipped during tools backfill:", thread.threadId, err);
+      }
+    }
+    const isIsolatedOrPureLabor = Boolean(
+      liveSession?.rpc instanceof PureLaborSession ||
+      (host.dir && hasPureLaborWorkspace(host.dir, thread.threadId)) ||
+      isPureLaborModel,
+    );
+    const runId = settledRunId ?? liveSession?.turn?.runId ?? liveSession?.lastRestrictedContext?.runId;
+    maybeBackfillProjectToolsOnChange(host, thread, outcome, { isReadOnlyOrPlan, isIsolatedOrPureLabor, runId });
+  } catch (err) {
+    console.warn("[closeoutEvaluator] on-change project tools backfill failed:", thread.threadId, err);
   }
 }

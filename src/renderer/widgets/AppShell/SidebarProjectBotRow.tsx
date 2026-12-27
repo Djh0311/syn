@@ -1,8 +1,63 @@
 import { memo, useLayoutEffect, useState } from "react";
 import { Bot } from "lucide-react";
+import { isRolloverRetiredThread } from "../../../shared/contracts/botLifecycle";
 import type { BotRecord, ProjectRecord, ThreadRecord } from "../../../shared/protocol";
 import { useWorkbench } from "../../store/workbenchStore";
 import { cn, formatTime } from "../../ui";
+
+export function shouldHideBotThreadInSidebar(
+  thread: Pick<ThreadRecord, "botId" | "originKind" | "rolloverRetired">,
+  botById?: ReadonlyMap<string, Pick<BotRecord, "archived">>,
+): boolean {
+  if (isRolloverRetiredThread(thread)) return true;
+  if (thread.botId && thread.originKind !== "room" && botById?.get(thread.botId)?.archived) {
+    return true;
+  }
+  return false;
+}
+
+export function dedupeActiveBotThreads<
+  T extends Pick<ThreadRecord, "threadId" | "botId" | "archived" | "originKind" | "rolloverRetired" | "lastActivityAt">,
+>(threads: readonly T[], bots?: readonly BotRecord[]): T[] {
+  const botById = new Map<string, BotRecord>();
+  for (const bot of bots ?? []) botById.set(bot.botId, bot);
+
+  const activeWinnerByBotId = new Map<string, T>();
+  for (const t of threads) {
+    if (t.archived || !t.botId || t.originKind === "room") continue;
+    if (shouldHideBotThreadInSidebar(t, botById)) continue;
+    const bot = botById.get(t.botId);
+    const current = activeWinnerByBotId.get(t.botId);
+    if (!current) {
+      activeWinnerByBotId.set(t.botId, t);
+      continue;
+    }
+    if (bot?.activeThreadId) {
+      if (t.threadId === bot.activeThreadId) {
+        activeWinnerByBotId.set(t.botId, t);
+        continue;
+      }
+      if (current.threadId === bot.activeThreadId) continue;
+    }
+    if (
+      t.lastActivityAt > current.lastActivityAt ||
+      (t.lastActivityAt === current.lastActivityAt && t.threadId > current.threadId)
+    ) {
+      activeWinnerByBotId.set(t.botId, t);
+    }
+  }
+
+  const result: T[] = [];
+  for (const t of threads) {
+    if (shouldHideBotThreadInSidebar(t, botById)) continue;
+    if (t.botId && t.originKind !== "room") {
+      if (t.archived) continue;
+      if (activeWinnerByBotId.get(t.botId)?.threadId !== t.threadId) continue;
+    }
+    result.push(t);
+  }
+  return result;
+}
 
 export interface PreparedProjectBotRow {
   kind: "project-bot";
@@ -21,18 +76,18 @@ export function collectProjectBotPlaceholders(
   nodeOnline: boolean,
   project: ProjectRecord,
   bots: readonly BotRecord[] | undefined,
-  visibleThreads: readonly Pick<ThreadRecord, "botId" | "archived" | "originKind">[],
+  visibleThreads: readonly Pick<ThreadRecord, "botId" | "archived" | "originKind" | "rolloverRetired">[],
 ): PreparedProjectBotRow[] {
   if (project.isSystem || project.archived || !bots?.length) return [];
   const activeBotIds = new Set<string>();
   for (const t of visibleThreads) {
-    if (t.botId && !t.archived && t.originKind !== "room") {
+    if (t.botId && !t.archived && t.originKind !== "room" && !isRolloverRetiredThread(t)) {
       activeBotIds.add(t.botId);
     }
   }
   const placeholders: PreparedProjectBotRow[] = [];
   for (const bot of bots) {
-    if (bot.projectId !== project.projectId || bot.enabled === false) continue;
+    if (bot.projectId !== project.projectId || bot.enabled === false || bot.archived) continue;
     if (activeBotIds.has(bot.botId)) continue;
     placeholders.push({
       kind: "project-bot",

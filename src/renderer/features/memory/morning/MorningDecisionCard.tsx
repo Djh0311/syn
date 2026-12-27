@@ -10,6 +10,8 @@ import type {
   MorningArtifactMutation,
   MorningCompanionDecision,
   MorningDecideRequest,
+  MorningDecisionFollowUp,
+  MorningDecisionIntent,
   MorningDecisionOption,
   MorningDecisionReceipt,
 } from "../../../../shared/protocol";
@@ -21,8 +23,14 @@ import * as wb from "../../../store/workbenchStore";
 import { Btn, Tag, cn } from "../../../ui";
 import { MorningCardDetails } from "./MorningCardDetails";
 import {
-  COMPANION_DECISION_CATEGORY_LABELS, formatDecisionOptionLabel,
-  formatThreadDeliveryNote, getDecisionArtifactMutation, resolveTargetProject,
+  COMPANION_DECISION_CATEGORY_LABELS,
+  MORNING_DECISION_INTENT_LABELS,
+  MORNING_FOLLOWUP_PHASE_LABELS,
+  formatDecisionOptionLabel,
+  formatFollowUpDestination,
+  formatThreadDeliveryNote,
+  getDecisionArtifactMutation,
+  resolveTargetProject,
 } from "./morningAdapter";
 
 type DecidePayload = z.input<typeof MorningDecideRequest>;
@@ -77,13 +85,22 @@ export function MorningDecisionCard({
   const [evidenceBoxOpen, setEvidenceBoxOpen] = useState(false);
   const [evidenceReason, setEvidenceReason] = useState("");
   const [actionError, setActionError] = useState("");
+  const [syncNotice, setSyncNotice] = useState("");
 
   const { locator } = decision;
   const isDeferredReceipt = receipt?.status === "deferred";
   const hasActiveReceipt = Boolean(receipt && receipt.status !== "revoked" && receipt.status !== "deferred");
   const isArtifactCategory = decision.category === "accept_artifact" || Boolean(locator.artifactRelPath);
+  const defaultIntent: MorningDecisionIntent = isArtifactCategory
+    ? "record"
+    : decision.category === "authorize_once" || Boolean(locator.threadId)
+      ? "continue"
+      : "record";
+  const [followUpAnswers, setFollowUpAnswers] = useState<Record<string, string>>({});
   const artifactMutation = artifactMutationProp ?? getDecisionArtifactMutation(decision);
-  const isArtifactMutated = Boolean(isArtifactCategory && artifactMutation?.mutated);
+  const isArtifactMutated = Boolean(isArtifactCategory && (artifactMutation?.mutated || artifactMutation?.status === "changed"));
+  const isArtifactUnknown = Boolean(isArtifactCategory && !isArtifactMutated && artifactMutation?.status === "unknown");
+  const isArtifactAcceptBlocked = isArtifactMutated || isArtifactUnknown;
   const hasUncertainEvidence = Boolean(locator.uncertainEvidence?.length);
   const showAnswerOriginal = decision.category === "answer_question" || Boolean(locator.threadId) || hasUncertainEvidence;
   const showFallbackReject =
@@ -96,6 +113,7 @@ export function MorningDecisionCard({
     if (submitting) return;
     setSubmitting(true);
     setActionError("");
+    setSyncNotice("");
     try {
       const backingId =
         (payload.kind === "revoke" || payload.kind === "amend") &&
@@ -122,11 +140,32 @@ export function MorningDecisionCard({
         ...(locator.artifactMtimeMs !== undefined ? { artifactMtimeMs: locator.artifactMtimeMs } : {}),
         ...payload,
       });
+      const effectiveFollowUp = result.followUp ?? result.decisionReceipt?.followUp;
+      const isDispatched = effectiveFollowUp?.phase === "dispatched";
+      const isPersistedPendingSync =
+        effectiveFollowUp?.phase === "pending_sync" && Boolean(result.decisionReceipt);
       if (result.kbSync?.status === "failed") {
-        setActionError(`未写入远端知识主本（本机没有改动）：${result.kbSync.detail ?? "同步失败"}`);
-        return;
+        if (isDispatched) {
+          const dispatchedNotice =
+            effectiveFollowUp?.target?.mode === "waiting_thread"
+              ? "已送达原对话继续处理，记录同步失败（未写入远端主本）"
+              : `已交给 ${locator.projectName || "对应"} 项目助手，记录同步失败（未写入远端主本）`;
+          setSyncNotice(dispatchedNotice);
+          toast.warning(dispatchedNotice);
+        } else if (isPersistedPendingSync) {
+          const pendingNotice = "决定未能同步到远端知识主本，请稍后重试";
+          setSyncNotice(pendingNotice);
+          toast.warning(pendingNotice);
+        } else {
+          setActionError(
+            result.kbSync.detail
+              ? `决定未能同步到远端知识主本，请稍后重试（${result.kbSync.detail}）`
+              : "决定未能同步到远端知识主本，请稍后重试",
+          );
+          return;
+        }
       }
-      const nextReceipt: MorningDecisionReceipt =
+      const rawReceipt: MorningDecisionReceipt =
         result.decisionReceipt ??
         (payload.resolution === "deferred"
           ? {
@@ -170,6 +209,10 @@ export function MorningDecisionCard({
               fallbackReason: result.fallbackReason,
               changeId: result.changeId,
             }));
+      const nextReceipt: MorningDecisionReceipt =
+        result.followUp && !rawReceipt.followUp
+          ? { ...rawReceipt, intent: result.followUp.intent, followUp: result.followUp }
+          : rawReceipt;
       setReceiptOverride(reportKey, decision.decisionId, nextReceipt);
       if (nextReceipt.decisionId && nextReceipt.decisionId !== decision.decisionId) {
         setReceiptOverride(reportKey, nextReceipt.decisionId, nextReceipt);
@@ -177,7 +220,9 @@ export function MorningDecisionCard({
       if (opts?.clearDraft) onDraftChange("");
       setAmending(false);
       setHighRiskPendingOpt(null);
-      if (result.alreadyDecided && !payload.retryDeliveryOf) toast.info("该项已在其他入口处理，已同步最新结果");
+      if (result.alreadyDecided && !payload.retryDeliveryOf && !payload.confirmFollowUp && !payload.followUpAnswers?.length) {
+        toast.info("该项已在其他入口处理，已同步最新结果");
+      }
       if (result.kbSync?.status === "pending") toast.info("远端知识主本写入结果核对中，连上后将自动确认");
       onDecisionSettled?.(decision.decisionId, nextReceipt, result.alreadyDecided);
       window.dispatchEvent(new Event("syn:inbox-sync"));
@@ -219,9 +264,19 @@ export function MorningDecisionCard({
   };
 
   const handleOptionClick = (opt: MorningDecisionOption) => {
+    const resolvedIntent: MorningDecisionIntent =
+      opt.intent ??
+      (opt.resolution === "deferred" || opt.kind === "accept_artifact" || opt.label.trim().startsWith("仅记档")
+        ? "record"
+        : opt.resolution === "rejected" || opt.kind === "reject_artifact"
+          ? "rework"
+          : opt.kind === "authorize_once"
+            ? "continue"
+            : defaultIntent);
     void submitDecisionPayload({
       optionId: opt.optionId,
       kind: amending ? "amend" : opt.kind,
+      intent: resolvedIntent,
       decision: opt.decisionText,
       userVerbatim: opt.decisionText,
       scopeNote: opt.scopeNote,
@@ -268,7 +323,7 @@ export function MorningDecisionCard({
     if (!locator.threadId || hasUncertainEvidence) {
       showUncertain(
         !locator.threadId
-          ? "未记录确切原对话编号（threadId），先核对可确认依据，不会猜测列表第一项。"
+          ? "未找到对应的原对话记录，请先核对可确认依据。"
           : "该出处存在待核对证据，请先确认依据后再决定是否打开原对话。",
       );
       return;
@@ -287,7 +342,7 @@ export function MorningDecisionCard({
     if (resolved.status !== "matched") {
       showUncertain(
         resolved.status === "offline"
-          ? `机器 ${targetNodeId} 当前离线，无法确认项目列表，请先查看以下依据。`
+          ? "对应机器当前离线，无法确认项目列表，请先查看以下依据。"
           : resolved.reason,
       );
       return;
@@ -301,7 +356,7 @@ export function MorningDecisionCard({
       }),
     );
     if (!wb.startNewChat({ fresh: true, nodeId: targetNodeId, projectId: resolved.projectId })) {
-      showUncertain(`无法在机器 ${targetNodeId} 打开项目草稿，请检查项目或机器状态。`);
+      showUncertain("暂时无法打开该项目的新对话，请检查项目或对应机器状态。");
       return;
     }
     wb.updateDraftChat({ text: preparedText });
@@ -334,16 +389,71 @@ export function MorningDecisionCard({
       openKbDoc(relPath);
       return;
     }
-    showUncertain(resolved.status === "offline" ? `机器 ${targetNodeId} 当前离线，无法打开项目成品预览。` : resolved.reason);
+    showUncertain(resolved.status === "offline" ? "对应机器当前离线，无法打开项目成品预览。" : resolved.reason);
   };
 
-  const deliveryNote = formatThreadDeliveryNote(receipt?.threadDelivery) ?? (hasActiveReceipt && receipt?.sourceThreadId ? "尚未收到回传结果" : null);
+  const followUp: MorningDecisionFollowUp | undefined = receipt?.followUp;
+  const followUpDestination = formatFollowUpDestination(followUp, receipt?.projectName ?? locator.projectName);
+  const isAwaitingFollowUpConfirmation = followUp?.phase === "awaiting_confirmation";
+  const isPendingSyncFollowUp = followUp?.phase === "pending_sync";
+  const isBlockedFollowUp = followUp?.phase === "blocked";
+  const isWarningReceipt = isAwaitingFollowUpConfirmation || isPendingSyncFollowUp || isBlockedFollowUp;
+  const receiptStatusPrefix = isAwaitingFollowUpConfirmation
+    ? "待确认放行"
+    : isPendingSyncFollowUp
+      ? "待同步确认"
+      : isBlockedFollowUp
+        ? "已记档 · 未派工"
+        : "已处理";
+  const allFollowUpQuestionsAnswered =
+    !followUp ||
+    followUp.questions.every((q) => (followUpAnswers[q.questionId] ?? q.answer ?? "").trim().length > 0);
+  const followUpPhaseTone = (phase: MorningDecisionFollowUp["phase"]): string => {
+    if (phase === "dispatched") return "bg-ok/15 text-ok";
+    if (phase === "awaiting_confirmation" || phase === "pending_sync") return "bg-warn/15 text-warn";
+    if (phase === "blocked") return "bg-destructive/12 text-destructive";
+    return "bg-secondary text-muted-foreground";
+  };
+
+  const submitFollowUpConfirmation = () => {
+    if (!receipt || !followUp || submitting || !allFollowUpQuestionsAnswered) return;
+    const answers = followUp.questions
+      .map((q) => ({
+        questionId: q.questionId,
+        answer: (followUpAnswers[q.questionId] ?? q.answer ?? "").trim(),
+      }))
+      .filter((a) => a.answer.length > 0);
+    const kind: DecisionBody["kind"] =
+      receipt.status === "artifact_rejected"
+        ? "reject_artifact"
+        : receipt.status === "artifact_accepted"
+          ? "accept_artifact"
+          : receipt.status === "authorized_once"
+            ? "authorize_once"
+            : "decide";
+    void submitDecisionPayload({
+      kind,
+      intent: followUp.intent,
+      confirmFollowUp: true,
+      ...(answers.length > 0 ? { followUpAnswers: answers } : {}),
+      decision: receipt.decisionText,
+      userVerbatim: receipt.userVerbatim ?? receipt.decisionText,
+      ...(receipt.resolution ? { resolution: receipt.resolution } : {}),
+      ...(locator.artifactRelPath ? { artifactRelPath: locator.artifactRelPath } : {}),
+      ...(locator.artifactVersion ? { artifactVersion: locator.artifactVersion } : {}),
+    });
+  };
+
+  const deliveryNote = formatThreadDeliveryNote(receipt?.threadDelivery) ?? (hasActiveReceipt && receipt?.sourceThreadId && !followUp ? "尚未收到回传结果" : null);
   const deliveryRetryable = Boolean(
     receipt &&
       receipt.status !== "revoked" &&
       receipt.status !== "deferred" &&
-      receipt.sourceThreadId &&
-      !receipt.threadDelivery?.delivered,
+      (receipt.sourceThreadId || followUp?.phase === "blocked") &&
+      !receipt.threadDelivery?.delivered &&
+      followUp?.phase !== "recorded" &&
+      followUp?.phase !== "awaiting_confirmation" &&
+      followUp?.phase !== "dispatched",
   );
   const retryDelivery = () => {
     if (!receipt || !deliveryRetryable) return;
@@ -371,7 +481,10 @@ export function MorningDecisionCard({
       data-decision-id={decision.decisionId}
       onClick={onSelect}
       className={cn(
-        "cursor-pointer rounded-xl hairline bg-secondary/40 p-3 transition-colors hover:bg-secondary/65",
+        "cursor-pointer rounded-xl hairline p-3 transition-colors",
+        isAwaitingFollowUpConfirmation
+          ? "border-warn/45 bg-card opacity-100 shadow-xs hover:bg-card"
+          : "bg-secondary/40 hover:bg-secondary/65",
         selected && "ring-2 ring-ring/60 bg-secondary/75",
       )}
     >
@@ -388,9 +501,6 @@ export function MorningDecisionCard({
           <span data-testid="morning-decision-deferred-tag" className="ml-auto">
             <Tag className="bg-warn/15 text-warn">暂缓中</Tag>
           </span>
-        )}
-        {hasActiveReceipt && receipt && (
-          <Tag className="ml-auto bg-ok/15 text-ok">已处理：{receipt.decisionText}</Tag>
         )}
       </div>
 
@@ -425,6 +535,17 @@ export function MorningDecisionCard({
               </span>
             </div>
           )}
+          {isArtifactUnknown && (
+            <div
+              data-testid="morning-artifact-unknown-banner"
+              className="flex items-start gap-1.5 rounded-md border border-warn/40 bg-warn/10 px-2 py-1.5 text-[11.5px] text-warn"
+            >
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+              <span>
+                {artifactMutation?.reason || "成品当前无法核验，暂不可直接验收通过"}
+              </span>
+            </div>
+          )}
         </div>
       )}
 
@@ -446,11 +567,33 @@ export function MorningDecisionCard({
       )}
 
       {hasActiveReceipt && receipt && (
-        <div data-testid="morning-decision-receipt" onClick={(ev) => ev.stopPropagation()} className="mt-2.5 space-y-1.5 rounded-lg border border-ok/30 bg-ok/8 px-3 py-2 text-xs">
+        <div
+          data-testid="morning-decision-receipt"
+          onClick={(ev) => ev.stopPropagation()}
+          className={cn(
+            "mt-2.5 space-y-1.5 rounded-lg border px-3 py-2 text-xs",
+            isAwaitingFollowUpConfirmation
+              ? "border-warn/40 bg-card"
+              : isWarningReceipt
+                ? "border-warn/40 bg-warn/8"
+                : "border-ok/30 bg-ok/8",
+          )}
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 font-medium text-ok">
-              <CheckCircle2 className="size-3.5 shrink-0" aria-hidden />
-              <span>已处理：{receipt.decisionText}</span>
+            <div
+              className={cn(
+                "flex items-center gap-1.5 font-medium",
+                isWarningReceipt ? "text-warn" : "text-ok",
+              )}
+            >
+              {isWarningReceipt ? (
+                <AlertTriangle className="size-3.5 shrink-0" aria-hidden />
+              ) : (
+                <CheckCircle2 className="size-3.5 shrink-0" aria-hidden />
+              )}
+              <span>
+                {`${receiptStatusPrefix}：${receipt.decisionText}`}
+              </span>
             </div>
             <div className="flex items-center gap-1.5">
               <Btn size="xs" variant="outline" data-testid="morning-decision-amend-btn" disabled={submitting} onClick={() => setAmending((v) => !v)}>
@@ -486,12 +629,135 @@ export function MorningDecisionCard({
               )}
             </div>
           </div>
+          {syncNotice && (
+            <div data-testid="morning-decision-sync-notice" className="text-[11px] font-medium text-warn">
+              {syncNotice}
+            </div>
+          )}
           {(receipt.writtenTo || receipt.fallbackReason || deliveryNote) && (
             <div className="space-y-0.5 text-[11px] text-muted-foreground">
               {receipt.writtenTo && (
                 <div>写入：{receipt.writtenTo}{receipt.fallbackReason ? `（${receipt.fallbackReason}）` : ""}</div>
               )}
               {deliveryNote && <div data-testid="morning-decision-delivery-note">{deliveryNote}</div>}
+            </div>
+          )}
+          {followUp && (
+            <div
+              data-testid="morning-decision-followup-box"
+              className="mt-1.5 space-y-2 rounded-lg hairline bg-card/85 px-2.5 py-2 text-[11.5px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span data-testid="morning-decision-followup-status">
+                    <Tag className={followUpPhaseTone(followUp.phase)}>
+                      {MORNING_FOLLOWUP_PHASE_LABELS[followUp.phase]}
+                    </Tag>
+                  </span>
+                  <Tag className="bg-secondary text-foreground">
+                    {MORNING_DECISION_INTENT_LABELS[followUp.intent]}
+                  </Tag>
+                </div>
+                {followUp.phase === "dispatched" && followUp.target?.threadId && openThread && (
+                  <Btn
+                    size="xs"
+                    variant="outline"
+                    data-testid="morning-followup-open-handoff-thread"
+                    onClick={() => {
+                      onBeforeJump?.();
+                      const resolvedNodeId = resolveFrontendNodeId(
+                        wb.useWorkbench.getState().nodes,
+                        followUp.target?.nodeId,
+                        reportNodeId,
+                      );
+                      openThread(resolvedNodeId, followUp.target!.threadId!);
+                    }}
+                  >
+                    <ExternalLink className="size-3" aria-hidden />
+                    查看承接对话
+                  </Btn>
+                )}
+              </div>
+              {followUpDestination && (
+                <p data-testid="morning-decision-followup-destination" className="break-words font-medium text-foreground">
+                  去向：{followUpDestination}
+                </p>
+              )}
+              {followUp.assessmentSummary &&
+                followUp.assessmentSummary !== "仅记档收口，不唤醒执行。" &&
+                followUp.assessmentSummary !== followUpDestination && (
+                  <p className="break-words text-foreground/85">{followUp.assessmentSummary}</p>
+                )}
+              {followUp.blockedReason &&
+                followUp.blockedReason !== followUpDestination &&
+                followUpDestination !== "原对话已归档，仅记档未唤醒" &&
+                followUpDestination !== "项目已归档，仅记档未唤醒" && (
+                  <p className="break-words text-warn">{followUp.blockedReason}</p>
+                )}
+              {followUp.phase === "awaiting_confirmation" && (
+                <div
+                  data-testid="morning-followup-confirm-panel"
+                  className="space-y-2 rounded-lg border border-warn/35 bg-warn/8 p-2.5"
+                >
+                  <div className="text-[11px] font-medium text-warn">
+                    开工前有 {followUp.questions.length} 个关键待确认项，确认后立即放行继续：
+                  </div>
+                  <div className="space-y-2">
+                    {followUp.questions.map((q) => {
+                      const val = followUpAnswers[q.questionId] ?? q.answer ?? "";
+                      return (
+                        <div key={q.questionId} className="space-y-1.5">
+                          <div className="break-words text-xs font-medium text-foreground">{q.question}</div>
+                          {q.reason && <div className="break-words text-[11px] text-muted-foreground">{q.reason}</div>}
+                          {q.suggestedOptions && q.suggestedOptions.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {q.suggestedOptions.map((opt) => (
+                                <button
+                                  key={opt}
+                                  type="button"
+                                  disabled={submitting}
+                                  onClick={() =>
+                                    setFollowUpAnswers((prev) => ({ ...prev, [q.questionId]: opt }))
+                                  }
+                                  className={cn(
+                                    "rounded-md hairline bg-card px-2 py-0.5 text-[11px] text-foreground transition-colors hover:bg-accent",
+                                    val === opt && "ring-1 ring-ring bg-accent",
+                                  )}
+                                >
+                                  {opt}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                          <input
+                            aria-label={q.question}
+                            data-testid="morning-followup-answer-input"
+                            value={val}
+                            disabled={submitting}
+                            placeholder="输入你的确认意见…"
+                            onChange={(ev) =>
+                              setFollowUpAnswers((prev) => ({ ...prev, [q.questionId]: ev.target.value }))
+                            }
+                            className="w-full min-w-0 rounded-md hairline bg-background px-2.5 py-1 text-xs text-foreground outline-none focus:border-ring"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="flex flex-wrap items-center justify-end gap-1.5 pt-0.5">
+                    <Btn
+                      size="xs"
+                      variant="solid"
+                      data-testid="morning-followup-confirm-btn"
+                      loading={submitting}
+                      disabled={submitting || !allFollowUpQuestionsAnswered}
+                      onClick={submitFollowUpConfirmation}
+                    >
+                      确认并放行继续
+                    </Btn>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -503,8 +769,8 @@ export function MorningDecisionCard({
             <div className="flex flex-wrap gap-1.5">
               {decision.options.map((opt) => {
                 const isAuthOpt = decision.category === "authorize_once" || opt.kind === "authorize_once";
-                const isMutatedArtifactAcceptOpt =
-                  isArtifactMutated &&
+                const isBlockedArtifactAcceptOpt =
+                  isArtifactAcceptBlocked &&
                   opt.kind !== "reject_artifact" &&
                   opt.resolution !== "rejected" &&
                   opt.resolution !== "deferred";
@@ -512,7 +778,7 @@ export function MorningDecisionCard({
                   <button
                     key={opt.optionId}
                     type="button"
-                    disabled={submitting || isMutatedArtifactAcceptOpt}
+                    disabled={submitting || isBlockedArtifactAcceptOpt}
                     data-testid="morning-companion-option-pill"
                     title={opt.scopeNote ? `${opt.decisionText}（${opt.scopeNote}）` : opt.decisionText}
                     onClick={(ev) => { ev.stopPropagation(); handleOptionClick(opt); }}
@@ -627,6 +893,7 @@ export function MorningDecisionCard({
               void submitDecisionPayload(
                 {
                   kind: amending ? "amend" : (isAuthCard ? "authorize_once" : "decide"),
+                  intent: isAuthCard ? "record" : "continue",
                   ...(isAuthCard ? { resolution: "deferred" as const } : {}),
                   decision: text,
                   userVerbatim: text,
@@ -635,23 +902,24 @@ export function MorningDecisionCard({
               );
             }}
           >
-            {isArtifactCategory && decision.options.length === 0 && !amending && (
+            {isArtifactCategory && decision.options.length === 0 && (
               <Btn
                 type="button"
                 size="xs"
                 variant="solid"
                 data-testid="morning-artifact-accept-btn"
                 loading={submitting}
-                disabled={submitting || isArtifactMutated}
+                disabled={submitting || isArtifactAcceptBlocked}
                 onClick={() => {
-                  if (submitting || isArtifactMutated) return;
+                  if (submitting || isArtifactAcceptBlocked) return;
                   const text = draftValue.trim();
                   const acceptText = text
                     ? `验收通过：${text}`
                     : `验收通过${locator.artifactVersion ? `（${locator.artifactVersion}）` : ""}`;
                   void submitDecisionPayload(
                     {
-                      kind: "accept_artifact",
+                      kind: amending ? "amend" : "accept_artifact",
+                      intent: "record",
                       resolution: "confirmed",
                       decision: acceptText,
                       userVerbatim: text || "验收通过",
@@ -693,7 +961,8 @@ export function MorningDecisionCard({
                     if (!text) return;
                     void submitDecisionPayload(
                       {
-                        kind: "reject_artifact",
+                        kind: amending ? "amend" : "reject_artifact",
+                        intent: "rework",
                         resolution: "rejected",
                         decision: text,
                         userVerbatim: text,
@@ -714,13 +983,14 @@ export function MorningDecisionCard({
                     variant="solid"
                     data-testid="morning-artifact-accept-btn"
                     loading={submitting}
-                    disabled={submitting || !draftValue.trim() || isArtifactMutated}
+                    disabled={submitting || !draftValue.trim() || isArtifactAcceptBlocked}
                     onClick={() => {
                       const text = draftValue.trim();
-                      if (!text || submitting || isArtifactMutated) return;
+                      if (!text || submitting || isArtifactAcceptBlocked) return;
                       void submitDecisionPayload(
                         {
-                          kind: "accept_artifact",
+                          kind: amending ? "amend" : "accept_artifact",
+                          intent: "record",
                           resolution: "confirmed",
                           decision: `验收通过：${text}`,
                           userVerbatim: text,
@@ -749,6 +1019,7 @@ export function MorningDecisionCard({
                     void submitDecisionPayload(
                       {
                         kind: amending ? "amend" : "authorize_once",
+                        intent: "rework",
                         resolution: "rejected",
                         decision: text,
                         userVerbatim: text,
@@ -771,9 +1042,56 @@ export function MorningDecisionCard({
                 </Btn>
               </>
             ) : (
-              <Btn type="submit" size="xs" variant="outline" data-testid="morning-decision-custom-submit" loading={submitting} disabled={!draftValue.trim()}>
-                {amending ? "确认改口" : "提交决定"}
-              </Btn>
+              <div className="flex flex-wrap items-center gap-1">
+                <Btn
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={submitting || !draftValue.trim()}
+                  onClick={() => {
+                    const text = draftValue.trim();
+                    if (!text) return;
+                    void submitDecisionPayload(
+                      { kind: amending ? "amend" : "decide", intent: "record", decision: text, userVerbatim: text },
+                      { clearDraft: true },
+                    );
+                  }}
+                >
+                  仅记档
+                </Btn>
+                <Btn
+                  type="submit"
+                  size="xs"
+                  variant="solid"
+                  data-testid="morning-decision-custom-submit"
+                  loading={submitting}
+                  disabled={!draftValue.trim()}
+                >
+                  {amending ? "改口并继续" : "继续做"}
+                </Btn>
+                <Btn
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={submitting || !draftValue.trim()}
+                  onClick={() => {
+                    const text = draftValue.trim();
+                    if (!text) return;
+                    void submitDecisionPayload(
+                      {
+                        kind: amending ? "amend" : "decide",
+                        intent: "rework",
+                        resolution: "rejected",
+                        decision: text,
+                        userVerbatim: text,
+                      },
+                      { clearDraft: true },
+                    );
+                  }}
+                >
+                  退回修改
+                </Btn>
+              </div>
             )}
           </form>
         </div>

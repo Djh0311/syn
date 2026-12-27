@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { BotMemoryStoreApi } from "../../shared/contracts/botMemory";
 import { isOfficialAccountEntry } from "../../shared/contracts/officialAccounts";
+import { isEntryAutomationAllowed } from "../../shared/contracts/synHubAuthz";
+import { isUnifiedConfigInitialized, readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
 import { createBlackboxLogger } from "../../shared/blackbox";
 import * as P from "../../shared/protocol";
 import type { AcpEngine } from "../acpEngine";
-import { entries, type Entry, isOfficialDevinEntry } from "../acpEntries";
+import { entries, type Entry } from "../acpEntries";
 import { cleanupThreadSelectorOverride, type GatewayAccountPoolInput } from "../agent/accountSwitch";
 import type { AuditStore } from "../auditStore";
 import { BotManager, automationAllowed } from "../botManager";
@@ -20,6 +22,8 @@ import { createWorktree } from "../gitWorktree";
 import { assertEntryModelEnabled, inspectEntryModelEnablement, isEntryModelDisabled, type ModelEnablementEntry } from "../gateway/modelEnablementGuard";
 import type { ModuleHost } from "../moduleHost";
 import type { ModuleRegistry } from "../moduleRegistry";
+import { getProjectArchiveInfo, isProjectArchived } from "../projectLifecycle";
+import { buildScheduleClaimKey, buildScheduleDedupeKey } from "../scheduleClaims";
 import { Scheduler } from "../scheduler";
 import type { SettingsManager } from "../settingsManager";
 import { ToolboxManager } from "../toolbox";
@@ -127,7 +131,23 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
   function automationEntries() {
     const cat = deps.catalog();
     const ids = new Set([...(deps.customEntries ?? []).map((e) => e.id), ...cat.keys()]);
-    return Array.from(ids, entry).filter((e) => automationAllowed(e) && !isOfficialDevinEntry(e));
+    let permissions = undefined;
+    if (isUnifiedConfigInitialized(dir)) {
+      try {
+        permissions = readCommittedUnifiedConfig(dir).domains.permissions;
+      } catch (err) {
+        console.warn("[automationDomain] 读取统一配置 permissions 失败，沿用入口默认值:", err);
+      }
+    }
+    return Array.from(ids, entry).filter((e) =>
+      isEntryAutomationAllowed({
+        entryId: e.id,
+        entryDefaultAllowed: automationAllowed(e),
+        channelAutomation: permissions?.channelAutomation,
+        groups: permissions?.groups,
+        caller: { role: "schedule" },
+      }).allowed,
+    );
   }
 
   function usableAutomationEntries() {
@@ -163,7 +183,12 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
     return undefined;
   }
 
-  function projectGuardOpts(projectId?: string | null, effort?: string | null) {
+  function projectGuardOpts(
+    projectId?: string | null,
+    effort?: string | null,
+    caller?: { role?: "main" | "subagent" | "schedule" | "room"; botId?: string | null },
+    accountName?: string | null,
+  ) {
     let proj: { name: string; cwd: string } | undefined;
     if (projectId) {
       try {
@@ -176,9 +201,20 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
     return {
       dir,
       effort,
+      projectId,
+      ...(accountName ? { account: accountName } : {}),
       projectName: proj?.name,
       projectCwd: proj?.cwd,
       kbDir: typeof rawKbDir === "string" ? rawKbDir : null,
+      ...(caller
+        ? {
+            caller: {
+              ...(caller.role ? { role: caller.role } : {}),
+              ...(caller.botId ? { botId: caller.botId } : {}),
+              ...(projectId ? { projectId } : {}),
+            },
+          }
+        : {}),
     };
   }
 
@@ -199,12 +235,36 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
     archiveThread: deps.archiveThread,
     lookupEntry: (id) => entry(id),
     dataDir: dir,
+    machineId: machine.machineId,
     defaultAutoArchive: () => settings.read().autoArchiveOnSuccess !== false,
-    enqueueSlot(s, slot) {
+    hasPendingJob: (dedupeKey) =>
+      jobs
+        .list({ kind: "schedule.run" })
+        .some((j) => j.dedupeKey === dedupeKey && (j.status === "queued" || j.status === "running")),
+    enqueueSlot(s, slot, ctx) {
+      const projInfo = getProjectArchiveInfo(db, s.projectId);
+      const machineId = ctx?.machineId ?? machine.machineId;
+      const timezone =
+        ctx?.timezone ??
+        process.env.SYN_SCHEDULE_TZ?.trim() ??
+        Intl.DateTimeFormat().resolvedOptions().timeZone ??
+        "UTC";
+      const archiveEpoch = ctx?.archiveEpoch ?? projInfo?.archiveEpoch ?? 0;
+      const scheduleRev = ctx?.scheduleRev ?? s.scheduleRev ?? 1;
+      const claimKey = ctx?.claimKey ?? buildScheduleClaimKey(machineId, s.scheduleId, timezone, slot);
       jobs.enqueue({
         kind: "schedule.run",
-        dedupeKey: "schedule:" + s.scheduleId + ":" + slot,
-        payload: { id: s.scheduleId, entryId: s.entryId },
+        dedupeKey: ctx?.dedupeKey ?? buildScheduleDedupeKey(machineId, s.scheduleId, timezone, slot),
+        payload: {
+          id: s.scheduleId,
+          entryId: s.entryId,
+          projectId: s.projectId,
+          archiveEpoch,
+          scheduleRev,
+          slot,
+          timezone,
+          claimKey,
+        },
         accountKey: account(s.entryId),
       });
     },
@@ -220,7 +280,7 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
       if (deps.getDeleting().has(s.projectId)) throw httpError(409, "Project being deleted");
       const targetEntry = entry(s.entryId);
       const resolvedModelId = s.modelId || defaultModelForEntry(targetEntry) || targetEntry.defaultModelId || null;
-      if (resolvedModelId) assertEntryModelEnabled(targetEntry, resolvedModelId, projectGuardOpts(s.projectId));
+      if (resolvedModelId) assertEntryModelEnabled(targetEntry, resolvedModelId, projectGuardOpts(s.projectId, null, { role: "schedule" }));
       const create = () => {
         const created = db.createThread(s.projectId, s.entryId, s.name, resolvedModelId, {
           originKind: "schedule",
@@ -313,7 +373,12 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
         const effectiveModel = req.modelId ?? thread.modelId;
         if (effectiveModel) assertEntryModelEnabled(
           entry(req.entryId ?? thread.entryId), effectiveModel,
-          projectGuardOpts(thread.projectId, req.effort ?? deps.getEngine().meta.read().threads[thread.threadId]?.effort),
+          projectGuardOpts(
+            thread.projectId,
+            req.effort ?? deps.getEngine().meta.read().threads[thread.threadId]?.effort,
+            { role: req.creationSource === "schedule" ? "schedule" : "main", botId: thread.botId },
+            deps.getEngine().meta.getAccountOverride(thread.threadId)?.account,
+          ),
         );
         const reqCreatedBy = (req as { createdBy?: string }).createdBy?.trim() || undefined;
         const effectiveSource = req.creationSource ?? "bot";
@@ -332,7 +397,12 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
         const effectiveModel = req.modelId ?? target.modelId;
         if (effectiveModel) assertEntryModelEnabled(
           entry(req.entryId ?? target.entryId), effectiveModel,
-          projectGuardOpts(target.projectId, req.effort ?? deps.getEngine().meta.read().threads[target.threadId]?.effort),
+          projectGuardOpts(
+            target.projectId,
+            req.effort ?? deps.getEngine().meta.read().threads[target.threadId]?.effort,
+            { role: req.creationSource === "schedule" ? "schedule" : "main", botId: target.botId },
+            deps.getEngine().meta.getAccountOverride(target.threadId)?.account,
+          ),
         );
         const reqCreatedBy = (req as { createdBy?: string }).createdBy?.trim() || undefined;
         const effectiveSource = req.creationSource ?? "bot";
@@ -357,7 +427,7 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
       getTouchedFilesCount: (threadId) => db.touched(threadId).length,
       getParentThreadId: (threadId) => deps.getEngine().meta.read().threads[threadId]?.parentThreadId ?? null,
       botMemory: deps.botMemory ?? sharedBotMemory,
-      isProjectArchived: (projectId) => Boolean(deps.getEngine().meta.read().archivedProjects[projectId]),
+      isProjectArchived: (projectId) => isProjectArchived(db, projectId),
       hydrateThread: (thread) => deps.getEngine().meta.thread(thread),
       getAccountOverride: (threadId) => deps.getEngine().meta.getAccountOverride(threadId),
       setAccountOverride: (threadId, account) => {
@@ -404,7 +474,12 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
           assertEntryModelEnabled(
             entry(effectiveEntryId),
             effectiveModelId,
-            projectGuardOpts(thread.projectId, effectiveEffort),
+            projectGuardOpts(
+              thread.projectId,
+              effectiveEffort,
+              { role: "room", botId: thread.botId },
+              deps.getEngine().meta.getAccountOverride(thread.threadId)?.account,
+            ),
           );
         }
         return deps.getEngine().sendMessage(thread.threadId, {
@@ -450,7 +525,7 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
 
   const origScheduleCreate = scheduler.create.bind(scheduler);
   scheduler.create = ((req) => {
-    if (req.modelId) assertEntryModelEnabled(entry(req.entryId), req.modelId, projectGuardOpts(req.projectId));
+    if (req.modelId) assertEntryModelEnabled(entry(req.entryId), req.modelId, projectGuardOpts(req.projectId, null, { role: "schedule" }));
     return origScheduleCreate(req);
   }) as typeof scheduler.create;
 
@@ -462,7 +537,7 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
       const targetModelId = patch.modelId !== undefined ? patch.modelId : current.modelId;
       const targetEntry = entry(targetEntryId);
       const resolvedModelId = targetModelId || defaultModelForEntry(targetEntry) || targetEntry.defaultModelId;
-      if (resolvedModelId) assertEntryModelEnabled(targetEntry, resolvedModelId, projectGuardOpts(patch.projectId ?? current.projectId));
+      if (resolvedModelId) assertEntryModelEnabled(targetEntry, resolvedModelId, projectGuardOpts(patch.projectId ?? current.projectId, null, { role: "schedule" }));
     }
     return origScheduleUpdate(id, patch);
   }) as typeof scheduler.update;
@@ -470,7 +545,7 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
   const origScheduleRunNow = scheduler.runNow.bind(scheduler);
   scheduler.runNow = ((id) => {
     const current = db.schedule(id);
-    if (current.modelId) assertEntryModelEnabled(entry(current.entryId), current.modelId, projectGuardOpts(current.projectId));
+    if (current.modelId) assertEntryModelEnabled(entry(current.entryId), current.modelId, projectGuardOpts(current.projectId, null, { role: "schedule" }));
     return origScheduleRunNow(id);
   }) as typeof scheduler.runNow;
 
@@ -490,7 +565,7 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
       const targetProjectId = patch.projectId === undefined ? current.projectId : patch.projectId;
       const targetEntry = entry(targetEntryId);
       const resolvedModelId = targetModelId || targetEntry.defaultModelId || defaultModelForEntry(targetEntry);
-      if (resolvedModelId) assertEntryModelEnabled(targetEntry, resolvedModelId, projectGuardOpts(targetProjectId, targetEffort));
+      if (resolvedModelId) assertEntryModelEnabled(targetEntry, resolvedModelId, projectGuardOpts(targetProjectId, targetEffort, { role: "main", botId: id }));
     }
     return origBotUpdate(id, patch);
   }) as typeof bots.update;
@@ -502,7 +577,9 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
     const model = req.modelId ?? current.modelId ?? target.defaultModelId ?? defaultModelForEntry(target);
     const effort = req.effort ?? current.effort;
     const additionalSources = req.referencedThreadIds?.map(tid => projectGuardOpts(db.thread(tid).projectId));
-    const guard = { ...projectGuardOpts(current.projectId, effort), additionalSources };
+    const callerRole = req.creationSource === "schedule" ? "schedule" : "main";
+    const boundAccount = current.activeThreadId ? deps.getEngine().meta.getAccountOverride(current.activeThreadId)?.account : undefined;
+    const guard = { ...projectGuardOpts(current.projectId, effort, { role: callerRole, botId: id }, boundAccount), additionalSources };
     assertEntryModelEnabled(target, model, guard);
     if (req.modelId && req.modelId !== current.modelId && req.modelId !== target.defaultModelId) {
       if (!target.models.length && !target.managedCatalog && guard.projectCwd)

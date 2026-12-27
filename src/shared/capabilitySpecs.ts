@@ -9,6 +9,7 @@ import { ApiKeyGroupPolicyUpdateInput } from "./contracts/apiKeyProviders";
 import { BrowserActRequestSchema, BrowserInspectRequestSchema } from "./contracts/browser";
 import { OfficialAccountRemoveInput } from "./contracts/officialAccounts";
 import { InvokeRemoteToolRequest, QueryRemoteToolsRequest } from "./contracts/remoteTools";
+import { UnifiedConfigQuerySchema, UnifiedConfigRollbackInputSchema } from "./contracts/unifiedConfig";
 import * as P from "./protocol";
 import { SpawnSubagentRequest } from "./protocol/core";
 
@@ -108,6 +109,12 @@ defineSpec("intel_radar_query", P.IntelRadarQueryRequest, { moduleId: "machines"
 
 defineSpec("doctor", empty);
 defineSpec("get_startup_context", empty);
+defineSpec("get_cross_project_overview", P.CrossProjectOverviewQuery, {
+  moduleId: "core",
+  permission: "normal",
+  mutating: false,
+  workbench: true,
+});
 defineSpec("kb_search", z.object({ query: id }));
 defineSpec("kb_read", z.object({ path: id }));
 defineSpec(
@@ -287,6 +294,35 @@ defineSpec("retry_job", z.object({ id }), { workbench: false });
 defineSpec("cancel_job", z.object({ id }), { workbench: false });
 defineSpec("get_settings", empty, { workbench: false });
 defineSpec("update_settings", P.SafeSettingsPatch, { workbench: false });
+defineSpec("get_unified_config", UnifiedConfigQuerySchema, {
+  moduleId: "settingsMcp",
+  permission: "normal",
+  mutating: false,
+  workbench: true,
+});
+defineSpec(
+  "update_unified_config",
+  z.object({
+    baseRev: z.number().int().nonnegative().optional(),
+    domains: z.record(z.string(), z.unknown()).optional(),
+    globalRulesMd: z.string().max(200_000).optional(),
+    summary: z.string().max(400).optional(),
+    localPatch: z.record(z.string(), z.unknown()).optional(),
+    machineId: z.string().trim().min(1).max(128).optional(),
+  }),
+  {
+    moduleId: "settingsMcp",
+    permission: "normal",
+    mutating: true,
+    workbench: true,
+  },
+);
+defineSpec("rollback_unified_config", UnifiedConfigRollbackInputSchema, {
+  moduleId: "settingsMcp",
+  permission: "normal",
+  mutating: true,
+  workbench: true,
+});
 defineSpec("list_mcp_connections", empty, { workbench: false });
 defineSpec("create_mcp_connection", P.CreateMcpConnectionRequest, { workbench: false });
 defineSpec("update_mcp_connection", P.CreateMcpConnectionRequest.partial().extend({ id }), { workbench: false });

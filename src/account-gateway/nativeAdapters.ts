@@ -27,6 +27,11 @@ import {
 } from "./agyNativeRefresh";
 import { CODEX_OAUTH_CLIENT_ID } from "../shared/providerProfiles";
 import { quotaModelId, quotaTimestamp, type QuotaEntry } from "./quotaCache";
+import {
+  collectExtraNativeProviderQuota,
+  isExtraNativeProvider,
+  renewExtraNativeProvider,
+} from "./nativeProviders";
 
 const CODEX_CLIENT_ID = CODEX_OAUTH_CLIENT_ID;
 const activeTempHomes = new Set<string>();
@@ -63,6 +68,7 @@ function extractChatgptAccountIdFromJwt(token: string | undefined): string | und
 }
 export type NativeAdapterOptions = {
   lennyHome: string;
+  configHome?: string;
   agyBinary?: string;
   agyRunner?: typeof runAgyProbe;
   fetch?: typeof fetch;
@@ -555,8 +561,20 @@ export class NativeAdapters {
   }
   private allowed(provider: string, accountId: string): asserts provider is NativeProvider {
     guardAccount(provider, accountId);
-    if (!isNativeProvider(provider)) fail("Unknown native provider");
+    if (!isNativeProvider(provider) && !isExtraNativeProvider(provider)) fail("Unknown native provider");
     if (removed(readSelector(this.vault.paths.dataDir), provider, accountId)) fail("Account is excluded", 409);
+  }
+  private extraContext(provider?: string) {
+    return {
+      vault: this.vault,
+      dataDir: this.vault.paths.dataDir,
+      configHome: this.options.configHome ?? this.options.lennyHome,
+      env: this.env,
+      fetch: this.options.fetch,
+      timeoutMs: this.timeoutMs,
+      signal: this.collectionAbort.signal,
+      ...(provider ? { renewAccount: (id: string, lead?: number) => this.renew(provider, id, lead) } : {}),
+    };
   }
   async renew(provider: string, accountId: string, leadMs = NATIVE_LEAD_MS): Promise<void> {
     this.allowed(provider, accountId);
@@ -567,6 +585,10 @@ export class NativeAdapters {
       const auth = snap?.auth;
       if (!account || !auth || !snap) fail("Unknown vault account", 404);
       if (account.on === false || account.held || this.vault.owner(provider, accountId) !== "syn-gateway") fail("Account cannot be renewed by Syn", 409);
+      if (isExtraNativeProvider(provider)) {
+        await renewExtraNativeProvider(provider, this.extraContext(provider), account.accountId, leadMs);
+        return;
+      }
       if (provider === "antigravity" && hasReclaimedAgyInvalidGrant(this.vault.paths.dataDir, account.accountId, snap.authEpoch)) {
         throw new InvalidGrantError("Antigravity account requires manual re-login (invalid_grant)");
       }
@@ -806,6 +828,9 @@ export class NativeAdapters {
       }
       if (this.closing) throw Error("Native adapters closed");
       try {
+        if (isExtraNativeProvider(provider)) {
+          return await collectExtraNativeProviderQuota(provider, this.extraContext(provider), accountId);
+        }
         const canRenew =
           typeof this.vault.owner === "function" &&
           this.vault.owner(provider, accountId) === "syn-gateway";

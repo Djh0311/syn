@@ -117,14 +117,15 @@ function normalizeSingleConfigOption(raw: unknown): NormalizedSingleConfigOption
   let normalizedSelect:
     | { currentValue: string; options: Array<AcpConfigChoice | AcpConfigGroup> }
     | undefined;
+  const MAX_SELECT_OPTIONS = 2000;
   if (type === "select" && typeof o.currentValue === "string" && o.currentValue && Array.isArray(o.options)) {
     const parsedItems: Array<AcpConfigChoice | AcpConfigGroup> = [];
     let choiceCount = 0;
-    if (o.options.length > 500) {
+    if (o.options.length > MAX_SELECT_OPTIONS) {
       truncated = true;
-      notes.push(`配置项 ${id} 的选项超过 500 个，目录不完整`);
+      notes.push(`配置项 ${id} 的选项超过 ${MAX_SELECT_OPTIONS} 个，目录不完整`);
     }
-    for (const item of o.options.slice(0, 500) as RpcData[]) {
+    for (const item of o.options.slice(0, MAX_SELECT_OPTIONS) as RpcData[]) {
       if (item && typeof item === "object" && !Array.isArray(item) && Array.isArray(item.options)) {
         const rawGroup =
           typeof item.group === "string" && item.group
@@ -136,12 +137,12 @@ function normalizeSingleConfigOption(raw: unknown): NormalizedSingleConfigOption
         if (!groupId) continue;
         const groupName =
           typeof item.name === "string" && item.name.trim() ? safeConfigDisplayText(item.name) : groupId;
-        if (item.options.length > 500) {
+        if (item.options.length > MAX_SELECT_OPTIONS) {
           truncated = true;
-          notes.push(`配置项 ${id} 的分组 ${groupId} 选项超过 500 个，目录不完整`);
+          notes.push(`配置项 ${id} 的分组 ${groupId} 选项超过 ${MAX_SELECT_OPTIONS} 个，目录不完整`);
         }
         const groupChoices: AcpConfigChoice[] = [];
-        for (const sub of item.options.slice(0, 500)) {
+        for (const sub of item.options.slice(0, MAX_SELECT_OPTIONS)) {
           const normalized = normalizeConfigChoice(sub);
           if (!normalized) {
             truncated = true;
@@ -904,27 +905,11 @@ export async function setConfigOption(
   }
 }
 
-const STRICT_HOST_APPROVAL_VALUES = new Set([
-  "default",
-  "ask",
-  "manual",
-  "prompt",
-  "on-request",
-  "untrusted",
-]);
+const STRICT_HOST_APPROVAL_VALUES = new Set(["default", "ask", "manual", "prompt", "on-request", "untrusted", "normal"]);
 
 const AUTO_OR_BELOW_AGENT_VALUES = new Set([
-  ...STRICT_HOST_APPROVAL_VALUES,
-  "accept-edits",
-  "acceptedits",
-  "auto-edit",
-  "auto",
-  "smart",
-  "workspace-write",
-  "code",
-  "read-only",
-  "readonly",
-  "plan",
+  ...STRICT_HOST_APPROVAL_VALUES, "accept-edits", "acceptedits", "auto-edit", "auto", "auto-low", "auto-medium",
+  "smart", "workspace-write", "code", "read-only", "readonly", "plan", "spec",
 ]);
 
 function normalizePermToken(value: unknown): string {
@@ -963,8 +948,8 @@ function findStrictHostApprovalChoice(
       ),
   );
   const order = askIsReadOnly
-    ? ["default", "manual", "prompt", "on-request", "untrusted"]
-    : ["default", "manual", "prompt", "on-request", "untrusted", "ask"];
+    ? ["default", "normal", "manual", "prompt", "on-request", "untrusted"]
+    : ["default", "normal", "manual", "prompt", "on-request", "untrusted", "ask"];
   for (const key of order) {
     const hit = byNorm.get(key);
     if (hit) return { configId: opt.id, value: hit.value };

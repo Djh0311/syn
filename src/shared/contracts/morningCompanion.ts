@@ -27,6 +27,7 @@ export const MorningDecisionOption = z.object({
   label: z.string(),
   decisionText: z.string(),
   kind: z.enum(["decide", "authorize_once", "accept_artifact", "reject_artifact"]).default("decide"),
+  intent: z.enum(["record", "continue", "rework"]).optional(),
   resolution: z.enum(["confirmed", "rejected", "deferred"]).optional(),
   requiresHighRiskConfirm: z.boolean().optional(),
   coveredSubQuestionIds: z.array(z.string()).optional(),
@@ -54,6 +55,9 @@ export const MorningCompanionDecision = MorningCardDetails.extend({
   summary: z.string(),
   options: z.array(MorningDecisionOption),
   locator: MorningSourceLocator,
+  updatedAt: z.string().optional(),
+  versionTag: z.string().optional(),
+  staleArchived: z.boolean().optional(),
 }).superRefine((val, ctx) => {
   const hasApprovalId = Boolean(val.locator.approvalId?.trim());
   if (val.category !== "authorize_once") {
@@ -83,6 +87,9 @@ export const MorningCompanionHighlight = MorningCardDetails.extend({
   title: z.string(),
   summary: z.string(),
   locator: MorningSourceLocator.optional(),
+  updatedAt: z.string().optional(),
+  versionTag: z.string().optional(),
+  staleArchived: z.boolean().optional(),
 });
 export type MorningCompanionHighlight = z.infer<typeof MorningCompanionHighlight>;
 
@@ -143,8 +150,53 @@ export const MorningDeferredNote = z.object({
 });
 export type MorningDeferredNote = z.infer<typeof MorningDeferredNote>;
 
+export const MorningDecisionIntent = z.enum(["record", "continue", "rework"]);
+export type MorningDecisionIntent = z.infer<typeof MorningDecisionIntent>;
+
+export const MorningFollowUpQuestion = z.object({
+  questionId: z.string(),
+  question: z.string(),
+  reason: z.string().optional(),
+  suggestedOptions: z.array(z.string()).optional(),
+  answer: z.string().optional(),
+  answeredAt: z.string().optional(),
+});
+export type MorningFollowUpQuestion = z.infer<typeof MorningFollowUpQuestion>;
+
+export const MorningDecisionFollowUp = z.object({
+  intent: MorningDecisionIntent,
+  phase: z.enum([
+    "recorded",
+    "assessing",
+    "awaiting_confirmation",
+    "ready",
+    "dispatched",
+    "blocked",
+    "pending_sync",
+  ]),
+  assessmentSummary: z.string().optional(),
+  assessedAt: z.string().optional(),
+  target: z
+    .object({
+      mode: z.enum(["waiting_thread", "assistant_handoff", "none"]),
+      nodeId: z.string().optional(),
+      projectId: z.string().optional(),
+      threadId: z.string().optional(),
+      botId: z.string().optional(),
+    })
+    .optional(),
+  questions: z.array(MorningFollowUpQuestion).default([]),
+  dispatchId: z.string().optional(),
+  runId: z.string().optional(),
+  dispatchedAt: z.string().optional(),
+  blockedReason: z.string().optional(),
+});
+export type MorningDecisionFollowUp = z.infer<typeof MorningDecisionFollowUp>;
+
 export const MorningDecisionReceipt = z.object({
   decisionId: z.string(),
+  decisionRev: z.number().int().positive().optional(),
+  intent: MorningDecisionIntent.optional(),
   overviewDecisionId: z.string().optional(),
   subQuestionId: z.string().optional(),
   subQuestionClause: z.string().optional(),
@@ -177,6 +229,7 @@ export const MorningDecisionReceipt = z.object({
   fallbackReason: z.string().optional(),
   changeId: z.string().optional(),
   threadDelivery: MorningThreadDeliveryReceipt.optional(),
+  followUp: MorningDecisionFollowUp.optional(),
 });
 export type MorningDecisionReceipt = z.infer<typeof MorningDecisionReceipt>;
 

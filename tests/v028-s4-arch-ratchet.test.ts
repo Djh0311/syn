@@ -51,8 +51,8 @@ describe("v0.2.8-S4 verify:arch 22-rule ratchet", () => {
     const result = runVerifyArch(process.cwd(), []);
     expect(result.ok).toBe(true);
     expect(result.violations).toEqual([]);
-    // [旧预期：32 条 → 新预期：35 条 → 依据：波次 2 包 2C 底座 7 新增 3 条硬红线]
-    expect(result.rules).toHaveLength(35);
+    // [旧预期：35 条 → 新预期：36 条 → 依据：第 3 波 W3-B 新增 unified-config-single-writer 单写边界门禁]
+    expect(result.rules).toHaveLength(36);
     expect(result.rules).toEqual([
       "l0",
       "l1",
@@ -75,6 +75,7 @@ describe("v0.2.8-S4 verify:arch 22-rule ratchet", () => {
       "protocol-schema-ssot",
       "file-size-ratchet",
       "single-writer-boundaries",
+      "unified-config-single-writer",
       "no-private-hardcoding",
       "capability-spec-executors",
       "capability-live-modules",

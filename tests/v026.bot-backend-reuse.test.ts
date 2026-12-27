@@ -359,8 +359,18 @@ describe("v0.2.6 P2 bot backend reuse", () => {
     const userItem = handedDetail.items.find((i) => i.type === "user");
     expect(userItem?.type === "user" && userItem.referencedThreads?.map((r) => r.threadId)).toEqual([t1]);
 
-    // Manual archive of bot activeThreadId resets bot to idle with previousThreadId=handed.threadId
-    await f2.client.updateThread(handed.threadId, { archived: true });
+    // [旧预期：手工 updateThread(handed.threadId, { archived: true }) 归档 bot 活跃窗并重置 bot → 新预期：外部手工归档 bot 线程返 409，改由 POST /api/bots/:id/reset 内部退休旧窗并将 bot 重置为 activeThreadId: null, previousThreadId: handed.threadId, status: "idle" → 依据：W4-A 老板拍板]
+    await expect(f2.client.updateThread(handed.threadId, { archived: true })).rejects.toMatchObject({ status: 409 });
+    const { BotRecord } = await import("../src/shared/protocol");
+    const resetBot = await f2.client.request(`/api/bots/${encodeURIComponent(bot.botId)}/reset`, BotRecord, {
+      method: "POST",
+      body: JSON.stringify({ clearPrevious: false }),
+    });
+    expect(resetBot).toMatchObject({
+      activeThreadId: null,
+      previousThreadId: handed.threadId,
+      status: "idle",
+    });
     expect((await f2.client.listBots()).find((b) => b.botId === bot.botId)).toMatchObject({
       activeThreadId: null,
       previousThreadId: handed.threadId,

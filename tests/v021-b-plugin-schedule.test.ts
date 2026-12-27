@@ -11,8 +11,8 @@ it("runs enabled plugin sources without a refresh callback and enforces serial s
   vi.stubEnv("SYN_SECRET_STORE", "file");
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
   vi.spyOn(Math, "random").mockReturnValue(0.5);
+  // [旧预期：cursor/factory/devin 三插件调度 → 新预期：Batch 3 摘除三家旧插件后由唯一插件源 warp 验证串行槽位、抖动与逐号退避 → 依据：Delivery 4]
   const root = fs.mkdtempSync(join(tmpdir(), "syn-schedule-")), stateDir = join(root, "state");
-  const providers = ["cursor", "factory", "devin"] as const;
   const calls = new Map<string, number[]>(), busy = new Map<string, number>();
   let maximum = 0;
   const plugin: Plugin = () => ({ auth: { usage: async (get, provider) => {
@@ -33,33 +33,30 @@ it("runs enabled plugin sources without a refresh callback and enforces serial s
     }
     return { remainingPct: 39 };
   } } });
-  const slots = providers.flatMap((s, i) => [s + "-" + [401, 403, 429][i], s + "-ok"].map(id =>
-    [s + "#" + id, { access: "test-access-" + s }]));
-  fs.writeFileSync(join(root, "plugin-auth.json"), JSON.stringify(Object.fromEntries(slots.filter(([key]) => key !== "devin#devin-ok"))), { mode: 0o600 });
+  const slots = ["warp-401", "warp-403", "warp-429"].map(id => ["warp#" + id, { access: "test-access-warp" }]);
+  fs.writeFileSync(join(root, "plugin-auth.json"), JSON.stringify(Object.fromEntries(slots)), { mode: 0o600 });
   const vault = new AccountVault({ stateDir, dataDir: root });
-  vault.upsert({ provider: "devin", accountId: "devin-ok", on: true },
+  vault.upsert({ provider: "warp", accountId: "warp-ok", on: true },
     { access: "vault-access-fixture", expires: Date.now() + 86400_000 });
   vault.close();
   const start = Date.now();
   const gateway = await startGateway({ stateDir, dataDir: root, configHome: root, lennyHome: root,
-    port: 0, mcpPort: 0, refreshMs: DEFAULT_REFRESH_MS, plugins: { devin: plugin, factory: plugin, cursor: plugin }, onLog() {} });
+    port: 0, mcpPort: 0, refreshMs: DEFAULT_REFRESH_MS, plugins: { warp: plugin }, onLog() {} });
   try {
     await vi.advanceTimersByTimeAsync(35 * minute);
-    expect(calls.size).toBe(6);
+    expect(calls.size).toBe(4);
     const statuses = await (await fetch("http://127.0.0.1:" + gateway.port + "/api/plugins/status")).json();
-    for (const [i, source] of providers.entries()) {
-      const status = statuses.plugins.find((s: { source: string }) => s.source === source);
-      expect(status.lastError).toBe("HTTP " + [401, 403, 429][i] + (source === "factory" ? " · 退避 2 小时" : " · 退避 2 分钟"));
-      if (source === "factory") expect(status.cooldownUntil).toBeGreaterThan(start + 144 * minute);
-    }
+    const status = statuses.plugins.find((s: { source: string }) => s.source === "warp");
+    expect(status.lastError).toMatch(/^HTTP (?:401|403|429) · 退避/);
+    expect(status.cooldownUntil).toBeGreaterThan(start);
     const file = join(stateDir, "quotas-cache.json");
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
     const cachedEntries = JSON.parse(fs.readFileSync(file, "utf8")).entries as Array<{ accountId?: string; authState?: string; needsReauth?: boolean; lastErrorCode?: string }>;
-    // F-047/F-068: All 6 slots are cached (3 ok + 3 failed attempts with lastErrorCode), and quota 401 never marks authState=expired.
-    expect(cachedEntries).toHaveLength(6);
-    expect(cachedEntries.filter((e) => e.authState !== "expired")).toHaveLength(6);
-    expect(cachedEntries.find((e) => e.accountId === "cursor-401")).toMatchObject({ lastErrorCode: "upstream_error" });
-    expect(cachedEntries.find((e) => e.accountId === "cursor-401")?.needsReauth).not.toBe(true);
+    // F-047/F-068: All 4 slots are cached (1 ok + 3 failed attempts with lastErrorCode), and quota 401 never marks authState=expired.
+    expect(cachedEntries).toHaveLength(4);
+    expect(cachedEntries.filter((e) => e.authState !== "expired")).toHaveLength(4);
+    expect(cachedEntries.find((e) => e.accountId === "warp-401")).toMatchObject({ lastErrorCode: "upstream_error" });
+    expect(cachedEntries.find((e) => e.accountId === "warp-401")?.needsReauth).not.toBe(true);
     await vi.advanceTimersByTimeAsync(113 * minute);
     for (const [id, times] of calls) if (id.endsWith("-403")) expect(times).toHaveLength(1); else expect(times.length).toBeGreaterThan(1);
     await vi.advanceTimersByTimeAsync(65 * minute);

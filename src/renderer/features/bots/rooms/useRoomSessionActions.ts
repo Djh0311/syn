@@ -288,6 +288,9 @@ export function useRoomSessionActions({
       const participants = (res.activeMemberIds ?? explicitTargetIds)
         .map(id => memberById.get(id)).filter((m): m is RoomMember => Boolean(m));
       confirmRoomStart(nodeId, res, buildOptimisticStreams(res.roundId, participants, kind, { masked: effectiveMode === "blind" }));
+      if (res.notice?.trim()) {
+        toast.info(res.notice);
+      }
       input.onSent();
       if (activeKeyRef.current === targetKey) requestSeqRef.current += 1;
     } catch (e) {

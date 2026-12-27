@@ -208,7 +208,7 @@ export async function listMcpTools(
   resolveTarget: typeof resolveDoctorTarget = resolveDoctorTarget,
 ) {
   try {
-    const { client } = await resolveTarget({}, undefined, "mcp");
+    const { client } = await resolveTarget({ mcpCaller: "syn" }, undefined, "mcp");
     const catalog = await client.listCapabilities();
     const formatted = formatOnlineMcpTools(catalog).filter((item) => CORE_MCP_TOOL_SET.has(item.name));
     if (typeof (client as { listTools?: unknown }).listTools === "function") {
@@ -268,7 +268,7 @@ export async function handle(line: string) {
     const args = stampMessageInvocationInput(name, rawArgs, "mcp");
     let result: unknown;
     try {
-      result = await invoke(name,args,"mcp",{idempotencyKey:z.string().optional().parse(idempotencyKey),gavelTicketId:z.string().optional().parse(gavelTicketId)});
+      result = await invoke(name,args,"mcp",{idempotencyKey:z.string().optional().parse(idempotencyKey),gavelTicketId:z.string().optional().parse(gavelTicketId),mcpCaller:"syn"});
     } catch (invokeErr) {
       if (name === "list_capability_catalog" && !(invokeErr instanceof RemoteHttpError)) {
         result = buildOfflineCapabilityCatalogSummary(args);

@@ -21,22 +21,23 @@ import { readSealedFeishuWebhook } from "../feishuEvents";
 import { openProjectFile } from "../filePreview";
 import { resolveArtifactWorkspaceRoots } from "./decisionHelpers";
 import { resolveProjectHarnessPlan } from "../harness/projectPlanReader";
+import { auditSharedFactSyncForProjects } from "../harness/sharedFactSync";
 import { sendFeishuText } from "../ops/feishuAlert";
 import { getPeerBridge } from "../peerBridge";
 import type { TranscriptStore } from "../transcriptStore";
 import type { MarkdownStore } from "./markdownStore";
 import {
-  MORNING_EDITOR_ENTRY_ID, MORNING_EDITOR_MODEL_ID, MORNING_ORCHESTRATE_CRON,
+  CURRENT_BOOT_ID, MORNING_EDITOR_ENTRY_ID, MORNING_EDITOR_MODEL_ID, MORNING_ORCHESTRATE_CRON,
   MORNING_ORCHESTRATE_TIMEZONE, MORNING_REPORT_DIR, MorningOrchestrateRequestSchema,
-  buildCheckpointPayload, MorningOrchestrateStatusRecordSchema, ProjectBriefCheckpointSchema,
+  buildCheckpointPayload, buildMorningLeaseFields, MorningOrchestrateStatusRecordSchema, ProjectBriefCheckpointSchema,
   buildFeishuMorningDigestFromFinalized, buildMorningEditorPrompt, buildProjectBriefPrompt,
   collectLongUserMessages, collectRemoteProjectBriefInputs, extractLatestAssistantReply,
-  formatFeishuMorningDigestText, gatherOpsAndRenewalAnomalies, gatherRadarAndClipsFromKb,
-  gatherRoomsAndOrphanThreadsWithRemotes, morningLocalDay, morningWallClock,
+  foldStaleMorningInventory, formatFeishuMorningDigestText, gatherOpsAndRenewalAnomalies, gatherRadarAndClipsFromKb,
+  gatherRoomsAndOrphanThreadsWithRemotes, isMorningLeaseAlive, isNonSoftwareMissingPlanOnly, morningLocalDay, morningWallClock,
   morningBriefCheckpointPath, morningBriefsDir, morningCompanionRelPath,
-  morningReportRelPath, morningStatusPath, parseMorningEditorOutput,
+  morningReportRelPath, morningStatusPath, parseMorningEditorOutput, persistOrchestrateStatus,
   readAnsweredAndSnoozedSets, readCheckpointedBriefs, readFinalizedMorningBriefing,
-  readJsonSafe, sanitizeAndBuildCompanion, sanitizeAndVerifyMorningArtifacts, writeJsonAtomic,
+  readJsonSafe, readRecentFinalizedCompanions, sanitizeAndBuildCompanion, sanitizeAndVerifyMorningArtifacts, writeJsonAtomic,
   type AssistantReplyAnchor, type MorningOrchestrateStatusRecord,
   type ProjectBriefCheckpoint, type RemoteNodeRoomAndThreadSource,
   type SilentProjectTodoSummary,
@@ -49,10 +50,10 @@ import {
 import type { RenewalStore } from "./renewals";
 
 export {
-  MORNING_EDITOR_ENTRY_ID, MORNING_EDITOR_MODEL_ID, MORNING_ORCHESTRATE_CRON,
+  CURRENT_BOOT_ID, MORNING_EDITOR_ENTRY_ID, MORNING_EDITOR_MODEL_ID, MORNING_ORCHESTRATE_CRON,
   MORNING_ORCHESTRATE_TIMEZONE, MORNING_REPORT_DIR, MorningOrchestrateRequestSchema,
   MorningOrchestrateStatusRecordSchema, ProjectBriefCheckpointSchema,
-  buildFeishuMorningDigestFromFinalized, morningLocalDay,
+  buildFeishuMorningDigestFromFinalized, foldStaleMorningInventory, isMorningLeaseAlive, morningLocalDay,
   morningBriefCheckpointPath, morningBriefsDir, morningCompanionRelPath,
   morningReportRelPath, parseMorningEditorOutput, readCheckpointedBriefs,
   readFinalizedMorningBriefing, sanitizeAndVerifyMorningArtifacts,
@@ -66,6 +67,7 @@ const MAX_ARTIFACT_HASH_BYTES = 64 * 1024 * 1024;
 
 export interface MorningOrchestratorContext {
   dir: string;
+  configDataDir?: string;
   machine: { machineId: string; displayName: string; osKind?: "wsl" | "mac" | "linux" | "win" };
   db: IndexDb;
   store: TranscriptStore;
@@ -119,16 +121,12 @@ export interface RemoteBriefClientLike extends FleetClientLike {
   getProjectHarnessPlan?(projectId: string, signal?: AbortSignal): Promise<ProjectHarnessPlanResolution>;
 }
 
+export interface MorningExecutionReceipt { invocationId: string; realModel: true; entryId?: string; modelId?: string; provider?: string; }
+
 export interface MorningOrchestrateDeps extends EnsureProjectAssistantsOptions {
-  day?: string;
-  nowMs?: number;
-  autoRetryAttempt?: number;
-  runProjectAssistantBrief?: (input: ProjectAssistantBriefExecutorInput) => Promise<{
-    threadId: string;
-    text: string;
-    status?: "ok" | "no_change" | "busy_user_fallback";
-  }>;
-  runMorningEditor?: (input: MorningEditorExecutorInput) => Promise<{ threadId: string; text: string }>;
+  day?: string; nowMs?: number; autoRetryAttempt?: number; staleInventoryDays?: number;
+  runProjectAssistantBrief?: (input: ProjectAssistantBriefExecutorInput) => Promise<{ threadId: string; text: string; status?: "ok" | "no_change" | "busy_user_fallback"; synthetic?: boolean; executionReceipt?: MorningExecutionReceipt }>;
+  runMorningEditor?: (input: MorningEditorExecutorInput) => Promise<{ threadId: string; text: string; synthetic?: boolean; executionReceipt?: MorningExecutionReceipt }>;
   createRemoteBriefClient?: (node: MachineNodeConfig) => RemoteBriefClientLike;
   getAnsweredDecisionIds?: () => Promise<string[]> | string[];
   getSnoozedIds?: () => Promise<string[]> | string[];
@@ -305,29 +303,6 @@ function makeDefaultRemoteBriefClient(ctx: MorningOrchestratorContext, node: Mac
   };
 }
 
-function persistOrchestrateStatus(
-  dataDir: string,
-  input: {
-    day: string; status: "running" | "finalized" | "failed"; startedAt: string; finishedAt?: string;
-    attemptCount?: number; autoRetryCount?: number;
-    relPath: string | null; companionRelPath: string | null;
-    projectBriefsGenerated: number; projectBriefsReused: number; missingSources: MorningMissingSource[]; error?: string;
-  },
-) {
-  writeJsonAtomic(morningStatusPath(dataDir, input.day), MorningOrchestrateStatusRecordSchema.parse({
-    day: input.day, status: input.status, startedAt: input.startedAt, finishedAt: input.finishedAt ?? input.startedAt,
-    ...(input.attemptCount !== undefined ? { attemptCount: input.attemptCount } : {}),
-    ...(input.autoRetryCount !== undefined ? { autoRetryCount: input.autoRetryCount } : {}),
-    relPath: input.relPath, companionRelPath: input.companionRelPath, projectBriefsGenerated: input.projectBriefsGenerated,
-    projectBriefsReused: input.projectBriefsReused, editorModel: MORNING_EDITOR_MODEL_ID,
-    missingSources: input.missingSources.map((m) => ({
-      sourceKind: m.sourceKind, label: m.label, ...(m.nodeId ? { nodeId: m.nodeId } : {}),
-      ...(m.projectId ? { projectId: m.projectId } : {}), reason: m.reason,
-    })),
-    ...(input.error ? { error: input.error } : {}),
-  }));
-}
-
 function hashWorkspaceFileSha256(cwd: string, relPath: string): { sha256: string; mtimeMs: number } | null {
   let fd: number | undefined;
   try {
@@ -502,7 +477,7 @@ async function readProjectPlanTodosSafe(params: {
     if (!plan || plan.status === "absent") {
       return { ok: true, error: null, pendingTodos: [], currentStage: null };
     }
-    if (plan.status === "needs_check") {
+    if (plan.status === "needs_check" && !isNonSoftwareMissingPlanOnly(plan, params.isLocal ? { projectCwd: params.cwd } : undefined)) {
       recordMissing(`项目计划未核全：${redactSecrets(plan.conflicts.map((c) => c.message).join("；") || "计划解析存在疑点")}`);
     }
     return {
@@ -590,7 +565,8 @@ export class MorningBriefingOrchestrator {
     if (readFinalizedMorningBriefing(this.ctx.memory, day).complete) {
       return { triggered: false, day, reason: "already_finalized" };
     }
-    if (activeOrchestrations.has(`${this.ctx.dir}::${day}`)) {
+    const flightKey = `${this.ctx.dir}::${day}`;
+    if (activeOrchestrations.has(flightKey)) {
       return { triggered: false, day, reason: "in_flight" };
     }
     const existingStatus = readJsonSafe(morningStatusPath(this.ctx.dir, day), MorningOrchestrateStatusRecordSchema);
@@ -599,7 +575,10 @@ export class MorningBriefingOrchestrator {
         return { triggered: false, day, reason: "already_finalized" };
       }
       if (existingStatus.status === "running") {
-        return { triggered: false, day, reason: "in_flight" };
+        if (isMorningLeaseAlive(existingStatus, nowMs, activeOrchestrations.has(flightKey))) {
+          return { triggered: false, day, reason: "in_flight" };
+        }
+        console.warn("[morningOrchestrator] taking over stale running lease:", day, existingStatus.bootId ?? "legacy");
       }
       if (existingStatus.status === "failed") {
         const autoRetryCount = existingStatus.autoRetryCount ?? 0;
@@ -692,7 +671,7 @@ export class MorningBriefingOrchestrator {
     getRemoteClient: (nodeId: string) => RemoteBriefClientLike;
     getRemoteSnapshot: (nodeId: string) => Promise<Pick<KernelSnapshot, "projects" | "threads" | "bots" | "machine"> | null>;
     missingSources: MorningMissingSource[];
-  }): Promise<"reused" | "generated" | "missing"> {
+  }): Promise<"reused" | "generated" | "synthetic" | "missing"> {
     const { day, cutoffMs, cutoffIso, nowIso, assistant, deps, getRemoteClient, getRemoteSnapshot, missingSources } = params;
     if (isMasterControlBot(assistant.bot)) {
       throw new Error(`安全拦截：拒绝向总控助手 ${assistant.bot.name} 派发项目晨报任务`);
@@ -777,9 +756,11 @@ export class MorningBriefingOrchestrator {
       let threadId = "";
       let replyText = "";
       let briefStatus: ProjectBriefCheckpoint["status"] = "ok";
+      let isSyntheticBrief = false;
       if (deps.runProjectAssistantBrief) {
-        params.countCall();
         const res = await deps.runProjectAssistantBrief({ day, assistant, prompt, longUserMessages });
+        isSyntheticBrief = Boolean(res.synthetic);
+        if (!isSyntheticBrief) params.countCall();
         threadId = res.threadId; replyText = res.text;
         if (res.status) briefStatus = res.status;
       } else if (assistant.isLocal) {
@@ -847,7 +828,7 @@ export class MorningBriefingOrchestrator {
       writeJsonAtomic(cpPath, buildCheckpointPayload({
         day, assistant, threadId, status: briefStatus, briefMarkdown: redactSecrets(replyText), nowIso, longUserMessages,
       }));
-      return "generated";
+      return isSyntheticBrief ? "synthetic" : "generated";
     } catch (err) {
       missingSources.push({
         sourceKind: "project_assistant", label: assistant.project.name, nodeId: assistant.nodeId, projectId: assistant.project.projectId,
@@ -883,14 +864,19 @@ export class MorningBriefingOrchestrator {
     let editorCalls = 0;
     let projectBriefsReused = 0;
     let projectBriefsGenerated = 0;
-    try {
-      persistOrchestrateStatus(this.ctx.dir, {
-        day, status: "running", startedAt, finishedAt: startedAt, attemptCount, autoRetryCount,
-        relPath: null, companionRelPath: null, projectBriefsGenerated: 0, projectBriefsReused: 0, missingSources: [],
-      });
-    } catch (statusErr) {
-      console.warn("[morningOrchestrator] persist running status failed:", statusErr);
-    }
+    const refreshRunningLease = () => {
+      const currentMs = nowMs + Math.max(0, Date.now() - wallStartMs);
+      try {
+        persistOrchestrateStatus(this.ctx.dir, {
+          day, status: "running", startedAt, finishedAt: new Date(currentMs).toISOString(), attemptCount, autoRetryCount,
+          ...buildMorningLeaseFields(currentMs),
+          relPath: null, companionRelPath: null, projectBriefsGenerated, projectBriefsReused, missingSources,
+        });
+      } catch (statusErr) {
+        console.warn("[morningOrchestrator] persist running lease failed:", statusErr);
+      }
+    };
+    refreshRunningLease();
 
     const remoteSnapshots = new Map<string, Pick<KernelSnapshot, "projects" | "threads" | "bots" | "machine">>();
     const remoteConfigs = this.ctx.nodeConfigs().filter((n) => !n.isLocal);
@@ -965,7 +951,7 @@ export class MorningBriefingOrchestrator {
 
     const window = morningActivityWindow(day);
     const fleet = await ensureActiveProjectAssistants(this.ctx, {
-      dailyScreen: { window, decisions: readMorningDecisionsLedgerDoc(this.ctx.memory), missingSources, readLocal: id => this.ctx.store.read(id) },
+      dailyScreen: { window, decisions: readMorningDecisionsLedgerDoc(this.ctx.memory), missingSources, readLocal: id => this.ctx.store.read(id), dataDir: this.ctx.dir },
       ...deps,
       nowMs,
       createRemoteClient: fleetCreateRemoteClient,
@@ -988,10 +974,9 @@ export class MorningBriefingOrchestrator {
     for (const outcome of briefOutcomes) {
       if (outcome.status !== "fulfilled") continue;
       if (outcome.value === "reused") projectBriefsReused++;
-      else {
-        if (outcome.value === "generated") projectBriefsGenerated++;
-      }
+      else if (outcome.value === "generated") projectBriefsGenerated++;
     }
+    refreshRunningLease();
     const allBriefs = readCheckpointedBriefs(this.ctx.dir, day).filter(brief =>
       fleet.assistants.some(a => a.nodeId === brief.nodeId && a.project.projectId === brief.projectId),
     );
@@ -1097,22 +1082,29 @@ export class MorningBriefingOrchestrator {
       if (!offlineNodeIds.has(nodeId)) risks.push(...collectMorningScheduleRisks(snapshot, nodeId, machineLabels.get(nodeId) ?? nodeId, day, nowMs));
     }
     const recurringIssues = extractRecurringIssuesFromKb(this.ctx.memory);
+    const sharedFactAlerts = auditSharedFactSyncForProjects({
+      dataDir: this.ctx.configDataDir ?? this.ctx.dir,
+      projects: this.ctx.db.projects(),
+    }).map((f) => `- ${f.summaryLine}`);
     const recentActivityText = this.ctx.memory.readOptional("最近动态.md") ?? "";
     const editorPrompt = buildMorningEditorPrompt({
       day, briefs: allBriefs, silentProjectTodos, missingSources, roomsSummary, orphanThreads, radarSummary, clipsSummary,
-      opsAnomalies, recurringIssues, recentActivityText, answeredIds, snoozedIds, answeredArtifactVersions,
+      opsAnomalies, recurringIssues, sharedFactAlerts, recentActivityText, answeredIds, snoozedIds, answeredArtifactVersions,
       overviewPendingText: this.ctx.memory.readOptional("总览.md") ?? "",
     });
 
+    refreshRunningLease();
     try {
       let editorRawText = "";
-      editorCalls++;
       if (deps.runMorningEditor) {
-        editorRawText = (await deps.runMorningEditor({
+        const editorRes = await deps.runMorningEditor({
           day, entryId: MORNING_EDITOR_ENTRY_ID, modelId: MORNING_EDITOR_MODEL_ID, prompt: editorPrompt,
           briefs: allBriefs, missingSources, answeredDecisionIds: [...answeredIds], snoozedIds: [...snoozedIds],
-        })).text;
+        });
+        if (!editorRes.synthetic) editorCalls++;
+        editorRawText = editorRes.text;
       } else {
+        editorCalls++;
         const systemProject = this.ctx.bots.ensureBotSystemProject(false);
         const editorThread = this.ctx.db.createThread(
           systemProject.projectId, MORNING_EDITOR_ENTRY_ID, `每日晨报主编 · ${day}`, MORNING_EDITOR_MODEL_ID,
@@ -1138,7 +1130,10 @@ export class MorningBriefingOrchestrator {
       });
       const merged = mergeMorningScheduleRisks(parsedOutput.markdown, builtCompanion,
         filterPreviouslyDeliveredMorningScheduleRisks(risks, day, (previousDay) => readFinalizedMorningBriefing(this.ctx.memory, previousDay).companion));
-      const verified = sanitizeAndVerifyMorningArtifacts(merged.markdown, merged.companion);
+      const foldedCompanion = foldStaleMorningInventory(merged.companion, {
+        day, staleDays: deps.staleInventoryDays, previousCompanions: readRecentFinalizedCompanions(this.ctx.memory, day),
+      });
+      const verified = sanitizeAndVerifyMorningArtifacts(merged.markdown, foldedCompanion);
       const mdRelPath = morningReportRelPath(day);
       const compRelPath = morningCompanionRelPath(day);
       const preCommitResult = await this.ctx.memory.runWriteTransaction(async (): Promise<MorningOrchestrationResult | null> => {
@@ -1162,20 +1157,22 @@ export class MorningBriefingOrchestrator {
         return null;
       });
       if (preCommitResult) {
-        persistOrchestrateStatus(this.ctx.dir, { day, status: "finalized", startedAt, finishedAt: new Date(nowMs + Math.max(0, Date.now() - wallStartMs)).toISOString(), attemptCount, autoRetryCount, relPath: preCommitResult.relPath, companionRelPath: preCommitResult.companionRelPath, projectBriefsGenerated, projectBriefsReused, missingSources: preCommitResult.missingSources });
+        const finishedAt = new Date(nowMs + Math.max(0, Date.now() - wallStartMs)).toISOString();
+        persistOrchestrateStatus(this.ctx.dir, { day, status: "finalized", startedAt, finishedAt, attemptCount, autoRetryCount, bootId: CURRENT_BOOT_ID, heartbeatAt: finishedAt, relPath: preCommitResult.relPath, companionRelPath: preCommitResult.companionRelPath, projectBriefsGenerated, projectBriefsReused, missingSources: preCommitResult.missingSources });
         return preCommitResult;
       }
       this.ctx.publishMemory?.("morning_briefing_finalized", true);
-      persistOrchestrateStatus(this.ctx.dir, { day, status: "finalized", startedAt, finishedAt: new Date(nowMs + Math.max(0, Date.now() - wallStartMs)).toISOString(), attemptCount, autoRetryCount, relPath: mdRelPath, companionRelPath: compRelPath, projectBriefsGenerated, projectBriefsReused, missingSources: verified.companion.missingSources });
+      const finishedAt = new Date(nowMs + Math.max(0, Date.now() - wallStartMs)).toISOString();
+      persistOrchestrateStatus(this.ctx.dir, { day, status: "finalized", startedAt, finishedAt, attemptCount, autoRetryCount, bootId: CURRENT_BOOT_ID, heartbeatAt: finishedAt, relPath: mdRelPath, companionRelPath: compRelPath, projectBriefsGenerated, projectBriefsReused, missingSources: verified.companion.missingSources });
       await this.sendFeishuDigestForDay(day, deps);
       return { status: "finalized", day, relPath: mdRelPath, companionRelPath: compRelPath, markdown: verified.markdown, companion: verified.companion, modelCalls: projectAssistantCalls + editorCalls, projectAssistantCalls, editorCalls, projectBriefsReused, projectBriefsGenerated, missingSources: verified.companion.missingSources, excludedMasterControlBots: fleet.excludedMasterControlBots, reusedFinalized: false };
     } catch (err) {
       const message = redactSecrets(err instanceof Error ? err.message : String(err));
       try {
+        const finishedAt = new Date(nowMs + Math.max(0, Date.now() - wallStartMs)).toISOString();
         persistOrchestrateStatus(this.ctx.dir, {
-          day, status: "failed", startedAt, finishedAt: new Date(nowMs + Math.max(0, Date.now() - wallStartMs)).toISOString(),
-          attemptCount, autoRetryCount, relPath: null, companionRelPath: null,
-          projectBriefsGenerated, projectBriefsReused, missingSources, error: message,
+          day, status: "failed", startedAt, finishedAt, attemptCount, autoRetryCount, bootId: CURRENT_BOOT_ID, heartbeatAt: finishedAt,
+          relPath: null, companionRelPath: null, projectBriefsGenerated, projectBriefsReused, missingSources, error: message,
         });
       } catch (statusErr) {
         console.warn("[morningOrchestrator] persist failure status failed:", statusErr);

@@ -64,6 +64,8 @@ export const ThreadRecord = CreateThreadRequest.omit({ bootstrapContext: true, w
   title: id,
   status: ThreadStatus,
   archived: z.boolean(),
+  rolloverRetired: z.boolean().optional(),
+  archiveBatchId: id.nullish().optional(),
   acpSessionId: id.nullish(),
   loadErrorCode: z.union([z.number(), z.string()]).nullish(),
   loadErrorMessage: z.string().nullish(),
@@ -256,13 +258,15 @@ export const CreateScheduleRequest = z.object({
 export const UpdateScheduleRequest = CreateScheduleRequest.partial();
 export const ScheduleRecord = CreateScheduleRequest.extend({
   scheduleId: id, cronText: z.string().default(""), enabled: z.boolean(), autoArchiveOnSuccess: z.boolean(),
+  pausedByBatch: id.nullish().optional(),
+  scheduleRev: count.optional(),
   lastRunAt: timestamp.nullish(), lastRunSlot: z.string().nullish(), lastThreadId: id.nullish(),
   lastOutcome: z.enum(["ok", "error", "cancelled"]).nullish(), createdAt: timestamp, updatedAt: timestamp,
 });
 
 export const CreateToolRequest = z.object({
   name: id, purpose: z.string().optional(), kind: z.enum(["daemon", "oneshot"]), command: id,
-  cwd: id, projectId: id.nullish(),
+  cwd: id, projectId: id.nullish(), originKey: z.string().min(1).max(240).nullish(),
 });
 export const UpdateToolRequest = CreateToolRequest.partial();
 export const ToolRecord = CreateToolRequest.extend({
@@ -300,6 +304,10 @@ export const BotRecord = botRecordSettings.extend({
   supportsMessagePermission: z.boolean().optional(),
   supportsMessageSteer: z.boolean().optional(),
   isProjectAssistant: z.boolean().optional(),
+  isProtected: z.boolean().optional(),
+  archived: z.boolean().optional(),
+  archiveBatchId: id.nullish().optional(),
+  suspendedThreadId: id.nullish().optional(),
   botId: id, recipeFile: id, activeThreadId: id.nullish(), previousThreadId: id.nullish(),
   nativeCompactCount: count, lastRatio: z.number().min(0).max(2).nullish(),
   lastUsed: count.nullish(), lastSize: count.nullish(), status: z.enum(["idle", "running", "maintaining", "error"]),

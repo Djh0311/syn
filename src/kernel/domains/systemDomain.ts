@@ -197,12 +197,19 @@ export function createSystemDomain(deps: SystemDomainDeps): SystemDomain {
   }
 
   function notify(req: P.CreateNotificationRequest) {
+    const isScheduleErr = Boolean(req.dedupKey?.startsWith("schedule-err:"));
     const existing =
-      req.dedupKey && db.notifications().find((n) => !n.resolved && n.dedupKey === req.dedupKey);
+      req.dedupKey &&
+      (db.notifications().find((n) => !n.resolved && n.dedupKey === req.dedupKey) ??
+        (isScheduleErr ? db.notifications().find((n) => n.dedupKey === req.dedupKey) : undefined));
     const notification = existing
       // An enqueue failure has no thread. Omitting it would retain the previous run's ID in SQLite.
-      ? db.updateNotification(existing.notificationId, req.dedupKey?.startsWith("schedule-err:") && !req.threadId
-          ? { ...req, threadId: null } : req)
+      ? db.updateNotification(
+          existing.notificationId,
+          isScheduleErr
+            ? { ...req, resolved: false, ...(!req.threadId ? { threadId: null } : {}) }
+            : req,
+        )
       : db.createNotification({ ...req, resolved: false, level: req.level ?? "info" });
     bus.emit({ type: "notification-created", notification });
     void host.eventBus.emit("notification.created", notification);
@@ -218,7 +225,7 @@ export function createSystemDomain(deps: SystemDomainDeps): SystemDomain {
     }
   }
 
-  const nodes = createNodeService(dir, machine, getBaseUrl);
+  const nodes = createNodeService(dir, machine, getBaseUrl, false, () => db.projects());
   const { nodeConfigs, nodeStatus, needsInitialReprobe: nodeNeedsReprobe } = nodes;
   let recoveryCache: ReturnType<typeof createRecoveryService> | undefined;
   const getRecovery = () =>

@@ -24,6 +24,7 @@ import {
 import { AlertBanner, Btn, Card, SelectMenu, Switch, Tag, cn } from "../../ui";
 import { permissionHints, permissionLabels } from "../../widgets/ChatCore/PermissionPicker";
 import { NodeDirBrowser, wslDefaultBrowsePath, wslPath } from "../../widgets/MachineModal";
+import { UnifiedConfigSettingsSection } from "./UnifiedConfigSettingsSection";
 
 const textFields = { kbDir: "知识库目录", locale: "语言地区" };
 const flags = {
@@ -87,12 +88,16 @@ const options = (labels: Record<string, string>) =>
 export function SettingsPanel({
   nodeId,
   section = "通用与外观",
+  nodeOnline,
 }: {
   nodeId: string;
   section?: string;
+  nodeOnline?: boolean;
 }) {
   const normalizedSection = section === "通知" ? "通知与飞书" : section;
+  const isUnifiedConfigSection = normalizedSection === "统一配置与规则";
   const node = useWorkbench((s) => s.nodes[nodeId]);
+  const resolvedNodeOnline = nodeOnline ?? (node ? node.status === "online" : true);
   const [browse, setBrowse] = useState(false);
   const [throttle, setThrottle] = useState<Record<string, number>>({});
   const [codeModeDraft, setCodeModeDraft] = useState<Partial<Record<"timeoutSec" | "maxToolCalls" | "maxOutputKb" | "maxConcurrentCalls", string>>>({});
@@ -103,7 +108,7 @@ export function SettingsPanel({
   const [error, setError] = useState("");
 
   const data = useNodeRead(
-    nodeId,
+    isUnifiedConfigSection ? "" : nodeId,
     revision,
     useCallback(
       async (signal: AbortSignal) => {
@@ -295,6 +300,10 @@ export function SettingsPanel({
     } finally {
       setBusy(false);
     }
+  }
+
+  if (isUnifiedConfigSection) {
+    return <UnifiedConfigSettingsSection nodeId={nodeId} nodeOnline={resolvedNodeOnline} />;
   }
 
   if (!data?.data) {

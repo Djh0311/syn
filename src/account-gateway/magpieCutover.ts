@@ -11,7 +11,7 @@ import {
   LEGACY_MAGPIE_LOCK_FILES,
   resolveMagpiePaths,
 } from "../adapters/legacy-magpie/paths";
-import { GatewayCutoverPhase, GatewayMigrationRequest, GatewayMigrationRollbackRequest } from "../shared/gatewayVaultProtocol";
+import { GatewayCutoverPhase, GatewayMigrationRequest, GatewayMigrationRollbackRequest, isCoreNativeProvider } from "../shared/gatewayVaultProtocol";
 import { redactSecrets } from "../shared/redaction";
 import { assertSynRenewalProvider, loadRenewalOwnershipPolicy, resolveAccountRenewalOwner, setAccountRenewalOwner, validateRefreshIdentity, type RenewalOwner } from "../shared/renewalOwnership";
 import { sealGcm, unsealGcm } from "../infra/secretBox";
@@ -182,7 +182,7 @@ function locate(options: Options, rollback = false) {
     return selected.map(r => ({ ...r, peers: siblings, selectedSlot: requestedSlot ? selected[0]?.slot : chosen?.slot }));
   });
 }
-const authKeys = ["type", "access", "access_token", "accessToken", "refresh", "refresh_token", "refreshToken", "cookie", "cookies", "expires", "expiresAt", "expires_at", "rotating", "project", "apiKey", "api_key", "token", "id_token", "idToken", "key"];
+const authKeys = ["type", "access", "access_token", "accessToken", "refresh", "refresh_token", "refreshToken", "cookie", "cookies", "expires", "expiresAt", "expires_at", "rotating", "project", "apiKey", "api_key", "token", "id_token", "idToken", "key", "windsurf_api_key", "api_server_url", "devin_webapp_host", "devin_api_url", "orgId", "activeOrganizationId", "organization_id", "region"];
 function authSlot(row: Row) {
   for (const field of ["auth", "credentials"]) if (isRow(row[field])) return row[field] as Row;
   return row;
@@ -219,7 +219,7 @@ function newerCodexHome(login: Row, slot: Row, options: Options): Row | undefine
 function extract(row: Row, options: Options, file: SourceFile): Row | undefined {
   const slot = authSlot(row);
   guardAccount(options.provider, options.accountId, slot);
-  if (isNativeProvider(options.provider)) {
+  if (isCoreNativeProvider(options.provider)) {
     const homeAuth = options.provider === "codex" && file === "logins.json" ? newerCodexHome(row, slot, options) : undefined;
     const auth = homeAuth ?? normalizeNativeAuth(options.provider, slot === row ? row : { ...row, auth: undefined, credentials: undefined, ...slot }, false);
     return auth.access || auth.refresh ? { ...auth, accountId: options.accountId } : undefined;
@@ -229,6 +229,16 @@ function extract(row: Row, options: Options, file: SourceFile): Row | undefined 
   if (!Object.keys(auth).some(k => /access|refresh|cookie|token|key/i.test(k) && !!auth[k])) return undefined;
   const server = row.metadata?.server ?? slot.metadata?.server;
   const material = { ...(slot === row ? auth : slot) };
+  if (options.provider === "factory") {
+    for (const field of ["orgId", "activeOrganizationId", "organization_id", "region"] as const) {
+      if (material[field] === undefined && typeof row[field] === "string" && row[field]) {
+        material[field] = row[field];
+      }
+    }
+    if (material.activeOrganizationId === undefined && typeof material.organization_id === "string") {
+      material.activeOrganizationId = material.organization_id;
+    }
+  }
   delete material.metadata;
   if (typeof server === "string") material.metadata = { server };
   return { ...material, accountId: options.accountId };
@@ -317,7 +327,7 @@ export async function migrateAccountFromMagpie(options: MigrationOptions, existi
       auth = { ...auth, ...(typeof login?.id === "string" && { routingId: login.id }),
         ...(typeof login?.home === "string" && { routingHome: login.home }) };
     }
-    if (isNativeProvider(provider)) {
+    if (isCoreNativeProvider(provider)) {
       // AGY may have both a built-in and a plugin copy. Require matching
       // credentials on overlap, but tolerate missing optional metadata.
       for (const next of handles.slice(1)) {
@@ -427,8 +437,17 @@ export function verifyAccountMigration(options: Options, existingVault?: Account
     throw new MigrationVerifyError("vault-incomplete");
   }
   if (!auth) throw new MigrationVerifyError("vault-missing");
-  if (isNativeProvider(provider) && (!auth.refresh || (provider === "codex" && !auth.chatgptAccountId)))
-    throw new MigrationVerifyError("vault-incomplete");
+  if (isNativeProvider(provider)) {
+    const missing =
+      provider === "codex"
+        ? !auth.refresh || !auth.chatgptAccountId
+        : provider === "antigravity"
+          ? !auth.refresh
+          : provider === "devin"
+            ? !auth.key && !auth.windsurf_api_key && !auth.access
+            : !auth.access && !auth.refresh && !auth.key;
+    if (missing) throw new MigrationVerifyError("vault-incomplete");
+  }
   return { provider, accountId, ok: true as const };
 }
 
@@ -458,7 +477,7 @@ function restoreNativeAuth(file: SourceFile, row: Row, provider: string, auth: R
 export async function rollbackAccountMigration(options: Options & { magpieStopped?: boolean }, existingVault?: AccountVault) {
   const { dir, journal } = location(options);
   const { provider, accountId } = options;
-  const native = isNativeProvider(provider);
+  const native = isCoreNativeProvider(provider);
   assertSynRenewalProvider(provider);
   if (native && options.magpieStopped !== true) fail("原生账号回滚前须先停 Magpie", 409);
   const vault = existingVault ?? new AccountVault(options);

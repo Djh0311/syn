@@ -284,7 +284,8 @@ export const CompactResult = z.object({
 export type CompactResult = z.infer<typeof CompactResult>;
 
 export const DEFAULT_LENNY_AUTO_RESUME = Object.freeze({ enabled: true, maxSwitchesPerTurn: 3, allowWaitForReset: true });
-const lennyResumeSettings = z.object({ enabled: z.boolean(), maxSwitchesPerTurn: z.int().min(0).max(20), allowWaitForReset: z.boolean() });
+export const LennyResumeSettingsSchema = z.object({ enabled: z.boolean(), maxSwitchesPerTurn: z.int().min(0).max(20), allowWaitForReset: z.boolean() });
+const lennyResumeSettings = LennyResumeSettingsSchema;
 export function resolveLennyAutoResume(value?: unknown) {
   const parsed = lennyResumeSettings.partial().safeParse(value);
   const fields = parsed.success ? parsed.data : {};
@@ -431,11 +432,13 @@ export type KbSyncStatus = z.infer<typeof KbSyncStatus>;
 
 export const KB_DIRECT_WRITE_PROTECTED_DOCS = ["体检.md", "想法台账.md"] as const;
 
-export function isKbDirectWriteProtectedDoc(relPath: string): boolean {
+export function isKbDirectWriteProtectedDoc(
+  relPath: string,
+  protectedDocs: readonly string[] = KB_DIRECT_WRITE_PROTECTED_DOCS,
+): boolean {
   const normalized = relPath.trim().replaceAll("\\", "/").replace(/^\/+/, "");
   const base = normalized.split("/").at(-1) ?? normalized;
-  return (KB_DIRECT_WRITE_PROTECTED_DOCS as readonly string[]).includes(normalized) ||
-    (KB_DIRECT_WRITE_PROTECTED_DOCS as readonly string[]).includes(base);
+  return protectedDocs.includes(normalized) || protectedDocs.includes(base);
 }
 
 export const SafeSettings = z
@@ -496,8 +499,13 @@ export const CreateProjectRequest = z.object({
 export const UpdateProjectRequest = CreateProjectRequest.omit({ cwd: true }).extend({ archived: z.boolean() }).partial().strict();
 
 export type UpdateProjectRequest = z.infer<typeof UpdateProjectRequest>;
+export const ProjectArchiveState = z.enum(["active", "archiving", "archived"]);
+export type ProjectArchiveState = z.infer<typeof ProjectArchiveState>;
 export const ProjectRecord = CreateProjectRequest.extend({
   archived: z.boolean().optional(),
+  archiveState: ProjectArchiveState.optional(),
+  archiveEpoch: count.optional(),
+  archiveBatchId: id.nullish().optional(),
   assistantBotId: id.nullish(),
   assistantDisabled: z.boolean().optional(),
   effectivePermissionMode: PermissionMode.optional(),

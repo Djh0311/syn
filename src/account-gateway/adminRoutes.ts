@@ -12,7 +12,7 @@ import { canonicalAgent, clearLockedIfMatches, lockedAccount, readSelector, remo
 import { fail, isRow, type Row } from "../infra/gateway/storage";
 import { unsealGcm } from "../infra/secretBox";
 import { readProtectedFile } from "../infra/secretStore";
-import { GatewayAgyPrepareHomeRequest, GatewayAgyPrepareHomeResponse, GatewayAgySyncAccessRequest, GatewayAgySyncAccessResponse, GatewayLeaseRequest, SYN_RENEWABLE_PROVIDERS } from "../shared/gatewayVaultProtocol";
+import { GatewayAgyPrepareHomeRequest, GatewayAgyPrepareHomeResponse, GatewayAgySyncAccessRequest, GatewayAgySyncAccessResponse, GatewayLeaseRequest, isLegacyPluginSource, SYN_RENEWABLE_PROVIDERS } from "../shared/gatewayVaultProtocol";
 import { ClearLennyCooldownRequestSchema, ReportLennyCooldownRequestSchema } from "../shared/contracts/lenny";
 import { GatewayAccountInputs, GatewayNativeIdentity, GatewayPluginCollectRequest, GatewayPluginsStatusResponse, GatewayPluginUsageCollectResponse, SetRoutingStrategyRequest, type CapabilitySource, type RoutingStrategyId } from "../shared/protocol";
 import { redactSecrets, type TargetedPayload } from "../shared/redaction";
@@ -25,6 +25,14 @@ import { AGY_NATIVE_REFRESH_NOTE, computeAgyGrantFingerprint, deactivateAgyNativ
 import { PLUGIN_CONTRACTS } from "./capabilityCatalog";
 import { discoverLocalCliCredentials, importCredentialFiles } from "./cliDiscovery";
 import { GatewayDevinPrepareHomeRequest, prepareManagedDevinHome, removeManagedDevinHome } from "./devinNativeHome";
+import {
+  GatewayCursorPrepareHomeRequest,
+  GatewayFactoryPrepareHomeRequest,
+  prepareManagedCursorHome,
+  prepareManagedFactoryHome,
+  removeManagedCursorHome,
+  removeManagedFactoryHome,
+} from "./nativeProviders";
 import { createGatewayTargetedPayload, gatewayRedactionExit } from "./gatewayRedactionExit";
 import { assertMagpieStopped, canResumeMigrationOwnership, magpieMigrationInput, magpieRollbackInput, migrateAccountFromMagpie, rollbackAccountMigration, verifyAccountMigration } from "./magpieCutover";
 import type { McpHub } from "./mcpHub";
@@ -523,6 +531,8 @@ export function createAdminRouteHandler(deps: AdminRouteDeps) {
         });
       }
       if (provider === "devin") removeManagedDevinHome(engine.dataDir, canonicalId);
+      if (provider === "factory") removeManagedFactoryHome(engine.dataDir, canonicalId);
+      if (provider === "cursor") removeManagedCursorHome(engine.dataDir, canonicalId);
       const stillListed = hadMagpieOrOther || engine.listAccounts(provider).some((a) => a.accountId.toLowerCase() === canonicalId.toLowerCase());
       if (stillListed) { addTombstone({ dataDir: engine.dataDir }, provider, canonicalId); result ??= { ok: true }; }
       try { removeAccountRenewalOwner(engine.dataDir, provider, canonicalId); } catch { console.warn("账号已删除，续期归属表尚未清理"); }
@@ -616,7 +626,9 @@ export function createAdminRouteHandler(deps: AdminRouteDeps) {
     if (req.method === "GET") {
       if (path === "/api/plugins/status") {
         json(res, GatewayPluginsStatusResponse.parse({
-          plugins: plugins.getPluginStatuses().map((w) => ({ ...w, lastError: w.lastError === null ? null : redactSecrets(maskAccountSecrets(w.lastError)) })),
+          plugins: plugins.getPluginStatuses()
+            .filter((w) => isLegacyPluginSource(w.source))
+            .map((w) => ({ ...w, lastError: w.lastError === null ? null : redactSecrets(maskAccountSecrets(w.lastError)) })),
         }));
         return true;
       }
@@ -635,7 +647,9 @@ export function createAdminRouteHandler(deps: AdminRouteDeps) {
             setCachedOwnershipSummary(cachedOwnershipSummary);
           }
         }
-        const pluginWorkers = observe(() => plugins.getPluginStatuses().reduce((s, w) => {
+        const pluginWorkers = observe(() => plugins.getPluginStatuses()
+          .filter((w) => isLegacyPluginSource(w.source))
+          .reduce((s, w) => {
           if (w.state === "degraded") s.degraded++;
           else if (w.lastOkAt !== null && w.state !== "stopped") s.healthy++;
           s.timeoutCount += w.timeoutCount; s.crashCount += w.crashCount;
@@ -860,6 +874,7 @@ export function createAdminRouteHandler(deps: AdminRouteDeps) {
     if (![
       "/api/accounts/migrate", "/api/accounts/migrate/rollback", "/api/accounts/migrate/verify", "/api/leases",
       "/api/native/agy/prepare-home", "/api/native/agy/sync-access", "/api/native/devin/prepare-home",
+      "/api/native/factory/prepare-home", "/api/native/cursor/prepare-home",
       "/api/sync/apply", "/api/sync/undo",
       "/api/routing/order", "/api/routing/strategy", "/api/routing/lenny/cooldown", "/api/routing/lenny/uncooldown", "/api/models",
     ].includes(path)) return false;
@@ -897,6 +912,25 @@ export function createAdminRouteHandler(deps: AdminRouteDeps) {
       const request = GatewayDevinPrepareHomeRequest.parse(body);
       engine.assertAccountAllowed("devin", request.accountId);
       const prepared = prepareManagedDevinHome({ dataDir: engine.dataDir, configHome: options.configHome, vault: engine.vault, accountId: request.accountId });
+      json(res, sanitizeAccountOutput(prepared), 200);
+      return true;
+    }
+
+    if (path === "/api/native/factory/prepare-home") {
+      const request = GatewayFactoryPrepareHomeRequest.parse(body);
+      engine.assertAccountAllowed("factory", request.accountId);
+      if (engine.vault.owner("factory", request.accountId) === "syn-gateway") {
+        await native.renew("factory", request.accountId);
+      }
+      const prepared = prepareManagedFactoryHome({ dataDir: engine.dataDir, vault: engine.vault, accountId: request.accountId });
+      json(res, sanitizeAccountOutput(prepared), 200);
+      return true;
+    }
+
+    if (path === "/api/native/cursor/prepare-home") {
+      const request = GatewayCursorPrepareHomeRequest.parse(body);
+      engine.assertAccountAllowed("cursor", request.accountId);
+      const prepared = prepareManagedCursorHome({ dataDir: engine.dataDir, vault: engine.vault, accountId: request.accountId });
       json(res, sanitizeAccountOutput(prepared), 200);
       return true;
     }

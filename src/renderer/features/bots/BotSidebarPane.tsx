@@ -2,8 +2,14 @@ import { useEffect, useMemo, useState } from "react";
 import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, PanelLeftClose, Plus, Settings, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { normalizeBrandId } from "../../../shared/brandCatalog";
+import {
+  isProjectAssistantGroupBot,
+  isProtectedBotRecord,
+  isRolloverRetiredThread,
+} from "../../../shared/contracts/botLifecycle";
+import { MASTER_ASSISTANT_BOT_ID } from "../../../shared/contracts/mascot";
 import type { DiscussionRoomSummary } from "../../../shared/contracts/rooms";
-import type { BotRecord } from "../../../shared/protocol";
+import type { BotRecord, ProjectRecord, ThreadRecord } from "../../../shared/protocol";
 import {
   clearDiscussionRoom,
   deleteRoom,
@@ -27,10 +33,190 @@ import { ThreadBrandIcon } from "../../widgets/BrandIcons";
 import { resolveTriggerModelDisplay } from "../../widgets/ChatCore/ModelPicker";
 import { CreateRoomModal } from "./rooms/CreateRoomModal";
 import type { SelectedSchedule } from "../../widgets/AppShell/Sidebar";
+import { formatProjectDeviceShortLabel } from "../../widgets/AppShell/projectDeviceLabel";
 import { formatSidebarRelativeTime } from "../../widgets/AppShell/SidebarSections";
 import { Btn, EmptyState, Seg, Tag, cn, formatTime, useConfirm } from "../../ui";
 
 const fail = (e: unknown) => toast.error(errorLabel(e));
+
+const GENERIC_THREAD_TITLES = new Set(["新对话", "未命名对话", "new chat", "untitled"]);
+
+function isRedundantBotThreadTitle(
+  threadTitle: string | null | undefined,
+  botName: string,
+  projectName?: string,
+): boolean {
+  const cleanTitle = (threadTitle ?? "").trim();
+  if (!cleanTitle) return true;
+  const lowerTitle = cleanTitle.toLowerCase();
+  if (GENERIC_THREAD_TITLES.has(lowerTitle)) return true;
+  if (cleanTitle.includes("项目助手")) return true;
+  const lowerBot = botName.trim().toLowerCase();
+  if (lowerBot && (lowerTitle === lowerBot || lowerTitle.startsWith(lowerBot) || lowerBot.startsWith(lowerTitle))) {
+    return true;
+  }
+  const lowerProj = (projectName ?? "").trim().toLowerCase();
+  if (lowerProj && lowerTitle === lowerProj) return true;
+  return false;
+}
+
+export interface PreparedBotRow {
+  node: NodeView;
+  bot: BotRecord;
+  thread?: ThreadRecord;
+  updatedAt: string;
+  isDisabled: boolean;
+  isProtected: boolean;
+  isProjectGroup: boolean;
+  statusLabel: string | null;
+  statusClass?: string;
+  previewLine: string;
+  previewTitle?: string;
+  previewIsError: boolean;
+}
+
+function buildPreparedBotRow(
+  node: NodeView,
+  bot: BotRecord,
+  projectsById: ReadonlyMap<string, ProjectRecord>,
+): PreparedBotRow {
+  const thread =
+    node.snapshot?.threads.find(
+      (t) => t.threadId === bot.activeThreadId && t.originKind !== "room" && !isRolloverRetiredThread(t),
+    ) ??
+    node.snapshot?.threads
+      .filter(
+        (t) =>
+          t.botId === bot.botId &&
+          t.originKind !== "room" &&
+          !t.archived &&
+          !isRolloverRetiredThread(t),
+      )
+      .sort((a, z) => z.lastActivityAt.localeCompare(a.lastActivityAt))[0];
+  const entry = node.snapshot?.entries.find((e) => e.id === bot.entryId);
+  const modelDisp = entry ? resolveTriggerModelDisplay(entry, bot.modelId ?? "") : undefined;
+  const modelText =
+    modelDisp && !modelDisp.unavailable ? modelDisp.name : entry?.label ?? bot.entryId;
+  const isDisabled = bot.enabled === false;
+  const isRunning = bot.status === "running" || thread?.status === "running";
+  const isWaiting = thread?.status === "waiting_approval";
+  const isError = bot.status === "error";
+  const statusLabel = isDisabled
+    ? isWaiting
+      ? "待办"
+      : isRunning
+        ? "运行"
+        : null
+    : isError
+      ? "异常"
+      : isWaiting
+        ? "待办"
+        : isRunning
+          ? "运行"
+          : null;
+  const statusClass =
+    !isDisabled && isError
+      ? "bg-destructive/12 text-destructive"
+      : isWaiting
+        ? "bg-warn/12 text-warn"
+        : isRunning
+          ? "bg-ok/15 text-ok"
+          : undefined;
+  const project = bot.projectId ? projectsById.get(bot.projectId) : undefined;
+  const isProjectGroup = isProjectAssistantGroupBot(bot, projectsById);
+  const isProtected = isProtectedBotRecord(bot, projectsById);
+  const customTitle =
+    thread?.title && !isRedundantBotThreadTitle(thread.title, bot.name, project?.name)
+      ? thread.title.trim()
+      : undefined;
+  let previewLine = "";
+  let previewTitle: string | undefined;
+  let previewIsError = false;
+  if (!isDisabled && isError) {
+    previewLine = "上次执行失败";
+    const rawErr = bot.lastError?.trim().replace(/\s+/g, " ");
+    previewTitle = rawErr ? `上次执行失败：${rawErr}` : "上次执行失败";
+    previewIsError = true;
+  } else if (isWaiting) {
+    previewLine = "等你确认";
+  } else if (isRunning) {
+    previewLine = customTitle ? `正在处理 · ${customTitle}` : "正在处理中";
+    previewTitle = modelText ? `${previewLine} · ${modelText}` : previewLine;
+  } else if (isDisabled) {
+    previewLine = "已停用";
+    previewTitle = modelText ? `已停用（${modelText}）` : "已停用";
+  } else {
+    previewLine = customTitle || "随时待命";
+    previewTitle = modelText ? `${previewLine} · ${modelText}` : previewLine;
+  }
+  return {
+    node,
+    bot,
+    thread,
+    updatedAt: thread?.lastActivityAt ?? bot.updatedAt ?? bot.createdAt,
+    isDisabled,
+    isProtected,
+    isProjectGroup,
+    statusLabel,
+    statusClass,
+    previewLine,
+    previewTitle,
+    previewIsError,
+  };
+}
+
+export function partitionVisibleBots(scopedNodes: readonly NodeView[]): {
+  all: PreparedBotRow[];
+  coreBots: PreparedBotRow[];
+  projectBots: PreparedBotRow[];
+  distinctNodeCount: number;
+} {
+  const coreBots: PreparedBotRow[] = [];
+  const projectBots: PreparedBotRow[] = [];
+  const nodeIdsWithBots = new Set<string>();
+
+  for (const node of scopedNodes) {
+    const snap = node.snapshot;
+    if (!snap) continue;
+    const projectsById = new Map<string, ProjectRecord>();
+    for (const p of snap.projects ?? []) projectsById.set(p.projectId, p);
+    for (const bot of snap.bots ?? []) {
+      if (bot.archived === true) continue;
+      if (bot.projectId && projectsById.get(bot.projectId)?.archived === true) continue;
+      const prepared = buildPreparedBotRow(node, bot, projectsById);
+      nodeIdsWithBots.add(node.config.nodeId);
+      if (prepared.isProjectGroup) projectBots.push(prepared);
+      else coreBots.push(prepared);
+    }
+  }
+
+  coreBots.sort((a, b) => {
+    const disabledDiff = (a.isDisabled ? 1 : 0) - (b.isDisabled ? 1 : 0);
+    if (disabledDiff !== 0) return disabledDiff;
+    const masterDiff =
+      (b.bot.botId === MASTER_ASSISTANT_BOT_ID ? 1 : 0) -
+      (a.bot.botId === MASTER_ASSISTANT_BOT_ID ? 1 : 0);
+    if (masterDiff !== 0) return masterDiff;
+    const timeDiff = b.updatedAt.localeCompare(a.updatedAt);
+    if (timeDiff !== 0) return timeDiff;
+    return a.bot.name.localeCompare(b.bot.name);
+  });
+
+  projectBots.sort((a, b) => {
+    const disabledDiff = (a.isDisabled ? 1 : 0) - (b.isDisabled ? 1 : 0);
+    if (disabledDiff !== 0) return disabledDiff;
+    const timeDiff = b.updatedAt.localeCompare(a.updatedAt);
+    if (timeDiff !== 0) return timeDiff;
+    return a.bot.name.localeCompare(b.bot.name);
+  });
+
+  return {
+    all: [...coreBots, ...projectBots],
+    coreBots,
+    projectBots,
+    distinctNodeCount: nodeIdsWithBots.size,
+  };
+}
 
 export function BotSidebarPane({
   mac = false,
@@ -52,7 +238,6 @@ export function BotSidebarPane({
   const selected = useWorkbench((s) => s.selected);
   const draftBotChat = useWorkbench((s) => s.draftBotChat);
   const nodes = Object.values(allNodes).filter((n) => n.status === "online" && n.snapshot);
-  const multi = nodes.length > 1;
   const defaultModelByNode = useMemo(() => {
     const byNode = new Map<string, Record<string, string>>();
     for (const n of Object.values(allNodes)) {
@@ -118,10 +303,15 @@ export function BotSidebarPane({
 
   const scopedNodes = nodes.filter((n) => matchesBotNodeFilter(n, nodeFilter));
   const filterEmpty = nodes.length > 0 && scopedNodes.length === 0;
-  const bots = scopedNodes.flatMap((node) => (node.snapshot?.bots ?? []).map((bot) => ({ node, bot })));
+  const visibleBots = partitionVisibleBots(scopedNodes);
+  const showBotDeviceBadge =
+    nodeFilter === "all" && scopedNodes.length > 1 && visibleBots.distinctNodeCount > 1;
   const rooms = scopedNodes.flatMap((node) =>
     (roomSummariesByNode[node.config.nodeId]?.items ?? []).map((room) => ({ node, room })),
   );
+  const distinctRoomNodeCount = new Set(rooms.map((r) => r.node.config.nodeId)).size;
+  const showRoomDeviceBadge =
+    nodeFilter === "all" && scopedNodes.length > 1 && distinctRoomNodeCount > 1;
   const activeRooms = rooms.filter((r) => !r.room.archived);
   const archivedRooms = rooms.filter((r) => r.room.archived);
   const noMachine = nodes.length ? undefined : "机器未连接，暂时不能新建";
@@ -233,8 +423,27 @@ export function BotSidebarPane({
                 </span>
               </div>
             </div>
-            <p title={[modeText, multi ? node.config.label : undefined, previewLine].filter(Boolean).join(" · ")} className="h-4 truncate text-[11px] leading-4 text-muted-foreground/80">
-              {[modeText, multi ? node.config.label : undefined, previewLine].filter(Boolean).join(" · ")}
+            <p
+              title={[
+                modeText,
+                showRoomDeviceBadge
+                  ? formatProjectDeviceShortLabel(node.config.label, node.snapshot?.machine?.osKind)
+                  : undefined,
+                previewLine,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+              className="h-4 truncate text-[11px] leading-4 text-muted-foreground/80"
+            >
+              {[
+                modeText,
+                showRoomDeviceBadge
+                  ? formatProjectDeviceShortLabel(node.config.label, node.snapshot?.machine?.osKind)
+                  : undefined,
+                previewLine,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
             </p>
           </div>
         </button>
@@ -283,37 +492,21 @@ export function BotSidebarPane({
     );
   }
 
-  function renderBotRow({ node, bot: b }: { node: NodeView; bot: BotRecord }) {
+  function renderBotRow(item: PreparedBotRow) {
+    const { node, bot: b, thread, updatedAt, isDisabled, isProtected, statusLabel, statusClass, previewLine, previewTitle, previewIsError } = item;
     const id = node.config.nodeId;
     const key = `${id}:${b.botId}`;
     const isCurrent = activeBotKey === key;
-    const thread =
-      node.snapshot?.threads.find((t) => t.threadId === b.activeThreadId && t.originKind !== "room") ??
-      node.snapshot?.threads
-        .filter((t) => t.botId === b.botId && t.originKind !== "room")
-        .sort((a, z) => z.lastActivityAt.localeCompare(a.lastActivityAt))[0];
-    const entry = node.snapshot?.entries.find((e) => e.id === b.entryId);
-    const modelDisp = b.modelId && entry ? resolveTriggerModelDisplay(entry, b.modelId) : undefined;
-    const modelText = modelDisp && !modelDisp.unavailable ? modelDisp.name : entry?.label ?? b.entryId;
-    const ratio = thread?.usageSize && thread.usageUsed != null ? thread.usageUsed / thread.usageSize : b.lastRatio;
-    const pct = ratio == null ? null : Math.round(100 * ratio);
-    const isRunning = b.status === "running" || thread?.status === "running";
-    const isWaiting = thread?.status === "waiting_approval";
-    const isError = b.status === "error";
-    const statusLabel = b.enabled === false
-      ? isWaiting ? "待处理" : isRunning ? "本轮收尾" : "已停用"
-      : isError ? "异常" : isWaiting ? "待处理" : isRunning ? "运行中" : b.mode === "persistent" ? "持续" : "单次";
-    const statusClass = b.enabled !== false && isError ? "bg-destructive/12 text-destructive" : isWaiting ? "bg-warn/12 text-warn" : isRunning ? "bg-ok/15 text-ok" : undefined;
-    const updatedAt = thread?.lastActivityAt ?? b.updatedAt ?? b.createdAt;
-    const previewLine =
-      isError && b.lastError
-        ? b.lastError
-        : thread?.title
-          ? `最近对话：${thread.title}`
-          : `${modelText}${pct != null ? ` · ${pct}%` : ""} · ${b.mode === "persistent" ? "持续记忆上下文" : "单次独立会话"}`;
+    const deviceShortLabel = showBotDeviceBadge
+      ? formatProjectDeviceShortLabel(node.config.label, node.snapshot?.machine?.osKind)
+      : "";
 
     return (
-      <div key={key} data-bot-row={b.botId} className="group/row relative flex items-center">
+      <div
+        key={key}
+        data-bot-row={b.botId}
+        className={cn("group/row relative flex items-center", isDisabled && "opacity-65")}
+      >
         <button
           type="button"
           onClick={() => {
@@ -321,8 +514,7 @@ export function BotSidebarPane({
             onSelectBot(id, b.botId);
           }}
           onContextMenu={(e) => {
-            const fallback = node.snapshot?.threads.filter((t) => t.botId === b.botId && t.originKind !== "room").sort((a, z) => z.lastActivityAt.localeCompare(a.lastActivityAt))[0]?.threadId;
-            openThreadCopyMenu(e, b.activeThreadId ?? fallback ?? b.previousThreadId ?? undefined);
+            openThreadCopyMenu(e, b.activeThreadId ?? thread?.threadId ?? b.previousThreadId ?? undefined);
           }}
           aria-current={isCurrent ? "page" : undefined}
           className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-accent/55 aria-[current=page]:bg-card aria-[current=page]:text-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border/60 aria-[current=page]:shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
@@ -333,24 +525,30 @@ export function BotSidebarPane({
               <span
                 title={b.name}
                 className={cn(
-                  "min-w-0 flex-1 truncate text-[13px] leading-snug",
-                  isCurrent ? "font-medium text-foreground" : "font-normal text-foreground/88",
+                  "min-w-0 flex-1 truncate text-[13px] font-medium leading-snug",
+                  isCurrent ? "text-foreground" : "text-foreground/90",
                 )}
               >
                 {b.name}
               </span>
               <div data-bot-row-meta className="flex shrink-0 items-center gap-1 transition-opacity group-hover/row:opacity-0 group-focus-within/row:opacity-0">
-                <Tag className={cn("shrink-0 text-[10px]", statusClass)}>{statusLabel}</Tag>
-                {multi && <Tag className="shrink-0 text-[10px]">{node.config.label}</Tag>}
+                {statusLabel && <Tag className={cn("shrink-0 px-1.5 py-0 text-[10px]", statusClass)}>{statusLabel}</Tag>}
+                {deviceShortLabel && <Tag className="shrink-0 px-1.5 py-0 text-[10px]">{deviceShortLabel}</Tag>}
                 <span title={formatTime(updatedAt)} className="num shrink-0 text-[11px] text-muted-foreground/75">{formatSidebarRelativeTime(updatedAt)}</span>
               </div>
             </div>
-            <p title={previewLine} className="h-4 truncate text-[11px] leading-4 text-muted-foreground/80">
+            <p
+              title={previewTitle ?? previewLine}
+              className={cn(
+                "h-4 truncate text-[11px] leading-4",
+                previewIsError ? "text-destructive" : "text-muted-foreground/80",
+              )}
+            >
               {previewLine}
             </p>
           </div>
         </button>
-        <div className="pointer-events-none absolute right-1.5 top-1.5 flex items-center gap-0.5 opacity-0 transition-opacity group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
+        <div className="pointer-events-none absolute right-1.5 top-1.5 flex items-center gap-0.5 rounded-md bg-sidebar/90 opacity-0 transition-opacity group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
           <button
             type="button"
             title={`编辑「${b.name}」配方`}
@@ -363,18 +561,20 @@ export function BotSidebarPane({
           >
             <Settings size={12} />
           </button>
-          <button
-            type="button"
-            title={`删除助手「${b.name}」`}
-            aria-label={`删除助手 ${b.name}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              void removeBot(id, b);
-            }}
-            className="grid size-6 place-items-center rounded-md text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
-          >
-            <Trash2 size={12} />
-          </button>
+          {!isProtected && (
+            <button
+              type="button"
+              title={`删除助手「${b.name}」`}
+              aria-label={`删除助手 ${b.name}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                void removeBot(id, b);
+              }}
+              className="grid size-6 place-items-center rounded-md text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
+            >
+              <Trash2 size={12} />
+            </button>
+          )}
         </div>
       </div>
     );
@@ -440,19 +640,38 @@ export function BotSidebarPane({
           />
         ) : (
           <div className="space-y-3">
-            <div>
-              <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-medium text-muted-foreground/75">
-                <span>助手</span>
-                <span className="num opacity-75">{bots.length}</span>
-              </div>
-              {bots.length > 0 ? (
-                <div className="space-y-0.5">{bots.map(renderBotRow)}</div>
-              ) : (
+            {visibleBots.all.length === 0 ? (
+              <div>
+                <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-medium text-muted-foreground/75">
+                  <span>助手</span>
+                  <span className="num opacity-75">0</span>
+                </div>
                 <p className="px-2 py-2 text-[11.5px] text-muted-foreground/80">
                   还没有助手，点上方「新建助手」随时调用
                 </p>
-              )}
-            </div>
+              </div>
+            ) : (
+              <>
+                {visibleBots.coreBots.length > 0 && (
+                  <section data-testid="bot-sidebar-group-core" aria-label="核心与自定义助手">
+                    <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-medium text-muted-foreground/75">
+                      <span>核心与自定义助手</span>
+                      <span className="num opacity-75">{visibleBots.coreBots.length}</span>
+                    </div>
+                    <div className="space-y-0.5">{visibleBots.coreBots.map(renderBotRow)}</div>
+                  </section>
+                )}
+                {visibleBots.projectBots.length > 0 && (
+                  <section data-testid="bot-sidebar-group-project" aria-label="项目助手">
+                    <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-medium text-muted-foreground/75">
+                      <span>项目助手</span>
+                      <span className="num opacity-75">{visibleBots.projectBots.length}</span>
+                    </div>
+                    <div className="space-y-0.5">{visibleBots.projectBots.map(renderBotRow)}</div>
+                  </section>
+                )}
+              </>
+            )}
 
             <div data-testid="sidebar-rooms-section">
               <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-medium text-muted-foreground/75">

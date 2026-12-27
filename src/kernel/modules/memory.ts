@@ -1,13 +1,21 @@
 import { isLocalNodeRef } from "../../shared/nodeIdentity";
-import { resolveTrustedInboundSource } from "../agent/userOriginPolicy";
+import { isOwnerPersonalActionAuthorized } from "../agent/userOriginPolicy";
 import { MorningService, listDistillMaterials } from "../memory/morningReport";
 import { resolveArtifactWorkspaceRoots } from "../memory/decisionHelpers";
 import {
+  MORNING_DECISIONS_LEDGER_REL,
   buildDeliveryHints,
-  deliverDecisionToWaitingThread,
+  findCompanionDecisionContext,
+  readMorningDecisionReceipts,
   syncThreadBusEventToMorning,
-  updateReceiptThreadDelivery,
+  updateReceiptFollowUp,
 } from "../memory/decisionCoordinator";
+import {
+  handleMorningDecisionFollowUp,
+  resolveMorningDecisionIntent,
+} from "../memory/decisionFollowUp";
+import { runMorningRehearsal } from "../memory/morningRehearsal";
+import { queryCrossProjectOverview } from "../crossProjectRead";
 import { isMorningOrchestratorOwner, isReadOnlyMachine } from "../config";
 import {
   MorningBriefingOrchestrator,
@@ -15,7 +23,8 @@ import {
 } from "../memory/morningOrchestrator";
 import { buildDistillDigest, normalizeTargetRelPath, resolveDistillMaterialItem } from "../memory/distillApply";
 import { hashContent } from "../memory/markdownStore";
-import { assertKbDirectWriteAllowed } from "../../infra/gateway/redlineGate";
+import { RedlineBlockedError } from "../../infra/gateway/redlineGate";
+import { isUnifiedConfigInitialized, readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
 import { splitLegacyModelEffort } from "../../shared/modelIdentity";
 import { assertEntryModelEnabled, isEntryModelDisabled } from "../gateway/modelEnablementGuard";
 import { ClaudeCliRunner } from "../claudeAdapter";
@@ -40,6 +49,26 @@ import * as P from "../../shared/protocol";
 import { httpError } from "../db";
 
 const clipAppendQueues = new WeakMap<object, Promise<unknown>>();
+function assertKbDirectWriteAllowedForDir(dir: string | undefined, relPath: string): void {
+  let protectedDocs: readonly string[] = P.KB_DIRECT_WRITE_PROTECTED_DOCS;
+  if (typeof dir === "string" && dir.trim().length > 0 && isUnifiedConfigInitialized(dir)) {
+    try {
+      const configured = readCommittedUnifiedConfig(dir).domains.permissions.protectedKbDocs;
+      if (configured !== undefined) {
+        protectedDocs = configured;
+      }
+    } catch (err) {
+      console.warn("[memory] 读取统一配置 protectedKbDocs 失败，回退默认受保护文档列表:", err);
+    }
+  }
+  if (P.isKbDirectWriteProtectedDoc(relPath, protectedDocs)) {
+    const fileName = relPath.trim().split(/[/\\]/).at(-1) ?? relPath;
+    if (fileName.toLowerCase() === "想法台账.md") {
+      throw new RedlineBlockedError("capability", "想法台账.md 已废止，受保护档案禁止 AI 直接改写");
+    }
+    throw new RedlineBlockedError("capability", `受保护档案《${fileName}》禁止 AI 直接改写`);
+  }
+}
 function enqueueClipAppend<T>(key: object, task: () => Promise<T>): Promise<T> {
   const prev = clipAppendQueues.get(key) ?? Promise.resolve();
   const next = prev.then(task, task);
@@ -174,7 +203,52 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       await ctx
         .ensureKbMirrorFresh?.({ waitBudgetMs: 1200 })
         .catch((err) => console.warn("晨报读取前同步降级:", err));
-      return morning.report(P.MorningQuery.parse(Object.fromEntries(url.searchParams)).date);
+      const report = morning.report(P.MorningQuery.parse(Object.fromEntries(url.searchParams)).date);
+      if (!report.pendingFollowUps) {
+        const allReceipts = readMorningDecisionReceipts(memory);
+        const pendingFollowUps = Object.values(allReceipts)
+          .filter((r) => r.status !== "revoked" && r.followUp?.phase === "awaiting_confirmation")
+          .map((r) => {
+            const fallbackDate = r.decidedAt.slice(0, 10);
+            const matchedCtx = findCompanionDecisionContext(memory, r.decisionId, fallbackDate);
+            const title = (matchedCtx?.decision.title || r.subQuestionClause || r.sourceText || r.decisionText || "").trim();
+            return {
+              decisionId: r.decisionId,
+              reportDate: matchedCtx?.companion.date ?? fallbackDate,
+              ...(r.projectName ? { projectName: r.projectName } : {}),
+              ...(title ? { title } : {}),
+              followUp: r.followUp!,
+            };
+          });
+        if (pendingFollowUps.length > 0) {
+          return { ...report, pendingFollowUps };
+        }
+      }
+      return report;
+    }
+    if (action === "rehearsal" && method === "POST") {
+      const parsed = z
+        .object({
+          day: z.iso.date().optional(),
+          nowIso: z.string().optional(),
+          nowMs: z.number().finite().optional(),
+          activeWindowDays: z.number().int().positive().max(90).optional(),
+          rehearsalDir: z.string().min(1).optional(),
+          staleInventoryDays: z.number().int().positive().max(365).optional(),
+        })
+        .optional()
+        .parse(data && typeof data === "object" && Object.keys(data).length ? data : undefined);
+      const parsedNowMs = parsed?.nowMs ?? (parsed?.nowIso ? Date.parse(parsed.nowIso) : undefined);
+      if (parsed?.nowIso && !Number.isFinite(parsedNowMs)) {
+        throw httpError(400, "无效的 nowIso 时间格式");
+      }
+      return runMorningRehearsal(ctx, {
+        ...(parsed?.day ? { day: parsed.day } : {}),
+        ...(parsedNowMs !== undefined ? { nowMs: parsedNowMs } : {}),
+        ...(parsed?.activeWindowDays !== undefined ? { activeWindowDays: parsed.activeWindowDays } : {}),
+        ...(parsed?.rehearsalDir ? { rehearsalDir: parsed.rehearsalDir } : {}),
+        ...(parsed?.staleInventoryDays !== undefined ? { staleInventoryDays: parsed.staleInventoryDays } : {}),
+      });
     }
     if (action === "undo" && method === "POST") {
       const out = morning.undo(P.MorningUndoRequest.parse(data), !!req.morningConfirmed);
@@ -187,52 +261,216 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     }
     if (action === "decide" && method === "POST") {
       const parsed = P.MorningDecideRequest.parse(data);
-      const callerCanAuthorize = Boolean(
-        req.auth?.caller &&
-          resolveTrustedInboundSource({ caller: req.auth.caller, headers: req.headers }).canAuthorize === true,
-      );
+      const callerCanAuthorize = isOwnerPersonalActionAuthorized({
+        caller: req.auth?.caller,
+        headers: req.headers,
+      });
       const out = morning.decide(parsed, undefined, { callerCanAuthorize });
+      const safeFlushPending = async (opts?: { postDispatch?: boolean }): Promise<{
+        status: "ok" | "skipped" | "pending" | "failed" | "unknown";
+        detail?: string;
+        raw?: P.KbSyncPublishResult;
+      }> => {
+        if (!ctx.memory?.flushPending) return { status: "skipped" };
+        try {
+          const res = await ctx.memory.flushPending();
+          if (!res) return { status: "skipped" };
+          return {
+            status: res.status as "ok" | "skipped" | "pending" | "failed" | "unknown",
+            detail: res.detail,
+            raw: res,
+          };
+        } catch (err) {
+          const errStatus =
+            (err as { status?: number; statusCode?: number })?.status ??
+            (err as { statusCode?: number })?.statusCode;
+          if (!opts?.postDispatch && errStatus === 409) throw err;
+          const detail = err instanceof Error ? err.message : String(err);
+          console.warn("[memory] flushPending threw during morning decide:", detail);
+          return { status: opts?.postDispatch ? "failed" : "unknown", detail };
+        }
+      };
+      const applyVersionedFollowUp = async (
+        followUpReq: z.infer<typeof P.MorningDecideRequest>,
+        receipt: P.MorningDecisionReceipt,
+        hints: ReturnType<typeof buildDeliveryHints>,
+        kbSync?: P.KbSyncPublishResult,
+      ) => {
+        const fu = await handleMorningDecisionFollowUp(ctx, {
+          request: followUpReq,
+          receipt,
+          hints,
+          kbSync,
+          callerCanAuthorize,
+        });
+        const alreadyRecordedInInitialBatch =
+          fu.followUp.phase === "recorded" &&
+          !fu.delivery &&
+          receipt.intent === "record" &&
+          receipt.followUp?.phase === "recorded";
+        if (!alreadyRecordedInInitialBatch) {
+          const updatedReceipt = updateReceiptFollowUp(
+            memory,
+            receipt.decisionId,
+            fu.followUp,
+            out.changeId,
+            receipt.decidedAt,
+            fu.delivery,
+            receipt.decisionRev,
+          );
+          out.decisionReceipt = updatedReceipt ?? {
+            ...receipt,
+            intent: fu.followUp.intent,
+            followUp: fu.followUp,
+            ...(fu.delivery ? { threadDelivery: fu.delivery } : {}),
+          };
+          const postSync = await safeFlushPending({ postDispatch: true });
+          if (postSync.raw && postSync.status !== "skipped") {
+            out.kbSync = {
+              ...postSync.raw,
+              paths: Array.from(new Set([...(out.kbSync?.paths ?? []), ...(postSync.raw.paths ?? [])])),
+            };
+          } else if (postSync.status === "failed" || postSync.status === "pending" || postSync.status === "unknown") {
+            out.kbSync = {
+              status: postSync.status === "pending" ? "pending" : "failed",
+              at: new Date().toISOString(),
+              commitSha: null,
+              paths: Array.from(new Set([...(out.kbSync?.paths ?? []), MORNING_DECISIONS_LEDGER_REL])),
+              detail: postSync.detail ?? "主本写入同步失败",
+              usedTailscale: false,
+            };
+          }
+        }
+        out.followUp = fu.followUp;
+      };
       if (!out.alreadyDecided) {
-        const flushed = await ctx.memory?.flushPending?.();
-        if (flushed?.status === "failed") {
-          return { ...out, kbSync: flushed };
+        const flushed = await safeFlushPending();
+        if (flushed.raw && flushed.status !== "skipped") {
+          out.kbSync = flushed.raw;
+        } else if (flushed.status === "unknown" || flushed.status === "failed" || flushed.status === "pending") {
+          out.kbSync = {
+            status: flushed.status === "unknown" ? "pending" : flushed.status,
+            at: new Date().toISOString(),
+            commitSha: null,
+            paths: [],
+            detail: flushed.detail ?? "主本写入同步结果未知或超时",
+            usedTailscale: false,
+          };
+        }
+        const effectiveSyncStatus = flushed.status !== "skipped" ? flushed.status : (out.kbSync?.status as string | undefined);
+        const syncUncertain =
+          effectiveSyncStatus === "failed" ||
+          effectiveSyncStatus === "pending" ||
+          effectiveSyncStatus === "unknown";
+        if (syncUncertain) {
+          if (parsed.kind !== "revoke" && out.decisionReceipt && out.decisionReceipt.status !== "deferred") {
+            const intent = resolveMorningDecisionIntent(parsed, out.decisionReceipt);
+            const pendingFollowUp: P.MorningDecisionFollowUp = {
+              intent,
+              phase: "pending_sync",
+              questions: [],
+              blockedReason: "主本写入同步结果未知或超时，标记为决定待同步，暂不派工",
+            };
+            let updated: P.MorningDecisionReceipt | undefined;
+            if (memory.getStorageMode?.() !== "primary") {
+              try {
+                updated = updateReceiptFollowUp(
+                  memory,
+                  out.decisionId,
+                  pendingFollowUp,
+                  out.changeId,
+                  out.decisionReceipt.decidedAt,
+                  undefined,
+                  out.decisionReceipt.decisionRev,
+                );
+              } catch (persistErr) {
+                console.warn("[memory] persist pending_sync followUp failed:", persistErr);
+              }
+            }
+            out.decisionReceipt = updated ?? { ...out.decisionReceipt, intent, followUp: pendingFollowUp };
+            out.followUp = pendingFollowUp;
+            req.onReceipt?.((receipt) => {
+              memory.saveMorningAction(out.decisionId, out.changeId, receipt.auditId);
+              publishMemory("decide_morning_item", true);
+              return { auditId: receipt.auditId };
+            });
+            return { ...out, followUp: pendingFollowUp, ...(out.kbSync ? { kbSync: out.kbSync } : {}) };
+          }
+          return { ...out, ...(out.kbSync ? { kbSync: out.kbSync } : {}) };
         }
         if (parsed.kind !== "revoke" && out.decisionReceipt && out.decisionReceipt.status !== "deferred") {
           const hints = buildDeliveryHints(memory, parsed, out.decisionReceipt);
-          const targetThreadId =
-            hints.matchedCompanion?.locator.threadId ?? out.decisionReceipt.sourceThreadId ?? parsed.targetThreadId;
-          if (targetThreadId) {
-            if (hints.isAuthorizeOnce && !callerCanAuthorize &&
-                (hints.effectiveResolution === "confirmed" || hints.effectiveResolution === "rejected")) {
-              throw httpError(403, "请由本人在桌面端审批");
-            }
-            const delivery = await deliverDecisionToWaitingThread(ctx, parsed, out.decisionReceipt, hints, {
-              callerCanAuthorize,
-            });
-            const updatedReceipt = updateReceiptThreadDelivery(
-              memory,
-              out.decisionId,
-              delivery,
-              out.changeId,
-              out.decisionReceipt.decidedAt,
-            );
-            if (updatedReceipt) out.decisionReceipt = updatedReceipt;
-            const postSync = await ctx.memory?.flushPending?.();
-            if (postSync && postSync.status !== "skipped") out.kbSync = postSync;
-          } else if (flushed && flushed.status !== "skipped") {
-            out.kbSync = flushed;
-          }
-        } else if (flushed && flushed.status !== "skipped") {
-          out.kbSync = flushed;
+          await applyVersionedFollowUp(parsed, out.decisionReceipt, hints, flushed.raw ?? out.kbSync);
+        } else {
+          out.followUp = {
+            intent: "record",
+            phase: "recorded",
+            assessmentSummary: "仅记档收口，不唤醒执行。",
+            questions: [],
+          };
         }
       } else if (
         out.decisionReceipt &&
-        (!out.decisionReceipt.threadDelivery || (parsed.retryDeliveryOf && !out.decisionReceipt.threadDelivery.delivered)) &&
+        parsed.kind !== "amend" &&
+        out.decisionReceipt.followUp?.phase !== "pending_sync" &&
+        (out.decisionReceipt.intent === "record" || out.decisionReceipt.followUp?.phase === "recorded")
+      ) {
+        out.followUp = out.decisionReceipt.followUp ?? {
+          intent: "record",
+          phase: "recorded",
+          assessmentSummary: "仅记档收口，不唤醒执行。",
+          questions: [],
+        };
+      } else if (
+        out.decisionReceipt &&
         out.decisionReceipt.status !== "revoked" &&
         out.decisionReceipt.status !== "deferred" &&
-        parsed.kind !== "revoke"
+        parsed.kind !== "revoke" &&
+        (out.decisionReceipt.followUp?.phase === "pending_sync" ||
+          Boolean(parsed.confirmFollowUp) ||
+          Boolean(parsed.followUpAnswers?.length) ||
+          Boolean(parsed.retryDeliveryOf && !out.decisionReceipt.threadDelivery?.delivered) ||
+          (!out.decisionReceipt.followUp && !out.decisionReceipt.threadDelivery))
       ) {
         const savedReceipt = out.decisionReceipt;
+        let retryKbSync: P.KbSyncPublishResult | undefined = out.kbSync;
+        if (savedReceipt.followUp?.phase === "pending_sync") {
+          const retryFlush = await safeFlushPending();
+          if (retryFlush.raw && retryFlush.status !== "skipped") {
+            out.kbSync = retryFlush.raw;
+            retryKbSync = retryFlush.raw;
+          } else if (retryFlush.status === "failed" || retryFlush.status === "pending" || retryFlush.status === "unknown") {
+            out.kbSync = {
+              status: retryFlush.status === "unknown" ? "pending" : retryFlush.status,
+              at: new Date().toISOString(),
+              commitSha: null,
+              paths: out.kbSync?.paths ?? [],
+              detail: retryFlush.detail ?? "主本写入同步结果未知或超时",
+              usedTailscale: false,
+            };
+            retryKbSync = out.kbSync;
+          }
+          const effectiveRetrySync =
+            retryFlush.status !== "skipped" ? retryFlush.status : (out.kbSync?.status as string | undefined);
+          const mustConfirmPrimary = memory.getStorageMode?.() === "primary";
+          const retryBlocked = mustConfirmPrimary
+            ? retryFlush.status !== "ok"
+            : effectiveRetrySync === "failed" || effectiveRetrySync === "pending" || effectiveRetrySync === "unknown";
+          if (retryBlocked) {
+            if (!out.kbSync || out.kbSync.status === "ok" || out.kbSync.status === "skipped") {
+              out.kbSync = {
+                status: retryFlush.status === "failed" ? "failed" : "pending",
+                at: new Date().toISOString(),
+                commitSha: null,
+                paths: out.kbSync?.paths ?? [],
+                detail: retryFlush.detail ?? "主本写入同步尚未确认成功，暂不派工",
+                usedTailscale: false,
+              };
+            }
+            out.followUp = savedReceipt.followUp;
+            return { ...out, followUp: savedReceipt.followUp, ...(out.kbSync ? { kbSync: out.kbSync } : {}) };
+          }
+        }
         const deliveryInput = P.MorningDecideRequest.parse({
           ...parsed,
           decisionId: savedReceipt.decisionId,
@@ -240,6 +478,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
           ...(savedReceipt.userVerbatim ? { userVerbatim: savedReceipt.userVerbatim } : {}),
           ...(savedReceipt.optionId ? { optionId: savedReceipt.optionId } : {}),
           ...(savedReceipt.resolution ? { resolution: savedReceipt.resolution } : {}),
+          ...(parsed.intent || savedReceipt.intent ? { intent: parsed.intent ?? savedReceipt.intent } : {}),
         });
         const hints = buildDeliveryHints(memory, deliveryInput, savedReceipt);
         const targetNodeId =
@@ -262,7 +501,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
               hints.targetApprovalId?.trim() &&
               savedReceipt.sourceApprovalId.trim() === hints.targetApprovalId.trim(),
           );
-        if (targetThreadId && allowApprovalRedelivery) {
+        if (allowApprovalRedelivery) {
           const isApprovalRedelivery =
             hints.isAuthorizeOnce &&
             (hints.effectiveResolution === "confirmed" ||
@@ -271,21 +510,11 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
           if (isApprovalRedelivery && !callerCanAuthorize) {
             throw httpError(403, "请由本人在桌面端审批");
           }
-          const delivery = await deliverDecisionToWaitingThread(ctx, deliveryInput, savedReceipt, hints, {
-            callerCanAuthorize,
-          });
-          const updatedReceipt = updateReceiptThreadDelivery(
-            memory,
-            savedReceipt.decisionId,
-            delivery,
-            out.changeId,
-            savedReceipt.decidedAt,
-          );
-          if (updatedReceipt) out.decisionReceipt = updatedReceipt;
-          const postSync = await ctx.memory?.flushPending?.();
-          if (postSync && postSync.status !== "skipped") out.kbSync = postSync;
+          await applyVersionedFollowUp(deliveryInput, savedReceipt, hints, retryKbSync);
           publishMemory("retry_morning_delivery", true);
         }
+      } else if (out.decisionReceipt?.followUp) {
+        out.followUp = out.decisionReceipt.followUp;
       }
       req.onReceipt?.((receipt) => {
         if (!out.alreadyDecided) {
@@ -415,7 +644,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       ...(parsed.source ? { source: parsed.source } : {}),
     };
     const relPath = clipInboxRelPath(clipDate);
-    assertKbDirectWriteAllowed(relPath);
+    assertKbDirectWriteAllowedForDir(ctx.dir, relPath);
     memory.assertWritable(relPath);
     const entry = formatClipMarkdownEntry(clipPayload, clipDate);
     const monthHeading = `# 剪藏收件箱 ${clipDate.getFullYear()}-${String(clipDate.getMonth() + 1).padStart(2, "0")}\n\n`;
@@ -488,7 +717,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       url.searchParams.get("path") ??
       (typeof data?.relPath === "string" ? data.relPath : typeof data?.path === "string" ? data.path : undefined);
     if (typeof rawTarget === "string" && rawTarget.trim()) {
-      assertKbDirectWriteAllowed(rawTarget);
+      assertKbDirectWriteAllowedForDir(ctx.dir, rawTarget);
       memory.assertWritable(rawTarget);
     }
     const payload = z
@@ -504,7 +733,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     if (typeof target !== "string" || !target.trim()) {
       throw httpError(400, "缺少目标文档路径 relPath");
     }
-    assertKbDirectWriteAllowed(target);
+    assertKbDirectWriteAllowedForDir(ctx.dir, target);
     memory.assertWritable(target);
     await ctx
       .ensureKbMirrorFresh?.({ waitBudgetMs: 2500, force: true })
@@ -548,7 +777,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
   if (section === "kb" && id === "doc" && !action && method === "DELETE") {
     const target = url.searchParams.get("path") ?? data.relPath ?? data.path;
     if (typeof target === "string" && target.trim()) {
-      assertKbDirectWriteAllowed(target);
+      assertKbDirectWriteAllowedForDir(ctx.dir, target);
       memory.assertWritable(target);
     }
     throw httpError(405, "不支持删除知识库文档");
@@ -592,6 +821,33 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
   }
   if (section === "overview") {
     if (!id && method === "GET") return getOverview();
+    if (id === "cross-project" && !action && !sub && method === "GET") {
+      const parseBool = (raw: string | null): boolean | undefined => {
+        if (raw === null) return undefined;
+        const normalized = raw.trim().toLowerCase();
+        if (normalized === "1" || normalized === "true") return true;
+        if (normalized === "0" || normalized === "false") return false;
+        return undefined;
+      };
+      const rawQuestions = url.searchParams
+        .getAll("questions")
+        .flatMap((v) => v.split(","))
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const query = P.CrossProjectOverviewQuery.parse({
+        ...(rawQuestions.length > 0 ? { questions: rawQuestions } : {}),
+        ...(url.searchParams.get("depth") ? { depth: url.searchParams.get("depth") } : {}),
+        ...(url.searchParams.get("projectId") ? { projectId: url.searchParams.get("projectId") } : {}),
+        ...(url.searchParams.get("machineId") ? { machineId: url.searchParams.get("machineId") } : {}),
+        ...(parseBool(url.searchParams.get("includeArchived")) !== undefined
+          ? { includeArchived: parseBool(url.searchParams.get("includeArchived")) }
+          : {}),
+        ...(parseBool(url.searchParams.get("includeRemoteNodes")) !== undefined
+          ? { includeRemoteNodes: parseBool(url.searchParams.get("includeRemoteNodes")) }
+          : {}),
+      });
+      return queryCrossProjectOverview(ctx, query);
+    }
     if (id === "refresh" && !action && method === "POST") {
       if (url.searchParams.get("async") !== "true" || url.searchParams.get("sync") === "true")
         return ctx.queueMemory("overview.refresh");
@@ -619,7 +875,7 @@ export function createContextFreeAcpRunner(
       const entryId = entry?.id ?? "UNKNOWN";
       try {
         signal.throwIfAborted();
-        if (!entry?.installed || !automationAllowed(entry)) throw Error("没有可用的后台 ACP 入口");
+        if (!entry?.installed || !automationAllowed(entry, dir)) throw Error("没有可用的后台 ACP 入口");
         if (modelId) {
           assertEntryModelEnabled(entry, modelId, guard);
           if (entry.managedCatalog && !entry.models.some((m) => m.modelId === modelId || m.modelId === splitLegacyModelEffort(modelId).modelId)) {

@@ -253,28 +253,26 @@ describe("v0.2.7.1 gateway, desktop proxy, OAuth relay, and CLI fixes", () => {
 
     // PluginRefreshScheduler: ultra-long secret error doesn't crash batch write; keepalive cooldown persists across restart
     const engine = new AccountsEngine(paths);
+    // [旧预期：warp+factory 双插件保活 → 新预期：Batch 3 摘除 factory 旧插件后改由 warp 双号验证 lastError 截断与 4h 保活冷却 → 依据：Delivery 4]
     engine.vault.upsert({ provider: "warp", accountId: "warp-long@example.test", on: true }, { access: "w-acc-secret-123" });
-    engine.vault.upsert({ provider: "factory", accountId: "fac-ok@example.test", on: true }, { access: "f-acc" });
+    engine.vault.upsert({ provider: "warp", accountId: "warp-ok@example.test", on: true }, { access: "w-acc-ok" });
     setAccountRenewalOwner(dir, { provider: "warp", accountId: "warp-long@example.test", owner: "syn-gateway" });
-    setAccountRenewalOwner(dir, { provider: "factory", accountId: "fac-ok@example.test", owner: "syn-gateway" });
+    setAccountRenewalOwner(dir, { provider: "warp", accountId: "warp-ok@example.test", owner: "syn-gateway" });
 
-    let warpCalls = 0;
-    let factoryCalls = 0;
+    let warpErrCalls = 0;
+    let warpOkCalls = 0;
     const plugins = new PluginHost(paths.configHome, {
       isolate: false,
       plugins: {
         warp: () => ({
           auth: {
-            async usage() {
-              warpCalls++;
-              throw new Error("sk-proj-secret1234567890123456789012345678 " + "x".repeat(600));
-            },
-          },
-        }),
-        factory: () => ({
-          auth: {
-            async usage() {
-              factoryCalls++;
+            async usage(get) {
+              const auth = await get();
+              if (auth.accountId === "warp-long@example.test") {
+                warpErrCalls++;
+                throw new Error("sk-proj-secret1234567890123456789012345678 " + "x".repeat(600));
+              }
+              warpOkCalls++;
               return { windows: [{ name: "Standard", remainingPct: 91 }] };
             },
           },
@@ -285,8 +283,6 @@ describe("v0.2.7.1 gateway, desktop proxy, OAuth relay, and CLI fixes", () => {
     });
     fs.mkdirSync(path.join(paths.configHome, "plugins", "opencode-warp-oz"), { recursive: true });
     fs.writeFileSync(path.join(paths.configHome, "plugins", "opencode-warp-oz", "index.mjs"), "export default () => ({});");
-    fs.mkdirSync(path.join(paths.configHome, "plugins", "opencode-factory-pools"), { recursive: true });
-    fs.writeFileSync(path.join(paths.configHome, "plugins", "opencode-factory-pools", "index.mjs"), "export default () => ({});");
 
     let nowMs = 1_700_000_000_000;
     const scheduler1 = new PluginRefreshScheduler({
@@ -296,15 +292,15 @@ describe("v0.2.7.1 gateway, desktop proxy, OAuth relay, and CLI fixes", () => {
       now: () => nowMs,
     });
     await scheduler1.runCycle();
-    expect(warpCalls).toBe(1);
-    expect(factoryCalls).toBe(1);
+    expect(warpErrCalls).toBe(1);
+    expect(warpOkCalls).toBe(1);
 
     const warpAfter = cache.read().entries.find((e) => e.accountId === "warp-long@example.test");
     expect(warpAfter?.lastError).toBeTruthy();
     expect(warpAfter!.lastError!.length).toBeLessThanOrEqual(300);
     expect(warpAfter!.lastError).not.toContain("sk-proj-");
 
-    // Restart scheduler within 4h cooldown -> factory was kept alive and must not re-fire
+    // Restart scheduler within 4h cooldown -> warp-ok was kept alive and must not re-fire
     nowMs += 60_000;
     const scheduler2 = new PluginRefreshScheduler({
       engine,
@@ -313,7 +309,7 @@ describe("v0.2.7.1 gateway, desktop proxy, OAuth relay, and CLI fixes", () => {
       now: () => nowMs,
     });
     await scheduler2.runCycle();
-    expect(factoryCalls).toBe(1);
+    expect(warpOkCalls).toBe(1);
     await plugins.close();
   });
 

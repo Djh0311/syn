@@ -16,11 +16,13 @@ import {
   deferredNoteToRuntimeReceipt,
   detectArtifactMutation,
   executeRevokeDecision,
+  findCompanionDecisionContext,
   findDecisionBulletIndex,
   guardDecisionFiles,
   localDay,
   locateOverviewMatch,
   oneLineDecisionText,
+  readMorningDecisionsLedgerDoc,
   removeBulletFromLines,
   resolveDecisionMeta,
   resolveReportDecisionReceipts,
@@ -45,8 +47,40 @@ export function countMarkdownChars(text: string): number {
   return Array.from(text.replace(/\r\n/g, "\n")).length;
 }
 
-const reportPath =
-  /^(?:晨报\/(\d{4}-\d{2}-\d{2})|(工具\/每日任务记录|每日任务记录)\/(\d{4})(\d{2})(\d{2})|每日总结\/(\d{4}-\d{2}-\d{2}))\.md$/;
+const reportPath = /^晨报\/(\d{4}-\d{2}-\d{2})\.md$/;
+const DEFAULT_MORNING_STALE_DAYS = 3;
+
+export interface SecondBrainDailyReceipt {
+  date: string;
+  relPath: string;
+  exists: boolean;
+  updatedAt: string | null;
+  summaryLine: string | null;
+}
+
+export function resolveMorningStaleThresholdDays(explicit?: number): number {
+  if (typeof explicit === "number" && Number.isInteger(explicit) && explicit >= 1) return explicit;
+  const raw = process.env.SYN_MORNING_STALE_DAYS?.trim();
+  if (raw && /^\d+$/.test(raw)) {
+    const parsed = Number(raw);
+    if (parsed >= 1) return parsed;
+  }
+  return DEFAULT_MORNING_STALE_DAYS;
+}
+
+/** Extract a short background receipt from `工具/每日任务记录/YYYYMMDD.md` without surfacing its long text in the foreground morning briefing. */
+export function readSecondBrainDailyReceipt(
+  store: Pick<MarkdownStore, "readOptional"> & Partial<Pick<MarkdownStore, "listShelves">>,
+  day?: string,
+): SecondBrainDailyReceipt {
+  const date = day ?? localDay(new Date());
+  const relPath = `工具/每日任务记录/${date.replaceAll("-", "")}.md`;
+  const content = store.readOptional(relPath);
+  if (content === null) return { date, relPath, exists: false, updatedAt: null, summaryLine: null };
+  const meta = store.listShelves?.((p) => p === relPath, true).flatMap((s) => s.docs).find((d) => d.relPath === relPath);
+  const firstLine = extractMorningSummaryLines(content)[0] ?? null;
+  return { date, relPath, exists: true, updatedAt: meta?.updatedAt ?? null, summaryLine: firstLine ? firstLine.slice(0, 160) : null };
+}
 const materialPath = /^(?:本机沉淀(?:-本机)?|沉淀)\/(\d{4}-\d{2}-\d{2})-[^/]+\.md$/;
 const LEGACY_RECEIPT_RE = /长期记忆|(?:读|采集).*会话|设备与执行|失败|UNKNOWN|提醒/;
 const SUMMARY_SECTION_HEADING_RE = /^(?:#{2,6}\s+\S|【[^】]{1,48}】\s*$|\*\*[^*]{1,48}\*\*[:：]?\s*$)/;
@@ -551,6 +585,7 @@ export class MorningService {
     readonly store: MarkdownStore,
     readonly ledger?: LedgerStore,
     readonly resolveWorkspaceDir?: ProjectWorkspaceResolver,
+    readonly options?: { staleThresholdDays?: number },
   ) {}
   private overview() {
     const text = this.store.readOptional("总览.md") ?? "";
@@ -559,20 +594,11 @@ export class MorningService {
       rows: overviewRows(text, docs(this.store, (p) => category(p) === "key_decision").map((d) => d.relPath)),
     };
   }
-  report(requestDate?: string): P.MorningReport {
+  report(requestDate?: string, opts?: { staleThresholdDays?: number }): P.MorningReport {
     const reports = docs(this.store, (p) => reportPath.test(p))
-      .map((doc) => {
-        const m = reportPath.exec(doc.relPath)!;
-        const reportDate = m[1] ?? m[6] ?? [m[3], m[4], m[5]].join("-");
-        const rank = m[1] ? -1 : m[2]?.startsWith("工具") ? 0 : m[2] ? 1 : 2;
-        return {
-          path: doc.relPath,
-          date: reportDate,
-          rank,
-        };
-      })
+      .map((doc) => ({ path: doc.relPath, date: reportPath.exec(doc.relPath)![1]! }))
       .filter((r) => z.iso.date().safeParse(r.date).success && (!requestDate || r.date === requestDate))
-      .sort((a, b) => b.date.localeCompare(a.date) || a.rank - b.rank);
+      .sort((a, b) => b.date.localeCompare(a.date));
     const today = localDay(new Date()),
       date = requestDate ?? reports[0]?.date ?? today,
       relPath = reports[0]?.path ?? null;
@@ -657,7 +683,7 @@ export class MorningService {
           threadId: d.locator.threadId,
           resolveWorkspaceDir: this.resolveWorkspaceDir,
         });
-        if (mut.mutated) artifactMutations[d.decisionId] = mut;
+        if (mut.mutated || mut.status === "changed" || mut.status === "unknown") artifactMutations[d.decisionId] = mut;
       }
     }
     const isHistoricalDateQuery = Boolean(requestDate && requestDate !== today);
@@ -694,6 +720,25 @@ export class MorningService {
             }
             return out;
           })();
+    const staleThresholdDays = resolveMorningStaleThresholdDays(opts?.staleThresholdDays ?? this.options?.staleThresholdDays);
+    const companionTitleById = new Map((companion?.featuredDecisions ?? []).map((d) => [d.decisionId, d.title.trim()]));
+    const pendingFollowUps = Object.values(readMorningDecisionsLedgerDoc(this.store).receipts)
+      .filter((r) => r.status !== "revoked" && r.followUp?.phase === "awaiting_confirmation")
+      .sort((a, b) => (Date.parse(b.amendedAt ?? b.decidedAt) || 0) - (Date.parse(a.amendedAt ?? a.decidedAt) || 0))
+      .map((r) => {
+        const ts = Date.parse(r.amendedAt ?? r.decidedAt);
+        const fallbackDate = Number.isFinite(ts) ? localDay(new Date(ts)) : undefined;
+        const matchedCtx = companionTitleById.has(r.decisionId) ? null : findCompanionDecisionContext(this.store, r.decisionId, fallbackDate);
+        const title = (companionTitleById.get(r.decisionId) || matchedCtx?.decision.title || r.subQuestionClause || r.sourceText || r.decisionText || "").trim();
+        const reportDate = companionTitleById.has(r.decisionId) ? date : (matchedCtx?.companion.date ?? fallbackDate);
+        return {
+          decisionId: r.decisionId,
+          ...(reportDate ? { reportDate } : {}),
+          ...(r.projectName ? { projectName: r.projectName } : {}),
+          ...(title ? { title } : {}),
+          followUp: r.followUp!,
+        };
+      });
     return {
       date,
       relPath,
@@ -706,6 +751,8 @@ export class MorningService {
       changes,
       pendingDecisions,
       pendingProposals,
+      staleThresholdDays,
+      pendingFollowUps,
     };
   }
   undo(input: z.infer<typeof P.MorningUndoRequest>, approved: boolean) {
@@ -1070,7 +1117,19 @@ export class MorningService {
     const sourceTextSnapshot = oneLineDecisionText(
       meta.subQuestionClause ?? overviewMatch?.item.text ?? matchedCompanion?.title ?? prevReceipt?.sourceText ?? "",
     );
+    const isInitialRecordOnly =
+      input.intent === "record" || effectiveKind === "accept_artifact" || nextStatus === "artifact_accepted" ||
+      (!input.intent && !meta.sourceThreadId && !input.confirmFollowUp && !input.followUpAnswers?.length &&
+        effectiveKind !== "reject_artifact" && effectiveKind !== "authorize_once" && meta.effectiveResolution !== "rejected");
+    const initIntent: P.MorningDecisionIntent = isInitialRecordOnly ? "record"
+      : input.intent === "rework" || effectiveKind === "reject_artifact" || nextStatus === "artifact_rejected" || meta.effectiveResolution === "rejected" ? "rework" : "continue";
+    const initFollowUp: P.MorningDecisionFollowUp | undefined = isInitialRecordOnly
+      ? { intent: "record", phase: "recorded", assessmentSummary: "仅记档收口，不唤醒执行。", questions: [] }
+      : this.store.getStorageMode?.() === "primary" && !opts?.fromThreadSync && !threadDelivery?.delivered
+        ? { intent: initIntent, phase: "pending_sync", questions: [], blockedReason: "主本写入同步结果未知或超时，标记为决定待同步，暂不派工" }
+        : undefined;
     const nextReceipt: P.MorningPersistedDecisionReceipt = {
+      ...(initFollowUp ? { intent: initIntent, followUp: initFollowUp } : input.intent ? { intent: input.intent } : {}),
       decisionId: receiptDecisionId,
       ...(effectiveOverviewId ? { overviewDecisionId: effectiveOverviewId } : {}),
       ...(effectiveSubQId ? { subQuestionId: effectiveSubQId } : {}),
@@ -1111,12 +1170,12 @@ export class MorningService {
       ...(resolvedThreadDelivery ? { threadDelivery: resolvedThreadDelivery } : {}),
     };
 
-    const removeDeferredIds = [
-      decisionId,
-      targetDecisionId,
-      ...(meta.overviewDecisionId && !meta.subQuestionClause ? [meta.overviewDecisionId] : []),
-    ];
-    files.push(buildLedgerEdit(this.store, allReceipts, receiptDecisionId, nextReceipt, nowIso, removeDeferredIds));
+    const removeDeferredIds = [decisionId, targetDecisionId, ...(meta.overviewDecisionId && !meta.subQuestionClause ? [meta.overviewDecisionId] : [])];
+    const ledgerWrite = buildLedgerEdit(this.store, allReceipts, receiptDecisionId, nextReceipt, nowIso, removeDeferredIds, {
+      isAmend: effectiveKind === "amend",
+      isNewInstance: Boolean(meta.isNewInstance),
+    });
+    files.push(ledgerWrite.edit);
     const deferredRemoval = buildDeferredLedgerRemovalEdit(this.store, removeDeferredIds, nowIso);
     if (deferredRemoval) files.push(deferredRemoval);
     guardDecisionFiles(files);
@@ -1130,7 +1189,7 @@ export class MorningService {
       ...(fallbackReason ? { fallbackReason } : {}),
       ...(change.kbSync ? { kbSync: change.kbSync } : {}),
       changeId: change.changeId,
-      decisionReceipt: { ...nextReceipt, changeId: change.changeId },
+      decisionReceipt: { ...ledgerWrite.receipt, changeId: change.changeId },
     };
   }
 }

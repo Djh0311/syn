@@ -148,6 +148,7 @@ export type McpOAuthCredentials = {
 };
 export type McpSealedSecrets = {
   headers?: Record<string, string>;
+  headersBoundUrl?: string;
   env?: Record<string, string>;
 };
 export type McpVaultEntry = McpOAuthCredentials & McpSealedSecrets;
@@ -361,6 +362,7 @@ export class McpVault {
         if (!(store in patch)) continue;
         if (patch[store] === undefined) {
           delete current[store];
+          if (store === "headers") delete current.headersBoundUrl;
           continue;
         }
         const merged = { ...(current[store] ?? {}) };
@@ -369,7 +371,14 @@ export class McpVault {
           else merged[key] = value;
         }
         if (Object.keys(merged).length) current[store] = merged;
-        else delete current[store];
+        else {
+          delete current[store];
+          if (store === "headers") delete current.headersBoundUrl;
+        }
+      }
+      if ("headersBoundUrl" in patch) {
+        if (patch.headersBoundUrl === undefined || !current.headers) delete current.headersBoundUrl;
+        else current.headersBoundUrl = patch.headersBoundUrl;
       }
       if (patch.everAuthenticated === false) {
         delete current.everAuthenticated;

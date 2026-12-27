@@ -77,7 +77,8 @@ it("F18: identifies persisted storage and exposes only access plus lease metadat
   finally { await two.close(); }
 });
 it("F15: aborts refresh, rejects late vault writes and closes within a five-second grace period", async () => {
-  const f = fixture(), id = { provider: "cursor", accountId: "refresh-fixture" };
+  // [旧预期：cursor 插件刷新钩子 → 新预期：Batch 3 摘除 cursor 旧插件后改由唯一现役插件源 warp 验证刷新中止与关闭宽限期 → 依据：Delivery 4]
+  const f = fixture(), id = { provider: "warp", accountId: "refresh-fixture" };
   const vault = new AccountVault(f.paths);
   vault.upsert(id, { access: "original-refresh-fixture-value", refresh: "rotation-fixture-value", expires: Date.now() + 30_000 });
   setAccountRenewalOwner(f.paths.dataDir, { ...id, owner: "syn-gateway" });
@@ -87,11 +88,11 @@ it("F15: aborts refresh, rejects late vault writes and closes within a five-seco
   const completed = new Promise(resolve => { done = resolve; });
   let notified = false;
   const g = await f.start({ refreshMs: 10, async refresh(p, signal) {
-    const value = await p.getAuth("cursor");
+    const value = await p.getAuth("warp");
     signal.addEventListener("abort", () => { notified = true; });
     started();
     await gate;
-    try { await p.setAuth("cursor", { ...value, access: "late-fixture-value" }); done(null); }
+    try { await p.setAuth("warp", { ...value, access: "late-fixture-value" }); done(null); }
     catch (e) { done(e); }
   } });
   try {
@@ -102,16 +103,16 @@ it("F15: aborts refresh, rejects late vault writes and closes within a five-seco
     expect(notified).toBe(true);
     release();
     expect(await completed).toBeInstanceOf(StaleAuthWriteError);
-    expect(vault.getAuth("cursor", id.accountId)?.access).toBe("original-refresh-fixture-value");
+    expect(vault.getAuth("warp", id.accountId)?.access).toBe("original-refresh-fixture-value");
   } finally { release(); await g.close(); }
 });
 it("renews a Syn-owned lease through the plugin exactly once across concurrent callers", async () => {
-  const f = fixture(), id = { provider: "cursor", accountId: "lease-refresh-fixture" };
+  const f = fixture(), id = { provider: "warp", accountId: "lease-refresh-fixture" };
   const vault = new AccountVault(f.paths);
   vault.upsert(id, { access: "expiring-lease-fixture-value", refresh: "rotating-lease-fixture-value", expires: Date.now() - 1000 });
   setAccountRenewalOwner(f.paths.dataDir, { ...id, owner: "syn-gateway" });
   const refresh = vi.fn(async () => ({ access: "renewed-lease-fixture-value", expires: Date.now() + 300_000 }));
-  const g = await f.start({ plugins: { cursor: () => ({ auth: { refresh } }) } });
+  const g = await f.start({ plugins: { warp: () => ({ auth: { refresh } }) } });
   try {
     const results = await Promise.all(Array.from({ length: 3 }, () => send(g.url + "/api/leases", "POST", { ...id, requester: "fixture", ttlSec: 120 })));
     expect(results.map(r => r.status)).toEqual([201, 201, 201]);
@@ -126,14 +127,14 @@ it("renews a Syn-owned lease through the plugin exactly once across concurrent c
   } finally { await g.close(); }
 });
 it("rejects a late setAuth from an isolated worker and preserves a newer committed grant", async () => {
-  const f = fixture(), id = { provider: "cursor", accountId: "cas-fixture" };
+  const f = fixture(), id = { provider: "warp", accountId: "cas-fixture" };
   const vault = new AccountVault(f.paths);
   vault.upsert(id, { access: "old-cas-fixture-value", refresh: "cas-refresh-fixture-value", expires: Date.now() + 300_000 });
   setAccountRenewalOwner(f.paths.dataDir, { ...id, owner: "syn-gateway" });
   const marker = join(f.paths.configHome, "worker-read"), release = join(f.paths.configHome, "worker-release");
   const entry = join(f.paths.configHome, "worker.mjs");
   fs.writeFileSync(entry, 'import { runPluginWorker } from ' + JSON.stringify(new URL("./pluginWorker.ts", import.meta.url).href) + '; await runPluginWorker();');
-  const dir = join(f.paths.configHome, "plugins/node_modules/@magpie-community/opencode-cursor-auth");
+  const dir = join(f.paths.configHome, "plugins/opencode-warp-oz");
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(join(dir, "index.mjs"), `import { existsSync, writeFileSync } from "node:fs";
     import { setTimeout } from "node:timers/promises";
@@ -146,23 +147,23 @@ it("rejects a late setAuth from an isolated worker and preserves a newer committ
     } }});`);
   const fw = await f.start({ workerEntry: entry });
   try {
-    const call = send(fw.url + "/api/plugins/usage/collect", "POST", { sources: ["cursor"] });
+    const call = send(fw.url + "/api/plugins/usage/collect", "POST", { sources: ["warp"] });
     await vi.waitFor(() => expect(fs.existsSync(marker)).toBe(true), { timeout: 4000 });
-    const newer = vault.beginAuthOp("cursor", id.accountId);
-    vault.commitAuthOp("cursor", id.accountId, newer.opId, newer.authEpoch, { access: "new-cas-fixture-value" });
+    const newer = vault.beginAuthOp("warp", id.accountId);
+    vault.commitAuthOp("warp", id.accountId, newer.opId, newer.authEpoch, { access: "new-cas-fixture-value" });
     fs.writeFileSync(release, "release");
-    expect(await (await call).json()).toMatchObject({ results: [{ source: "cursor", ok: false }] });
-    expect(vault.getAuth("cursor", id.accountId)?.access).toBe("new-cas-fixture-value");
+    expect(await (await call).json()).toMatchObject({ results: [{ source: "warp", ok: false }] });
+    expect(vault.getAuth("warp", id.accountId)?.access).toBe("new-cas-fixture-value");
   } finally { await fw.close(); }
 });
 it.each(["worker", "inline"])("F7: persists an already rotating credential after HTTP disconnect (%s)", async mode => {
-  const f = fixture(), id = { provider: "cursor", accountId: "disconnect-fixture" };
+  const f = fixture(), id = { provider: "warp", accountId: "disconnect-fixture" };
   const vault = new AccountVault(f.paths);
   const rotated = "fixture-refresh-after-disconnect";
-  fs.writeFileSync(join(f.paths.configHome, "logins.json"), JSON.stringify({ cursor: [{ ...id, on: true,
+  fs.writeFileSync(join(f.paths.configHome, "logins.json"), JSON.stringify({ warp: [{ ...id, on: true,
     auth: { access: "fixture-access-before-disconnect", refresh: "fixture-refresh-before-disconnect", expires: Date.now() + 63_000 } }] }));
-  fs.writeFileSync(join(f.paths.configHome, "providers.json"), JSON.stringify({ providers: [{ id: "cursor" }] }));
-  fs.writeFileSync(join(f.paths.lennyHome, "unified-catalog.json"), JSON.stringify({ models: [{ id: "cursor", name: "Cursor", sources: [{ id: "fixture", provider: "cursor" }] }] }));
+  fs.writeFileSync(join(f.paths.configHome, "providers.json"), JSON.stringify({ providers: [{ id: "warp" }] }));
+  fs.writeFileSync(join(f.paths.lennyHome, "unified-catalog.json"), JSON.stringify({ models: [{ id: "warp", name: "Warp", sources: [{ id: "fixture", provider: "warp" }] }] }));
   const { migrateAccountFromMagpie } = await import("./magpieCutover");
   await migrateAccountFromMagpie({ ...f.paths, ...id, magpieStopped: true, disableInMagpie: true }, vault);
   const baseline = vault.beginAuthOp(id.provider, id.accountId);
@@ -172,17 +173,17 @@ it.each(["worker", "inline"])("F7: persists an already rotating credential after
   if (mode === "worker") {
     const entry = join(f.paths.configHome, "worker.mjs");
     fs.writeFileSync(entry, 'import { runPluginWorker } from ' + JSON.stringify(new URL("./pluginWorker.ts", import.meta.url).href) + '; await runPluginWorker();');
-    const pluginDir = join(f.paths.configHome, "plugins/node_modules/@magpie-community/opencode-cursor-auth");
+    const pluginDir = join(f.paths.configHome, "plugins/opencode-warp-oz");
     fs.mkdirSync(pluginDir, { recursive: true });
     fs.writeFileSync(join(pluginDir, "index.mjs"), `import { existsSync, writeFileSync } from "node:fs";
       import { setTimeout } from "node:timers/promises";
-      export default () => ({provider:{async models(){return {cursor:{displayId:"cursor",modelId:"cursor",name:"Cursor"}}}},auth:{async refresh() {
+      export default () => ({provider:{async models(){return {warp:{displayId:"warp",modelId:"warp",name:"Warp"}}}},auth:{async refresh() {
         writeFileSync(${JSON.stringify(marker)},"ready");
         while (!existsSync(${JSON.stringify(release)})) await setTimeout(5);
         return { refresh: ${JSON.stringify(rotated)}, expires: Date.now()+300000 };
       } }});`);
     selected = { workerEntry: entry };
-  } else selected = { plugins: { cursor: () => ({ provider: { async models() { return { cursor: { displayId: "cursor", modelId: "cursor", name: "Cursor" } }; } }, auth: { async refresh() {
+  } else selected = { plugins: { warp: () => ({ provider: { async models() { return { warp: { displayId: "warp", modelId: "warp", name: "Warp" } }; } }, auth: { async refresh() {
     fs.writeFileSync(marker, "ready");
     while (!fs.existsSync(release)) await new Promise(resolve => setTimeout(resolve, 5));
     return { refresh: rotated, expires: Date.now() + 300_000 };
@@ -195,7 +196,7 @@ it.each(["worker", "inline"])("F7: persists an already rotating credential after
     // rotation under test starts on the inference path rather than discovery.
     await new Promise(resolve => setTimeout(resolve, 3100));
     const call = fetch(g.url + "/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "cursor" }), signal: abort.signal });
+      body: JSON.stringify({ model: "warp" }), signal: abort.signal });
     void call.catch(() => {});
     await vi.waitFor(() => expect(fs.existsSync(marker)).toBe(true), { timeout: 10_000 });
     abort.abort();
@@ -212,7 +213,7 @@ it.each(["worker", "inline"])("F7: persists an already rotating credential after
     expect(after.authEpoch).toBe(baseline.authEpoch + 1);
     vault.cancelAuthOp(after.opId);
     await vi.waitFor(async () => expect((await send(rollback, "POST", id)).status).toBe(200), { timeout: 10_000 });
-    expect(JSON.parse(fs.readFileSync(join(f.paths.configHome, "logins.json"), "utf8")).cursor[0]).toMatchObject({ on: true, auth: { refresh: rotated } });
+    expect(JSON.parse(fs.readFileSync(join(f.paths.configHome, "logins.json"), "utf8")).warp[0]).toMatchObject({ on: true, auth: { refresh: rotated } });
   } finally { abort.abort(); fs.writeFileSync(release, "continue"); await g.close(); }
 });
 
@@ -277,16 +278,20 @@ it("F25: sweeps instance locks and recovers dead-pid and aged writer locks witho
 });
 
 it("F21/F20: injects usage only for capable streaming providers and records the validated turn ID", async () => {
+  // [旧预期：factory+warp 双插件验证 stream_options 与 turnId → 新预期：Batch 3 摘除 factory 旧插件后由 warp 验证透传/矛盾统计/turnId，并直测 translateGatewayRequestBody 能力开关 → 依据：Delivery 4]
+  const { translateGatewayRequestBody } = await import("./lenny/nativeProtocol");
+  expect(translateGatewayRequestBody({ protocol: "openai-completions", source: "factory", model: "m", body: { model: "m", stream: true }, effortId: null, nativeParams: {}, serviceTier: null, explicitEffort: false, usageCapable: true }).stream_options).toEqual({ include_usage: true });
+  expect(translateGatewayRequestBody({ protocol: "openai-completions", source: "factory", model: "m", body: { model: "m", stream: true, stream_options: { include_usage: false } }, effortId: null, nativeParams: {}, serviceTier: null, explicitEffort: false, usageCapable: true }).stream_options).toEqual({ include_usage: false });
+  expect(translateGatewayRequestBody({ protocol: "openai-completions", source: "factory", model: "m", body: { model: "m", stream: true, stream_options: { extra: 42 } }, effortId: null, nativeParams: {}, serviceTier: null, explicitEffort: false, usageCapable: true }).stream_options).toEqual({ extra: 42, include_usage: true });
+  expect(translateGatewayRequestBody({ protocol: "openai-completions", source: "warp", model: "m", body: { model: "m", stream: true }, effortId: null, nativeParams: {}, serviceTier: null, explicitEffort: false, usageCapable: false }).stream_options).toBeUndefined();
+
   const f = fixture(), seen: Record<string, unknown>[] = [];
-  const sources = ["factory", "warp"] as const;
-  fs.writeFileSync(join(f.paths.configHome, "providers.json"), JSON.stringify({ providers: sources.map(id => ({ id })) }));
-  fs.writeFileSync(join(f.paths.lennyHome, "unified-catalog.json"), JSON.stringify({ models: sources.map(id => ({ id, name: id, sources: [{ id, provider: id }] })) }));
+  fs.writeFileSync(join(f.paths.configHome, "providers.json"), JSON.stringify({ providers: [{ id: "warp" }] }));
+  fs.writeFileSync(join(f.paths.lennyHome, "unified-catalog.json"), JSON.stringify({ models: [{ id: "warp", name: "warp", sources: [{ id: "warp", provider: "warp" }] }] }));
   const vault = new AccountVault(f.paths);
-  for (const provider of sources) vault.upsert({ provider, accountId: provider + "-fixture-account", on: true }, { access: provider + "-fixture-access", expires: Date.now() + 300_000 });
-  const plugin = () => ({ provider: { async models(_p: unknown, ctx: unknown) {
-    const source = String((ctx as { source?: string } | undefined)?.source ?? "");
-    const id = source === "warp" ? "warp" : "factory";
-    return { [id]: { displayId: id, modelId: id, name: id } };
+  vault.upsert({ provider: "warp", accountId: "warp-fixture-account", on: true }, { access: "warp-fixture-access", expires: Date.now() + 300_000 });
+  const plugin = () => ({ provider: { async models() {
+    return { warp: { displayId: "warp", modelId: "warp", name: "warp" } };
   } }, auth: { loader: async () => ({ fetch: async (_u: unknown, init?: RequestInit) => {
     seen.push(JSON.parse(String(init?.body)));
     const contradiction = seen.at(-1)?.testContradiction === true;
@@ -294,22 +299,22 @@ it("F21/F20: injects usage only for capable streaming providers and records the 
       ? 'data: {"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":45}}\n\ndata: {"usage":{"completion_tokens":2}}\n\n' : ''),
       { headers: { "content-type": "text/event-stream" } });
   } }) } });
-  const g = await f.start({ plugins: { factory: plugin, warp: plugin } });
+  const g = await f.start({ plugins: { warp: plugin } });
   try {
     const url = g.url + "/v1/chat/completions";
-    for (const body of [{ model: "factory", stream: true }, { model: "warp", stream: true }, { model: "factory", stream: true, stream_options: { include_usage: false } }, { model: "factory" }, { model: "factory", stream: true, stream_options: { extra: 42 }, testContradiction: true }]) {
+    for (const body of [{ model: "warp", stream: true }, { model: "warp", stream: true, stream_options: { include_usage: false } }, { model: "warp" }, { model: "warp", stream: true, testContradiction: true }]) {
       const response = await send(url, "POST", body, { "x-syn-turn-id": "fixture-turn-001" });
       expect(response.status).toBe(200);
       await response.text();
     }
-    expect((await send(url, "POST", { model: "factory" }, { "x-syn-turn-id": "not a valid id" })).status).toBe(200);
+    expect((await send(url, "POST", { model: "warp" }, { "x-syn-turn-id": "not a valid id" })).status).toBe(200);
   } finally { await g.close(); }
-  expect(seen.map(x => x.stream_options)).toEqual([{ include_usage: true }, undefined, { include_usage: false }, undefined, { extra: 42, include_usage: true }, undefined]);
+  expect(seen.map(x => x.stream_options)).toEqual([undefined, { include_usage: false }, undefined, undefined, undefined]);
   const saved = fs.readFileSync(join(f.paths.stateDir, "usage.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
-  expect(saved).toHaveLength(6);
+  expect(saved).toHaveLength(5);
   expect(saved.filter(row => row.turnId === undefined)).toHaveLength(1);
   expect(JSON.stringify(saved)).not.toContain("not a valid id");
-  expect(saved.filter(row => row.turnId === "fixture-turn-001" && row.usage?.totalTokens === 9)).toHaveLength(4);
+  expect(saved.filter(row => row.turnId === "fixture-turn-001" && row.usage?.totalTokens === 9)).toHaveLength(3);
   expect(saved.find(row => row.usage === null)).toMatchObject({ usageStatus: "unknown", estimatedUsd: null });
   const route = fs.readdirSync(join(f.paths.stateDir, "routing"))[0];
   expect(fs.readFileSync(join(f.paths.stateDir, "routing", route), "utf8")).toContain('"turnId":"fixture-turn-001"');
@@ -614,13 +619,13 @@ it.each([false, true])("D4: bundled CLI renews and collects on the default timer
 });
 
 it("keeps a shared HTTP lease when the second borrower disconnects during renewal", async () => {
-  const f = fixture(), id = {provider:"cursor",accountId:"shared-disconnect"};
+  const f = fixture(), id = {provider:"warp",accountId:"shared-disconnect"};
   new AccountVault(f.paths).upsert(id,{access:"fixture-expired",refresh:"fixture-refresh",expires:Date.now()-1000});
   setAccountRenewalOwner(f.paths.dataDir,{...id,owner:"syn-gateway"});
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const refresh = vi.fn(async () => { await gate; return {access:"fixture-renewed",expires:Date.now()+300_000}; });
-  const g = await f.start({plugins:{cursor:()=>({auth:{refresh}})}});
+  const g = await f.start({plugins:{warp:()=>({auth:{refresh}})}});
   const issue = vi.spyOn(AccountVault.prototype,"issueLease");
   const events = vi.spyOn(http.ServerResponse.prototype,"emit");
   const url = g.url+"/api/leases", body = {...id,requester:"fixture",ttlSec:120};
@@ -712,12 +717,12 @@ it.each(["vault only", "legacy login", "roster failure"])("removes an enabled ac
 
 it("returns just the redacted upstream 4xx message without upstream headers or error metadata",async()=>{
   const f=fixture();
-  fs.writeFileSync(join(f.paths.configHome,"providers.json"),JSON.stringify({providers:[{id:"factory"}]}));
-  fs.writeFileSync(join(f.paths.lennyHome,"unified-catalog.json"),JSON.stringify({models:[{id:"fixture",name:"fixture",sources:[{id:"fixture",provider:"factory"}]}]}));
+  fs.writeFileSync(join(f.paths.configHome,"providers.json"),JSON.stringify({providers:[{id:"warp"}]}));
+  fs.writeFileSync(join(f.paths.lennyHome,"unified-catalog.json"),JSON.stringify({models:[{id:"fixture",name:"fixture",sources:[{id:"fixture",provider:"warp"}]}]}));
   const vault=new AccountVault(f.paths);
-  vault.upsert({provider:"factory",accountId:"redaction-fixture",on:true},{access:"factory-redaction-access",expires:Date.now()+300_000});
+  vault.upsert({provider:"warp",accountId:"redaction-fixture",on:true},{access:"warp-redaction-access",expires:Date.now()+300_000});
   const plugin=()=>({provider:{async models(){return {fixture:{displayId:"fixture",modelId:"fixture",name:"fixture"}}}},auth:{loader:async()=>({fetch:async()=>Response.json({error:{message:"bad parameter Authorization: Bearer abcdefghijklmnop",extra:"private"}},{status:422,headers:{"x-private":"private"}})})}});
-  const g=await f.start({plugins:{factory:plugin}});
+  const g=await f.start({plugins:{warp:plugin}});
   try {
     const reply=await send(g.url+"/v1/chat/completions","POST",{model:"fixture"});
     expect(reply.status).toBe(422);
@@ -729,7 +734,7 @@ it("returns just the redacted upstream 4xx message without upstream headers or e
 });
 
 it.each(["timeout","reset","nested reset","401","invalid_grant"])("I4 classifies plugin renewal %s before issuing a degraded lease",async kind=>{
-  const f = fixture(), id = {provider:"cursor", accountId:"renewal-slot"};
+  const f = fixture(), id = {provider:"warp", accountId:"renewal-slot"};
   const {PluginTimeoutError} = await import("./pluginHost");
   const vault = new AccountVault(f.paths);
   vault.upsert(id,{access:"fixture-renewal-grant",refresh:"fixture-refresh-token",expires:Date.now()+180_000});
@@ -741,7 +746,7 @@ it.each(["timeout","reset","nested reset","401","invalid_grant"])("I4 classifies
     if (kind === "nested reset") throw Error("fetch failed",{cause:{code:"ECONNRESET",detail:"fixture private cause"}});
     throw {code:"ECONNRESET"};
   });
-  const g = await f.start({plugins:{cursor:()=>({auth:{refresh}})}});
+  const g = await f.start({plugins:{warp:()=>({auth:{refresh}})}});
   try {
     const response = await send(g.url+"/api/leases","POST",{...id,requester:"fixture",ttlSec:500});
     expect(refresh).toHaveBeenCalledTimes(1);
@@ -754,12 +759,12 @@ it.each(["timeout","reset","nested reset","401","invalid_grant"])("I4 classifies
 });
 
 it.each(["ECONNRESET","UNKNOWN_PRIVATE_CODE"])("J3 filters nested renewal codes over the worker wire (%s)",async code=>{
-  const f=fixture(), id={provider:"cursor",accountId:"wire-slot"};
+  const f=fixture(), id={provider:"warp",accountId:"wire-slot"};
   new AccountVault(f.paths).upsert(id,{access:"fixture-wire-access",refresh:"fixture-wire-refresh",expires:Date.now()+180_000});
   setAccountRenewalOwner(f.paths.dataDir,{...id,owner:"syn-gateway"});
   const worker=join(f.paths.configHome,"worker.mjs");
   fs.writeFileSync(worker,'import {runPluginWorker} from '+JSON.stringify(new URL("./pluginWorker.ts",import.meta.url).href)+';await runPluginWorker();');
-  const dir=join(f.paths.configHome,"plugins/node_modules/@magpie-community/opencode-cursor-auth");
+  const dir=join(f.paths.configHome,"plugins/opencode-warp-oz");
   fs.mkdirSync(dir,{recursive:true});
   fs.writeFileSync(join(dir,"index.mjs"),'export default () => ({auth:{refresh(){throw Error("connection failed",{cause:{code:'+JSON.stringify(code)+',detail:"fixture private cause"}})}}});');
   const g=await f.start({workerEntry:worker});

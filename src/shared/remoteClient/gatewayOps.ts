@@ -32,6 +32,52 @@ export class RemoteKernelGatewayOpsClient extends RemoteKernelTransportBase {
   clearJobs(statuses?: Array<"dead" | "completed" | "cancelled">) { return this.request("/api/jobs/clear", z.object({ removed: z.number().int().nonnegative() }), { method: "POST", body: JSON.stringify({ statuses }) }); }
   getSettings() { return this.request("/api/settings", z.record(z.string(), z.json())); }
   updateSettings(patch: Record<string, unknown>) { return this.request("/api/settings", z.record(z.string(), z.json()), { method: "PATCH", body: JSON.stringify(patch) }); }
+  getUnifiedConfig(query?: { includeRevisions?: boolean; includeGlobalRules?: boolean; machineId?: string }) {
+    const sp = new URLSearchParams();
+    if (query?.includeRevisions !== undefined) sp.set("includeRevisions", String(query.includeRevisions));
+    if (query?.includeGlobalRules !== undefined) sp.set("includeGlobalRules", String(query.includeGlobalRules));
+    if (query?.machineId) sp.set("machineId", query.machineId);
+    const qs = sp.toString();
+    return this.request(`/api/settings/unified-config${qs ? `?${qs}` : ""}`, z.record(z.string(), z.unknown()));
+  }
+  commitUnifiedConfig(input: Record<string, unknown>) {
+    return this.request("/api/settings/unified-config/commit", z.record(z.string(), z.unknown()), {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+  rollbackUnifiedConfig(input: Record<string, unknown>) {
+    return this.request("/api/settings/unified-config/rollback", z.record(z.string(), z.unknown()), {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+  updateUnifiedConfigLocal(patch: Record<string, unknown>, machineId?: string) {
+    const qs = machineId ? `?machineId=${encodeURIComponent(machineId)}` : "";
+    return this.request(`/api/settings/unified-config/local${qs}`, z.record(z.string(), z.unknown()), {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+  distributeGlobalRules(input?: { dryRun?: boolean; homeDir?: string; agyHomesDir?: string }) {
+    return this.request("/api/settings/unified-config/distribute-global-rules", z.record(z.string(), z.unknown()), {
+      method: "POST",
+      body: JSON.stringify({
+        dryRun: input?.dryRun ?? true,
+        ...(input?.homeDir ? { homeDir: input.homeDir } : {}),
+        ...(input?.agyHomesDir ? { agyHomesDir: input.agyHomesDir } : {}),
+      }),
+    });
+  }
+  syncSharedFacts(input?: { factIds?: string[]; dryRun?: boolean }) {
+    return this.request("/api/settings/unified-config/sync-shared-facts", z.record(z.string(), z.unknown()), {
+      method: "POST",
+      body: JSON.stringify({
+        dryRun: input?.dryRun ?? true,
+        ...(input?.factIds?.length ? { factIds: input.factIds } : {}),
+      }),
+    });
+  }
   listMcpConnectionRecords(signal?: AbortSignal) { return this.request("/api/mcp/connections", M3.McpConnectionListItem.array(), { signal }); }
   startMcpOAuth(
     serviceId: string,
@@ -104,7 +150,7 @@ export class RemoteKernelGatewayOpsClient extends RemoteKernelTransportBase {
   ackNotificationDeliveries(consumerId: string, cursor: number) { return this.request("/api/notifications/deliveries/ack", z.object({ consumerId: z.string(), ackedCursor: z.int(), latestCursor: z.int() }), { method: "POST", body: JSON.stringify({ consumerId, cursor }) }); }
   dispatchNotification(input: z.input<typeof M3.DispatchNotificationRequest>) { return this.request("/api/notifications/deliveries/dispatch", M3.NotificationDelivery, { method: "POST", body: JSON.stringify(input) }); }
 
-  listCapabilities() { return this.request("/api/capabilities", M3.CapabilityDescriptor.array()); }
+  listCapabilities(signal?: AbortSignal) { return this.request("/api/capabilities", M3.CapabilityDescriptor.array(), { signal }); }
   listCapabilityCatalog(query: M3.CapabilityCatalogQuery = {}, signal?: AbortSignal): Promise<M3.CapabilityCatalogResponse> {
     const params = new URLSearchParams();
     for (const [key, value] of Object.entries(M3.CapabilityCatalogQuery.parse(query))) {

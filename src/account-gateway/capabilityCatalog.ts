@@ -14,7 +14,7 @@ import {
   type CapabilityOfferEffort,
   type CapabilitySource,
 } from "../shared/protocol";
-import { LENNY_SOURCES, isDeprecatedLennySource } from "../shared/gatewayVaultProtocol";
+import { LEGACY_PLUGIN_SOURCES, isDeprecatedLennySource } from "../shared/gatewayVaultProtocol";
 import { publicAccountText } from "./accountVault";
 import { containsSyncCredential } from "../shared/redaction";
 import { candidateSlotKey } from "./router";
@@ -35,36 +35,36 @@ export interface LennyPluginContract {
 export const PLUGIN_CONTRACTS: Readonly<Record<CapabilitySource, LennyPluginContract>> = {
   cursor: {
     source: "cursor",
-    packageName: "@magpie-community/opencode-cursor-auth",
-    verifiedVersion: "0.2.44",
+    packageName: "syn-native (retired legacy plugin)",
+    verifiedVersion: "native-acp",
     discoveryGranularity: "account",
     defaultEntitlement: "allowed",
     clientMethodsUsed: [],
-    hooksImplemented: ["config", "provider.models", "chat.headers", "auth.loader", "auth.usage"],
-    missingHooks: ["auth.refresh"],
-    notes: "Per-account live RPC via AiService/AvailableModels + GetUsableModels; context variants encoded as @300k/@1m; fast boolean flag.",
+    hooksImplemented: [],
+    missingHooks: [],
+    notes: "Migrated to Syn native ACP (agent acp) and nativeProviders/cursorProvider; legacy plugin retired.",
   },
   factory: {
     source: "factory",
-    packageName: "opencode-factory-pools (@magpie-community/opencode-factory-auth)",
-    verifiedVersion: "1.0.0 (0.1.63)",
+    packageName: "syn-native (retired legacy plugin)",
+    verifiedVersion: "native-acp",
     discoveryGranularity: "source",
     defaultEntitlement: "unknown",
-    clientMethodsUsed: ["client.auth.set"],
-    hooksImplemented: ["config", "provider.models", "chat.headers", "auth.loader", "auth.usage", "auth.refresh"],
+    clientMethodsUsed: [],
+    hooksImplemented: [],
     missingHooks: [],
-    notes: "Source-level compiled catalog; feature-flagged models have unknown per-account entitlement until request + short-term negative cache.",
+    notes: "Migrated to Syn native ACP (droid acp) and nativeProviders/factoryProvider; legacy plugin retired.",
   },
   devin: {
     source: "devin",
-    packageName: "opencode-devin-guard (@magpie-community/opencode-devin-auth)",
-    verifiedVersion: "0.1.0 (0.1.48)",
+    packageName: "syn-native (retired legacy plugin)",
+    verifiedVersion: "native-acp",
     discoveryGranularity: "account",
     defaultEntitlement: "allowed",
-    clientMethodsUsed: ["client.auth.set"],
-    hooksImplemented: ["config", "provider.models", "auth.loader", "auth.usage"],
-    missingHooks: ["chat.headers", "auth.refresh"],
-    notes: "Per-account GetCliModelConfigs RPC when API key present (filters Adaptive/Fusion); collapses effort families while preserving -fast/-priority and -1m.",
+    clientMethodsUsed: [],
+    hooksImplemented: [],
+    missingHooks: [],
+    notes: "Migrated to Syn native ACP (devin acp) and nativeProviders/devinProvider; legacy plugin retired.",
   },
   warp: {
     source: "warp",
@@ -1068,7 +1068,7 @@ export class CapabilityCatalog {
     let discoveredSlots = 0;
     const errors: Array<{ source: CapabilitySource; accountKey: string; error: string }> = [];
 
-    for (const source of LENNY_SOURCES) {
+    for (const source of LEGACY_PLUGIN_SOURCES) {
       const accountKeys = params.accountsBySource.get(source) ?? [];
       if (!accountKeys.length || !params.hasPlugin(source)) continue;
       const contract = PLUGIN_CONTRACTS[source];

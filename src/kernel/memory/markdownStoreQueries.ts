@@ -2,6 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
+import {
+  mergeManagedGlobalRulesContent,
+  stripRetiredGlobalRuleBlocks,
+} from "../../infra/config/globalRulesDistribute";
 import type { KbMirrorCoordinator } from "./kbMirror";
 import {
   DEPRECATED_LEDGER_DOC,
@@ -258,7 +262,11 @@ function buildStartupAgentsMdPayload(host: KbQueryHost): StartupAgentsMdPayload 
     };
   }
   const { content: fullContent, updatedAt } = host.readDoc(KB_AGENTS_MD_DOC);
-  const sourceText = fullContent.trim();
+  // Layer-2/4 dedup: strip any managed global-rules block (already distributed to CLI rule files)
+  // and retired Poracode lines so opening AGENTS.md never duplicates global baseline rules.
+  const withoutGlobalBlock = mergeManagedGlobalRulesContent(fullContent, "");
+  const dedupedRaw = withoutGlobalBlock.ok ? withoutGlobalBlock.nextContent : fullContent;
+  const sourceText = stripRetiredGlobalRuleBlocks(dedupedRaw).cleaned.trim();
   const lines: string[] = [];
   let used = 0;
   for (const line of sourceText.split("\n")) {

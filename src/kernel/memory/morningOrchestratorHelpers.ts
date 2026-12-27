@@ -3,13 +3,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { MorningCompanion, type MorningMissingSource } from "../../shared/contracts/morningCompanion";
-import type { ProjectTodoItem } from "../../shared/contracts/projectHarnessPlan";
+import type { ProjectHarnessPlanResolution, ProjectTodoItem } from "../../shared/contracts/projectHarnessPlan";
 import type { DiscussionRoom } from "../../shared/contracts/rooms";
 import type { KernelSnapshot, MorningDecisionReceipt, ProjectRecord, ThreadRecord, TranscriptItem } from "../../shared/protocol";
 import { checkSecrets, redactSecrets, redactValue } from "../../shared/redaction";
 import { AlertStateStore } from "../alerts/alertStateStore";
 import { isHumanDirectTranscriptItem } from "../agent/userOriginPolicy";
+import { defaultDataDir } from "../config";
+import { isUnifiedConfigInitialized, readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
 import { httpError, type IndexDb } from "../db";
+import { isProjectRecordArchived } from "../projectLifecycle";
 import type { EventBus } from "../eventBus";
 import { createRoomService } from "../rooms/roomService";
 import type { TranscriptStore } from "../transcriptStore";
@@ -26,6 +29,9 @@ export const MORNING_ORCHESTRATE_TIMEZONE = "Asia/Shanghai";
 export const MORNING_EDITOR_ENTRY_ID = "codex";
 export const MORNING_EDITOR_MODEL_ID = "gpt-6.3-astra[high]";
 export const MORNING_REPORT_DIR = "晨报";
+export const CURRENT_BOOT_ID = randomUUID();
+export const MORNING_LEASE_TTL_MS = 15 * 60_000;
+export const DEFAULT_STALE_INVENTORY_DAYS = 3;
 
 const LONG_USER_MESSAGE_THRESHOLD = 500;
 const MORNING_MARKDOWN_START = "<<<MORNING_MARKDOWN>>>";
@@ -46,7 +52,9 @@ export type ProjectBriefCheckpoint = z.infer<typeof ProjectBriefCheckpointSchema
 export const MorningOrchestrateStatusRecordSchema = z.object({
   day: z.iso.date(), status: z.enum(["running", "finalized", "already_finalized", "failed"]),
   startedAt: z.string(), finishedAt: z.string(), attemptCount: z.number().int().nonnegative().optional(),
-  autoRetryCount: z.number().int().nonnegative().optional(), relPath: z.string().nullable(), companionRelPath: z.string().nullable(),
+  autoRetryCount: z.number().int().nonnegative().optional(),
+  bootId: z.string().optional(), leaseUntil: z.string().optional(), heartbeatAt: z.string().optional(),
+  relPath: z.string().nullable(), companionRelPath: z.string().nullable(),
   projectBriefsGenerated: z.number().int().nonnegative(), projectBriefsReused: z.number().int().nonnegative(),
   missingSources: z.array(z.object({ sourceKind: z.string(), label: z.string(), nodeId: z.string().optional(), projectId: z.string().optional(), reason: z.string() })),
   editorModel: z.string(), error: z.string().optional(),
@@ -416,10 +424,12 @@ export function filterOrphanThreads(
 ): ThreadRecord[] {
   const projectsById = new Map(projects.map((p) => [p.projectId, p]));
   return threads.filter((thread) => {
+    if (thread.archived) return false;
     if (thread.originKind === "bot" || thread.originKind === "schedule" || thread.originKind === "room") return false;
     const ts = Math.max(Date.parse(thread.lastActivityAt) || 0, Date.parse(thread.updatedAt) || 0);
     if (ts < cutoffMs) return false;
     const proj = projectsById.get(thread.projectId);
+    if (isProjectRecordArchived(proj)) return false;
     if (proj && !proj.isSystem && activeProjectIds.has(thread.projectId)) return false;
     return true;
   });
@@ -693,6 +703,7 @@ export function buildMorningEditorPrompt(input: {
   clipsSummary: string;
   opsAnomalies: ReturnType<typeof gatherOpsAndRenewalAnomalies>;
   recurringIssues?: readonly string[];
+  sharedFactAlerts?: readonly string[];
   recentActivityText?: string;
   answeredIds: ReadonlySet<string>;
   snoozedIds: ReadonlySet<string>;
@@ -751,6 +762,9 @@ export function buildMorningEditorPrompt(input: {
     input.recurringIssues?.length
       ? `### 重复毛病台账（未结且次数 ≥ 2，须在晨报简明写清“第几次、原因与建议”）\n${input.recurringIssues.join("\n")}`
       : "",
+    input.sharedFactAlerts?.length
+      ? `### 公共设施变更未同步提醒（须在晨报清晰提示 1 句“需同步更新”，防下游项目沿用旧写法）\n${input.sharedFactAlerts.join("\n")}`
+      : "",
     recentExcerpt ? `### 《最近动态.md》近期变动（供顺带汇总“按最新想法改过哪几处，可一句话撤回”）\n${recentExcerpt}` : "",
     "",
     "## 五、截稿前最新状态核对（硬约束）",
@@ -762,7 +776,7 @@ export function buildMorningEditorPrompt(input: {
     input.overviewPendingText ? `- 《总览.md》现存待定片段：\n${input.overviewPendingText.slice(0, 6000)}` : "",
     "",
     "## 六、编撰范式与双形态输出格式要求",
-    "1. **社交棋汇报范式**：先核用户最新原话与实际交付，优先呈现需要决定、成品验收和真实授权的事项；项目简报只取有价值的变化、证据、阻塞、下一步、需要决定及经验。每件事在主卡讲清一次，正文作补充，不逐段复述卡片。",
+    "1. **精炼三段正文与社交棋汇报范式**：Markdown 正文严格限定且仅使用 3 个二级标题：`## 今日真需出面`、`## 昨日实质推进`、`## 关注与背景`。严禁逐字或逐段复述 `featuredDecisions` / `highlights` 卡片正文（卡片已写清的事项正文仅做一句话导览或补充脉络），严禁新增第 4 个 `## 定时任务风险` 等额外二级分区（定时任务风险统一并入 `## 今日真需出面`）。先核用户最新原话与实际交付，优先呈现需要决定、成品验收和真实授权的事项；项目简报只取有价值的变化、证据、阻塞、下一步、需要决定及经验。",
     "2. **待决不限数量，宁缺毋滥，没事不凑数**：相似但独立的事项、方案与成品版本分别保留，讲清关联与差异；禁止按相似度或相近文案合并、删除。只有用户明确一并决定的范围才填 `coveredSubQuestionIds` 与 `scopeNote`，`locator` 准确指向各自来源。",
     "   每个候选先问：本人今天不回应，哪件真实工作就不能安全继续？只交当前确实卡住的取舍、验收、本人才能做的实操核验或授权。排期池、归档备忘、待补资料和助手可查的状态不出题。不为每件库存或历史样品另问效果，不凭空要求选代表作。",
     "   已查明的错误直接写明证据和更正进度，不能让本人投票决定是否承认或保留错误。仍需本人决定的措施或授权独立列卡。即使处置暂缓，也要报清事实，不能越权改记录。",
@@ -779,7 +793,7 @@ export function buildMorningEditorPrompt(input: {
     "   - `direction` / `answer_question`：`options[].kind=\"decide\"`，严禁填写 `locator.approvalId`、`options[].kind=\"authorize_once\"` 或 `confirmed`/`rejected` 的 `resolution`（暂缓按钮可用 `options[].resolution=\"deferred\"`）。",
     "   - `authorize_once`：**仅允许**用于真实待审批项，必须填写非空 `locator.approvalId`；授权/拒绝/暂缓选项须为 `options[].kind=\"authorize_once\"` 且显式填写 `options[].resolution`（`\"confirmed\"`、`\"rejected\"` 或 `\"deferred\"`）。",
     "   - `accept_artifact`：用于成品验收，必须填写 `locator.artifactRelPath` 与 `locator.artifactVersion`，选项使用 `kind=\"accept_artifact\"` 或 `\"reject_artifact\"`。",
-    "伴生 JSON 只需 featuredDecisions 和 highlights 两个数组。每项决定必填 decisionId（沿用原编号，独立事项各有唯一编号）、category、title、summary、locator（含 projectName）、options（每项有 optionId、label、decisionText、kind）。有总览或子问题编号时分别保留 overviewDecisionId、subQuestionId。每条亮点必填 id、title、summary 和 section（change、achievement、opportunity、attention、risk 或 content_topic）。",
+    "伴生 JSON 只需 featuredDecisions 和 highlights 两个数组。每项决定必填 decisionId（沿用原编号，独立事项各有唯一编号）、category、title、summary、locator（含 projectName）、options（每项有 optionId、label、decisionText、kind，纯记档不派工选项显式填 intent=\"record\"）。有总览或子问题编号时分别保留 overviewDecisionId、subQuestionId。每条亮点必填 id、title、summary 和 section（change、achievement、opportunity、attention、risk 或 content_topic）。",
     "8. **脱敏纪律**：禁止在正文或 JSON 中输出任何明文 API Key、Token、JWT、Webhook、私钥。",
     "9. **严格按以下分隔标记同时输出 Markdown 原稿 与 伴生 JSON**：",
     MORNING_MARKDOWN_START,
@@ -1040,4 +1054,144 @@ export function buildCheckpointPayload(params: {
     botId: assistant.bot.botId, threadId, status, briefMarkdown, coveredUntil: nowIso, generatedAt: new Date().toISOString(),
     activityReasons: assistant.activity.reasons, longUserMessages, recentFilePaths: assistant.activity.recentFilePaths,
   });
+}
+
+export function buildMorningLeaseFields(nowMs: number, ttlMs: number = MORNING_LEASE_TTL_MS) {
+  return { bootId: CURRENT_BOOT_ID, heartbeatAt: new Date(nowMs).toISOString(), leaseUntil: new Date(nowMs + ttlMs).toISOString() };
+}
+
+export function isMorningLeaseAlive(
+  status: Pick<MorningOrchestrateStatusRecord, "status" | "bootId" | "leaseUntil">,
+  nowMs: number, isInFlightInProcess: boolean, currentBootId: string = CURRENT_BOOT_ID,
+): boolean {
+  if (status.status !== "running" || !status.bootId || status.bootId !== currentBootId) return false;
+  if (isInFlightInProcess) return true;
+  const leaseUntilMs = status.leaseUntil ? Date.parse(status.leaseUntil) : Number.NaN;
+  return Number.isFinite(leaseUntilMs) && leaseUntilMs > nowMs;
+}
+export function persistOrchestrateStatus(
+  dataDir: string,
+  input: {
+    day: string; status: "running" | "finalized" | "failed"; startedAt: string; finishedAt?: string;
+    attemptCount?: number; autoRetryCount?: number; bootId?: string; leaseUntil?: string; heartbeatAt?: string;
+    relPath: string | null; companionRelPath: string | null;
+    projectBriefsGenerated: number; projectBriefsReused: number; missingSources: MorningMissingSource[]; error?: string;
+  },
+): void {
+  writeJsonAtomic(morningStatusPath(dataDir, input.day), MorningOrchestrateStatusRecordSchema.parse({
+    day: input.day, status: input.status, startedAt: input.startedAt, finishedAt: input.finishedAt ?? input.startedAt,
+    ...(input.attemptCount !== undefined ? { attemptCount: input.attemptCount } : {}),
+    ...(input.autoRetryCount !== undefined ? { autoRetryCount: input.autoRetryCount } : {}),
+    ...(input.bootId ? { bootId: input.bootId } : {}), ...(input.leaseUntil ? { leaseUntil: input.leaseUntil } : {}),
+    ...(input.heartbeatAt ? { heartbeatAt: input.heartbeatAt } : {}),
+    relPath: input.relPath, companionRelPath: input.companionRelPath,
+    projectBriefsGenerated: input.projectBriefsGenerated, projectBriefsReused: input.projectBriefsReused,
+    editorModel: MORNING_EDITOR_MODEL_ID,
+    missingSources: input.missingSources.map((m) => ({
+      sourceKind: m.sourceKind, label: m.label, ...(m.nodeId ? { nodeId: m.nodeId } : {}),
+      ...(m.projectId ? { projectId: m.projectId } : {}), reason: m.reason,
+    })),
+    ...(input.error ? { error: input.error } : {}),
+  }));
+}
+const SOFTWARE_MANIFEST_FILES = ["package.json", "pyproject.toml", "Cargo.toml", "go.mod"] as const;
+const HARNESS_PLAN_REF_RE = /(?:docs\/harness\/)?plan\.md\b/i;
+function isSoftwareOrExplicitPlanProject(projectCwd?: string): boolean {
+  if (!projectCwd) return false;
+  try {
+    if (SOFTWARE_MANIFEST_FILES.some((f) => fs.lstatSync(path.join(projectCwd, f), { throwIfNoEntry: false })?.isFile())) return true;
+    if (fs.lstatSync(path.join(projectCwd, ".harness"), { throwIfNoEntry: false })?.isDirectory()) return true;
+    for (const rule of ["AGENTS.md", "CLAUDE.md"]) {
+      const p = path.join(projectCwd, rule);
+      const st = fs.lstatSync(p, { throwIfNoEntry: false });
+      if (st?.isFile() && st.size <= 256 * 1024 && HARNESS_PLAN_REF_RE.test(fs.readFileSync(p, "utf8"))) return true;
+    }
+  } catch (err) { console.warn("[morningOrchestrator] inspect project software/plan markers failed:", projectCwd, err); }
+  return false;
+}
+export function isNonSoftwareMissingPlanOnly(plan: ProjectHarnessPlanResolution, opts?: { projectCwd?: string }): boolean {
+  if (plan.status !== "needs_check" || plan.entryPlanRelPath !== null || plan.conflicts.length === 0 || plan.activeLeaves.length > 0) return false;
+  const onlyMissingPlan = plan.conflicts.every((c) => c.code === "missing_target" && (HARNESS_PLAN_REF_RE.test(c.message) || c.sources.some((s) => /(?:^|\/)plan\.md$/i.test(s))));
+  return onlyMissingPlan && !isSoftwareOrExplicitPlanProject(opts?.projectCwd);
+}
+
+export function resolveStaleInventoryDays(explicit?: number, dataDir?: string): number {
+  if (typeof explicit === "number" && Number.isInteger(explicit) && explicit >= 1) return explicit;
+  const raw = process.env.SYN_MORNING_STALE_DAYS?.trim();
+  if (raw && /^\d+$/.test(raw) && Number(raw) >= 1) return Number(raw);
+  const targetDir = dataDir ?? defaultDataDir();
+  if (targetDir && isUnifiedConfigInitialized(targetDir)) {
+    try {
+      const days = readCommittedUnifiedConfig(targetDir).domains["roles-and-preferences"].preferences.morningStaleDays;
+      if (typeof days === "number" && Number.isInteger(days) && days >= 1) return days;
+    } catch (err) { console.warn("[morningOrchestrator] 读取统一配置 morningStaleDays 失败，回退默认值:", err); }
+  }
+  return DEFAULT_STALE_INVENTORY_DAYS;
+}
+
+export function readRecentFinalizedCompanions(store: Pick<MarkdownStore, "readOptional">, day: string, lookbackDays = 10): MorningCompanion[] {
+  const [y, m, d] = day.split("-").map(Number);
+  if (![y, m, d].every(Number.isFinite)) return [];
+  const out: MorningCompanion[] = [];
+  for (let i = 1; i <= lookbackDays; i++) {
+    const prev = readFinalizedMorningBriefing(store, new Date(Date.UTC(y, m - 1, d - i)).toISOString().slice(0, 10)).companion;
+    if (prev) out.push(prev);
+  }
+  return out;
+}
+
+const itemVersionSignature = (item: { versionTag?: string; locator?: { artifactVersion?: string; artifactSha256?: string } }): string =>
+  [item.versionTag?.trim() ?? "", item.locator?.artifactVersion?.trim() ?? "", item.locator?.artifactSha256?.trim() ?? ""].join("|");
+const extractItemUpdatedMs = (item: { updatedAt?: string; locator?: { artifactMtimeMs?: number } }): number | null => {
+  const parsed = item.updatedAt ? Date.parse(item.updatedAt) : Number.NaN;
+  if (Number.isFinite(parsed)) return parsed;
+  const mtime = item.locator?.artifactMtimeMs;
+  return typeof mtime === "number" && Number.isFinite(mtime) && mtime > 0 ? mtime : null;
+};
+export function foldStaleMorningInventory(
+  companion: MorningCompanion,
+  opts: { day: string; staleDays?: number; dataDir?: string; previousCompanions?: readonly MorningCompanion[] },
+): MorningCompanion {
+  const staleDays = resolveStaleInventoryDays(opts.staleDays, opts.dataDir);
+  const refMs = Date.parse(`${opts.day}T08:00:00+08:00`);
+  if (!Number.isFinite(refMs)) return companion;
+  const thresholdMs = staleDays * 86_400_000;
+  const sortedPrev = [...(opts.previousCompanions ?? [])].filter((c) => c.date < opts.day).sort((a, b) => b.date.localeCompare(a.date));
+  type PriorTrack = { latestSig: string; earliestSameSigMs: number | null; earliestUpdatedMs: number | null; sealed: boolean };
+  const buildTrack = (pick: (c: MorningCompanion) => Array<{ key: string; sig: string; updatedMs: number | null }>) => {
+    const map = new Map<string, PriorTrack>();
+    for (const prev of sortedPrev) {
+      const dayMs = Date.parse(`${prev.date}T08:00:00+08:00`);
+      const seenAtMs = Number.isFinite(dayMs) ? dayMs : Date.parse(prev.finalizedAt);
+      for (const e of pick(prev)) {
+        const cur = map.get(e.key);
+        if (!cur) map.set(e.key, { latestSig: e.sig, earliestSameSigMs: Number.isFinite(seenAtMs) ? seenAtMs : null, earliestUpdatedMs: e.updatedMs, sealed: false });
+        else if (!cur.sealed) {
+          if (cur.latestSig !== e.sig) cur.sealed = true;
+          else {
+            if (Number.isFinite(seenAtMs) && (cur.earliestSameSigMs === null || seenAtMs < cur.earliestSameSigMs)) cur.earliestSameSigMs = seenAtMs;
+            if (e.updatedMs !== null && (cur.earliestUpdatedMs === null || e.updatedMs < cur.earliestUpdatedMs)) cur.earliestUpdatedMs = e.updatedMs;
+          }
+        }
+      }
+    }
+    return map;
+  };
+  const prevDecisions = buildTrack((c) => c.featuredDecisions.map((d) => ({ key: d.decisionId, sig: itemVersionSignature(d), updatedMs: extractItemUpdatedMs(d) })));
+  const prevHighlights = buildTrack((c) => c.highlights.map((h) => ({ key: h.id, sig: itemVersionSignature(h), updatedMs: extractItemUpdatedMs(h) })));
+  const evaluate = <T extends { updatedAt?: string; versionTag?: string; staleArchived?: boolean; locator?: { artifactVersion?: string; artifactSha256?: string; artifactMtimeMs?: number } }>(
+    item: T, key: string, priorMap: Map<string, PriorTrack>,
+  ): T => {
+    const sig = itemVersionSignature(item);
+    const prior = priorMap.get(key);
+    if (prior && sig !== prior.latestSig && (sig !== "||" || prior.latestSig !== "||")) return { ...item, staleArchived: false };
+    if (item.staleArchived === true) return item;
+    const itemMs = extractItemUpdatedMs(item) ?? (prior && prior.latestSig === sig ? (prior.earliestUpdatedMs ?? prior.earliestSameSigMs) : null);
+    return { ...item, staleArchived: itemMs !== null && refMs - itemMs >= thresholdMs };
+  };
+  return {
+    ...companion,
+    featuredDecisions: companion.featuredDecisions.map((d) => evaluate(d, d.decisionId, prevDecisions)),
+    highlights: companion.highlights.map((h) => evaluate(h, h.id, prevHighlights)),
+  };
 }

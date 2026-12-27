@@ -14,7 +14,14 @@ import { hasPendingBackgroundOrSubagentWork, restorePreRestrictedPermissionIfRea
 import { recordTurn, turnPrice } from "../usage/turnLedger";
 import { flushTurnOutput, resetTurnStreamingOutput } from "./replayProjector";
 import { clearThreadCommandWait, syncThreadBackgroundWait } from "./threadStatusProjector";
-import type { EngineHost, Item, Session, Turn } from "./types";
+import {
+  buildTurnCallerIdentity,
+  syncTurnIdentityBestEffort,
+  type EngineHost,
+  type Item,
+  type Session,
+  type Turn,
+} from "./types";
 
 const DEFAULT_ASYNC_CONTINUATION_SETTLE_MS = 1500;
 const DEFAULT_ASYNC_CONTINUATION_MAX_IDLE_MS = 30_000;
@@ -154,9 +161,15 @@ export function maybeStartAsyncContinuation(
       ? (s as Session & { lastRoomLedger?: RoomLedgerTag }).lastRoomLedger
       : undefined;
   const inheritedRestricted = s.lastRestrictedContext;
+  const inheritedCreationSource =
+    s.lastCreationSource ?? (thread.originKind === "room" ? "room" : undefined);
+  const turnRunId = inheritedRestricted?.runId ?? randomUUID();
+  const turnId = randomUUID();
+  const turnIdentity = buildTurnCallerIdentity(host, thread, turnId, turnRunId, inheritedCreationSource);
   const turn: AsyncContinuationTurn = {
-    runId: inheritedRestricted?.runId ?? randomUUID(),
-    turnId: randomUUID(),
+    runId: turnRunId,
+    turnId,
+    turnIdentity,
     callIds: new Set(),
     prompt: "",
     asyncContinuation: true,
@@ -190,6 +203,21 @@ export function maybeStartAsyncContinuation(
   };
   s.turn = turn;
   activeContinuations.set(s, state);
+  const mountedHubUrl = s.mountedManagedHubUrl;
+  void syncTurnIdentityBestEffort(host, turnIdentity, id, turnId, mountedHubUrl).then((identitySynced) => {
+    if (identitySynced || turnIdentity.role === "main") return;
+    if (host.sessions.get(id) !== s || s.turn !== turn || s.closing) return;
+    console.warn(
+      `[asyncContinuation] 受管 Syn Hub 轮次身份登记失败，已中止后台轮次以防越权 (thread=${id}, turn=${turnId}, role=${turnIdentity.role})`,
+    );
+    if (s.sid && !(s.rpc instanceof ClaudeCliRunner)) {
+      s.rpc.send({ method: "session/cancel", params: { sessionId: s.sid } });
+    }
+    finalizeAsyncContinuation(host, id, { reason: "cancelled" });
+    void host.cancel(id, false).catch((err) => {
+      console.warn("[asyncContinuation] cancel after turn identity sync failure failed:", id, err);
+    });
+  });
   if (inheritedRestricted && !s.closing && s.sid && !(s.rpc instanceof ClaudeCliRunner)) {
     void ensureStrictHostControlledPermission(host, id, s, entry).catch((err) => {
       console.warn("[asyncContinuation] re-verify strict host control failed:", id, err);
@@ -322,7 +350,11 @@ export function finalizeAsyncContinuation(
       host.item({ ...turn.assistant, status: finalStatus, durationMs: Date.now() - turn.start });
       if (turn.createdBy !== "harness_closeout_auto") host.db.update(id, { lastActivityAt: now() });
     }
-    if (s.turn === turn) s.turn = undefined;
+    if (s.turn === turn) {
+      const mountedHubUrl = s.mountedManagedHubUrl;
+      s.turn = undefined;
+      void syncTurnIdentityBestEffort(host, null, id, turn.turnId, mountedHubUrl);
+    }
   }
 
   if (opts.reason === "idle") {

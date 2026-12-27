@@ -301,12 +301,34 @@ describe("v0.2.7 S2-A kernel, alerts, trash, bots & tray deliverables", () => {
     expect(promptText).toContain("更新后配方：保持严格验收");
     expect(promptText).toContain("林先生");
 
-    // Delete bot -> unbinds and preserves bound thread as readable history
+    // [旧预期：绑定普通项目的普通自定义助手误被锁 409 不可删 → 新预期：仅专属项目助手受 409 保护，普通自定义助手即使绑定普通项目也可正常删除，旧线程置 botId=null, archived=true, rolloverRetired=true 且保留原对话可读 → 依据：第 1 批交付项 6 Bug 3]
     await f.client.deleteBot(bot.botId);
     expect((await f.client.listBots()).some((b) => b.botId === bot.botId)).toBe(false);
-    const preserved = (await f.client.snapshot()).threads.find((t) => t.threadId === sent.thread.threadId);
-    expect(preserved).toBeDefined();
-    expect(preserved?.botId).toBeNull();
+    const preservedBoundDetail = await f.client.getThreadDetail(sent.thread.threadId);
+    expect(preservedBoundDetail.thread.botId).toBeNull();
+    expect(preservedBoundDetail.thread.archived).toBe(true);
+    expect(preservedBoundDetail.thread.rolloverRetired).toBe(true);
+    expect(preservedBoundDetail.items.some((i) => i.type === "user" && i.text.includes("检查项目状态"))).toBe(true);
+
+    // Standalone user-created bot (no non-system project binding) can be deleted, retiring its thread while keeping transcript readable
+    const customBot = await f.client.createBot({
+      name: "普通自建可删助手",
+      mode: "persistent",
+      entryId: "mock",
+      recipeContent: "普通自建配方",
+    });
+    const customSent = await f.client.sendBotMessage(customBot.botId, {
+      requestId: randomUUID(),
+      text: "自建助手留档问题",
+    });
+    await f.done(customSent.thread.threadId);
+    await f.client.deleteBot(customBot.botId);
+    expect((await f.client.listBots()).some((b) => b.botId === customBot.botId)).toBe(false);
+    const preservedDetail = await f.client.getThreadDetail(customSent.thread.threadId);
+    expect(preservedDetail.thread.botId).toBeNull();
+    expect(preservedDetail.thread.archived).toBe(true);
+    expect(preservedDetail.thread.rolloverRetired).toBe(true);
+    expect(preservedDetail.items.some((i) => i.type === "user" && i.text.includes("自建助手留档问题"))).toBe(true);
   });
 
   it("F-058, F-060, F-098: icons/tray template valid, multi-node tray fallback preserves Mac counts, KernelSnapshot includes workflows, and runStartedAt/observedAt emitted", async () => {

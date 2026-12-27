@@ -746,19 +746,30 @@ describe("Wave 2A · A2 同一句「可以」跨 7 通道真接缝与防伪造�
     // 2. 真实 HTTP 两跳端到端真接缝：
     //    持 remote token + 恶意伪造 x-syn-desktop-ui: 1 → POST /api/capabilities/{send_message,steer_thread}/invoke
     //    → 内部转发到 /api/threads/:id/{messages,steer} → 落盘到真实 TranscriptStore
+    // [旧预期：夹具经 /api/capabilities/issue_token/invoke 签发测试 token → 新预期：issue_token 禁止经 capability 转发（403），改为直调 /api/tokens/issue 并保留反向 403 断言 → 依据：W1-D 本人专属动作护栏]
     const desktopToken = randomUUID();
     const f = await fixture({ authToken: desktopToken });
-    const issueRes = await fetch(`${f.url}/api/capabilities/issue_token/invoke`, {
+    const capIssueRes = await fetch(`${f.url}/api/capabilities/issue_token/invoke`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${desktopToken}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ input: { caller: "remote", label: "p0c-remote-test" } }),
+      body: JSON.stringify({ input: { caller: "remote", label: "p0c-remote-blocked" } }),
+    });
+    expect(capIssueRes.status).toBe(403);
+
+    const issueRes = await fetch(`${f.url}/api/tokens/issue`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${desktopToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ caller: "remote", label: "p0c-remote-test" }),
     });
     expect(issueRes.status).toBe(200);
-    const issuedPayload = (await issueRes.json()) as { result?: { token?: string } };
-    const remoteToken = issuedPayload.result?.token;
+    const issuedPayload = (await issueRes.json()) as { token?: string };
+    const remoteToken = issuedPayload.token;
     expect(remoteToken).toBeTruthy();
 
     const realThread = await f.thread();

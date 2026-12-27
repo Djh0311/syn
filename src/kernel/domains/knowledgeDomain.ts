@@ -11,6 +11,7 @@ import type { AcpEngine } from "../acpEngine";
 import type { Entry } from "../acpEntries";
 import type { AuditStore } from "../auditStore";
 import { isReadOnlyMachine, isRenewalSyncOwner, loadKernelNodes, loadRuntimeSettings } from "../config";
+import { isProjectRecordArchived } from "../projectLifecycle";
 import { httpError, now, type IndexDb } from "../db";
 import type { EventBus } from "../eventBus";
 import type { JobQueue } from "../jobQueue";
@@ -230,15 +231,8 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
         }
       }
     }
-    const listActiveProjects = (): P.ProjectRecord[] => {
-      let archivedProjects: Record<string, unknown> = {};
-      try {
-        archivedProjects = deps.getEngine?.()?.meta?.read?.().archivedProjects ?? {};
-      } catch (err) {
-        console.warn("[workflows] 读取 conversationMeta.archivedProjects 失败，降级按 project.archived 过滤:", err);
-      }
-      return db.projects().filter((p) => !p.archived && !archivedProjects[p.projectId]);
-    };
+    const listActiveProjects = (): P.ProjectRecord[] =>
+      db.projects().filter((p) => !isProjectRecordArchived(p));
     workflows ??= new WorkflowStore(memory, listActiveProjects);
     renewals ??= new RenewalStore(memory);
   }

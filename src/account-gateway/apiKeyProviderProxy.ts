@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { StoredApiKeySecretEntry } from "../infra/gateway/credentialBundleOwner";
 import { isRow, type Row } from "../infra/gateway/storage";
 import {
+  API_KEY_PAID_CONSENT_REQUIRED,
   ApiKeyGroupPolicy,
   ApiKeyProviderFetchModelsResult,
   ApiKeyProviderModel,
@@ -44,6 +45,12 @@ import {
 import { maskAccountSecrets } from "./accountVault";
 import { apiKeyUsageCorrelation, apiKeyUsageReceipt, collectHeaderCredentialSecrets, maskProviderText, startApiKeyUsageAttempt } from "./apiKeyUsageAttempts";
 export { maskProviderText };
+import {
+  assertCandidatePaidAllowed,
+  parseManualApiKeySelectionHeader,
+  type CandidateBillingPolicyResult,
+  type ManualSelectedApiKeyTarget,
+} from "./paidBillingGate";
 import { publicReceiptId, upstreamHeaderReceiptIds, usageReceiptFields } from "./usageReceipts";
 import { createApiKeyStreamRedactionGate } from "./apiKeyStreamRedactionGate";
 import { extractBodyExplicitEffort, type NativeProtocolMatch } from "./lenny/nativeProtocol";
@@ -267,6 +274,8 @@ export async function forwardApiKeyChatCompletionWithStore(
     timeoutMs?: number;
     firstChunkMs?: number;
     streamIdleMs?: number;
+    explicitPaidConsent?: boolean;
+    manualSelectedTarget?: ManualSelectedApiKeyTarget;
     logUsage?: (record: Row) => void;
   },
 ): Promise<boolean> {
@@ -413,6 +422,16 @@ export async function forwardApiKeyChatCompletionWithStore(
         return out;
       })();
 
+  const manualSelectedTarget =
+    parsedModel.providerId === PURE_LABOR_POOL_PROVIDER_ID
+      ? undefined
+      : (params.manualSelectedTarget ?? parseManualApiKeySelectionHeader(req));
+  const preferredKeyId =
+    manualSelectedTarget?.keyId &&
+    manualSelectedTarget.providerId.trim().toLowerCase() === parsedModel.providerId
+      ? manualSelectedTarget.keyId
+      : undefined;
+
   const groupPolicies = store.getGroupPolicies?.(dataDir);
   const plan = resolveApiKeyExecutionPlan({
     dataDir,
@@ -421,6 +440,7 @@ export async function forwardApiKeyChatCompletionWithStore(
     providers: allProviders,
     secretEntriesByProvider,
     ...(groupPolicies ? { groupPolicies } : {}),
+    ...(preferredKeyId ? { preferredKeyId } : {}),
   });
 
   if (!plan.ok) {
@@ -510,6 +530,8 @@ export async function forwardApiKeyChatCompletionWithStore(
   let finalUsage: ApiKeyStreamObservedUsage | null = null;
   let finalReceiptId: string | undefined;
   let lastCandidate: ApiKeyExecutionCandidate = plan.candidates[0];
+  let lastObservedCandidate: ApiKeyExecutionCandidate | undefined;
+  let paidBlockedError: { message: string; candidate: ApiKeyExecutionCandidate } | undefined;
   let lastUpstreamFailure:
     | {
         status: number;
@@ -569,7 +591,30 @@ export async function forwardApiKeyChatCompletionWithStore(
         continue;
       }
 
+      let billingDecision: CandidateBillingPolicyResult;
+      try {
+        billingDecision = assertCandidatePaidAllowed({
+          provider: candidate.provider,
+          upstreamModelId: candidate.upstreamModelId,
+          apiKey: candidate.apiKey,
+          keyId: candidate.keyId,
+          ...(params.explicitPaidConsent === true ? { explicitPaidConsent: true } : {}),
+          ...(manualSelectedTarget ? { manualSelectedTarget } : {}),
+          isFallbackCandidate: idx > 0 || candidate.isPoolFailover,
+          isAutoRouted: Boolean(
+            plan.isVirtualPoolRequest || plan.isAutoCascade || candidate.isPoolFailover,
+          ),
+        });
+      } catch (paidErr) {
+        const msg = paidErr instanceof Error ? paidErr.message : "未获显式付费许可，已拦截按量付费请求";
+        paidBlockedError = { message: msg, candidate };
+        if (idx < plan.candidates.length - 1) {
+          continue;
+        }
+        break;
+      }
       lastCandidate = candidate;
+
       attempts += 1;
       let usageAttempt: Row | undefined;
       let activeObserver: ReturnType<typeof createApiKeyStreamObserver> | undefined;
@@ -620,8 +665,9 @@ export async function forwardApiKeyChatCompletionWithStore(
           : baseOutgoingBody;
         const endpointPath = isResponsesWire ? "/responses" : "/chat/completions";
 
-        usageAttempt = { ...startApiKeyUsageAttempt(candidate, correlation), effort: extractBodyExplicitEffort(outgoingBody) };
+        usageAttempt = { ...startApiKeyUsageAttempt(candidate, correlation, billingDecision), effort: extractBodyExplicitEffort(outgoingBody) };
         upstreamAttempts.push(usageAttempt);
+        lastObservedCandidate = candidate;
         const upstream = await Promise.race([
           interrupted,
           fetchFn(`${baseUrl}${endpointPath}`, {
@@ -1050,6 +1096,16 @@ export async function forwardApiKeyChatCompletionWithStore(
       return true;
     }
 
+    if (!lastObservedCandidate && paidBlockedError) {
+      lastCandidate = paidBlockedError.candidate;
+      finalStatus = 403;
+      finalComplete = false;
+      finalErrorCode = API_KEY_PAID_CONSENT_REQUIRED;
+      finalErrorMsg = paidBlockedError.message;
+      sendError(403, API_KEY_PAID_CONSENT_REQUIRED, paidBlockedError.message, "gateway");
+      return true;
+    }
+
     if (plan.isPureLaborTarget) {
       const exhausted = formatPureLaborExhaustedError({
         requestedModel: params.requestedModel,
@@ -1088,15 +1144,18 @@ export async function forwardApiKeyChatCompletionWithStore(
     return true;
   } finally {
     res.off("close", onClose);
+    const attributedCandidate = lastObservedCandidate ?? lastCandidate;
     const attemptedSummary = committedCascade.attemptedSummary ?? buildAttemptedSummary(attemptRecords);
     const why =
-      finalErrorCode === "pure_labor_exhausted"
-        ? "pure-labor-exhausted"
+      finalErrorCode === API_KEY_PAID_CONSENT_REQUIRED
+        ? "paid-consent-required"
+        : finalErrorCode === "pure_labor_exhausted"
+          ? "pure-labor-exhausted"
         : committedCascade.cascadedFrom
           ? "apikey-pure-labor-cascade"
           : plan.isVirtualPoolRequest
             ? "apikey-pure-labor-pool"
-            : lastCandidate.isPoolFailover || attempts > 1
+            : attributedCandidate.isPoolFailover || attempts > 1
               ? "apikey-pool-failover"
               : "apikey-provider-direct";
     logUsage({
@@ -1104,19 +1163,19 @@ export async function forwardApiKeyChatCompletionWithStore(
       callId,
       ...(turnId ? { turnId } : {}),
       model: params.requestedModel,
-      upstreamModel: lastCandidate.upstreamModelId,
-      provider: `apikey:${lastCandidate.provider.providerId}`,
+      upstreamModel: attributedCandidate.upstreamModelId,
+      provider: `apikey:${attributedCandidate.provider.providerId}`,
       status: finalStatus,
       complete: finalComplete,
       ...apiKeyUsageReceipt(upstreamAttempts, finalUsage, finalReceiptId),
       ...(finalErrorCode ? { errorCode: finalErrorCode } : {}),
       ...(finalErrorMsg ? { error: finalErrorMsg } : {}),
-      ...(lastCandidate.keyHint ? { keyHint: lastCandidate.keyHint } : {}),
+      ...(attributedCandidate.keyHint ? { keyHint: attributedCandidate.keyHint } : {}),
       ...(committedCascade.cascadedFrom ? { cascadedFrom: committedCascade.cascadedFrom } : {}),
       ...(committedCascade.cascadeReason ? { cascadeReason: committedCascade.cascadeReason } : {}),
       ...(attemptedSummary ? { attemptedSummary } : {}),
       attempts,
-      account: lastCandidate.provider.displayName,
+      account: attributedCandidate.provider.displayName,
       why,
       durationMs: Date.now() - started,
     });

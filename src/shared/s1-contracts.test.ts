@@ -198,10 +198,12 @@ describe("S1-0 L0 Contracts & Redaction Split", () => {
       pricingMissing: true,
     });
 
+    // [旧预期：cursor 为 plugin(75m) → 新预期：Batch 3 切原生后 cursor 为 native(45m)，warp 保持 plugin(75m) → 依据：Delivery 4]
     expect(NATIVE_QUOTA_STALE_MS).toBe(45 * 60_000);
     expect(PLUGIN_QUOTA_STALE_MS).toBe(75 * 60_000);
     expect(getProviderFreshnessBudgetMs("agy")).toBe(45 * 60_000);
-    expect(getProviderFreshnessBudgetMs("cursor")).toBe(75 * 60_000);
+    expect(getProviderFreshnessBudgetMs("cursor")).toBe(45 * 60_000);
+    expect(getProviderFreshnessBudgetMs("warp")).toBe(75 * 60_000);
     expect(AGY_OAUTH_SCOPES).toContain("https://www.googleapis.com/auth/cclog");
     expect(isNonRotatingExternalClient("cursor")).toBe(true);
     expect(isNonRotatingExternalClient("warp")).toBe(true);
@@ -209,8 +211,8 @@ describe("S1-0 L0 Contracts & Redaction Split", () => {
     expect(isSingleMachineResidentProvider("cursor")).toBe(true);
     expect(isQuotaTimestampStale(new Date(1_000_000).toISOString(), "agy", 1_000_000 + 40 * 60_000)).toBe(false);
     expect(isQuotaTimestampStale(new Date(1_000_000).toISOString(), "agy", 1_000_000 + 46 * 60_000)).toBe(true);
-    expect(isQuotaTimestampStale(new Date(1_000_000).toISOString(), "cursor", 1_000_000 + 70 * 60_000)).toBe(false);
-    expect(isQuotaTimestampStale(new Date(1_000_000).toISOString(), "cursor", 1_000_000 + 76 * 60_000)).toBe(true);
+    expect(isQuotaTimestampStale(new Date(1_000_000).toISOString(), "warp", 1_000_000 + 70 * 60_000)).toBe(false);
+    expect(isQuotaTimestampStale(new Date(1_000_000).toISOString(), "warp", 1_000_000 + 76 * 60_000)).toBe(true);
 
     const unified = {
       defaultScheduleEntryId: "codex",

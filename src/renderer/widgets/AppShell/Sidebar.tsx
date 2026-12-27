@@ -1,4 +1,5 @@
 import { ProjectSettingsPopover } from "../ProjectSettingsPopover";
+import { isBotOwnedThread } from "../../../shared/contracts/botLifecycle";
 import type { ProjectRecord, ThreadRecord } from "../../../shared/protocol";
 import { sidebarModelDefaults } from "./sidebarModelDefaults";
 import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEventHandler, type ReactNode } from "react";
@@ -42,7 +43,7 @@ import {
   SidebarThreadContextMenu,
   type SidebarContextMenuState,
 } from "./SidebarThreadMenu";
-import { collectProjectBotPlaceholders, mergeAndSortProjectItems } from "./SidebarProjectBotRow";
+import { collectProjectBotPlaceholders, dedupeActiveBotThreads, mergeAndSortProjectItems } from "./SidebarProjectBotRow";
 import { CompactThreadStrip } from "./CompactThreadStrip";
 import { compareProjectThreadRows, compareRecentThreadRows, filterRecentSidebarRows } from "./sidebarThreadOrder";
 import {
@@ -190,7 +191,7 @@ function collectOptimisticDescendantIds(
 ): string[] {
   if (!threads?.length) return [];
   const root = threads.find((t) => t.threadId === rootId);
-  if (root && (root.originKind === "bot" || Boolean(root.botId))) return [];
+  if (root && isBotOwnedThread(root)) return [];
   const visited = new Set<string>([rootId]);
   const queue = [rootId];
   const descendants: string[] = [];
@@ -198,7 +199,7 @@ function collectOptimisticDescendantIds(
     const current = queue.shift()!;
     for (const candidate of threads) {
       if (visited.has(candidate.threadId)) continue;
-      if (candidate.archived || candidate.originKind === "bot" || Boolean(candidate.botId)) continue;
+      if (candidate.archived || isBotOwnedThread(candidate)) continue;
       if (candidate.parentThreadId !== current) continue;
       visited.add(candidate.threadId);
       descendants.push(candidate.threadId);
@@ -670,7 +671,7 @@ export function Sidebar({
       for (const approval of snap.pendingApprovals ?? []) pendingApprovalThreadIds.add(approval.threadId);
       const rowsByProject = new Map<string, PreparedSidebarRow[]>();
       const allThreadsByProject = new Map<string, ThreadRecord[]>();
-      for (const t of snap.threads) {
+      for (const t of dedupeActiveBotThreads(snap.threads, snap.bots)) {
         let projThreads = allThreadsByProject.get(t.projectId);
         if (!projThreads) {
           projThreads = [];
@@ -1116,8 +1117,8 @@ export function Sidebar({
           const menuOnline = menuNode?.status === "online";
           const menuUnread = uiMeta[contextMenu.nodeId]?.[liveThread.threadId]?.unread === true;
           const menuProject = menuNode?.snapshot?.projects.find((p) => p.projectId === liveThread.projectId);
-          const isSystemThread = Boolean(menuProject?.isSystem && !liveThread.botId && liveThread.originKind !== "bot");
-          const canDeleteThread = !liveThread.botId && !isSystemThread;
+          const isSystemThread = Boolean(menuProject?.isSystem && !isBotOwnedThread(liveThread));
+          const canDeleteThread = !isBotOwnedThread(liveThread) && !isSystemThread;
           return (
             <SidebarThreadContextMenu
               contextMenu={{ ...contextMenu, thread: liveThread }}

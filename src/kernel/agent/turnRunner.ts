@@ -29,6 +29,7 @@ import {
   collectReferencedThreads,
 } from "./sensitiveReferenceGuard";
 import { httpError, now } from "../db";
+import { assertProjectRunnable } from "../projectLifecycle";
 import {
   MAX_ASSISTANT_TURN_IMAGE_BYTES,
   MAX_ASSISTANT_TURN_IMAGES,
@@ -78,13 +79,10 @@ import {
 } from "./sessionLifecycle";
 import { createInitialTurnState, transitionTurnState } from "./turnStateMachine";
 import { processQuestionToolUpdate, reconcileQuestionOnTurnFinalize } from "./agyQuestionExtractor";
-import { openingContext } from "./openingContext";
-import {
-  createOpeningDocsTurnTracker,
-  notifyOpeningDocsTurnActivity,
-  registerOpeningDocsActivityHook,
-} from "./openingDocsState";
+import { buildIsolatedProjectToolsOpeningPrefix, openingContext } from "./openingContext";
+import { createOpeningDocsTurnTracker, notifyOpeningDocsTurnActivity, registerOpeningDocsActivityHook } from "./openingDocsState";
 import { assertOfficialSelectionStable, captureOfficialAccounts } from "./officialAccounts";
+import { isDuplicateDevinSubagentUsageUpdate } from "./nativeAcpAuth";
 import { enableAutoResumeOnEngine, prepareAutoResumePendingRetry } from "./autoResumeOrchestrator";
 import {
   isReadOnlyOrPlanMode,
@@ -94,27 +92,17 @@ import {
 } from "../harness/closeoutEvaluator";
 import { beginTurnAttribution, finishTurnAttribution, handleToolCallAttribution } from "./workspaceAttribution";
 import {
-  MAX_PROMPT_RPC_MS,
-  MAX_REPLAY_TEXT_BYTES,
-  captureTurnUsage,
-  clipToolInput,
-  isHarnessRestrictedCreatedBy,
-  isStickyAgyEntry,
-  safePublicText,
-  toolMayHaveSideEffect,
-  type EngineHost,
-  type InternalResult,
-  type Item,
-  type LaunchOptions,
-  type Session,
-  type Turn,
-  type TurnRequest,
+  MAX_PROMPT_RPC_MS, MAX_REPLAY_TEXT_BYTES, assertTurnIdentitySynced, buildTurnCallerIdentity, captureTurnUsage,
+  clipToolInput, isHarnessRestrictedCreatedBy, isStickyAgyEntry, resolveLockedManualSelectedTarget, safePublicText,
+  syncTurnIdentityBestEffort, toolMayHaveSideEffect,
+  type EngineHost, type InternalResult, type Item, type LaunchOptions, type Session, type Turn, type TurnRequest,
 } from "./types";
 
 const usageCount = z.number().int().nonnegative().nullable();
 export { claudeRouteAttribution, devinRouteAttribution, enableAutoResumeOnEngine };
 
 function checkedEntry(host: EngineHost, thread: ThreadRecord, req: QueueMessageRequest) {
+  assertProjectRunnable(host.db, thread.projectId, undefined, "继续对话");
   if ((thread.originKind === "bot" || thread.originKind === "room") && thread.botId) host.checkBotExecution?.(thread.botId);
   const entry = host.lookup(req.entryId ?? thread.entryId);
   assertOfficialSelectionStable(host, entry.id, thread.threadId);
@@ -228,7 +216,7 @@ export function dispatchTurn(host: EngineHost, id: string, req: TurnRequest, run
 export function sendMessage(
   host: EngineHost,
   id: string,
-  input: QueueMessageRequest & { hidden?: boolean },
+  input: QueueMessageRequest & { hidden?: boolean; canAuthorize?: boolean },
   allowQueue = false,
   interruptedTask?: string,
   trace?: TraceContext,
@@ -356,7 +344,7 @@ async function applyQueueMutation(host: EngineHost, id: string, mutation: QueueM
   return queuedMessages(host, id);
 }
 
-export async function steerMessage(host: EngineHost, id: string, input: QueueMessageRequest, trace?: TraceContext, promoting = false) {
+export async function steerMessage(host: EngineHost, id: string, input: QueueMessageRequest & { canAuthorize?: boolean }, trace?: TraceContext, promoting = false) {
   host.preflightCwd(id);
   const s = host.sessions.get(id);
   const hasActiveTask = Boolean(s?.task);
@@ -602,6 +590,7 @@ export function handleIncomingRpcMessage(host: EngineHost, id: string, s: Sessio
   }
   if (turn?.replay && handleTurnReplayUpdate(s, turn, u)) return;
   if (u.sessionUpdate === "usage_update") {
+    if (isDuplicateDevinSubagentUsageUpdate(u)) return;
     const used = usageCount.safeParse(u.used ?? null);
     const size = usageCount.safeParse(u.size ?? null);
     if (!used.success || !size.success) return;
@@ -807,8 +796,10 @@ async function executeTurn(
       (s.rpc instanceof PureLaborSession ? splitLegacyModelEffort(thread.modelId ?? entry.defaultModelId ?? "").effort : undefined);
     let requestedEffort = typeof requestedEffortRaw === "string" && requestedEffortRaw.trim() ? requestedEffortRaw.trim() : undefined;
     const activeModelCheck = thread.modelId ?? (s.sid ? s.model : undefined) ?? entry.defaultModelId;
-    const turnGuard = buildThreadGuardOptions(host, thread, requestedEffort);
-    if (activeModelCheck) assertEntryModelEnabled(entry, activeModelCheck, turnGuard);
+    const turnGuard = buildThreadGuardOptions(host, thread, requestedEffort, undefined, {
+      creationSource: opts.creationSource,
+    });
+    assertEntryModelEnabled(entry, activeModelCheck ?? null, turnGuard);
     const isolated = s.rpc instanceof PureLaborSession;
     if (isolated && (internal || isHarnessRestrictedCreatedBy(opts.createdBy))) {
       throw httpError(403, "此操作需要授权的常规入口");
@@ -817,7 +808,11 @@ async function executeTurn(
       const preflight = await resolveManagedModelStep(host, entry.id, thread.modelId, s.model, requestedEffort, thread.modelId, entry, turnGuard);
       requestedEffort = preflight.requestedEffort;
     }
-    if (s.rpc instanceof PureLaborSession) s.rpc.setResolvedEffort(requestedEffort);
+    const lockedManualTarget = resolveLockedManualSelectedTarget(host, thread, opts, internal);
+    if (s.rpc instanceof PureLaborSession) {
+      s.rpc.setResolvedEffort(requestedEffort);
+      s.rpc.setManualSelectedTarget(lockedManualTarget);
+    }
     const connected = await ensureSessionConnected(host, probeFlights, id, thread, entry, s, text, fresh, opts, internal, loading);
     loading = connected.loading;
     newAcpSession = connected.newAcpSession;
@@ -829,7 +824,7 @@ async function executeTurn(
       s.model = thread.modelId ?? entry.defaultModelId;
       s.effort = requestedEffort;
     } else {
-      await negotiateTurnModelAndEffort(host, probeFlights, id, thread, entry, s, requestedEffort);
+      await negotiateTurnModelAndEffort(host, probeFlights, id, thread, entry, s, requestedEffort, turnGuard);
     }
     const restrictedWriteScope = !internal && isHarnessRestrictedCreatedBy(opts.createdBy) ? ("harness_docs_only" as const) : undefined;
     const skipUncontrolledCloseout = !isolated && await prepareTurnPermissionControl({
@@ -841,7 +836,7 @@ async function executeTurn(
     }
     if (text && !s.closing && !skipUncontrolledCloseout) {
       try {
-        ({ status, failure, incomplete } = await runTurnPrompt(host, id, thread, entry, s, text, combinedTask, opts, internal, newAcpSession));
+        ({ status, failure, incomplete } = await runTurnPrompt(host, id, thread, entry, s, text, combinedTask, opts, internal, newAcpSession, lockedManualTarget));
       } finally {
         if (restrictedWriteScope && !s.closing && s.sid && !(s.rpc instanceof ClaudeCliRunner)) {
           await restorePreRestrictedPermissionIfReady(host, id, s, entry).catch((restoreErr) => {
@@ -892,6 +887,7 @@ async function runTurnPrompt(
   opts: LaunchOptions,
   internal: InternalResult | undefined,
   newAcpSession: boolean,
+  manualSelectedTarget?: import("../../shared/contracts/paidBillingPolicy").ManualSelectedApiKeyTarget,
 ): Promise<{ status: Item<"assistant">["status"]; failure?: unknown; incomplete?: string }> {
   let status: Item<"assistant">["status"] = "completed";
   let failure: unknown;
@@ -909,7 +905,8 @@ async function runTurnPrompt(
   }
   const isolated = s.rpc instanceof PureLaborSession;
   const { context, switchBootstrap, startup, openingSent, harnessOpening, prefixParts } = isolated
-    ? { openingSent: { whoami: false, agentsMd: false }, prefixParts: [] as string[] } : await openingContext(host, thread, entry, Boolean(agentCommand || internal));
+    ? { openingSent: { whoami: false, agentsMd: false }, prefixParts: buildIsolatedProjectToolsOpeningPrefix(host, thread, s.rpc, Boolean(agentCommand || internal)) }
+    : await openingContext(host, thread, entry, Boolean(agentCommand || internal));
   const openingTracker = createOpeningDocsTurnTracker(host, id, openingSent);
   const hasObservedTurnActivity = () =>
     Boolean(s.turn && (s.turn.hasActivity || s.turn.tools.size > 0 || assistantHasContent(s.turn.assistant)));
@@ -935,15 +932,19 @@ async function runTurnPrompt(
   else delete (s as Session & { lastRoomLedger?: RoomLedgerTag }).lastRoomLedger;
   const restrictedWriteScope = !internal && isHarnessRestrictedCreatedBy(opts.createdBy) ? ("harness_docs_only" as const) : undefined;
   const turnRunId = opts.runId ?? randomUUID();
+  const turnId = randomUUID();
+  const turnIdentity = buildTurnCallerIdentity(host, thread, turnId, turnRunId, opts.creationSource);
+  if (!internal) { s.lastCreationSource = opts.creationSource; if (!restrictedWriteScope) delete s.lastRestrictedContext; }
   if (restrictedWriteScope) s.lastRestrictedContext = { scope: restrictedWriteScope, createdBy: opts.createdBy, runId: turnRunId };
-  else if (!internal) delete s.lastRestrictedContext;
   s.turn = {
     officialAccounts,
     ...(roomLedger ? { roomLedger } : {}),
     ...(restrictedWriteScope ? { restrictedWriteScope } : {}),
     ...(opts.createdBy ? { createdBy: opts.createdBy } : {}),
     runId: turnRunId,
-    turnId: randomUUID(),
+    turnId,
+    turnIdentity,
+    ...(manualSelectedTarget ? { manualSelectedTarget } : {}),
     parentCallId: opts.retryOf?.callId ?? opts.resume?.failedCallId,
     parentTurnId: opts.retryOf?.turnId ?? opts.resume?.failedTurnId,
     callIds: new Set(),
@@ -1004,6 +1005,9 @@ async function runTurnPrompt(
   const plain = { sessionId: s.sid, prompt: [{ type: "text", text }], _meta: buildPromptMeta(promptCallId) };
   let result: RpcData;
   openingTracker.markAttempted();
+  const activeTurnIdentity = s.turn.turnIdentity ?? turnIdentity;
+  s.turn.turnIdentity = activeTurnIdentity;
+  await assertTurnIdentitySynced(host, activeTurnIdentity, thread.threadId, turnId, s.mountedManagedHubUrl);
   try {
     result = await s.rpc.call("session/prompt", { ...plain, prompt: [...plain.prompt, ...images] }, internal?.timeoutMs ?? MAX_PROMPT_RPC_MS);
   } catch (error) {
@@ -1066,6 +1070,7 @@ function finalizeExecutedTurn(
   internal: InternalResult | undefined,
   state: { loading: boolean; status: Item<"assistant">["status"]; persistedNew: boolean; failure: unknown; incomplete: string | undefined },
 ) {
+  const mountedHubUrl = s.mountedManagedHubUrl;
   const { loading, status, persistedNew, failure, incomplete } = reconcileTurnOutcomeWithGateway(host, entry, s, state);
   finishTurnAttribution(id, host, s, s.turn);
   if (s.loadingHistory) {
@@ -1074,6 +1079,7 @@ function finalizeExecutedTurn(
   }
   if (host.sessions.get(id) !== s) {
     cleanupStagedSet(s.cwd, s.turn?.replay?.stagedImages);
+    if (s.turn && !host.sessions.has(id)) void syncTurnIdentityBestEffort(host, null, id, s.turn.turnId, mountedHubUrl);
     return;
   }
   const cancelling = s.turnStateRef?.current.phase === "cancelling" || s.closing;
@@ -1123,6 +1129,7 @@ function finalizeExecutedTurn(
     }
     if (internal) {
       s.turn = undefined;
+      void syncTurnIdentityBestEffort(host, null, id, capturedTurn.turnId, mountedHubUrl);
       if (failure) { internal.error = String((failure as NodeJS.ErrnoException).code ?? "internal"); host.sessions.delete(id); }
       return;
     }
@@ -1155,7 +1162,9 @@ function finalizeExecutedTurn(
     } else if ((s.closing && status !== "error") || status === "cancelled") {
       host.item({ type: "system_error", threadId: id, itemId: randomUUID(), createdAt: now(), message: "本轮已取消" });
     }
+    s.lastSettledRunId = capturedTurn.runId;
     s.turn = undefined;
+    void syncTurnIdentityBestEffort(host, null, id, capturedTurn.turnId, mountedHubUrl);
   } else if (s.closing && status !== "error" && text) {
     host.item({ type: "system_error", threadId: id, itemId: randomUUID(), createdAt: now(), message: "本轮已取消" });
   }

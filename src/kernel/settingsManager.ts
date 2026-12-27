@@ -1,4 +1,26 @@
 import { SafeSettingsPatch } from "../shared/protocol";
+import {
+  PRIMARY_WRITER_OFFLINE_MESSAGE,
+  UNIFIED_CONFIG_LOCAL_SETTINGS_KEYS,
+  UNIFIED_CONFIG_SHARED_SETTINGS_KEYS,
+  type UnifiedConfigCallerRole,
+  type UnifiedConfigDomains,
+  type UnifiedConfigLocalPatch,
+} from "../shared/contracts/unifiedConfig";
+import {
+  UnifiedConfigError,
+  applySharedSafeSettingsPatchToDomains,
+  commitUnifiedConfig,
+  getUnifiedConfigCacheStamp,
+  isUnifiedConfigInitialized,
+  projectSafeSettingsFromUnifiedConfig,
+  readCommittedUnifiedConfig,
+  readUnifiedConfigLocal,
+  splitSafeSettingsPatch,
+  updateUnifiedConfigLocal,
+  type SharedSafeSettingsKey,
+  type SharedSafeSettingsPatch,
+} from "../infra/config/unifiedConfigStore";
 import { withModuleFileLock } from "./moduleHost";
 import fs from "node:fs";
 import path from "node:path";
@@ -120,14 +142,124 @@ function hasUnknownNestedKeys(input: unknown): boolean {
   }
   return false;
 }
+export interface SettingsUnifiedConfigPrimaryState {
+  primaryWriterMachineId: string;
+  primaryWriterOnline: boolean;
+  primaryNode?: { baseUrl: string; token?: string; nodeId: string };
+}
+
+export interface SettingsMutationCallerOptions {
+  callerRole?: UnifiedConfigCallerRole;
+  headers?: Record<string, string | string[] | undefined>;
+}
+
+export interface SettingsUnifiedConfigOptions {
+  machineId?: string;
+  getPrimaryWriterState?: () => Promise<SettingsUnifiedConfigPrimaryState>;
+  forwardSharedMutation?: (
+    input: {
+      baseRev: number;
+      domains: Partial<UnifiedConfigDomains>;
+      summary?: string;
+    },
+    primaryNode?: { baseUrl: string; token?: string; nodeId: string },
+    callerOpts?: SettingsMutationCallerOptions,
+  ) => Promise<void>;
+}
+
+const SHARED_KEY_SET = new Set<string>(UNIFIED_CONFIG_SHARED_SETTINGS_KEYS);
+const LOCAL_KEY_SET = new Set<string>(UNIFIED_CONFIG_LOCAL_SETTINGS_KEYS);
+const snapshotSchema = z.object({
+  mode: z.literal("unified-config").optional(),
+  previous: document,
+  keys: z.array(z.union([SafeSettingsSchema.keyof(), z.literal("ops")])),
+  missing: z.boolean(),
+  afterHash: z.string(),
+  afterKeysHash: z.string().optional(),
+});
+
 export class SettingsManager {
+  private dataDir: string;
   private storage;
   private file;
   private readCache?: { stamp: string; value: Record<string, unknown> };
-  constructor(dataDir = defaultGovernanceDataDir()) {
+  private unifiedConfigOptions?: SettingsUnifiedConfigOptions;
+
+  constructor(dataDir = defaultGovernanceDataDir(), unifiedConfigOptions?: SettingsUnifiedConfigOptions) {
+    this.dataDir = path.resolve(dataDir);
     this.storage = createModuleStorage(dataDir, "settings");
     this.file = path.resolve(dataDir, "settings.json");
+    this.unifiedConfigOptions = unifiedConfigOptions;
   }
+
+  configureUnifiedConfig(options: SettingsUnifiedConfigOptions): void {
+    this.unifiedConfigOptions = options;
+  }
+
+  private shouldUseUnifiedConfig(): boolean {
+    return Boolean(this.unifiedConfigOptions) || isUnifiedConfigInitialized(this.dataDir);
+  }
+
+  private shouldUseUnifiedConfigForRestore(s: z.infer<typeof snapshotSchema>): boolean {
+    return !s.keys.includes("ops") && (s.mode === "unified-config" || this.shouldUseUnifiedConfig());
+  }
+
+  private resolvePrimaryWriterId(
+    committed: ReturnType<typeof readCommittedUnifiedConfig>,
+    fallbackMachineId: string,
+  ): string {
+    return (
+      committed.current?.primaryWriterMachineId ??
+      committed.domains["roles-and-preferences"].primaryWriterMachineId ??
+      fallbackMachineId
+    );
+  }
+
+  private assertWriteRoleAllowed(callerRole: UnifiedConfigCallerRole): void {
+    const committed = readCommittedUnifiedConfig(this.dataDir);
+    const allowedRoles = committed.domains.permissions.globalConfigWriteRoles ?? ["main"];
+    if (!allowedRoles.includes(callerRole)) {
+      throw new UnifiedConfigError(
+        "CONFIG_WRITE_ROLE_FORBIDDEN",
+        `角色 "${callerRole}" 无权修改全局统一配置，仅允许：${allowedRoles.join(", ")}`,
+        403,
+        { callerRole, allowedRoles },
+      );
+    }
+  }
+
+  private resolveMachineId(): string {
+    const explicit = this.unifiedConfigOptions?.machineId?.trim();
+    if (explicit) return explicit;
+    const machineFile = path.join(this.dataDir, "machine.json");
+    if (fs.existsSync(machineFile)) {
+      try {
+        const raw = fs.readFileSync(machineFile, "utf8");
+        const parsed = JSON.parse(raw) as { machineId?: unknown };
+        if (typeof parsed?.machineId === "string" && parsed.machineId.trim()) {
+          return parsed.machineId.trim();
+        }
+      } catch (err) {
+        console.warn("[SettingsManager] failed to read machine.json:", machineFile, err);
+      }
+    }
+    const committed = readCommittedUnifiedConfig(this.dataDir);
+    return committed.current?.primaryWriterMachineId ?? "local";
+  }
+
+  private validatePatch(input: unknown): SafeSettingsPatch {
+    if (hasUnknownNestedKeys(input)) throw fault(400, "Invalid settings patch");
+    const parsed = SafeSettingsSchema.safeParse(input);
+    if (!parsed.success) throw fault(400, "Invalid settings patch");
+    const patch = parsed.data;
+    if (patch.claudeThrottle !== undefined) {
+      patch.claudeThrottle = clampClaudeThrottle(patch.claudeThrottle);
+    }
+    if (JSON.stringify(patch) !== JSON.stringify(view(patch))) throw fault(400, "Sensitive settings value");
+    if (patch.kbDir) checkPath(patch.kbDir);
+    return patch;
+  }
+
   private fileStamp(): string {
     try {
       const st = fs.lstatSync(this.file, { throwIfNoEntry: false });
@@ -159,14 +291,40 @@ export class SettingsManager {
       throw error;
     }
   }
-  read() {
+  /** Legacy `settings.json` compatibility reader (only used before unified config initialization). */
+  private readLegacyCompat(): Record<string, unknown> {
     const stamp = this.fileStamp();
     if (this.readCache && this.readCache.stamp === stamp) {
       return this.readCache.value;
     }
-    const parsed = view(JSON.parse(this.raw() ?? "{}"));
-    this.readCache = { stamp: this.fileStamp(), value: parsed };
-    return parsed;
+    const legacy = view(JSON.parse(this.raw() ?? "{}"));
+    this.readCache = { stamp: this.fileStamp(), value: legacy };
+    return legacy;
+  }
+
+  read() {
+    if (isUnifiedConfigInitialized(this.dataDir)) {
+      const machineId = this.resolveMachineId();
+      const stamp = `unified|${getUnifiedConfigCacheStamp(this.dataDir, machineId)}`;
+      if (this.readCache && this.readCache.stamp === stamp) return this.readCache.value;
+      const committed = readCommittedUnifiedConfig(this.dataDir);
+      const local = readUnifiedConfigLocal(this.dataDir, machineId);
+      const projected = view(projectSafeSettingsFromUnifiedConfig(committed, local));
+      this.readCache = { stamp, value: projected };
+      return projected;
+    }
+    const legacy = this.readLegacyCompat();
+    if (this.unifiedConfigOptions) {
+      const local = readUnifiedConfigLocal(this.dataDir, this.resolveMachineId());
+      if (local) {
+        const localProjected = projectSafeSettingsFromUnifiedConfig(
+          readCommittedUnifiedConfig(this.dataDir),
+          local,
+        );
+        return view({ ...legacy, ...localProjected });
+      }
+    }
+    return legacy;
   }
   private write(raw: string) {
     this.readCache = undefined;
@@ -178,16 +336,32 @@ export class SettingsManager {
       fs.rmSync(tmp, { force: true });
     }
   }
-  update(input: unknown) {
-    if (hasUnknownNestedKeys(input)) throw fault(400, "Invalid settings patch");
-    const parsed = SafeSettingsSchema.safeParse(input);
-    if (!parsed.success) throw fault(400, "Invalid settings patch");
-    const patch = parsed.data;
-    if (patch.claudeThrottle !== undefined) {
-      patch.claudeThrottle = clampClaudeThrottle(patch.claudeThrottle);
+
+  private recordUnifiedSnapshot(
+    before: Record<string, unknown>,
+    after: Record<string, unknown>,
+    keys: string[],
+  ): string {
+    const previous: Record<string, unknown> = {};
+    for (const k of keys) {
+      if (Object.hasOwn(before, k)) {
+        previous[k] = before[k];
+      }
     }
-    if (JSON.stringify(patch) !== JSON.stringify(view(patch))) throw fault(400, "Sensitive settings value");
-    if (patch.kbDir) checkPath(patch.kbDir);
+    const snapshotId = randomUUID();
+    this.storage.writeJson(snapshotId + ".json", {
+      mode: "unified-config",
+      previous,
+      keys,
+      missing: false,
+      afterHash: hash(JSON.stringify(after)),
+      afterKeysHash: keysHash(after, keys),
+    });
+    pruneOldSnapshots(this.storage.dir);
+    return snapshotId;
+  }
+
+  private updateLegacy(patch: SafeSettingsPatch) {
     return withModuleFileLock(this.storage, "settings.json", () => {
       const raw = this.raw(),
         data = document.parse(JSON.parse(raw ?? "{}")),
@@ -218,6 +392,143 @@ export class SettingsManager {
       this.write(next);
       return { before, after, snapshotId };
     });
+  }
+
+  private commitSharedDomainsSync(
+    machineId: string,
+    buildDomains: (baseDomains: UnifiedConfigDomains) => Partial<UnifiedConfigDomains>,
+    summary: string,
+  ): void {
+    const committed = readCommittedUnifiedConfig(this.dataDir);
+    const primaryWriterMachineId = this.resolvePrimaryWriterId(committed, machineId);
+    commitUnifiedConfig(this.dataDir, {
+      machineId,
+      primaryWriterMachineId,
+      primaryWriterOnline: machineId === primaryWriterMachineId,
+      callerRole: "main",
+      input: {
+        baseRev: committed.current?.currentRev ?? 0,
+        domains: buildDomains(committed.domains),
+        summary,
+      },
+    });
+  }
+
+  private assertCallerRoleForPatch(
+    hasShared: boolean,
+    hasLocal: boolean,
+    opts?: SettingsMutationCallerOptions,
+  ): void {
+    const callerRole = opts?.callerRole ?? "main";
+    if (hasShared) {
+      this.assertWriteRoleAllowed(callerRole);
+      return;
+    }
+    if (!hasLocal) return;
+    const explicitRoleHeader =
+      opts?.headers?.["x-syn-caller-role"] ?? opts?.headers?.["X-Syn-Caller-Role"];
+    const hasExplicitRole =
+      (typeof explicitRoleHeader === "string" && explicitRoleHeader.trim().length > 0) ||
+      (Array.isArray(explicitRoleHeader) && explicitRoleHeader.some((v) => v.trim().length > 0));
+    if (hasExplicitRole) {
+      this.assertWriteRoleAllowed(callerRole);
+    }
+  }
+
+  private finalizeUnifiedUpdate(
+    machineId: string,
+    before: Record<string, unknown>,
+    patch: SafeSettingsPatch,
+    hasLocal: boolean,
+    localPatch: UnifiedConfigLocalPatch,
+  ) {
+    if (hasLocal) {
+      updateUnifiedConfigLocal(this.dataDir, machineId, localPatch);
+    }
+    const after = this.read();
+    return { before, after, snapshotId: this.recordUnifiedSnapshot(before, after, Object.keys(patch)) };
+  }
+
+  update(input: unknown) {
+    const patch = this.validatePatch(input);
+    if (!this.shouldUseUnifiedConfig()) {
+      return this.updateLegacy(patch);
+    }
+    const { sharedPatch, localPatch, hasShared, hasLocal, applySharedToDomains } = splitSafeSettingsPatch(patch);
+    const machineId = this.resolveMachineId();
+    const before = this.read();
+
+    if (hasShared) {
+      this.commitSharedDomainsSync(
+        machineId,
+        (domains) => applySharedToDomains(domains),
+        `Settings update: ${Object.keys(sharedPatch).join(", ")}`,
+      );
+    }
+    return this.finalizeUnifiedUpdate(machineId, before, patch, hasLocal, localPatch);
+  }
+
+  private async commitSharedDomainsAsync(
+    machineId: string,
+    buildDomains: (baseDomains: UnifiedConfigDomains) => Partial<UnifiedConfigDomains>,
+    summary: string,
+    opts?: SettingsMutationCallerOptions,
+  ): Promise<void> {
+    const callerRole = opts?.callerRole ?? "main";
+    this.assertWriteRoleAllowed(callerRole);
+    const committed = readCommittedUnifiedConfig(this.dataDir);
+    const writerState = this.unifiedConfigOptions?.getPrimaryWriterState
+      ? await this.unifiedConfigOptions.getPrimaryWriterState()
+      : {
+          primaryWriterMachineId: this.resolvePrimaryWriterId(committed, machineId),
+          primaryWriterOnline: true,
+        };
+    const commitInput = {
+      baseRev: committed.current?.currentRev ?? 0,
+      domains: buildDomains(committed.domains),
+      summary,
+    };
+    if (machineId !== writerState.primaryWriterMachineId) {
+      if (!writerState.primaryWriterOnline || !this.unifiedConfigOptions?.forwardSharedMutation) {
+        throw new UnifiedConfigError("PRIMARY_WRITER_OFFLINE", PRIMARY_WRITER_OFFLINE_MESSAGE, 503, {
+          machineId,
+          primaryWriterMachineId: writerState.primaryWriterMachineId,
+        });
+      }
+      await this.unifiedConfigOptions.forwardSharedMutation(commitInput, writerState.primaryNode, {
+        callerRole,
+        headers: opts?.headers,
+      });
+    } else {
+      commitUnifiedConfig(this.dataDir, {
+        machineId,
+        primaryWriterMachineId: writerState.primaryWriterMachineId,
+        primaryWriterOnline: true,
+        callerRole,
+        input: commitInput,
+      });
+    }
+  }
+
+  async updateAsync(input: unknown, opts?: SettingsMutationCallerOptions) {
+    const patch = this.validatePatch(input);
+    if (!this.shouldUseUnifiedConfig()) {
+      return this.updateLegacy(patch);
+    }
+    const { sharedPatch, localPatch, hasShared, hasLocal, applySharedToDomains } = splitSafeSettingsPatch(patch);
+    this.assertCallerRoleForPatch(hasShared, hasLocal, opts);
+    const machineId = this.resolveMachineId();
+    const before = this.read();
+
+    if (hasShared) {
+      await this.commitSharedDomainsAsync(
+        machineId,
+        (domains) => applySharedToDomains(domains),
+        `Settings update: ${Object.keys(sharedPatch).join(", ")}`,
+        opts,
+      );
+    }
+    return this.finalizeUnifiedUpdate(machineId, before, patch, hasLocal, localPatch);
   }
   updateOpsSection(
     buildNextOps: (currentOps: Record<string, unknown>) => Record<string, unknown>,
@@ -255,45 +566,141 @@ export class SettingsManager {
       return { snapshotId };
     });
   }
-  restore(rawSnapshot: unknown) {
-    const id = z
+  private parseSnapshotId(rawSnapshot: unknown): string {
+    return z
       .uuid()
       .parse(
         typeof rawSnapshot === "string"
           ? rawSnapshot
           : z.object({ snapshotId: z.uuid() }).parse(rawSnapshot).snapshotId,
       );
-    return withModuleFileLock(this.storage, "settings.json", () => {
-      const s = this.storage.readJson(
-        id + ".json",
-        z.object({
-          previous: document,
-          keys: z.array(z.union([SafeSettingsSchema.keyof(), z.literal("ops")])),
-          missing: z.boolean(),
-          afterHash: z.string(),
-          afterKeysHash: z.string().optional(),
-        }),
-      );
-      if (!s) throw fault(404, "Unknown snapshot");
-      const raw = this.raw();
-      if (raw === null) throw fault(409, "Settings changed since snapshot");
-      const data = document.parse(JSON.parse(raw ?? "{}"));
+  }
+
+  private buildUnifiedRestorePlan(s: z.infer<typeof snapshotSchema>) {
+    const sharedRestore: SharedSafeSettingsPatch = {};
+    const clearSharedKeys: SharedSafeSettingsKey[] = [];
+    const localRestore: UnifiedConfigLocalPatch = {};
+    let hasShared = false;
+    let hasLocal = false;
+
+    for (const key of s.keys) {
+      if (SHARED_KEY_SET.has(key)) {
+        hasShared = true;
+        if (Object.hasOwn(s.previous, key)) {
+          (sharedRestore as Record<string, unknown>)[key] = s.previous[key];
+        } else {
+          clearSharedKeys.push(key as SharedSafeSettingsKey);
+        }
+      } else if (LOCAL_KEY_SET.has(key)) {
+        hasLocal = true;
+        (localRestore as Record<string, unknown>)[key] = Object.hasOwn(s.previous, key)
+          ? s.previous[key]
+          : null;
+      }
+    }
+
+    return { sharedRestore, clearSharedKeys, localRestore, hasShared, hasLocal };
+  }
+
+  private assertUnifiedSnapshotNotConflicting(s: z.infer<typeof snapshotSchema>): void {
+    const currentData = this.read();
+    if (s.mode === "unified-config" || s.afterKeysHash) {
       const conflict = s.afterKeysHash
-        ? keysHash(data, s.keys) !== s.afterKeysHash
-        : hash(raw) !== s.afterHash;
+        ? keysHash(currentData, s.keys) !== s.afterKeysHash
+        : hash(JSON.stringify(currentData)) !== s.afterHash;
       if (conflict) throw fault(409, "Settings changed since snapshot");
-      if (typeof s.previous.kbDir === "string") checkPath(s.previous.kbDir);
-      for (const key of s.keys) {
-        if (Object.hasOwn(s.previous, key)) data[key] = s.previous[key];
-        else delete data[key];
+      return;
+    }
+    const raw = this.raw();
+    if (raw === null || hash(raw) !== s.afterHash) {
+      throw fault(409, "Settings changed since snapshot");
+    }
+  }
+
+  private restoreLegacyLocked(s: z.infer<typeof snapshotSchema>) {
+    const raw = this.raw();
+    if (raw === null) throw fault(409, "Settings changed since snapshot");
+    const data = document.parse(JSON.parse(raw ?? "{}"));
+    const conflict = s.afterKeysHash
+      ? keysHash(data, s.keys) !== s.afterKeysHash
+      : hash(raw) !== s.afterHash;
+    if (conflict) throw fault(409, "Settings changed since snapshot");
+    if (typeof s.previous.kbDir === "string") checkPath(s.previous.kbDir);
+    for (const key of s.keys) {
+      if (Object.hasOwn(s.previous, key)) data[key] = s.previous[key];
+      else delete data[key];
+    }
+    if (s.missing && Object.keys(data).length === 0) {
+      this.readCache = undefined;
+      fs.unlinkSync(this.file);
+    } else {
+      this.write(JSON.stringify(data, null, 2) + "\n");
+    }
+    return view(data);
+  }
+
+  private prepareUnifiedRestore(s: z.infer<typeof snapshotSchema>) {
+    this.assertUnifiedSnapshotNotConflicting(s);
+    if (typeof s.previous.kbDir === "string") checkPath(s.previous.kbDir);
+    const plan = this.buildUnifiedRestorePlan(s);
+    const buildDomains = (domains: UnifiedConfigDomains) =>
+      applySharedSafeSettingsPatchToDomains(domains, plan.sharedRestore, {
+        replaceObjects: true,
+        clearKeys: plan.clearSharedKeys,
+      });
+    return {
+      ...plan,
+      machineId: this.resolveMachineId(),
+      summary: `Settings restore: ${s.keys.join(", ")}`,
+      buildDomains,
+    };
+  }
+
+  private finalizeUnifiedRestore(
+    machineId: string,
+    hasLocal: boolean,
+    localRestore: UnifiedConfigLocalPatch,
+  ) {
+    if (hasLocal) {
+      updateUnifiedConfigLocal(this.dataDir, machineId, localRestore, { replaceNotifications: true });
+    }
+    return this.read();
+  }
+
+  restore(rawSnapshot: unknown) {
+    const id = this.parseSnapshotId(rawSnapshot);
+    return withModuleFileLock(this.storage, "settings.json", () => {
+      const s = this.storage.readJson(id + ".json", snapshotSchema);
+      if (!s) throw fault(404, "Unknown snapshot");
+      if (this.shouldUseUnifiedConfigForRestore(s)) {
+        const plan = this.prepareUnifiedRestore(s);
+        if (plan.hasShared) {
+          this.commitSharedDomainsSync(plan.machineId, plan.buildDomains, plan.summary);
+        }
+        return this.finalizeUnifiedRestore(plan.machineId, plan.hasLocal, plan.localRestore);
       }
-      if (s.missing && Object.keys(data).length === 0) {
-        this.readCache = undefined;
-        fs.unlinkSync(this.file);
-      } else {
-        this.write(JSON.stringify(data, null, 2) + "\n");
-      }
-      return view(data);
+      return this.restoreLegacyLocked(s);
     });
+  }
+
+  async restoreAsync(rawSnapshot: unknown, opts?: SettingsMutationCallerOptions) {
+    const id = this.parseSnapshotId(rawSnapshot);
+    const s = this.storage.readJson(id + ".json", snapshotSchema);
+    if (!s) throw fault(404, "Unknown snapshot");
+
+    if (!this.shouldUseUnifiedConfigForRestore(s)) {
+      return withModuleFileLock(this.storage, "settings.json", () => {
+        const locked = this.storage.readJson(id + ".json", snapshotSchema);
+        if (!locked) throw fault(404, "Unknown snapshot");
+        return this.restoreLegacyLocked(locked);
+      });
+    }
+
+    this.assertWriteRoleAllowed(opts?.callerRole ?? "main");
+    const plan = this.prepareUnifiedRestore(s);
+    if (plan.hasShared) {
+      await this.commitSharedDomainsAsync(plan.machineId, plan.buildDomains, plan.summary, opts);
+    }
+    return this.finalizeUnifiedRestore(plan.machineId, plan.hasLocal, plan.localRestore);
   }
 }

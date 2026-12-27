@@ -265,44 +265,49 @@ it("creates custom MCP services and persists sealed edits without modifying disc
 });
 
 it("isolates a runaway usage plugin, filters credentials, blocks Claude before collection and reaps workers", async () => {
+  // [旧预期：devin(挂死)+cursor(健康) 双插件 → 新预期：Batch 3 摘除 devin/cursor 旧插件后由唯一插件源 warp 分两次验证健康隔离与失控超时回收 → 依据：Delivery 4]
   const f = fixture();
-  const cursor = "config/plugins/node_modules/@magpie-community/opencode-cursor-auth/index.mjs";
-  const hung = "config/plugins/opencode-devin-guard/index.mjs";
+  const warpPlugin = "config/plugins/opencode-warp-oz/index.mjs";
   const worker = f.file("worker.mjs", 'import { runPluginWorker } from ' + JSON.stringify(new URL("../src/account-gateway/pluginWorker.ts", import.meta.url).href) + '; await runPluginWorker();', true);
-  const stoppedPidFile = join(f.root, "devin.pid");
   const marker = "fixture-handle-" + randomUUID();
-  f.file(cursor, 'export default async () => ({ auth: { async usage() { return { pid: process.pid, remaining: 90, auth: { access: ' + JSON.stringify(marker) + ' } }; } } });', true);
-  f.file(hung, 'import { writeFileSync } from "node:fs"; export default async () => ({ auth: { async usage() { writeFileSync(' + JSON.stringify(stoppedPidFile) + ', String(process.pid)); for (;;) {} } } });', true);
+  f.file(warpPlugin, 'export default async () => ({ auth: { async usage() { return { pid: process.pid, remaining: 90, auth: { access: ' + JSON.stringify(marker) + ' } }; } } });', true);
   const g = await f.start({ workerEntry: worker, usageTimeoutMs: 1100 });
   const url = g.main + "/api/plugins/usage/collect";
-  const blocked = await post(url, { sources: ["cursor", "plugin:claude-team"] });
+  const blocked = await post(url, { sources: ["warp", "plugin:claude-team"] });
   expect(blocked.status).toBe(403);
   expect(await blocked.json()).toMatchObject({ error: { ruleId: "claude_team" } });
   const status = async () => (await (await fetch(g.main + "/api/plugins/status")).json()).plugins;
   expect((await status()).every((s: Row) => s.pid === null)).toBe(true);
-  const collect = await post(url, { sources: ["devin", "cursor"] });
+  const collect = await post(url, { sources: ["warp"] });
   expect(collect.status).toBe(200);
   const payload = await collect.text();
   assertNoEcho(payload, marker);
   const { quotaRevision, results } = JSON.parse(payload);
   expect(quotaRevision).toBeGreaterThan(0);
-  expect(results).toMatchObject([
-    { source: "devin", ok: false, wrote: false, timedOut: true },
-    { source: "cursor", ok: true, wrote: true, data: { remaining: 90, pid: expect.any(Number) } },
-  ]);
-  const rows = await status();
-  const healthy = rows.find((s: Row) => s.source === "cursor");
+  expect(results).toMatchObject([{ source: "warp", ok: true, wrote: true, data: { remaining: 90, pid: expect.any(Number) } }]);
+  const healthy = (await status()).find((s: Row) => s.source === "warp");
   expect(healthy.pid).not.toBe(process.pid);
-  expect(rows.find((s: Row) => s.source === "devin")).toMatchObject({ state: "degraded", timeoutCount: 1, pid: null });
-  const summary = await (await fetch(g.main + "/status")).json();
-  expect(summary).toMatchObject({ pluginWorkers: { healthy: 1, degraded: 1, timeoutCount: 1 }, mcpHubUrl: g.mcp + "/mcp/hub" });
+  expect(await (await fetch(g.main + "/status")).json()).toMatchObject({ pluginWorkers: { healthy: 1, degraded: 0, timeoutCount: 0 }, mcpHubUrl: g.mcp + "/mcp/hub" });
+  await g.close();
+  expect(() => process.kill(healthy.pid, 0)).toThrow();
+  if (process.platform !== "win32") expect(() => process.kill(-healthy.pid, 0)).toThrow();
+
+  const f2 = fixture();
+  const worker2 = f2.file("worker.mjs", 'import { runPluginWorker } from ' + JSON.stringify(new URL("../src/account-gateway/pluginWorker.ts", import.meta.url).href) + '; await runPluginWorker();', true);
+  const stoppedPidFile = join(f2.root, "warp-hung.pid");
+  f2.file(warpPlugin, 'import { writeFileSync } from "node:fs"; export default async () => ({ auth: { async usage() { writeFileSync(' + JSON.stringify(stoppedPidFile) + ', String(process.pid)); for (;;) {} } } });', true);
+  const g2 = await f2.start({ workerEntry: worker2, usageTimeoutMs: 1100 });
+  const collect2 = await post(g2.main + "/api/plugins/usage/collect", { sources: ["warp"] });
+  expect(collect2.status).toBe(200);
+  expect(await collect2.json()).toMatchObject({ results: [{ source: "warp", ok: false, wrote: false, timedOut: true }] });
+  const rows2 = (await (await fetch(g2.main + "/api/plugins/status")).json()).plugins;
+  expect(rows2.find((s: Row) => s.source === "warp")).toMatchObject({ state: "degraded", timeoutCount: 1, pid: null });
+  expect(await (await fetch(g2.main + "/status")).json()).toMatchObject({ pluginWorkers: { healthy: 0, degraded: 1, timeoutCount: 1 } });
   const hungPid = Number(readFileSync(stoppedPidFile, "utf8"));
   expect(hungPid).toBeGreaterThan(0);
-  await g.close();
-  for (const pid of [healthy.pid, hungPid]) {
-    expect(() => process.kill(pid, 0)).toThrow();
-    if (process.platform !== "win32") expect(() => process.kill(-pid, 0)).toThrow();
-  }
+  await g2.close();
+  expect(() => process.kill(hungPid, 0)).toThrow();
+  if (process.platform !== "win32") expect(() => process.kill(-hungPid, 0)).toThrow();
 });
 
 
@@ -369,16 +374,16 @@ it("F9: only the gateway holding the instance lease clears stale MCP locks", asy
 
 it("meters OpenAI JSON and split SSE, snapshots rates, and deduplicates direct and ACP calls", async () => {
   const f = fixture();
-  f.file("config/providers.json", { providers: [{ id: "cursor" }, { id: "claude" }, { id: "anthropic" }] });
+  f.file("config/providers.json", { providers: [{ id: "warp" }, { id: "claude" }, { id: "anthropic" }] });
   f.file("lenny/unified-catalog.json", { models: [
-    { id: "lenny:model/fixture", name: "Fixture", sources: [{ provider: "cursor", id: "gpt-5-mini" }] },
-    { id: "unpriced", name: "Unknown rate", sources: [{ provider: "cursor", id: "unpriced-fixture" }] },
+    { id: "lenny:model/fixture", name: "Fixture", sources: [{ provider: "warp", id: "gpt-5-mini" }] },
+    { id: "unpriced", name: "Unknown rate", sources: [{ provider: "warp", id: "unpriced-fixture" }] },
   ] });
   const frame = 'data: {"choices":[{"delta":{"content":"fixture response only"}}],"usage":null}\r\n\r\n';
   const end = 'data: {"choices":[],\r\ndata: "usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":2,"total_tokens":17}}\r\n\r\ndata: {"usage":null}\ndata: [DONE]\n\n';
   let releaseStream!: () => void;
   const held = new Promise<void>((resolve) => { releaseStream = resolve; });
-  const g = await f.start({ plugins: { cursor: async () => ({ auth: { async loader() {
+  const g = await f.start({ plugins: { warp: async () => ({ auth: { async loader() {
     return { async fetch(_url, init) {
       const body = JSON.parse(String(init?.body));
       if (body.stream) {
@@ -399,7 +404,7 @@ it("meters OpenAI JSON and split SSE, snapshots rates, and deduplicates direct a
   } } }) } });
   const routing = await fetch(g.main + "/api/routing");
   expect(routing.status).toBe(200);
-  expect((await routing.json()).lenny.sources.map((s: Row) => s.id)).toContain("cursor");
+  expect((await routing.json()).lenny.sources.map((s: Row) => s.id)).toContain("warp");
   const url = g.main + "/v1/chat/completions";
   const blocked = await post(url, { model: "lenny/fixture", provider: "anthropic" });
   expect(blocked.status).toBe(403);
@@ -449,7 +454,7 @@ it("meters OpenAI JSON and split SSE, snapshots rates, and deduplicates direct a
   const raw = lines(join(f.stateDir, "usage.jsonl"));
   expect(raw).toHaveLength(8);
   const at = (id: string) => raw.find((row) => row.callId === id)!;
-  expect(at("direct-json")).toMatchObject({ provider: "cursor", upstreamModel: "gpt-5-mini", usage: { inputTokens: 90, outputTokens: 10, cachedTokens: 30, totalTokens: 100 } });
+  expect(at("direct-json")).toMatchObject({ provider: "warp", upstreamModel: "gpt-5-mini", usage: { inputTokens: 90, outputTokens: 10, cachedTokens: 30, totalTokens: 100 } });
   expect(at("direct-sse").usage).toEqual({ inputTokens: 10, outputTokens: 5, cachedTokens: 2, totalTokens: 17 });
   expect(at(generated!).usage).toBeNull();
   for (const row of raw)

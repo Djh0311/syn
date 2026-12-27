@@ -50,7 +50,20 @@ const windowLabels: Record<string, string> = {
   "Warp cloud-task-only credits": "云任务额度",
   "Cursor Models": "Cursor 模型",
   "Other Models": "其他模型",
+  "Free usage": "免费额度",
+  "On-demand": "按需额度",
 };
+
+function cursorPoolGroup(w: Row): string {
+  if (nonempty(w.group)) return w.group;
+  if (nonempty(w.pool)) return w.pool;
+  const name = nonempty(w.name) ? w.name.trim() : "";
+  if (/^cursor\s*models?\b/i.test(name)) return "Cursor Models";
+  if (/^other\s*models?\b/i.test(name)) return "Other Models";
+  if (/^free\b/i.test(name)) return "Free usage";
+  if (/^on[- ]?demand\b/i.test(name)) return "On-demand";
+  return name || "Cursor";
+}
 
 export function windowSortRank(idOrLabel: string): number {
   const s = idOrLabel.toLowerCase();
@@ -95,6 +108,7 @@ export function windows(id: string, raw: Row[]): QuotaWindow[] {
     .map((w) => ({
       id: w.name,
       label: windowLabels[w.name] ?? w.name,
+      ...(id === "cursor" ? { group: cursorPoolGroup(w) } : nonempty(w.group ?? w.pool) ? { group: nonempty(w.group) ? w.group : w.pool } : {}),
       remainingPct: remaining(w),
       resetsAt: validResetAt(w.resetsAt),
       scope: w.scope === "cloud" || /cloud-task-only/i.test(w.name) ? "cloud" : "model",
@@ -214,25 +228,41 @@ export function quotaSources(
         const model = modelWindows(id, ws);
         const values = model.map((w) => w.remainingPct);
         const knownValues = values.filter((v): v is number => v !== null);
+        const cursorPoolMap =
+          id === "cursor"
+            ? (() => {
+                const map = new Map<string, (number | null)[]>();
+                for (const w of model) {
+                  const key = w.group?.trim() || w.id;
+                  const list = map.get(key) ?? [];
+                  list.push(w.remainingPct);
+                  map.set(key, list);
+                }
+                return map;
+              })()
+            : null;
         const available =
           id === "agy"
             ? families.some((f) => {
                 const vs = model.filter((w) => w.group === f).map((w) => w.remainingPct);
                 return vs.some((v) => v !== null && v > 0) && !vs.includes(0);
               })
-            : id === "cursor"
-              ? knownValues.some((v) => v > 0)
+            : cursorPoolMap
+              ? [...cursorPoolMap.values()].some((vs) => vs.some((v) => v !== null && v > 0) && !vs.includes(0))
               : knownValues.length > 0 && knownValues.every((v) => v > 0);
+        const hasExhaustedPool = cursorPoolMap
+          ? [...cursorPoolMap.values()].some((vs) => vs.includes(0))
+          : values.includes(0);
         const state =
           a.on === false
             ? "off"
             : expired
               ? "needsLogin"
               : available
-                ? values.includes(0)
+                ? hasExhaustedPool
                   ? "partial"
                   : "ready"
-                : values.includes(0)
+                : hasExhaustedPool
                   ? "exhausted"
                   : "unknown";
         const ssot = computeSsotProjection(id, ws, {
@@ -366,7 +396,7 @@ export function quotaSources(
       aggregationMode,
       tierBreakdown,
       ...summary,
-      remainingPct: accountServablePct ?? summary.bottleneckPct,
+      remainingPct: accountServablePct ?? sourceSsot.servablePct ?? summary.bottleneckPct,
       health: isSinglePoolNonAgy
         ? resolveSinglePoolHealth({
             sourceId: id,

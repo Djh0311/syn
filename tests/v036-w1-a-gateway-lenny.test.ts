@@ -165,10 +165,11 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
   });
 
   it("2. Pi multi-protocol passthrough routes /v1/messages, /v1/responses, /v1beta/models/*, /v1/chat/completions to native upstream paths with trace headers & lossless fields (#05, #06, #13, #14)", async () => {
+    // [旧预期: mock factory 插件 → 新预期: mock warp 插件 → 依据: Batch 3 交付4 摘除 factory/cursor/devin 旧插件，仅保留 warp 作为活跃插件通道]
     const capturedCalls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
     const env = await setupGatewayWithPlugins({
       plugins: {
-        factory: async () => ({
+        warp: async () => ({
           provider: {
             models: async () => ({
               "claude-opus-4-6": { id: "claude-opus-4-6", name: "Claude Opus 4.6", modalities: { input: ["text", "image"] }, context_length: 200000, max_output_tokens: 16384 },
@@ -178,7 +179,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
           },
           auth: {
             loader: async () => ({
-              baseURL: "https://factory.mock/v1",
+              baseURL: "https://warp.mock/v1",
               fetch: async (url, init) => {
                 const headersObj: Record<string, string> = {};
                 new Headers(init?.headers).forEach((v, k) => { headersObj[k] = v; });
@@ -204,7 +205,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
     });
     fs.writeFileSync(
       path.join(env.configHome, "plugin-auth.json"),
-      JSON.stringify({ "factory#fac-1": { accountId: "fac-1", access: "tok-fac-1", expires: Date.now() + 3600_000 } }),
+      JSON.stringify({ "warp#warp-1": { accountId: "warp-1", access: "tok-warp-1", expires: Date.now() + 3600_000 } }),
     );
 
     const traceHeaders = {
@@ -248,7 +249,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
       }),
     });
     expect(msgRes.status).toBe(200);
-    expect(capturedCalls[0].url).toBe("https://factory.mock/v1/messages");
+    expect(capturedCalls[0].url).toBe("https://warp.mock/v1/messages");
     expect(capturedCalls[0].body.max_tokens).toBe(1024);
     expect(capturedCalls[0].body.tool_choice).toEqual({ type: "none" });
     expect(capturedCalls[0].body).not.toHaveProperty("stream_options");
@@ -270,7 +271,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
       }),
     });
     expect(respRes.status).toBe(200);
-    expect(capturedCalls[1].url).toBe("https://factory.mock/v1/responses");
+    expect(capturedCalls[1].url).toBe("https://warp.mock/v1/responses");
     expect(capturedCalls[1].body.max_output_tokens).toBe(2048);
     expect(capturedCalls[1].body.tool_choice).toBe("none");
 
@@ -285,7 +286,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
     });
     expect(gemRes.status).toBe(200);
     expect(await gemRes.text()).toContain("gemini ok");
-    expect(capturedCalls[2].url).toBe("https://factory.mock/v1/models/gemini-2.5-pro:streamGenerateContent?alt=sse");
+    expect(capturedCalls[2].url).toBe("https://warp.mock/v1/models/gemini-2.5-pro:streamGenerateContent?alt=sse");
     expect(capturedCalls[2].body).not.toHaveProperty("model");
     expect((capturedCalls[2].body.generationConfig as { maxOutputTokens: number }).maxOutputTokens).toBe(777);
 
@@ -301,7 +302,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
       }),
     });
     expect(chatRes.status).toBe(200);
-    expect(capturedCalls[3].url).toBe("https://factory.mock/v1/chat/completions");
+    expect(capturedCalls[3].url).toBe("https://warp.mock/v1/chat/completions");
     expect(capturedCalls[3].body.max_completion_tokens).toBe(512);
     expect(capturedCalls[3].body.tool_choice).toBe("none");
   });
@@ -418,10 +419,11 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
     ).toBe(true);
 
     // Live gateway failover on single 400 (acc-1 -> acc-2 in 1 try, not 3 blind retries on acc-1)
+    // [旧预期: mock factory 插件 → 新预期: mock warp 插件 → 依据: Batch 3 交付4 仅保留 warp 插件]
     const attemptedAccounts: string[] = [];
     const env = await setupGatewayWithPlugins({
       plugins: {
-        factory: async (ctx, _opts) => {
+        warp: async (ctx, _opts) => {
           void ctx;
           return {
             provider: {
@@ -435,10 +437,10 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
                   const auth = await get();
                   const acc = String(auth.accountId ?? "unknown");
                   attemptedAccounts.push(acc);
-                  if (acc === "fac-bad") {
-                    return Response.json({ error: { message: "bad protocol for fac-bad" } }, { status: 400 });
+                  if (acc === "warp-bad") {
+                    return Response.json({ error: { message: "bad protocol for warp-bad" } }, { status: 400 });
                   }
-                  return Response.json({ id: "ok", choices: [{ message: { role: "assistant", content: "recovered via fac-good" } }] });
+                  return Response.json({ id: "ok", choices: [{ message: { role: "assistant", content: "recovered via warp-good" } }] });
                 },
               }),
             },
@@ -449,8 +451,8 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
     fs.writeFileSync(
       path.join(env.configHome, "plugin-auth.json"),
       JSON.stringify({
-        "factory#fac-bad": { accountId: "fac-bad", access: "tok-bad", expires: Date.now() + 3600_000 },
-        "factory#fac-good": { accountId: "fac-good", access: "tok-good", expires: Date.now() + 3600_000 },
+        "warp#warp-bad": { accountId: "warp-bad", access: "tok-bad", expires: Date.now() + 3600_000 },
+        "warp#warp-good": { accountId: "warp-good", access: "tok-good", expires: Date.now() + 3600_000 },
       }),
     );
 
@@ -460,9 +462,9 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
       body: JSON.stringify({ model: "lenny/claude-opus-4-6", messages: [{ role: "user", content: "hi" }] }),
     });
     expect(chat1.status).toBe(200);
-    expect(attemptedAccounts).toEqual(["fac-bad", "fac-good"]);
+    expect(attemptedAccounts).toEqual(["warp-bad", "warp-good"]);
 
-    // Second request immediately skips cooled fac-bad and routes straight to fac-good!
+    // Second request immediately skips cooled warp-bad and routes straight to warp-good!
     attemptedAccounts.length = 0;
     const chat2 = await fetch(`${env.url}/v1/chat/completions`, {
       method: "POST",
@@ -470,7 +472,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
       body: JSON.stringify({ model: "lenny/claude-opus-4-6", messages: [{ role: "user", content: "hi2" }] }),
     });
     expect(chat2.status).toBe(200);
-    expect(attemptedAccounts).toEqual(["fac-good"]);
+    expect(attemptedAccounts).toEqual(["warp-good"]);
 
     // Kernel module -> OwnGatewayBackend -> Gateway adminRoutes cooldown & uncooldown round-trip
     const gwService = new GatewayService({
@@ -529,9 +531,10 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
   });
 
   it("5. Mid-stream disconnect preserves error attribution and never marks complete=true (#04); fallback verifies image & context length (#10)", async () => {
+    // [旧预期: mock factory 插件 → 新预期: mock warp 插件 → 依据: Batch 3 交付4 仅保留 warp 插件]
     const env = await setupGatewayWithPlugins({
       plugins: {
-        factory: async () => ({
+        warp: async () => ({
           provider: {
             models: async () => ({
               "text-200k": { id: "text-200k", name: "Text 200K", modalities: { input: ["text"] }, context_length: 200000, max_output_tokens: 8192 },
@@ -558,7 +561,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
     });
     fs.writeFileSync(
       path.join(env.configHome, "plugin-auth.json"),
-      JSON.stringify({ "factory#fac-1": { accountId: "fac-1", access: "tok-1", expires: Date.now() + 3600_000 } }),
+      JSON.stringify({ "warp#warp-1": { accountId: "warp-1", access: "tok-1", expires: Date.now() + 3600_000 } }),
     );
 
     // Mid-stream failure (#04)
@@ -740,9 +743,10 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
   });
 
   it("6b. P1-3 real enableAutoResumeOnEngine seam (no mocked ops) writes 429 cooldown to gateway, re-binds thread to new account, closes old session, and proxy forwards /v1beta", async () => {
+    // [旧预期: mock factory 插件 → 新预期: mock warp 插件 → 依据: Batch 3 交付4 仅保留 warp 插件]
     const env = await setupGatewayWithPlugins({
       plugins: {
-        factory: async () => ({
+        warp: async () => ({
           provider: {
             models: async () => ({
               "claude-opus-4-6": { id: "claude-opus-4-6", name: "Claude Opus 4.6" },
@@ -763,8 +767,8 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
     fs.writeFileSync(
       path.join(env.configHome, "plugin-auth.json"),
       JSON.stringify({
-        "factory#acc-1": { accountId: "acc-1", access: "tok-1", expires: Date.now() + 3600_000 },
-        "factory#acc-2": { accountId: "acc-2", access: "tok-2", expires: Date.now() + 3600_000 },
+        "warp#acc-1": { accountId: "acc-1", access: "tok-1", expires: Date.now() + 3600_000 },
+        "warp#acc-2": { accountId: "acc-2", access: "tok-2", expires: Date.now() + 3600_000 },
       }),
     );
     expect(
@@ -772,7 +776,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
         await fetch(`${env.url}/api/plugins/usage/collect`, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ sources: ["factory"] }),
+          body: JSON.stringify({ sources: ["warp"] }),
         })
       ).status,
     ).toBe(200);
@@ -788,7 +792,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
     cleanups.push(() => new Promise<void>((resolve) => mockUpstream.close(() => resolve())));
     const upstreamPort = (mockUpstream.address() as { port: number }).port;
     const proxy = await startLennySessionProxy(`http://127.0.0.1:${upstreamPort}/v1`, {
-      threadAccount: "factory:acc-2",
+      threadAccount: "warp:acc-2",
       getActiveTrace: () => undefined,
     });
     cleanups.push(() => proxy.close());
@@ -797,7 +801,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-syn-thread-account": "factory:spoofed",
+        "x-syn-thread-account": "warp:spoofed",
       },
       body: JSON.stringify({ contents: [] }),
     });
@@ -805,7 +809,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
     expect(seenUpstream).toEqual([
       {
         path: "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
-        account: "factory:acc-2",
+        account: "warp:acc-2",
       },
     ]);
     expect((await fetch(`${proxy.origin}/v2/unknown`)).status).toBe(404);
@@ -844,7 +848,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
     cleanups.push(() => host.getAutoResume()?.dispose());
 
     // Pre-seed old account override & cached session (simulating active LennyRpc pinned to acc-1)
-    host.meta.setAccountOverride(thread.threadId, { provider: "factory", account: "acc-1", switchedAt: new Date().toISOString() });
+    host.meta.setAccountOverride(thread.threadId, { provider: "warp", account: "acc-1", switchedAt: new Date().toISOString() });
     const closedRpc = vi.fn(async () => {});
     host.sessions.set(thread.threadId, {
       rpc: { close: closedRpc } as never,
@@ -865,7 +869,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
     await host.getAutoResume()!.exhausted({
       entryId: "lenny",
       threadId: thread.threadId,
-      provider: "factory",
+      provider: "warp",
       account: "acc-1",
       retryCount: 0,
       requestId,
@@ -886,7 +890,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
         };
         return Boolean(
           routingJson.lennyCooldowns?.some(
-            (c) => c.source === "factory" && c.accountId === "acc-1" && c.tier === "quota_exhausted",
+            (c) => c.source === "warp" && c.accountId === "acc-1" && c.tier === "quota_exhausted",
           ),
         );
       })
@@ -1072,11 +1076,12 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
     await act(async () => uncdBtn.click());
     expect(onClear).toHaveBeenCalledTimes(1);
 
+    // [旧预期: lenny 切号池含 factory → 新预期: lenny 切号池含 warp → 依据: Batch 3 交付4 factory 已切原生入口，lenny 仅含 warp 与 apikey]
     const switchQuotaValue = {
       sources: [
         {
-          id: "factory",
-          name: "Factory",
+          id: "warp",
+          name: "Warp",
           kind: "lenny",
           accounts: [
             { id: "acc-ok", label: "acc-ok", available: true, state: "ok", servablePct: 85 },
@@ -1092,7 +1097,7 @@ describe("Syn v0.3.6 Wave 1 W1-A: Gateway, Pi Multi-Protocol, Circuit Breaker, A
     const loadNodeQuotas = vi.spyOn(workbenchStore, "loadGatewayQuotas").mockResolvedValue(switchQuotaValue as never);
     vi.spyOn(workbenchStore, "loadGatewayRouting").mockResolvedValue(mockRouting);
     await act(async () => {
-      root.render(h(ThreadAccountSwitchRow, { nodeId: "n1", threadId: "t1", entryId: "lenny", currentAccount: "factory:acc-other" }));
+      root.render(h(ThreadAccountSwitchRow, { nodeId: "n1", threadId: "t1", entryId: "lenny", currentAccount: "warp:acc-other" }));
     });
     expect(host.querySelector('[data-testid="thread-account-switch-row"]')).not.toBeNull();
     const switchBtn = host.querySelector('[data-testid="thread-account-switch-btn"]') as HTMLButtonElement;

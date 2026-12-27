@@ -146,12 +146,13 @@ describe("Syn v0.3.6-clean Package 3 & Patches: Factory Wire, Quota Eligibility,
       },
     };
 
+    // [旧预期：factory 插件验证 4 协议透传 → 新预期：Batch 3 摘除 factory 旧插件后由唯一插件源 warp 验证 4 协议透传 → 依据：Delivery 4]
     const env = await setupGateway({
       plugins: {
-        factory: async () => ({
+        warp: async () => ({
           config(cfg) {
-            cfg.provider.factory = {
-              id: "factory",
+            cfg.provider.warp = {
+              id: "warp",
               // Top-level provider.api intentionally points to o/v1 to verify per-model provider.api wins!
               api: "https://factory.invalid/api/llm/o/v1",
               models: factoryModels,
@@ -207,7 +208,7 @@ describe("Syn v0.3.6-clean Package 3 & Patches: Factory Wire, Quota Eligibility,
     });
     fs.writeFileSync(
       path.join(env.configHome, "plugin-auth.json"),
-      JSON.stringify({ "factory#fac-1": { accountId: "fac-1", access: "tok-1", expires: Date.now() + 3600_000 } }),
+      JSON.stringify({ "warp#warp-1": { accountId: "warp-1", access: "tok-1", expires: Date.now() + 3600_000 } }),
     );
 
     const modelsRes = await fetch(`${env.url}/v1/models`);
@@ -256,67 +257,52 @@ describe("Syn v0.3.6-clean Package 3 & Patches: Factory Wire, Quota Eligibility,
     expect(captured[1].body).not.toHaveProperty("model");
   });
 
-  it("P0-3: restricts failover strictly to same-wire offers (/chat/completions never hits Factory /responses; /responses never hits Cursor /chat/completions)", async () => {
+  it("P0-3: restricts failover strictly to same-wire offers (/chat/completions never hits /responses; /responses never hits /chat/completions)", async () => {
+    // [旧预期：factory+cursor 双插件同协议容灾 → 新预期：Batch 3 摘除 factory/cursor 旧插件后由 warp 验证同协议容灾与跨协议拦截 → 依据：Delivery 4]
     const hits: Array<{ source: string; account: string; url: string }> = [];
-    let failFac1 = true;
-    let failFac2 = false;
-    let failCur1 = true;
+    let failW1 = true;
+    let failW2 = false;
+    let failChat = true;
 
     const env = await setupGateway({
       plugins: {
-        factory: async () => ({
+        warp: async () => ({
           provider: {
             models: async () => ({
-              "gpt-6-shared": {
-                id: "gpt-6-shared",
-                name: "GPT-6 Shared",
-                provider: { npm: "@ai-sdk/openai", api: "https://factory.invalid/api/llm/o/v1" },
-              },
-              "gpt-6-factory-only": {
-                id: "gpt-6-factory-only",
-                name: "GPT-6 Factory Only",
-                provider: { npm: "@ai-sdk/openai", api: "https://factory.invalid/api/llm/o/v1" },
-              },
-            }),
-          },
-          auth: {
-            loader: async (get) => ({
-              fetch: async (url) => {
-                const auth = await get();
-                const acct = String(auth.accountId ?? "");
-                hits.push({ source: "factory", account: acct, url: String(url) });
-                if (acct === "fac-1" && failFac1) {
-                  return Response.json({ error: { message: "fac-1 rate limited" } }, { status: 429 });
-                }
-                if (acct === "fac-2" && failFac2) {
-                  return Response.json({ error: { message: "fac-2 rate limited" } }, { status: 429 });
-                }
-                return Response.json({ id: "resp_ok", output_text: `ok:${acct}` });
-              },
-            }),
-          },
-        }),
-        cursor: async () => ({
-          provider: {
-            models: async () => ({
-              "gpt-6-shared": {
-                id: "gpt-6-shared",
+              "gpt-6-shared-chat": {
+                id: "gpt-6-shared-chat",
+                displayId: "gpt-6-shared",
                 name: "GPT-6 Shared",
                 protocol: "openai-completions",
               },
+              "gpt-6-shared-resp": {
+                id: "gpt-6-shared-resp",
+                displayId: "gpt-6-shared",
+                name: "GPT-6 Shared",
+                provider: { npm: "@ai-sdk/openai", api: "https://warp.invalid/api/llm/o/v1" },
+              },
+              "gpt-6-factory-only": {
+                id: "gpt-6-factory-only",
+                name: "GPT-6 Responses Only",
+                provider: { npm: "@ai-sdk/openai", api: "https://warp.invalid/api/llm/o/v1" },
+              },
             }),
           },
           auth: {
             loader: async (get) => ({
-              baseURL: "https://cursor.invalid/v1",
+              baseURL: "https://warp.invalid/v1",
               fetch: async (url) => {
                 const auth = await get();
                 const acct = String(auth.accountId ?? "");
-                hits.push({ source: "cursor", account: acct, url: String(url) });
-                if (failCur1) {
-                  return Response.json({ error: { message: "cursor overloaded" } }, { status: 502 });
+                const u = String(url);
+                hits.push({ source: "warp", account: acct, url: u });
+                if (u.endsWith("/chat/completions")) {
+                  if (failChat) return Response.json({ error: { message: "warp chat overloaded" } }, { status: 502 });
+                  return Response.json({ id: "chat_ok", choices: [{ message: { role: "assistant", content: "chat-ok" } }] });
                 }
-                return Response.json({ id: "chat_ok", choices: [{ message: { role: "assistant", content: "cursor-ok" } }] });
+                if (acct === "warp-1" && failW1) return Response.json({ error: { message: "warp-1 rate limited" } }, { status: 429 });
+                if (acct === "warp-2" && failW2) return Response.json({ error: { message: "warp-2 rate limited" } }, { status: 429 });
+                return Response.json({ id: "resp_ok", output_text: `ok:${acct}` });
               },
             }),
           },
@@ -326,13 +312,11 @@ describe("Syn v0.3.6-clean Package 3 & Patches: Factory Wire, Quota Eligibility,
     fs.writeFileSync(
       path.join(env.configHome, "plugin-auth.json"),
       JSON.stringify({
-        "factory#fac-1": { accountId: "fac-1", access: "tok-f1", expires: Date.now() + 3600_000 },
-        "factory#fac-2": { accountId: "fac-2", access: "tok-f2", expires: Date.now() + 3600_000 },
-        "cursor#cur-1": { accountId: "cur-1", access: "tok-c1", expires: Date.now() + 3600_000 },
+        "warp#warp-1": { accountId: "warp-1", access: "tok-w1", expires: Date.now() + 3600_000 },
+        "warp#warp-2": { accountId: "warp-2", access: "tok-w2", expires: Date.now() + 3600_000 },
       }),
     );
 
-    // 1. /v1/chat/completions on factory-only responses model -> rejected at preflight (503), 0 hits on Factory!
     const mismatchRes = await fetch(`${env.url}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -341,16 +325,15 @@ describe("Syn v0.3.6-clean Package 3 & Patches: Factory Wire, Quota Eligibility,
     expect(mismatchRes.status).toBe(503);
     expect(hits).toHaveLength(0);
 
-    // 2. /v1/chat/completions on shared model when cursor fails -> NEVER fails over to Factory responses offers!
     const chatFailRes = await fetch(`${env.url}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "lenny/gpt-6-shared", messages: [{ role: "user", content: "hi" }] }),
     });
     expect(chatFailRes.status).toBe(502);
-    expect(hits).toEqual([{ source: "cursor", account: "cur-1", url: "https://cursor.invalid/v1/chat/completions" }]);
+    expect(hits.every((h) => h.url === "https://warp.invalid/v1/chat/completions")).toBe(true);
+    expect(hits.some((h) => h.url.includes("/responses"))).toBe(false);
 
-    // 3. /v1/responses on shared model: fac-1 429 -> fails over to fac-2 (same wire!), succeeds 200, never hits cursor!
     hits.length = 0;
     const respOkRes = await fetch(`${env.url}/v1/responses`, {
       method: "POST",
@@ -359,22 +342,20 @@ describe("Syn v0.3.6-clean Package 3 & Patches: Factory Wire, Quota Eligibility,
     });
     expect(respOkRes.status).toBe(200);
     expect(hits).toEqual([
-      { source: "factory", account: "fac-1", url: "https://factory.invalid/api/llm/o/v1/responses" },
-      { source: "factory", account: "fac-2", url: "https://factory.invalid/api/llm/o/v1/responses" },
+      { source: "warp", account: "warp-1", url: "https://warp.invalid/api/llm/o/v1/responses" },
+      { source: "warp", account: "warp-2", url: "https://warp.invalid/api/llm/o/v1/responses" },
     ]);
 
-    // 4. When all responses offers fail -> NEVER fails over to Cursor chat-completions!
     hits.length = 0;
-    failFac2 = true;
-    failCur1 = false;
+    failW2 = true;
+    failChat = false;
     const respFailRes = await fetch(`${env.url}/v1/responses`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "lenny/gpt-6-shared", input: "hello2" }),
     });
     expect(respFailRes.status).toBe(429);
-    expect(hits.every((h) => h.source === "factory")).toBe(true);
-    expect(hits.some((h) => h.source === "cursor")).toBe(false);
+    expect(hits.every((h) => h.url.endsWith("/responses"))).toBe(true);
   });
 
   it("P1-2: unifies 0% vs unknown vs unlimited quota eligibility across modelMetadata and proxyHandler", async () => {
@@ -481,13 +462,13 @@ describe("Syn v0.3.6-clean Package 3 & Patches: Factory Wire, Quota Eligibility,
     const attempted: string[] = [];
     const env = await setupGateway({
       plugins: {
-        factory: async () => ({
+        warp: async () => ({
           provider: {
             models: async () => ({
               "glm-4.7": {
                 id: "glm-4.7",
                 name: "GLM 4.7",
-                provider: { npm: "@ai-sdk/openai-compatible", api: "https://factory.invalid/api/llm/o/v1" },
+                provider: { npm: "@ai-sdk/openai-compatible", api: "https://warp.invalid/api/llm/o/v1" },
               },
             }),
           },
@@ -506,7 +487,7 @@ describe("Syn v0.3.6-clean Package 3 & Patches: Factory Wire, Quota Eligibility,
     fs.writeFileSync(
       path.join(env.configHome, "plugin-auth.json"),
       JSON.stringify({
-        "factory#fac-zero": { accountId: "fac-zero", access: "tok-0", expires: Date.now() + 3600_000 },
+        "warp#warp-zero": { accountId: "warp-zero", access: "tok-0", expires: Date.now() + 3600_000 },
       }),
     );
     fs.writeFileSync(
@@ -517,8 +498,8 @@ describe("Syn v0.3.6-clean Package 3 & Patches: Factory Wire, Quota Eligibility,
         updatedAt: new Date().toISOString(),
         entries: [
           {
-            provider: "factory",
-            accountId: "fac-zero",
+            provider: "warp",
+            accountId: "warp-zero",
             readAt: new Date().toISOString(),
             windows: [{ name: "5 hours", remainingPct: 0 }],
           },
@@ -544,13 +525,13 @@ describe("Syn v0.3.6-clean Package 3 & Patches: Factory Wire, Quota Eligibility,
     const seenHeaders: Array<{ turnId: string | null; callId: string | null }> = [];
     const env = await setupGateway({
       plugins: {
-        factory: async () => ({
+        warp: async () => ({
           provider: {
             models: async () => ({
               "glm-4.7": {
                 id: "glm-4.7",
                 name: "GLM 4.7",
-                provider: { npm: "@ai-sdk/openai-compatible", api: "https://factory.invalid/api/llm/o/v1" },
+                provider: { npm: "@ai-sdk/openai-compatible", api: "https://warp.invalid/api/llm/o/v1" },
               },
             }),
           },
@@ -560,7 +541,7 @@ describe("Syn v0.3.6-clean Package 3 & Patches: Factory Wire, Quota Eligibility,
                 const h = new Headers(init?.headers);
                 seenHeaders.push({ turnId: h.get("x-syn-turn-id"), callId: h.get("x-syn-call-id") });
                 return Response.json(
-                  { error: { code: "rate_limit_exceeded", message: "Factory quota exceeded on fac-fail" } },
+                  { error: { code: "rate_limit_exceeded", message: "Warp quota exceeded on warp-fail" } },
                   { status: 429 },
                 );
               },
@@ -571,7 +552,7 @@ describe("Syn v0.3.6-clean Package 3 & Patches: Factory Wire, Quota Eligibility,
     });
     fs.writeFileSync(
       path.join(env.configHome, "plugin-auth.json"),
-      JSON.stringify({ "factory#fac-fail": { accountId: "fac-fail", access: "tok-fail", expires: Date.now() + 3600_000 } }),
+      JSON.stringify({ "warp#warp-fail": { accountId: "warp-fail", access: "tok-fail", expires: Date.now() + 3600_000 } }),
     );
 
     const kernelDir = makeTempDir("syn-v036-p13-kernel-");
@@ -642,10 +623,10 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     const assistant = items.find((i) => i.type === "assistant");
     expect(assistant?.status).toBe("error");
     expect(assistant?.turnUsage?.status).toBe("error");
-    expect(assistant?.routeAttribution?.source).toBe("factory");
-    expect(assistant?.routeAttribution?.account).toBe("fac-fail");
+    expect(assistant?.routeAttribution?.source).toBe("warp");
+    expect(assistant?.routeAttribution?.account).toBe("warp-fail");
     const sysErr = items.find((i) => i.type === "system_error");
-    expect(sysErr?.message).toContain("Factory quota exceeded");
+    expect(sysErr?.message).toContain("Warp quota exceeded");
 
     // 3. Gateway /api/live-feed?turnId=<turnId> returns aggregated terminal receipt
     const receiptRes = await fetch(`${env.url}/api/live-feed?turnId=${encodeURIComponent(seenHeaders[0].turnId!)}`);

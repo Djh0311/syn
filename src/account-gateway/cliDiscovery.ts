@@ -15,6 +15,7 @@ import { readRenewalOwnershipStatus, resolveAccountRenewalOwner, setAccountRenew
 import {
   AccountVault,
   accountKey,
+  authExpiry,
   authString,
   isNativeProvider,
   normalizeNativeAuth,
@@ -446,16 +447,36 @@ function parseCredentialPayload(
     const cleanMeta: Row = { ...meta, email: accountId };
     // Never keep metadata.cli = "true" in Vault snapshot so Vault doesn't silently follow CLI org switches.
     delete cleanMeta.cli;
+    const apiServerUrl = publicAccountText(inner.api_server_url ?? raw.api_server_url ?? meta.api_server_url);
+    const webappHost = publicAccountText(inner.devin_webapp_host ?? raw.devin_webapp_host);
+    const devinApiUrl = publicAccountText(inner.devin_api_url ?? raw.devin_api_url);
     const auth: Row = key
-      ? { type: "api", key, accountId, metadata: cleanMeta }
-      : { type: "oauth", access, accountId, metadata: cleanMeta };
+      ? {
+          type: "api",
+          key,
+          ...(authString(inner.windsurf_api_key) ? { windsurf_api_key: authString(inner.windsurf_api_key) } : {}),
+          ...(apiServerUrl ? { api_server_url: apiServerUrl } : {}),
+          ...(webappHost ? { devin_webapp_host: webappHost } : {}),
+          ...(devinApiUrl ? { devin_api_url: devinApiUrl } : {}),
+          accountId,
+          metadata: cleanMeta,
+        }
+      : {
+          type: "oauth",
+          access,
+          ...(apiServerUrl ? { api_server_url: apiServerUrl } : {}),
+          ...(webappHost ? { devin_webapp_host: webappHost } : {}),
+          ...(devinApiUrl ? { devin_api_url: devinApiUrl } : {}),
+          accountId,
+          metadata: cleanMeta,
+        };
     return { provider, accountId, auth, plan: publicAccountText(raw.plan ?? meta.plan) };
   }
 
   if (provider === "cursor") {
     const access = authString(inner.access, inner.access_token, inner.accessToken, inner.cursorAccessToken);
     const rawRefresh = authString(inner.refresh, inner.refresh_token, inner.refreshToken, inner.cursorRefreshToken);
-    const apiKey = authString(inner.key, inner.apiKey);
+    const apiKey = authString(inner.key, inner.apiKey, inner.api_key);
     if (rawRefresh === "cursor-agent" && !access && !apiKey) {
       fail("Cursor 凭据仅含 CLI sentinel，缺少真实令牌，请使用原生 OAuth 登录或提供真实令牌", 400);
     }
@@ -465,14 +486,17 @@ function parseCredentialPayload(
       publicAccountText(raw.accountId ?? raw.email ?? raw.user ?? inner.email ?? meta.email) ??
       emailFromJwt(access) ??
       fallbackCliAccountId("cursor", access || apiKey || refresh || filePath);
-    const normalizedExpires = normalizeExpiresMs(inner.expires);
+    const rawExpires = normalizeExpiresMs(inner.expires ?? inner.expires_at ?? inner.expiresAt);
+    const derivedExpires = authExpiry({ ...(rawExpires !== undefined ? { expires: rawExpires } : {}), access }, "cursor");
+    const expires = Number.isFinite(derivedExpires) && derivedExpires > 0 ? derivedExpires : undefined;
     const auth: Row = apiKey && !access
       ? { type: "api", key: apiKey, accountId, metadata: { ...meta, email: accountId } }
       : {
           type: "oauth",
+          ...(apiKey ? { key: apiKey } : {}),
           ...(access ? { access } : {}),
           ...(refresh && !opts?.accessOnly ? { refresh } : {}),
-          ...(normalizedExpires ? { expires: normalizedExpires } : {}),
+          ...(expires !== undefined ? { expires } : {}),
           accountId,
           metadata: { ...meta, email: accountId },
         };
@@ -489,13 +513,24 @@ function parseCredentialPayload(
     emailFromJwt(access) ??
     emailFromJwt(authString(inner.id_token, inner.idToken));
   if (!accountId) fail(`${provider} 凭据缺少可识别账号邮箱（email/accountId）`, 400);
-  const normalizedExpires = normalizeExpiresMs(inner.expires ?? inner.expires_at);
+  const rawExpires = normalizeExpiresMs(inner.expires ?? inner.expires_at ?? inner.expiresAt);
+  const derivedExpires = authExpiry({ ...(rawExpires !== undefined ? { expires: rawExpires } : {}), access }, provider);
+  const normalizedExpires = Number.isFinite(derivedExpires) && derivedExpires > 0 ? derivedExpires : undefined;
+  const orgId = provider === "factory" ? publicAccountText(inner.orgId ?? raw.orgId) : undefined;
+  const activeOrganizationId =
+    provider === "factory"
+      ? publicAccountText(inner.activeOrganizationId ?? inner.organization_id ?? raw.activeOrganizationId ?? raw.organization_id)
+      : undefined;
+  const region = provider === "factory" ? publicAccountText(inner.region ?? raw.region) : undefined;
   const auth: Row = {
     type: "oauth",
     ...(access ? { access } : {}),
     ...(refresh && !opts?.accessOnly ? { refresh } : {}),
-    ...(normalizedExpires ? { expires: normalizedExpires } : {}),
+    ...(normalizedExpires !== undefined ? { expires: normalizedExpires } : {}),
     ...(provider === "factory" ? { rotating: true } : {}),
+    ...(orgId ? { orgId } : {}),
+    ...(activeOrganizationId ? { activeOrganizationId } : {}),
+    ...(region ? { region } : {}),
     accountId,
     metadata: { ...meta, email: accountId },
   };
@@ -560,12 +595,15 @@ export function importCredentialFiles(options: {
   // Phase 2: Commit validated credentials into AccountVault and set renewal ownership.
   const imported: Array<{ provider: string; accountId: string; owner: string }> = [];
   for (const { parsed, effectiveAccessOnly } of validated) {
+    const hasCursorApiKey = parsed.provider === "cursor" && Boolean(authString(parsed.auth.key));
     const hasRefresh = Boolean(
       authString(parsed.auth.refresh, parsed.auth.refresh_token, parsed.auth.key),
     );
-    const owner = effectiveAccessOnly || !hasRefresh || isNonRotatingExternalClient(parsed.provider)
-      ? "external"
-      : "syn-gateway";
+    const owner = hasCursorApiKey
+      ? "syn-gateway"
+      : effectiveAccessOnly || !hasRefresh || isNonRotatingExternalClient(parsed.provider)
+        ? "external"
+        : "syn-gateway";
     const priorMeta = options.vault.list().find(
       (a) => a.provider === parsed.provider && a.accountId.toLowerCase() === parsed.accountId.toLowerCase(),
     );

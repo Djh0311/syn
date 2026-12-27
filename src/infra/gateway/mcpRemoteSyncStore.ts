@@ -3,11 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import {
+  McpRemoteSyncMetaEntrySchema,
   McpRemoteSyncRecordSchema,
   type GatewayMcpTransportConflict,
   type McpLocalCatalogItem,
+  type McpRemoteSyncMetaEntry,
   type McpRemoteSyncRecord,
 } from "../../shared/contracts/mcpRemoteSync";
+export { McpRemoteSyncMetaEntrySchema, type McpRemoteSyncMetaEntry };
 import { createModuleStorage, withBoundedFileLock, type SyncOnlyResult } from "./moduleStorage";
 
 export const MCP_OVERRIDES_SERVICE_SCHEMA = z
@@ -18,12 +21,14 @@ export const MCP_OVERRIDES_SERVICE_SCHEMA = z
     transport: z.enum(["stdio", "http", "sse"]),
     url: z.string().trim().max(2048).optional(),
     enabled: z.boolean().optional(),
+    allowWrite: z.boolean().optional(),
   })
   .passthrough();
 export type McpOverrideCustomService = z.infer<typeof MCP_OVERRIDES_SERVICE_SCHEMA>;
 
 export const McpOverridesSchema = z.object({
   enabled: z.record(z.string(), z.boolean()).default({}),
+  allowWrite: z.record(z.string(), z.boolean()).optional(),
   fields: z
     .record(
       z.string(),
@@ -88,6 +93,13 @@ export function readMcpOverridesUnlocked(dataDir: string, opts?: { mcpDir?: stri
       for (const [k, v] of Object.entries(parsed.enabled as Record<string, unknown>)) {
         if (typeof v === "boolean") out.enabled[k] = v;
       }
+    }
+    if (parsed.allowWrite && typeof parsed.allowWrite === "object" && !Array.isArray(parsed.allowWrite)) {
+      const allowWrite: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(parsed.allowWrite as Record<string, unknown>)) {
+        if (typeof v === "boolean") allowWrite[k] = v;
+      }
+      if (Object.keys(allowWrite).length > 0) out.allowWrite = allowWrite;
     }
     if (parsed.fields && typeof parsed.fields === "object") {
       for (const [k, v] of Object.entries(parsed.fields as Record<string, unknown>)) {
@@ -199,4 +211,30 @@ export function writeLocalMcpCatalogSnapshot(dataDir: string, items: readonly Mc
 
 export function getMcpTransportConflicts(dataDir: string): Record<string, GatewayMcpTransportConflict> {
   return readMcpRemoteSyncRecord(dataDir).conflicts;
+}
+
+export function recordExplicitMcpServiceDeletion(
+  dataDir: string,
+  serviceId: string,
+  opts?: { nowIso?: string },
+): void {
+  const normId = serviceId.trim();
+  if (!normId) return;
+  mutateMcpRemoteSyncRecord(dataDir, (current) => {
+    const prev = current.remoteMeta[normId];
+    const preferredMs =
+      opts?.nowIso && Number.isFinite(Date.parse(opts.nowIso)) ? Date.parse(opts.nowIso) : Date.now();
+    const prevMs = prev?.updatedAt ? Date.parse(prev.updatedAt) : NaN;
+    const nextIso = new Date(Number.isFinite(prevMs) && preferredMs <= prevMs ? prevMs + 1 : preferredMs).toISOString();
+    return {
+      next: {
+        ...current,
+        remoteMeta: {
+          ...current.remoteMeta,
+          [normId]: { updatedAt: nextIso, deleted: true, explicit: true },
+        },
+      },
+      value: undefined,
+    };
+  });
 }

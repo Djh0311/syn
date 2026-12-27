@@ -446,6 +446,16 @@ export interface SsotProjection {
   ringSlices: RingSlice[];
 }
 
+function inferCursorPoolGroup(w: QuotaWindow): string {
+  if (w.group?.trim()) return w.group.trim();
+  const text = `${w.id ?? ""} ${w.label ?? ""}`.toLowerCase();
+  if (/\bcursor\s*models?\b|\bauto\b|\bcomposer\b/.test(text)) return "Cursor Models";
+  if (/\bother\s*models?\b|\bapi\b|\bthird[- ]?party\b/.test(text)) return "Other Models";
+  if (/\bfree\b/.test(text)) return "Free usage";
+  if (/\bon[- ]?demand\b/.test(text)) return "On-demand";
+  return w.label?.trim() || "cursor";
+}
+
 export function computeSsotProjection(
   sourceId: string,
   windows: QuotaWindow[],
@@ -499,7 +509,7 @@ export function computeSsotProjection(
   } else {
     const grouped = new Map<string, QuotaWindow[]>();
     for (const w of filtered) {
-      const key = w.group?.trim() || canonicalBrandId;
+      const key = canonicalBrandId === "cursor" ? inferCursorPoolGroup(w) : (w.group?.trim() || canonicalBrandId);
       const list = grouped.get(key) ?? [];
       list.push(w);
       grouped.set(key, list);
@@ -519,7 +529,10 @@ export function computeSsotProjection(
       const pct7d = w7d?.remainingPct ?? null;
       const pct5h = w5h?.remainingPct ?? null;
       const known = groupWins.map((w) => w.remainingPct).filter((v): v is number => v !== null);
-      const primaryPct = pct7d ?? wPrimary?.remainingPct ?? (known.length ? Math.min(...known) : null);
+      const primaryPct =
+        canonicalBrandId === "cursor"
+          ? (known.length ? Math.min(...known) : null)
+          : (pct7d ?? wPrimary?.remainingPct ?? (known.length ? Math.min(...known) : null));
       const periodLabel =
         pct7d !== null
           ? "7 天"
@@ -602,7 +615,8 @@ export function computeSsotProjection(
 }
 
 export function quotaSummary(id: string, windows: QuotaWindow[]) {
-  const mapped = modelWindows(id, windows).map((w) => {
+  const filtered = modelWindows(id, windows);
+  const mapped = filtered.map((w) => {
     const resetsAt = validResetIso(w.resetsAt);
     const parsedReset = resetsAt ? Date.parse(resetsAt) : NaN;
     return {
@@ -613,9 +627,30 @@ export function quotaSummary(id: string, windows: QuotaWindow[]) {
       resetExpired: Number.isFinite(parsedReset) && parsedReset > MIN_VALID_RESET_MS && parsedReset <= Date.now(),
     };
   });
-  const known = mapped.map((w) => w.leftPct).filter((v): v is number => v !== null);
-  const bottleneckPct = known.length ? Math.min(...known) : null;
   const key = normalizeBrandId(id);
+  const known = mapped.map((w) => w.leftPct).filter((v): v is number => v !== null);
+  let bottleneckPct = known.length ? Math.min(...known) : null;
+  if (key === "cursor" && filtered.length > 0) {
+    const groups = new Map<string, number[]>();
+    for (const w of filtered) {
+      if (typeof w.remainingPct !== "number" || !Number.isFinite(w.remainingPct)) continue;
+      const gKey = inferCursorPoolGroup(w);
+      const list = groups.get(gKey) ?? [];
+      list.push(w.remainingPct);
+      groups.set(gKey, list);
+    }
+    if (groups.size > 0) {
+      const poolTightest = [...groups.values()].map((vs) => Math.min(...vs));
+      const servable = poolTightest.filter((v) => v > 0);
+      const hasExhausted = poolTightest.some((v) => v <= 0);
+      bottleneckPct =
+        servable.length > 0 && hasExhausted
+          ? Math.max(...servable)
+          : servable.length > 0
+            ? Math.min(...servable)
+            : 0;
+    }
+  }
   const summaryWindows =
     key === "codex"
       ? [...mapped].sort((a, b) => codexWindowRank(a.id) - codexWindowRank(b.id) || (a.leftPct ?? Infinity) - (b.leftPct ?? Infinity))

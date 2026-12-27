@@ -442,7 +442,12 @@ export function resolveArtifactWorkspaceRoots(
   return roots;
 }
 
-/** Detect whether a local workspace artifact file was overwritten after morning finalization. */
+const ARTIFACT_STALE_MSG =
+  "检测到当前工作区文件已在本次晨报定稿后更新，预览打开的是最新文件，旧版无法直接记为验收通过";
+const ARTIFACT_UNKNOWN_MSG =
+  "成品文件无法核验（缺失、不可读或缺少核验基线），禁止静默放行";
+
+/** Detect whether a local workspace artifact file was overwritten or cannot be verified after morning finalization. */
 export function detectArtifactMutation(params: {
   artifactRelPath?: string;
   artifactVersion?: string;
@@ -456,52 +461,81 @@ export function detectArtifactMutation(params: {
   resolveWorkspaceDir?: ProjectWorkspaceResolver;
 }): P.MorningArtifactMutation {
   const rel = params.artifactRelPath?.trim();
-  if (!rel || !params.resolveWorkspaceDir) return { mutated: false };
+  if (!rel || !params.resolveWorkspaceDir) return { mutated: false, status: "unknown", reason: ARTIFACT_UNKNOWN_MSG };
   const cwd = params.resolveWorkspaceDir({
-    projectId: params.projectId,
-    projectName: params.projectName,
-    nodeId: params.nodeId,
-    threadId: params.threadId,
-    artifactRelPath: rel,
+    projectId: params.projectId, projectName: params.projectName,
+    nodeId: params.nodeId, threadId: params.threadId, artifactRelPath: rel,
   });
-  if (!cwd) return { mutated: false };
+  if (!cwd) return { mutated: false, status: "unknown", reason: ARTIFACT_UNKNOWN_MSG };
   const normCwd = path.resolve(cwd);
   const absPath = path.resolve(normCwd, rel);
-  if (absPath !== normCwd && !absPath.startsWith(normCwd + path.sep)) return { mutated: false };
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(absPath);
-  } catch {
-    return { mutated: false };
+  if (absPath !== normCwd && !absPath.startsWith(normCwd + path.sep)) {
+    return { mutated: false, status: "unknown", reason: ARTIFACT_UNKNOWN_MSG };
   }
-  if (!stat.isFile()) return { mutated: false };
+  let stat: fs.Stats;
+  try { stat = fs.statSync(absPath); }
+  catch { return { mutated: false, status: "unknown", reason: ARTIFACT_UNKNOWN_MSG }; }
+  if (!stat.isFile()) return { mutated: false, status: "unknown", reason: ARTIFACT_UNKNOWN_MSG };
 
-  const staleMsg = "检测到当前工作区文件已在本次晨报定稿后更新，预览打开的是最新文件，旧版无法直接记为验收通过";
   const expectedSha = params.artifactSha256?.trim();
   if (expectedSha) {
     try {
       const currentSha256 = createHash("sha256").update(fs.readFileSync(absPath)).digest("hex");
       if (currentSha256.toLowerCase() !== expectedSha.toLowerCase()) {
-        return { mutated: true, reason: staleMsg, currentSha256, currentMtimeMs: stat.mtimeMs };
+        return { mutated: true, status: "changed", reason: ARTIFACT_STALE_MSG, currentSha256, currentMtimeMs: stat.mtimeMs };
       }
-      return { mutated: false, currentSha256, currentMtimeMs: stat.mtimeMs };
+      return { mutated: false, status: "verified", currentSha256, currentMtimeMs: stat.mtimeMs };
     } catch {
-      return { mutated: false, currentMtimeMs: stat.mtimeMs };
+      return { mutated: false, status: "unknown", reason: ARTIFACT_UNKNOWN_MSG, currentMtimeMs: stat.mtimeMs };
     }
+  }
+  try {
+    const fd = fs.openSync(absPath, "r");
+    fs.closeSync(fd);
+  } catch {
+    return { mutated: false, status: "unknown", reason: ARTIFACT_UNKNOWN_MSG, currentMtimeMs: stat.mtimeMs };
   }
   const ver = params.artifactVersion?.trim().toLowerCase();
   const base = path.posix.basename(rel.replace(/\\/g, "/")).toLowerCase();
   const locksVer = Boolean(ver && (base.includes(ver) || (/^v\d+/.test(ver) && base.includes(ver.split(".")[0]!))));
-  if (locksVer) return { mutated: false, currentMtimeMs: stat.mtimeMs };
   if (typeof params.artifactMtimeMs === "number" && Number.isFinite(params.artifactMtimeMs)) {
-    if (stat.mtimeMs > params.artifactMtimeMs + 50) return { mutated: true, reason: staleMsg, currentMtimeMs: stat.mtimeMs };
-  } else if (params.finalizedAt && ver) {
+    if (stat.mtimeMs > params.artifactMtimeMs + 50) {
+      return { mutated: true, status: "changed", reason: ARTIFACT_STALE_MSG, currentMtimeMs: stat.mtimeMs };
+    }
+    return { mutated: false, status: "verified", currentMtimeMs: stat.mtimeMs };
+  }
+  if (params.finalizedAt) {
     const finalizedMs = Date.parse(params.finalizedAt);
-    if (Number.isFinite(finalizedMs) && stat.mtimeMs > finalizedMs + 2000) {
-      return { mutated: true, reason: staleMsg, currentMtimeMs: stat.mtimeMs };
+    if (Number.isFinite(finalizedMs)) {
+      if (stat.mtimeMs > finalizedMs + 2000) {
+        return { mutated: true, status: "changed", reason: ARTIFACT_STALE_MSG, currentMtimeMs: stat.mtimeMs };
+      }
+      if (ver) return { mutated: false, status: "verified", currentMtimeMs: stat.mtimeMs };
     }
   }
-  return { mutated: false, currentMtimeMs: stat.mtimeMs };
+  if (locksVer) return { mutated: false, status: "verified", currentMtimeMs: stat.mtimeMs };
+  return { mutated: false, status: "unknown", reason: ARTIFACT_UNKNOWN_MSG, currentMtimeMs: stat.mtimeMs };
+}
+
+/** Fail-closed gate for accepting an artifact: requires owner confirmation and verified workspace file state. */
+export function assertArtifactAcceptanceAllowed(params: Parameters<typeof detectArtifactMutation>[0] & {
+  callerCanAuthorize?: boolean;
+}): void {
+  if (params.callerCanAuthorize !== undefined && params.callerCanAuthorize !== true) {
+    throw httpError(403, "成品验收通过仅限本人在桌面端确认");
+  }
+  if (!params.resolveWorkspaceDir) return;
+  const mutation = detectArtifactMutation(params);
+  if (mutation.status !== "verified") {
+    throw httpError(
+      409,
+      mutation.reason ?? (mutation.status === "changed" ? ARTIFACT_STALE_MSG : ARTIFACT_UNKNOWN_MSG),
+      {
+        code: mutation.status === "changed" ? "ARTIFACT_MUTATED" : "ARTIFACT_UNVERIFIED",
+        verificationStatus: mutation.status,
+      },
+    );
+  }
 }
 
 /** Exact literal check for explicit rejection labels/tokens (no fuzzy Chinese free-text guessing). */
@@ -884,11 +918,20 @@ export function resolveOverviewClauseScope(
 
 function buildQuestionAnswerPayload(pq: P.PendingQuestionCard, decision: string, userVerbatim?: string): P.AnswerQuestionRequest {
   const q = pq.questions[0];
-  const answerText = (userVerbatim?.trim() || decision).trim();
-  const matchedOpt = q.options.find((opt) => opt.label.trim() === answerText || opt.label.trim() === decision.trim());
+  const trimmedDecision = decision.trim();
+  const trimmedVerbatim = userVerbatim?.trim() || "";
+  const answerText = trimmedVerbatim || trimmedDecision;
+  const matchedOpt = q.options.find((opt) => opt.label.trim() === answerText || opt.label.trim() === trimmedDecision);
+  const hasSupplementaryNote = Boolean(matchedOpt && answerText && answerText !== matchedOpt.label.trim());
   return {
     toolCallId: pq.toolCallId,
-    answers: [{ questionId: q.id, selectedOptions: matchedOpt ? [matchedOpt.label] : [], ...(!matchedOpt ? { customText: answerText } : {}) }],
+    answers: [
+      {
+        questionId: q.id,
+        selectedOptions: matchedOpt ? [matchedOpt.label] : [],
+        ...(!matchedOpt || hasSupplementaryNote ? { customText: answerText } : {}),
+      },
+    ],
     creationSource: "user",
     createdBy: "decision_delivery",
   };
@@ -1007,6 +1050,12 @@ export async function deliverDecisionToWaitingThread(
   hints?: DecisionDeliveryHints,
   opts?: { callerCanAuthorize?: boolean },
 ): Promise<P.MorningThreadDeliveryReceipt> {
+  if (
+    input.intent === "record" ||
+    (input.kind !== "amend" && (receipt.intent === "record" || receipt.followUp?.phase === "recorded"))
+  ) {
+    return { attempted: false, delivered: false, skippedReason: "not_waiting" };
+  }
   if (receipt.status === "deferred" || input.resolution === "deferred" || hints?.effectiveResolution === "deferred") {
     return { attempted: false, delivered: false, skippedReason: "not_waiting" };
   }
@@ -1037,7 +1086,7 @@ export async function deliverDecisionToWaitingThread(
       : input.resolution ?? receipt.resolution ?? (directFree && directFree !== "deferred" ? directFree : undefined);
   const effectiveResolution: "confirmed" | "rejected" | undefined =
     rawResolution === "confirmed" || rawResolution === "rejected" ? rawResolution : undefined;
-  if (isApprovalDecision && (effectiveResolution === "confirmed" || effectiveResolution === "rejected") && opts?.callerCanAuthorize === false) {
+  if (isApprovalDecision && (effectiveResolution === "confirmed" || effectiveResolution === "rejected") && opts !== undefined && opts.callerCanAuthorize !== true) {
     throw httpError(403, "请由本人在桌面端审批");
   }
 

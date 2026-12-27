@@ -919,6 +919,7 @@ function ProviderPanel({
           <ApiKeyVendorModelList
             providerId={activeModelsProvider.providerId}
             providerDisplayName={activeModelsProvider.displayName}
+            provider={activeModelsProvider}
             models={activeModelsProvider.models}
             busy={loading || busyKey !== null}
             onToggleModel={(modelId, enabled) => void handleToggleModel(activeModelsProvider, modelId, enabled)}

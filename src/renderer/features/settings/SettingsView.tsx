@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { Layers } from "lucide-react";
 import { toast } from "sonner";
 import { parseSentryDsn } from "../../../shared/sentrySanitize";
 import { SHORTCUT_GROUPS, formatShortcutKeys } from "../../store/keyboardFlow";
@@ -15,6 +16,7 @@ const sections = [
   "智能体与默认值",
   "通知与飞书",
   "快捷键与唤起",
+  "统一配置与规则",
   "诊断与高级",
 ] as const;
 
@@ -27,6 +29,7 @@ const LEGACY_SECTION_MAP: Record<string, SettingsSection> = {
   "通知与飞书": "通知与飞书",
   "快捷键": "快捷键与唤起",
   "快捷键与唤起": "快捷键与唤起",
+  "统一配置与规则": "统一配置与规则",
   "诊断与高级": "诊断与高级",
 };
 
@@ -98,16 +101,20 @@ export function SettingsView({
             <button
               key={s}
               type="button"
+              data-testid={s === "统一配置与规则" ? "settings-nav-unified-config" : undefined}
               aria-current={s === section ? "page" : undefined}
               className={
-                "flex items-center justify-between gap-1 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors " +
+                "flex items-center justify-between gap-1.5 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors " +
                 (s === section
                   ? "bg-card font-medium text-foreground shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
                   : "text-muted-foreground hover:bg-accent/60 hover:text-foreground")
               }
               onClick={() => setSection(s)}
             >
-              <span className="truncate">{s}</span>
+              <span className="flex min-w-0 items-center gap-1.5 truncate">
+                {s === "统一配置与规则" && <Layers className="size-3.5 shrink-0 opacity-80" aria-hidden="true" />}
+                <span className="truncate">{s}</span>
+              </span>
             </button>
           ))}
         </nav>
@@ -169,6 +176,13 @@ export function SettingsView({
               <SettingsPanel key={nodeId + section} section={section} nodeId={nodeId} />
               <FeishuEventsSettings key={"feishu-" + nodeId} nodeId={nodeId} />
             </div>
+          ) : section === "统一配置与规则" ? (
+            <SettingsPanel
+              key={nodeId + section}
+              section={section}
+              nodeId={nodeId}
+              nodeOnline={online.some((n) => n.config.nodeId === nodeId)}
+            />
           ) : (
             <SettingsPanel key={nodeId + section} section={section} nodeId={nodeId} />
           )}

@@ -8,7 +8,39 @@ import { join } from "node:path";
 import * as P from "../shared/protocol";
 import { doctorOrigin, RemoteKernelClient } from "../shared/remoteClient";
 
-type Options = { dataDir?: string; url?: string; gavelTicketId?: string; idempotencyKey?: string; pairedIdentity?: boolean };
+type Options = { dataDir?: string; url?: string; gavelTicketId?: string; idempotencyKey?: string; pairedIdentity?: boolean; mcpCaller?: string };
+
+function buildMcpCallerHeaders(source: "cli" | "mcp", options?: Options): Record<string, string> | undefined {
+  if (source !== "mcp" && !options?.mcpCaller) return undefined;
+  const headers: Record<string, string> = {
+    "x-syn-mcp-caller": options?.mcpCaller?.trim() || "syn",
+  };
+  const threadId = process.env.SYN_V2_THREAD_ID?.trim();
+  const projectId = process.env.SYN_V2_PROJECT_ID?.trim();
+  if (threadId) headers["x-syn-thread-id"] = threadId;
+  if (projectId) headers["x-syn-project-id"] = projectId;
+  return headers;
+}
+
+function createKernelClient(
+  baseUrl: string,
+  transport: { token?: string; defaultTimeoutMs?: number },
+  source: "cli" | "mcp",
+  options?: Options,
+): RemoteKernelClient {
+  const callerHeaders = buildMcpCallerHeaders(source, options);
+  if (!callerHeaders) return new RemoteKernelClient(baseUrl, transport);
+  return new RemoteKernelClient(baseUrl, {
+    ...transport,
+    fetch: (input, init) => {
+      const headers = new Headers(init?.headers);
+      for (const [key, value] of Object.entries(callerHeaders)) {
+        if (!headers.has(key)) headers.set(key, value);
+      }
+      return globalThis.fetch(input, { ...init, headers });
+    },
+  });
+}
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const dataDirectory = (options: Options = {}) => options.dataDir ?? process.env.SYN_V2_DATA_DIR ?? join(homedir(), ".syn-v2");
 
@@ -133,10 +165,10 @@ export function invoke(name: string, args: Record<string, unknown>, source: "cli
     const home = getManusSessionHome(manusAction(name, input));
     const target = await resolveDoctorTarget(home ? { ...options, pairedIdentity: true } : options, node, source);
     const manus = manusSessionRoute(name, input, target.url, target.nodeId);
-    const sessionClient = manus && new RemoteKernelClient(manus.url, {
+    const sessionClient = manus && createKernelClient(manus.url, {
       token: readLocalCallerToken(dataDirectory(), source) ?? undefined,
       defaultTimeoutMs: 60_000,
-    });
+    }, source, options);
     try {
       const result = (await (sessionClient || target.client).invokeCapability(name, input, {
         idempotencyKey: options.idempotencyKey, gavelTicketId: options.gavelTicketId,
@@ -228,14 +260,14 @@ Promise<{ client: RemoteKernelClient; url: string; local: boolean; token?: strin
   let token: string | undefined;
   try { token = localToken(source); }
   catch (error) { if (!local) throw error; } // An uninitialized local kernel still supports offline diagnosis.
-  const client = new RemoteKernelClient(url, { token });
+  const client = createKernelClient(url, { token }, source, options);
   if (!node || node === first.nodeId || node === first.label) return { client, url, local, token };
   const configs = await client.listNodeConfigs(AbortSignal.timeout(2000)).catch(() => records);
   const selected = configs.find(n => n.nodeId === node || n.label === node);
   if (!selected) throw Error("Unknown node");
   if (selected.isLocal) return { client, url, local, token };
   const remote = doctorOrigin(selected.baseUrl);
-  return { client: new RemoteKernelClient(remote, { token: selected.token }), url: remote, local: false, token: selected.token, nodeId: selected.nodeId };
+  return { client: createKernelClient(remote, { token: selected.token }, source, options), url: remote, local: false, token: selected.token, nodeId: selected.nodeId };
 }
 
 export const tools = new Map(workbenchTools);

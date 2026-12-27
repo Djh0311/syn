@@ -81,18 +81,18 @@ describe("Phase 1 1A-W2: Gateway & Security High-Severity Fixes", () => {
     fs.writeFileSync(
       path.join(configHome, "providers.json"),
       JSON.stringify({
-        providers: [{ id: "cursor", routing: "order" }],
+        providers: [{ id: "warp", routing: "order" }],
         groups: [],
       }),
     );
     fs.writeFileSync(
       path.join(lennyHome, "unified-catalog.json"),
-      JSON.stringify({ models: [{ id: "gpt-4o", name: "GPT-4o", sources: [{ id: "gpt-4o", provider: "cursor" }] }] }),
+      JSON.stringify({ models: [{ id: "gpt-4o", name: "GPT-4o", sources: [{ id: "gpt-4o", provider: "warp" }] }] }),
     );
 
     const vault = new AccountVault({ stateDir, dataDir });
-    vault.upsert({ provider: "cursor", accountId: "acct-a@example.com", preferred: true }, { access: "tok-a", expires: Date.now() + 3600_000 });
-    vault.upsert({ provider: "cursor", accountId: "acct-b@example.com", preferred: false }, { access: "tok-b", expires: Date.now() + 3600_000 });
+    vault.upsert({ provider: "warp", accountId: "acct-a@example.com", preferred: true }, { access: "tok-a", expires: Date.now() + 3600_000 });
+    vault.upsert({ provider: "warp", accountId: "acct-b@example.com", preferred: false }, { access: "tok-b", expires: Date.now() + 3600_000 });
 
     const seenCalls: Array<{ account?: string; mode?: string }> = [];
     let nextMode: "bad400" | "ok" | "quota400" | "rate429" = "bad400";
@@ -107,7 +107,7 @@ describe("Phase 1 1A-W2: Gateway & Security High-Severity Fixes", () => {
       refreshMs: 0,
       isolate: false,
       plugins: {
-        cursor: () => ({
+        warp: () => ({
           provider: {
             async models() {
               return { "gpt-4o": { displayId: "gpt-4o", modelId: "gpt-4o", name: "GPT-4o" } };
@@ -632,10 +632,11 @@ describe("Phase 1 1A-W2: Gateway & Security High-Severity Fixes", () => {
       }),
     );
 
+    // [旧预期：cursor/factory/devin 三插件批量刷新隔离 → 新预期：Batch 3 摘除三家旧插件后由唯一插件源 warp 三槽位验证逐账号错误隔离与截断 → 依据：Delivery 4]
     const vault = new AccountVault({ stateDir, dataDir });
-    vault.upsert({ provider: "cursor", accountId: "cur-u1", preferred: true }, { access: "tok-cur", expires: Date.now() + 3600_000 });
-    vault.upsert({ provider: "factory", accountId: "fac-u1", preferred: true }, { access: "tok-fac", expires: Date.now() + 3600_000 });
-    vault.upsert({ provider: "devin", accountId: "dev-u1", preferred: true }, { access: "tok-dev", expires: Date.now() + 3600_000 });
+    vault.upsert({ provider: "warp", accountId: "w-err1", preferred: true }, { access: "tok-w1", expires: Date.now() + 3600_000 });
+    vault.upsert({ provider: "warp", accountId: "w-err2", preferred: false }, { access: "tok-w2", expires: Date.now() + 3600_000 });
+    vault.upsert({ provider: "warp", accountId: "w-ok", preferred: false }, { access: "tok-w3", expires: Date.now() + 3600_000 });
 
     const hugeErr = `upstream crash sk-secret-token-123456\nline2\n${"x".repeat(4000)}`;
     const gw = await startGateway({
@@ -648,26 +649,12 @@ describe("Phase 1 1A-W2: Gateway & Security High-Severity Fixes", () => {
       refreshMs: 0,
       isolate: false,
       plugins: {
-        cursor: () => ({
+        warp: () => ({
           auth: {
             async usage(get: () => Promise<{ accountId?: string }>) {
-              await get();
-              return { error: hugeErr };
-            },
-          },
-        }),
-        factory: () => ({
-          auth: {
-            async usage(get: () => Promise<{ accountId?: string }>) {
-              await get();
-              throw new Error(`fatal plugin blowup\n${"y".repeat(3500)}`);
-            },
-          },
-        }),
-        devin: () => ({
-          auth: {
-            async usage(get: () => Promise<{ accountId?: string }>) {
-              await get();
+              const { accountId } = await get();
+              if (accountId === "w-err1") return { error: hugeErr };
+              if (accountId === "w-err2") throw new Error(`fatal plugin blowup\n${"y".repeat(3500)}`);
               return { windows: [{ name: "Usage", remainingPct: 77 }] };
             },
           },
@@ -679,28 +666,28 @@ describe("Phase 1 1A-W2: Gateway & Security High-Severity Fixes", () => {
     const res = await fetch(`http://127.0.0.1:${gw.port}/api/plugins/usage/collect`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ sources: ["cursor", "factory", "devin"] }),
+      body: JSON.stringify({ sources: ["warp"] }),
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       quotaRevision: number;
-      results: Array<{ source: string; ok: boolean; error?: string; wrote: boolean }>;
+      results: Array<{ source: string; accountId?: string; ok: boolean; error?: string; wrote: boolean }>;
     };
     expect(body.quotaRevision).toBeGreaterThan(0);
 
-    const cur = body.results.find((r) => r.source === "cursor")!;
-    const fac = body.results.find((r) => r.source === "factory")!;
-    const dev = body.results.find((r) => r.source === "devin")!;
-    expect(cur.ok).toBe(false);
-    expect(cur.error!.length).toBeLessThanOrEqual(300);
-    expect(cur.error).not.toContain("sk-secret-token-123456");
-    expect(fac.ok).toBe(false);
-    expect(fac.error!.length).toBeLessThanOrEqual(300);
-    expect(dev).toMatchObject({ ok: true, wrote: true });
+    const err1 = body.results.find((r) => r.accountId === "w-err1")!;
+    const err2 = body.results.find((r) => r.accountId === "w-err2")!;
+    const okRow = body.results.find((r) => r.accountId === "w-ok")!;
+    expect(err1.ok).toBe(false);
+    expect(err1.error!.length).toBeLessThanOrEqual(300);
+    expect(err1.error).not.toContain("sk-secret-token-123456");
+    expect(err2.ok).toBe(false);
+    expect(err2.error!.length).toBeLessThanOrEqual(300);
+    expect(okRow).toMatchObject({ ok: true, wrote: true });
 
     const cached = new QuotaCache(stateDir).read();
-    const devEntry = cached.entries.find((e) => e.provider === "devin" && e.accountId === "dev-u1");
-    expect(devEntry?.windows[0]?.remainingPct).toBe(77);
+    const okEntry = cached.entries.find((e) => e.provider === "warp" && e.accountId === "w-ok");
+    expect(okEntry?.windows[0]?.remainingPct).toBe(77);
   });
 
   it("L164: reset-quota never retries on timeout or connection drop and emits non-retryable uncertain errorEnvelope", async () => {

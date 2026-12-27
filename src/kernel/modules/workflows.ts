@@ -6,6 +6,7 @@ import { reconcileGatewayRenewals } from "../memory/renewalReconcile";
 import { createSkillCatalog } from "../skills/skillCatalog";
 import * as P from "../../shared/protocol";
 import { httpError } from "../db";
+import { isProjectRecordArchived } from "../projectLifecycle";
 export async function handle(ctx: KernelContext, req: DomainRequest): Promise<any> {
   const { publishMemory, workflows, readRenewals, renewals, syncRenewalNotifications } = ctx;
   const { section, id, action, sub, rest, method, data } = req;
@@ -16,15 +17,8 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     if (action || sub || rest?.length) {
       throw httpError(404, "Not found");
     }
-    const listActiveProjects = (): P.ProjectRecord[] => {
-      let archivedProjects: Record<string, unknown> = {};
-      try {
-        archivedProjects = ctx.engine?.meta?.read?.().archivedProjects ?? {};
-      } catch (err) {
-        console.warn("[skills] 读取 conversationMeta.archivedProjects 失败，降级按 project.archived 过滤:", err);
-      }
-      return ctx.db.projects().filter((p) => !p.archived && !archivedProjects[p.projectId]);
-    };
+    const listActiveProjects = (): P.ProjectRecord[] =>
+      ctx.db.projects().filter((p) => !isProjectRecordArchived(p));
     const catalog = createSkillCatalog({
       machineId: ctx.machine.machineId,
       machineName: ctx.machine.displayName || ctx.machine.hostname || ctx.machine.machineId,

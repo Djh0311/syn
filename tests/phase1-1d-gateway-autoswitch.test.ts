@@ -313,19 +313,20 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
   });
 
   it("2) never silently fails over to second account of same vendor when vendorAutoSwitch is false", async () => {
+    // [旧预期：cursor 插件验证双层自动换号 → 新预期：Batch 3 摘除 cursor 旧插件后改由唯一现役插件源 warp 验证双层自动换号与手工覆盖 → 依据：Delivery 4]
     vi.stubEnv("SYN_SECRET_STORE", "file");
     const paths = createGatewayFixture({
       accounts: [
-        { provider: "cursor", accountId: "a@example.com" },
-        { provider: "cursor", accountId: "b@example.com" },
+        { provider: "warp", accountId: "a@example.com" },
+        { provider: "warp", accountId: "b@example.com" },
       ],
     });
     const seen: string[] = [];
     const { engine, server } = createProxyTestHarness({
       paths,
       discoveredByAccount: [
-        { source: "cursor", accountKey: "a@example.com", modelId: "gpt-4o" },
-        { source: "cursor", accountKey: "b@example.com", modelId: "gpt-4o" },
+        { source: "warp", accountKey: "a@example.com", modelId: "gpt-4o" },
+        { source: "warp", accountKey: "b@example.com", modelId: "gpt-4o" },
       ],
       onRequest: ({ accountId }) => {
         seen.push(accountId ?? "unknown");
@@ -341,13 +342,13 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
         });
       },
     });
-    engine.write("/api/routing/strategy", { engine: "lenny", vendorAutoSwitch: { cursor: false } });
+    engine.write("/api/routing/strategy", { engine: "lenny", vendorAutoSwitch: { warp: false } });
     const baseUrl = await startProxyServer(server);
 
     const res = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "cursor/gpt-4o", messages: [{ role: "user", content: "hello" }] }),
+      body: JSON.stringify({ model: "warp/gpt-4o", messages: [{ role: "user", content: "hello" }] }),
     });
     const resText = await res.text();
     expect(res.status, resText).toBe(429);
@@ -358,9 +359,9 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
     vi.stubEnv("SYN_SECRET_STORE", "file");
     const paths = createGatewayFixture({
       accounts: [
-        { provider: "cursor", accountId: "a@example.com" },
-        { provider: "cursor", accountId: "b@example.com" },
-        { provider: "cursor", accountId: "c@example.com" },
+        { provider: "warp", accountId: "a@example.com" },
+        { provider: "warp", accountId: "b@example.com" },
+        { provider: "warp", accountId: "c@example.com" },
       ],
     });
     const seen: string[] = [];
@@ -368,9 +369,9 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
     const { engine, server } = createProxyTestHarness({
       paths,
       discoveredByAccount: [
-        { source: "cursor", accountKey: "a@example.com", modelId: "gpt-4o" },
-        { source: "cursor", accountKey: "b@example.com", modelId: "gpt-4o" },
-        { source: "cursor", accountKey: "c@example.com", modelId: "gpt-4o" },
+        { source: "warp", accountKey: "a@example.com", modelId: "gpt-4o" },
+        { source: "warp", accountKey: "b@example.com", modelId: "gpt-4o" },
+        { source: "warp", accountKey: "c@example.com", modelId: "gpt-4o" },
       ],
       onRequest: ({ accountId }) => {
         seen.push(accountId ?? "unknown");
@@ -395,9 +396,9 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
     // Turn off auto-switch only on B (still in pool: poolRemoved=false)
     engine.write("/api/routing/strategy", {
       engine: "lenny",
-      accountAutoSwitch: { provider: "cursor", account: "b@example.com", enabled: false },
+      accountAutoSwitch: { provider: "warp", account: "b@example.com", enabled: false },
     });
-    const listed = engine.listAccounts("cursor");
+    const listed = engine.listAccounts("warp");
     expect(listed.find((a) => a.accountId === "b@example.com")).toMatchObject({
       poolRemoved: false,
       autoSwitchEnabled: false,
@@ -408,7 +409,7 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
     const r1 = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "cursor/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+      body: JSON.stringify({ model: "warp/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
     });
     expect(r1.status).toBe(200);
     expect(r1.headers.get("X-Syn-Account")).toBe("c%40example.com");
@@ -417,15 +418,15 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
     // Case B: No C available (C also disables autoSwitchEnabled) -> A hits 429 -> B & C both skipped -> 429
     seen.length = 0;
     allowC = false;
-    engine.circuitBreaker.clearCooldown({ source: "cursor" });
+    engine.circuitBreaker.clearCooldown({ source: "warp" });
     engine.write("/api/routing/strategy", {
       engine: "lenny",
-      accountAutoSwitch: { provider: "cursor", account: "c@example.com", enabled: false },
+      accountAutoSwitch: { provider: "warp", account: "c@example.com", enabled: false },
     });
     const r2 = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "cursor/gpt-4o", messages: [{ role: "user", content: "hi again" }] }),
+      body: JSON.stringify({ model: "warp/gpt-4o", messages: [{ role: "user", content: "hi again" }] }),
     });
     expect(r2.status).toBe(429);
     expect(seen).toEqual(["a@example.com"]);
@@ -435,10 +436,10 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
     vi.stubEnv("SYN_SECRET_STORE", "file");
     const paths = createGatewayFixture({
       accounts: [
-        { provider: "cursor", accountId: "a@example.com", on: true },
-        { provider: "cursor", accountId: "b@example.com", on: false },
-        { provider: "cursor", accountId: "expired@example.com", on: false },
-        { provider: "cursor", accountId: "tomb@example.com", on: true },
+        { provider: "warp", accountId: "a@example.com", on: true },
+        { provider: "warp", accountId: "b@example.com", on: false },
+        { provider: "warp", accountId: "expired@example.com", on: false },
+        { provider: "warp", accountId: "tomb@example.com", on: true },
       ],
     });
     const seen: string[] = [];
@@ -447,9 +448,9 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
     const { engine, server } = createProxyTestHarness({
       paths,
       discoveredByAccount: [
-        { source: "cursor", accountKey: "a@example.com", modelId: "gpt-4o", supportsImage: false },
-        { source: "cursor", accountKey: "b@example.com", modelId: "gpt-4o", supportsImage: false },
-        { source: "cursor", accountKey: "expired@example.com", modelId: "gpt-4o", supportsImage: false },
+        { source: "warp", accountKey: "a@example.com", modelId: "gpt-4o", supportsImage: false },
+        { source: "warp", accountKey: "b@example.com", modelId: "gpt-4o", supportsImage: false },
+        { source: "warp", accountKey: "expired@example.com", modelId: "gpt-4o", supportsImage: false },
       ],
       onRequest: ({ accountId }) => {
         seen.push(accountId ?? "unknown");
@@ -466,21 +467,21 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
       },
     });
 
-    // Put b@example.com in selector.excluded as well (on top of on=false), disable vendorAutoSwitch & accountAutoSwitch, and pause cursor
+    // Put b@example.com in selector.excluded as well (on top of on=false), disable vendorAutoSwitch & accountAutoSwitch, and pause warp
     engine.write("/api/routing/strategy", {
       engine: "lenny",
-      lennyPausedSources: ["cursor"],
-      vendorAutoSwitch: { cursor: false },
-      accountAutoSwitch: { provider: "cursor", account: "b@example.com", enabled: false },
+      lennyPausedSources: ["warp"],
+      vendorAutoSwitch: { warp: false },
+      accountAutoSwitch: { provider: "warp", account: "b@example.com", enabled: false },
     });
     const { updateSelector } = await import("../src/infra/gateway/selector");
     updateSelector(paths.dataDir, (s) => {
-      s.excluded.cursor = ["b@example.com", "expired@example.com"];
+      s.excluded.warp = ["b@example.com", "expired@example.com"];
     });
     // Mark expired@example.com as needsReauth/expired in quotaCache
     engine.quotaCache.update([
       {
-        provider: "cursor",
+        provider: "warp",
         accountId: "expired@example.com",
         readAt: new Date().toISOString(),
         windows: [{ name: "monthly", remainingPct: 80 }],
@@ -489,7 +490,7 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
       },
     ]);
     // Mark tomb@example.com as tombstoned
-    addTombstone({ dataDir: paths.dataDir }, "cursor", "tomb@example.com");
+    addTombstone({ dataDir: paths.dataDir }, "warp", "tomb@example.com");
     engine.invalidate();
 
     const baseUrl = await startProxyServer(server);
@@ -497,8 +498,8 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
     // 4a) Valid credentials + poolRemoved=true + vendorAutoSwitch=false + autoSwitchEnabled=false + pausedSource -> 200 OK
     const rOk = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "cursor:b@example.com" },
-      body: JSON.stringify({ model: "cursor/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "warp:b@example.com" },
+      body: JSON.stringify({ model: "warp/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
     });
     expect(rOk.status).toBe(200);
     expect(rOk.headers.get("X-Syn-Account")).toBe("b%40example.com");
@@ -509,9 +510,9 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
     seen.length = 0;
     const rImage = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "cursor:b@example.com" },
+      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "warp:b@example.com" },
       body: JSON.stringify({
-        model: "cursor/gpt-4o",
+        model: "warp/gpt-4o",
         messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] }],
       }),
     });
@@ -522,8 +523,8 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
     failTargetB = true;
     const r429 = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "cursor:b@example.com" },
-      body: JSON.stringify({ model: "cursor/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "warp:b@example.com" },
+      body: JSON.stringify({ model: "warp/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
     });
     expect(r429.status).toBe(429);
     expect(seen).toEqual(["b@example.com"]);
@@ -532,8 +533,8 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
     seen.length = 0;
     const rExpired = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "cursor:expired@example.com" },
-      body: JSON.stringify({ model: "cursor/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "warp:expired@example.com" },
+      body: JSON.stringify({ model: "warp/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
     });
     expect(rExpired.status).toBe(503);
     expect(seen).toEqual([]);
@@ -541,33 +542,33 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
     // 4e) Tombstoned / deleted account is still safely rejected
     const rTomb = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "cursor:tomb@example.com" },
-      body: JSON.stringify({ model: "cursor/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "warp:tomb@example.com" },
+      body: JSON.stringify({ model: "warp/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
     });
     expect(rTomb.status).toBe(503);
     expect(seen).toEqual([]);
   });
 
-  it("5) blocks cross-vendor failover onto a vendor with vendorAutoSwitch=false or account with autoSwitchEnabled=false, and handles undiscovered poolRemoved manual targets", async () => {
+  it("5) blocks failover onto an account with autoSwitchEnabled=false, and handles undiscovered poolRemoved manual targets", async () => {
     vi.stubEnv("SYN_SECRET_STORE", "file");
     const paths = createGatewayFixture({
       accounts: [
-        { provider: "cursor", accountId: "cur-a@example.com", on: true },
-        { provider: "cursor", accountId: "cur-removed@example.com", on: false },
-        { provider: "factory", accountId: "fac-a@example.com", on: true },
+        { provider: "warp", accountId: "w-a@example.com", on: true },
+        { provider: "warp", accountId: "w-removed@example.com", on: false },
+        { provider: "warp", accountId: "w-b@example.com", on: true },
       ],
     });
     const seen: string[] = [];
     const { engine, server } = createProxyTestHarness({
       paths,
       discoveredByAccount: [
-        { source: "cursor", accountKey: "cur-a@example.com", modelId: "gpt-4o" },
-        // Note: cur-removed@example.com intentionally omitted from discovery (as if poolRemoved before discovery ran)
-        { source: "factory", accountKey: "fac-a@example.com", modelId: "gpt-4o" },
+        { source: "warp", accountKey: "w-a@example.com", modelId: "gpt-4o" },
+        // Note: w-removed@example.com intentionally omitted from discovery (as if poolRemoved before discovery ran)
+        { source: "warp", accountKey: "w-b@example.com", modelId: "gpt-4o" },
       ],
       onRequest: ({ source, accountId }) => {
         seen.push(`${source}:${accountId ?? "unknown"}`);
-        if (source === "cursor" && accountId === "cur-a@example.com") {
+        if (source === "warp" && accountId === "w-a@example.com") {
           return new Response(JSON.stringify({ error: { message: "rate limit", code: "rate_limit_exceeded" } }), {
             status: 429,
             headers: { "content-type": "application/json" },
@@ -579,30 +580,28 @@ describe("Phase 1-1D: two-level gateway auto-switch & manual thread override", (
         });
       },
     });
-    // cursor primary hits 429; factory has vendorAutoSwitch=false -> must NOT failover to factory
     engine.write("/api/routing/strategy", {
       engine: "lenny",
-      lennyChannelOrder: ["cursor", "factory"],
-      vendorAutoSwitch: { factory: false },
+      accountAutoSwitch: { provider: "warp", account: "w-b@example.com", enabled: false },
     });
     const baseUrl = await startProxyServer(server);
 
-    const rBlockedCross = await fetch(`${baseUrl}/v1/chat/completions`, {
+    const rBlocked = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "gpt-4o", messages: [{ role: "user", content: "hi" }] }),
     });
-    expect(rBlockedCross.status).toBe(429);
-    expect(seen).toEqual(["cursor:cur-a@example.com"]);
+    expect(rBlocked.status).toBe(429);
+    expect(seen).toEqual(["warp:w-a@example.com"]);
 
-    // Manual override targeting undiscovered poolRemoved account cur-removed@example.com still succeeds
+    // Manual override targeting undiscovered poolRemoved account w-removed@example.com still succeeds
     seen.length = 0;
     const rManualUndiscovered = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "cursor:cur-removed@example.com" },
-      body: JSON.stringify({ model: "cursor/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "warp:w-removed@example.com" },
+      body: JSON.stringify({ model: "warp/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
     });
     expect(rManualUndiscovered.status).toBe(200);
-    expect(seen).toEqual(["cursor:cur-removed@example.com"]);
+    expect(seen).toEqual(["warp:w-removed@example.com"]);
   });
 });

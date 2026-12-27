@@ -63,6 +63,43 @@ function extractContextWindow(row: Row): number | undefined {
   return undefined;
 }
 
+function parsePricingScalar(raw: unknown): string | number | null | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && raw.trim().length > 0) return raw.trim();
+  if (raw === null) return null;
+  return undefined;
+}
+
+function extractModelPricing(
+  row: Row,
+): ApiKeyProviderModel["pricing"] {
+  if (!isRow(row.pricing)) return undefined;
+  const prompt = parsePricingScalar(row.pricing.prompt);
+  const completion = parsePricingScalar(row.pricing.completion);
+  const explicitIsFree = typeof row.pricing.isFree === "boolean" ? row.pricing.isFree : undefined;
+  if (prompt === undefined && completion === undefined && explicitIsFree === undefined) {
+    return undefined;
+  }
+  const promptNum = prompt === null || prompt === undefined ? null : Number(prompt);
+  const completionNum = completion === null || completion === undefined ? null : Number(completion);
+  const anyPositive =
+    (promptNum !== null && Number.isFinite(promptNum) && promptNum > 0) ||
+    (completionNum !== null && Number.isFinite(completionNum) && completionNum > 0);
+  const bothZero =
+    promptNum !== null &&
+    Number.isFinite(promptNum) &&
+    promptNum === 0 &&
+    completionNum !== null &&
+    Number.isFinite(completionNum) &&
+    completionNum === 0;
+  const isFree = anyPositive ? false : bothZero ? true : explicitIsFree === false ? false : undefined;
+  return {
+    ...(prompt !== undefined ? { prompt } : {}),
+    ...(completion !== undefined ? { completion } : {}),
+    ...(isFree !== undefined ? { isFree } : {}),
+  };
+}
+
 export function parseUpstreamModelsPayload(
   payload: unknown,
   providerDisplayName?: string,
@@ -99,6 +136,7 @@ export function parseUpstreamModelsPayload(
     );
     const displayName = rawDisplay?.trim();
     const contextWindow = extractContextWindow(item);
+    const pricing = extractModelPricing(item);
     const vendor = inferApiKeyModelVendor({
       id,
       displayName,
@@ -109,6 +147,7 @@ export function parseUpstreamModelsPayload(
       id,
       ...(displayName ? { displayName } : {}),
       ...(contextWindow ? { contextWindow } : {}),
+      ...(pricing ? { pricing } : {}),
       vendor,
       enabled: typeof item.enabled === "boolean" ? item.enabled : true,
     });
@@ -142,6 +181,8 @@ export function mergeFetchedApiKeyModels(
       vendor,
       enabled,
       ...(prev?.userToggled ? { userToggled: true } : {}),
+      ...(prev?.allowPaid !== undefined ? { allowPaid: prev.allowPaid } : {}),
+      ...(model.pricing === undefined && prev?.pricing !== undefined ? { pricing: prev.pricing } : {}),
     };
   });
 }

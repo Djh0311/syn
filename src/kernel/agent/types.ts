@@ -1,3 +1,12 @@
+import { readApiKeyProviderMetadataUnlocked } from "../../infra/gateway/credentialBundleOwner";
+import {
+  PURE_LABOR_POOL_PROVIDER_ID,
+  parseApiKeyModelId,
+} from "../../shared/contracts/apiKeyProviders";
+import {
+  normalizeManualSelectedTarget,
+  type ManualSelectedApiKeyTarget,
+} from "../../shared/contracts/paidBillingPolicy";
 import { redactImageData, redactSecrets } from "../../shared/redaction";
 import { createExactStreamSanitizer } from "../../shared/redaction";
 import type {
@@ -14,6 +23,10 @@ import type {
   WorkflowItem,
 } from "../../shared/protocol";
 import type { QuestionCardExpireReason, QuestionCardState } from "../../shared/contracts/questionCardStateMachine";
+import {
+  deriveTurnCallerRole,
+  type SynHubCallerIdentity,
+} from "../../shared/contracts/synHubAuthz";
 import type { TurnState } from "./turnStateMachine";
 import type { StagedAssistantImage } from "../filePreview";
 import type { Rpc, RpcData } from "../acpRpc";
@@ -57,6 +70,7 @@ export type TurnRequest = QueueMessageRequest & {
   workflows?: WorkflowItem[];
   retryOf?: RetryLineage;
   hidden?: boolean;
+  canAuthorize?: boolean;
 };
 
 export type ResumeContext = {
@@ -74,6 +88,7 @@ export type LaunchOptions = Pick<QueueMessageRequest, "creationSource" | "create
   interruptedTask?: string;
   rawText?: string;
   retryOf?: RetryLineage;
+  canAuthorize?: boolean;
 };
 
 export interface InternalResult {
@@ -132,6 +147,8 @@ export interface Turn {
   createdBy?: string;
   runId: string;
   turnId: string;
+  turnIdentity?: SynHubCallerIdentity;
+  manualSelectedTarget?: ManualSelectedApiKeyTarget;
   parentCallId?: string;
   parentTurnId?: string;
   callIds: Set<string>;
@@ -170,11 +187,13 @@ export interface Session {
   restorable: boolean;
   reloadOfficialAccount?: boolean;
   mcpConfig?: string;
+  mountedManagedHubUrl?: string | null;
   rpc: SessionRpc | ClaudeCliRunner;
   cwd: string;
   sid?: string;
   loadingHistory?: LoadingHistoryState;
   turn?: Turn;
+  lastSettledRunId?: string;
   task?: Promise<void>;
   stopping?: Promise<void>;
   earlyUpdates?: RpcData[];
@@ -203,6 +222,7 @@ export interface Session {
   needsDefaultProbe?: boolean;
   defaultProbe?: Promise<void>;
   restored?: boolean;
+  lastCreationSource?: string;
   lastRestrictedContext?: { scope: RestrictedWriteScope; createdBy?: string; runId: string };
 }
 
@@ -229,6 +249,19 @@ export interface StartupContextProvider {
 }
 
 /** Shared host state & orchestration hooks owned by AcpEngine and passed to agent modules. */
+export type TurnIdentityListenerResult =
+  | Promise<boolean | { ok: boolean; skipped?: boolean } | void>
+  | boolean
+  | { ok: boolean; skipped?: boolean }
+  | void;
+
+export type TurnIdentityListener = (
+  identity: SynHubCallerIdentity | null,
+  threadId: string,
+  turnId?: string,
+  mountedManagedHubUrl?: string | null,
+) => TurnIdentityListenerResult;
+
 export interface EngineHost {
   readonly db: IndexDb;
   readonly store: TranscriptStore;
@@ -269,6 +302,10 @@ export interface EngineHost {
   setClaudeAccountLabel(label: string | undefined): void;
   getDevinAccountLabel(): string | undefined;
   setDevinAccountLabel(label: string | undefined): void;
+  getDevinAccountTier?(): string | undefined;
+  setDevinAccountTier?(tier: string | undefined): void;
+  getMachineId?(): string | undefined;
+  notifyTurnIdentity?: TurnIdentityListener;
   busy(id: string): boolean;
   pending(id?: string): PendingApproval[];
   pendingQuestion?(id: string): PendingQuestionCard | null;
@@ -297,6 +334,155 @@ export interface EngineHost {
 
 export function isStickyAgyEntry(entryId: string): boolean {
   return entryId === "agy" || entryId === "antigravity";
+}
+
+export function buildTurnCallerIdentity(
+  host: EngineHost,
+  thread: ThreadRecord,
+  turnId: string,
+  runId: string,
+  creationSource?: string | null,
+): SynHubCallerIdentity {
+  const machineId = host.getMachineId?.();
+  return {
+    role: deriveTurnCallerRole({
+      originKind: thread.originKind,
+      parentThreadId: thread.parentThreadId,
+      creationSource,
+    }),
+    projectId: thread.projectId,
+    threadId: thread.threadId,
+    ...(thread.botId ? { botId: thread.botId } : {}),
+    ...(machineId ? { machineId } : {}),
+    turnId,
+    runId,
+    ...(creationSource ? { creationSource } : {}),
+    verifiedManagedHub: true,
+  };
+}
+
+const AUTOMATED_MANUAL_TARGET_CREATED_BY = new Set([
+  "acp_replay_recovery",
+  "handoff_auto",
+  "handoff_preamble",
+  "room_dispatch",
+  "harness_closeout_auto",
+  "harness_align_docs",
+  "decision_delivery",
+]);
+
+function isAutomatedOrRelayedCreatedBy(createdBy?: string | null): boolean {
+  const clean = createdBy?.trim();
+  if (!clean) return false;
+  return (
+    AUTOMATED_MANUAL_TARGET_CREATED_BY.has(clean) ||
+    clean.startsWith("schedule:") ||
+    clean.startsWith("agent:") ||
+    clean.startsWith("relay:")
+  );
+}
+
+/**
+ * Lock manual API Key target (including concrete keyId) at turn start ONLY for direct owner turns
+ * on user threads targeting a concrete non-virtual-pool `apikey/<providerId>/<modelId>` model.
+ */
+export function resolveLockedManualSelectedTarget(
+  host: EngineHost,
+  thread: ThreadRecord,
+  opts: Pick<LaunchOptions, "creationSource" | "createdBy" | "resume" | "canAuthorize">,
+  internal?: InternalResult,
+): ManualSelectedApiKeyTarget | undefined {
+  if (internal || opts.resume) return undefined;
+  if (thread.originKind !== "user" || thread.parentThreadId) return undefined;
+  if (opts.creationSource !== "user" || opts.canAuthorize === false) return undefined;
+  if (isAutomatedOrRelayedCreatedBy(opts.createdBy)) return undefined;
+
+  let liveThread: ThreadRecord = thread;
+  try {
+    const dbThread = host.db?.thread?.(thread.threadId);
+    if (dbThread) liveThread = host.meta?.thread ? host.meta.thread(dbThread) : dbThread;
+  } catch (err) {
+    console.warn("[turnRunner] failed to read live thread while locking manual target:", thread.threadId, err);
+    return undefined;
+  }
+  if (liveThread.originKind !== "user" || liveThread.parentThreadId) return undefined;
+
+  const configuredModelId = liveThread.modelId?.trim();
+  const parsed = configuredModelId ? parseApiKeyModelId(configuredModelId) : null;
+  if (!parsed || parsed.providerId === PURE_LABOR_POOL_PROVIDER_ID) return undefined;
+
+  const liveOverride = host.meta?.getAccountOverride?.(thread.threadId);
+  const normOverrideProvider = liveOverride?.provider?.trim().toLowerCase();
+  const overrideAccount = liveOverride?.account?.trim();
+  let keyId: string | undefined =
+    overrideAccount && (normOverrideProvider === `apikey:${parsed.providerId}` || normOverrideProvider === parsed.providerId)
+      ? overrideAccount
+      : undefined;
+
+  if (!keyId) {
+    if (!host.dir) return undefined;
+    try {
+      const provider = readApiKeyProviderMetadataUnlocked(host.dir).find((p) => p.providerId === parsed.providerId);
+      if (!provider) return undefined;
+      if (provider.keys?.length) {
+        const activeKey = provider.keys.find((k) => k.enabled && !k.skipReason);
+        if (!activeKey) return undefined;
+        keyId = activeKey.id;
+      } else {
+        keyId = provider.hasApiKey ? "default" : "keyless";
+      }
+    } catch (err) {
+      console.warn("[turnRunner] failed to resolve manual target keyId:", parsed.providerId, err);
+      return undefined;
+    }
+  }
+
+  return normalizeManualSelectedTarget({ providerId: parsed.providerId, upstreamModelId: parsed.modelId, keyId }) ?? undefined;
+}
+
+export async function syncTurnIdentityBestEffort(
+  host: EngineHost,
+  identity: SynHubCallerIdentity | null,
+  threadId: string,
+  turnId?: string,
+  mountedManagedHubUrl?: string | null,
+  silentOnError = false,
+): Promise<boolean> {
+  if (!host.notifyTurnIdentity) return true;
+  try {
+    const resolvedHubUrl =
+      mountedManagedHubUrl !== undefined
+        ? mountedManagedHubUrl
+        : (host.sessions?.get?.(threadId)?.mountedManagedHubUrl ?? undefined);
+    const res = await host.notifyTurnIdentity(identity, threadId, turnId ?? identity?.turnId, resolvedHubUrl);
+    return typeof res === "boolean"
+      ? res
+      : res && typeof res === "object" && "ok" in res
+        ? Boolean(res.ok || res.skipped)
+        : true;
+  } catch (err) {
+    if (!silentOnError) console.warn(`[turnRunner] notifyTurnIdentity(${identity ? "start" : "clear"}) failed:`, threadId, err);
+    return false;
+  }
+}
+
+/**
+ * Best-effort Syn Hub turn identity sync before starting a turn.
+ * Sync failures only log a warning and never throw `turn_identity_sync_failed`.
+ */
+export async function assertTurnIdentitySynced(
+  host: EngineHost,
+  identity: SynHubCallerIdentity,
+  threadId: string,
+  turnId: string,
+  mountedManagedHubUrl?: string | null,
+): Promise<void> {
+  const synced = await syncTurnIdentityBestEffort(host, identity, threadId, turnId, mountedManagedHubUrl, true);
+  if (!synced) {
+    console.warn(
+      `[turnRunner] Syn Hub 轮次身份同步未成功，已降级告警放行 (role=${identity.role}, thread=${threadId}, turn=${turnId}, source=${identity.creationSource ?? "unknown"})`,
+    );
+  }
 }
 
 export function safePublicText(value: string): string {

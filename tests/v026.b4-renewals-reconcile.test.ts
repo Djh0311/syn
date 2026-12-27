@@ -674,7 +674,16 @@ describe("v0.2.6 Block 4: gateway renewal reconciliation & anomaly detection", (
     });
     expect(dbSrc).toContain("export const CURRENT_DB_SCHEMA_VERSION = 1;");
     expect(dbSrc.match(/CREATE TABLE IF NOT EXISTS /g)).toHaveLength(8);
-    expect(dbDiff).not.toMatch(/CREATE TABLE|ALTER TABLE|DROP TABLE/);
+    // [旧预期：禁止任何 CREATE|ALTER|DROP TABLE 行 → 新预期：仅豁免幂等增量 ALTER TABLE ... ADD COLUMN，继续严格拦截 CREATE/DROP TABLE 及 DROP/RENAME COLUMN 等破坏性 DDL → 依据：W1-A/W1-D 增量列迁移 & Astra R1 复核收紧]
+    const disallowedDdl = dbDiff
+      .split("\n")
+      .filter((l) => /^[+-]/.test(l) && !/^[+-]{3}/.test(l))
+      .filter((l) => {
+        if (/(?:CREATE|DROP)\s+TABLE/i.test(l)) return true;
+        if (/ALTER\s+TABLE/i.test(l)) return !/ALTER\s+TABLE\s+\S+\s+ADD\s+COLUMN\b/i.test(l);
+        return false;
+      });
+    expect(disallowedDdl).toEqual([]);
     expect(dbSrc).toContain("normalizeLegacyCompositeModelIds");
   });
 });

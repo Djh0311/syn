@@ -13,6 +13,7 @@ import {
   subagentCallbackPairKey,
 } from "../bots/botContextBuilder";
 import { readPendingCallbacks, type PendingCallbacksState } from "../bots/pendingCallbacksStore";
+import { isBotOwnedThread, retireBotRolloverThread } from "../bots/botLifecycleGuard";
 import { entryModelId, splitModelEffort } from "../claudeAdapter";
 import { assertNewThreadModelAllowed } from "../agent/sensitiveReferenceGuard";
 import { httpError, now } from "../db";
@@ -642,7 +643,10 @@ async function executeForkOrHandoff(params: {
       reconcileBotPendingCallbacks(ctx, child, botPendingCallbacks);
     }
   }
-  if (wt?.status === "active") bus.emit({ type: "thread-updated", thread: engine.meta.thread(thread) });
+  if (action === "handoff" && isBotOwnedThread(source) && source.originKind !== "room") {
+    await retireBotRolloverThread({ db, bus, engine }, id);
+  }
+  if (wt?.status === "active") bus.emit({ type: "thread-updated", thread: engine.meta.thread(db.thread(id)) });
   req.setUndo({ kind: "custom", section: "conversation-child", id: child.threadId });
 
   if (shouldAutoSend && baseHandoffMeta) {

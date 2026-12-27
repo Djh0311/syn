@@ -565,6 +565,17 @@ createInterface({ input: process.stdin }).on("line", (line) => {
             { id: "devin-a@example.test", label: "Devin A", available: false, state: "off", poolRemoved: true, windows: [] } as never,
           ],
         },
+        {
+          id: "warp",
+          name: "Warp",
+          kind: "lenny",
+          health: "ok",
+          remainingPct: 80,
+          pools: [],
+          accounts: [
+            { id: "warp-a@example.test", label: "Warp A", available: false, state: "off", poolRemoved: true, windows: [] } as never,
+          ],
+        },
       ],
     });
 
@@ -625,10 +636,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       expect(fs.existsSync(threadSelectorPath(dataDir, tid))).toBe(false);
     }
 
-    // Lenny entry switching to devin:<account> (even poolRemoved!) still works 100%
-    const lennySw = await f.client.switchThreadAccount(lennyThread.threadId, { account: "devin:devin-a@example.test" });
+    // Lenny entry switching to active warp:<account> (even poolRemoved!) still works 100%
+    const lennySw = await f.client.switchThreadAccount(lennyThread.threadId, { account: "warp:warp-a@example.test" });
     expect(lennySw.mode).toBe("lenny_thread_override");
-    expect(lennySw.account).toBe("devin-a@example.test");
+    expect(lennySw.account).toBe("warp-a@example.test");
   });
 
   it("5. L135 wake probes recovery when quota reset boundary passes with stale pre-reset snapshot, and L157 official CLI timeout kills hung child cleanly", async () => {

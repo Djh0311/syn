@@ -83,8 +83,8 @@ describe("v0.3.8 verify:arch Wave 2 business-contract gates (RED -> GREEN)", () 
     const res = runVerifyArch(REPO_ROOT, []);
     expect(res.ok, JSON.stringify(res.violations, null, 2)).toBe(true);
     expect(res.violations).toEqual([]);
-    // [旧预期：32 条 → 新预期：35 条 → 依据：波次 2 包 2C 底座 7 新增 3 条硬红线]
-    expect(res.rules).toHaveLength(35);
+    // [旧预期：35 条 → 新预期：36 条 → 依据：第 3 波 W3-B 新增 unified-config-single-writer 单写边界门禁]
+    expect(res.rules).toHaveLength(36);
 
     const sumMap = (m: Map<string, number>) => [...m.values()].reduce((acc, n) => acc + n, 0);
     expect(sumMap(EMPTY_CATCH_FILE_CEILINGS)).toBe(EMPTY_CATCH_BASELINE_TOTAL);

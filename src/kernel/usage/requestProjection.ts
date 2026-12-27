@@ -24,6 +24,18 @@ export function requestDetails(r: AssignedRecord, index: number): TurnUsageRecor
   const nativeId = () => createHash("sha256")
     .update(JSON.stringify([r.provider, r.sessionId, r.key ?? [r.ts, r.model, index]])).digest("hex");
   const row = r.ledgerRow;
+  const inputTokens = r.observed?.input === false ? null : r.uncachedInputTokens;
+  const outputTokens = r.observed?.output === false ? null : r.outputTokens;
+  const totalTokens = r.observed?.total === false ? null : tokens(r);
+  const hasTokens = inputTokens !== null || outputTokens !== null || totalTokens !== null;
+  const priceKnown = Boolean(r.priceKnown ?? (r.estimatedUsd !== null || row?.unitPrice != null));
+  const priceStatus: NonNullable<TurnUsageRecord["priceStatus"]> =
+    row?.priceStatus ?? (priceKnown ? "known" : "unknown");
+  const usageStatus: TurnUsageRecord["usageStatus"] = row?.usageStatus
+    ? row.usageStatus
+    : hasTokens
+      ? "measured"
+      : "unknown";
   return {
     id: row?.id ?? nativeId(), recordedAt: new Date(r.ts).toISOString(),
     threadId: r.threadId ?? UNASSIGNED_USAGE,
@@ -43,16 +55,20 @@ export function requestDetails(r: AssignedRecord, index: number): TurnUsageRecor
     roomId: row?.roomId, roundId: row?.roundId, memberId: row?.memberId, machineId: row?.machineId,
     retryRelation: row?.retryRelation, cliVersion: row?.cliVersion, accessMode: row?.accessMode,
     meterIdentity: row?.meterIdentity,
-    inputScope: "uncached", inputTokens: r.observed?.input === false ? null : r.uncachedInputTokens,
-    outputTokens: r.observed?.output === false ? null : r.outputTokens,
+    inputScope: "uncached", inputTokens,
+    outputTokens,
     cacheReadTokens: r.observed?.read === false ? null : r.cachedInputTokens,
     cacheWriteTokens: r.observed?.write === false ? null : r.cacheCreationTokens,
     reasoningTokens: row?.reasoningTokens ?? (r.reasoningTokens || null),
-    totalTokens: r.observed?.total === false ? null : tokens(r),
+    totalTokens,
     unitPrice: row?.unitPrice ?? null, estimatedUsd: r.estimatedUsd,
-    priceKnown: r.priceKnown,
-    usageStatus: r.estimatedUsd === null ? "unknown" : row?.usageStatus === "measured" ? "measured" : "estimated",
-    billingMode: row?.billingMode ?? "unknown", chargedUsd: row?.chargedUsd ?? null,
+    priceKnown,
+    priceStatus,
+    usageStatus,
+    billingMode: row?.billingMode ?? "unknown",
+    quotaStatus: row?.quotaStatus ?? "unknown",
+    requestObserved: row?.requestObserved ?? true,
+    chargedUsd: row?.chargedUsd ?? null,
   };
 }
 

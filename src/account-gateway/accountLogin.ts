@@ -6,7 +6,7 @@ type GatewayLoginSessionPayload = z.infer<typeof GatewayLoginSession>;
 import { fail, isRow, type Row } from "../infra/gateway/storage";
 import { assertNotClaudeTeamSource, guardAccount } from "../infra/gateway/redlineGate";
 import { canonicalAgent } from "../infra/gateway/selector";
-import { isDeprecatedLennySource, SYN_RENEWABLE_PROVIDERS } from "../shared/gatewayVaultProtocol";
+import { isDeprecatedLennySource, LEGACY_PLUGIN_SOURCES, SYN_RENEWABLE_PROVIDERS } from "../shared/gatewayVaultProtocol";
 import { AGY_OAUTH_SCOPE_STRING, CODEX_OAUTH_CLIENT_ID } from "../shared/providerProfiles";
 import { setAccountRenewalOwner } from "../shared/renewalOwnership";
 import { redactSecrets } from "../shared/redaction";
@@ -18,6 +18,11 @@ import {
   registerAccountSecrets,
 } from "./accountVault";
 import { resolveAgyOAuthClient, resolveAgyOAuthClientOptional } from "./nativeAdapters";
+import {
+  createCursorNativeBrowserLogin,
+  createDevinNativeLoginFlow,
+  startFactoryNativeDeviceLogin,
+} from "./nativeProviders";
 import { resolvePluginFactory, type Plugin } from "./pluginWorker";
 import type { Source } from "./pluginHost";
 
@@ -218,7 +223,7 @@ export class AccountLoginManager {
     } catch {
       /* optional */
     }
-    for (const source of ["warp", "factory", "devin", "cursor"] as const) {
+    for (const source of LEGACY_PLUGIN_SOURCES) {
       if (signal?.aborted) return;
       await this.loadPluginHooks(source).catch(() => undefined);
     }
@@ -339,6 +344,12 @@ export class AccountLoginManager {
         await this.startAgyOAuth(session, input.email, safeCallbackUrl);
       } else if (provider === "codex") {
         await this.startCodexOAuth(session, input.email, safeCallbackUrl);
+      } else if (provider === "devin") {
+        await this.startDevinNativeOAuth(session, safeCallbackUrl);
+      } else if (provider === "factory") {
+        await this.startFactoryNativeOAuth(session);
+      } else if (provider === "cursor") {
+        await this.startCursorNativeOAuth(session);
       } else {
         await this.startPluginOAuth(session, provider as Source);
       }
@@ -694,6 +705,86 @@ export class AccountLoginManager {
     if (loginHint?.trim()) url.searchParams.set("login_hint", loginHint.trim());
     session.url = url.toString();
     session.instructions = "请在浏览器中完成 OpenAI/Codex 授权，将签发独立刷新令牌并安全存入 Syn 密库。";
+  }
+
+  private async startDevinNativeOAuth(session: InternalSession, relayCallbackUrl?: string) {
+    const env = this.getEnv();
+    const fetchImpl = this.getFetch();
+    const state = base64Url(randomBytes(24));
+    let flow!: ReturnType<typeof createDevinNativeLoginFlow>;
+    const onCode = async (code: string, cbUri: string) => {
+      const done = await flow.exchangeCode(code, cbUri, session.controller.signal);
+      guardAccount("devin", done.accountId, done.auth);
+      this.commitVaultAccount(session, "devin", done.accountId, done.plan ? { plan: done.plan } : {}, done.auth);
+      session.account = done.accountId;
+      session.state = "completed";
+      this.options.onCompleted?.("devin", done.accountId);
+    };
+    let redirectUri: string;
+    if (relayCallbackUrl) {
+      session.callbackMode = "relay";
+      session.relayToken = base64Url(randomBytes(24));
+      redirectUri = relayCallbackUrl;
+    } else {
+      session.callbackMode = "loopback";
+      redirectUri = await this.startLoopbackServer(session, "/callback", state, onCode);
+    }
+    flow = createDevinNativeLoginFlow({ redirectUri, state, env, fetch: fetchImpl });
+    session.url = flow.url;
+    session.expectedState = flow.state;
+    session.redirectUri = redirectUri;
+    session.onCode = onCode;
+    session.instructions = flow.instructions;
+  }
+
+  private async startFactoryNativeOAuth(session: InternalSession) {
+    const started = await startFactoryNativeDeviceLogin({
+      env: this.getEnv(),
+      fetch: this.getFetch(),
+      signal: session.controller.signal,
+    });
+    session.url = started.url;
+    session.userCode = started.userCode;
+    session.instructions = started.instructions;
+    void started
+      .poll(session.controller.signal)
+      .then((done) => {
+        if (session.controller.signal.aborted || session.state !== "running") return;
+        guardAccount("factory", done.accountId, done.auth);
+        this.commitVaultAccount(session, "factory", done.accountId, done.plan ? { plan: done.plan } : {}, done.auth);
+        session.account = done.accountId;
+        session.state = "completed";
+        this.options.onCompleted?.("factory", done.accountId);
+      })
+      .catch((error) => {
+        if (session.controller.signal.aborted || session.state !== "running") return;
+        session.state = "failed";
+        session.error = redactSecrets(error instanceof Error ? error.message : "Factory 登录失败");
+      });
+  }
+
+  private async startCursorNativeOAuth(session: InternalSession) {
+    const started = createCursorNativeBrowserLogin({
+      env: this.getEnv(),
+      fetch: this.getFetch(),
+    });
+    session.url = started.url;
+    session.instructions = started.instructions;
+    void started
+      .poll(session.controller.signal)
+      .then((done) => {
+        if (session.controller.signal.aborted || session.state !== "running") return;
+        guardAccount("cursor", done.accountId, done.auth);
+        this.commitVaultAccount(session, "cursor", done.accountId, done.plan ? { plan: done.plan } : {}, done.auth);
+        session.account = done.accountId;
+        session.state = "completed";
+        this.options.onCompleted?.("cursor", done.accountId);
+      })
+      .catch((error) => {
+        if (session.controller.signal.aborted || session.state !== "running") return;
+        session.state = "failed";
+        session.error = redactSecrets(error instanceof Error ? error.message : "Cursor 登录失败");
+      });
   }
 
   private async loadPluginHooks(source: Source): Promise<Row> {

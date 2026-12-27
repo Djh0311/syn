@@ -16,6 +16,7 @@ import type {
 } from "../../shared/protocol";
 import { buildThreadGuardOptions, evaluateThreadSensitivity } from "../agent/sensitiveReferenceGuard";
 import { httpError } from "../db";
+import { isProjectRecordArchived } from "../projectLifecycle";
 import type { EventBus } from "../eventBus";
 import { assertEntryModelEnabled, isPureLaborCatalogModel } from "../gateway/modelEnablementGuard";
 import type {
@@ -196,6 +197,44 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
   }
 
   private resolveProject(targetProjectId?: string | null, bot?: BotRecord): ProjectRecord {
+    if (bot?.archived) {
+      throw Object.assign(
+        httpError(
+          409,
+          `讨论组成员助手「${bot.name}」所属项目已归档，已阻断执行，请先取消项目归档或更换成员`,
+        ),
+        { code: "room_bot_archived" },
+      );
+    }
+
+    let botProj: ProjectRecord | undefined;
+    const botProjectId = typeof bot?.projectId === "string" ? bot.projectId.trim() : "";
+    if (botProjectId) {
+      try {
+        botProj = this.deps.db.project(botProjectId);
+      } catch (error) {
+        if ((error as { status?: number }).status === 404) {
+          throw Object.assign(
+            httpError(
+              409,
+              `讨论组成员助手绑定的项目（${botProjectId}）不存在或已删除，已阻断执行，请先更新助手绑定项目`,
+            ),
+            { code: "room_bot_project_unavailable" },
+          );
+        }
+        throw error;
+      }
+      if (!botProj.isSystem && (isProjectRecordArchived(botProj) || this.deps.isProjectArchived?.(botProj.projectId))) {
+        throw Object.assign(
+          httpError(
+            409,
+            `讨论组成员助手绑定的项目「${botProj.name}」已归档，已阻断执行，请先取消归档或更换成员`,
+          ),
+          { code: "room_bot_project_archived" },
+        );
+      }
+    }
+
     const explicitTarget = typeof targetProjectId === "string" ? targetProjectId.trim() : "";
     if (explicitTarget) {
       let proj: ProjectRecord;
@@ -213,7 +252,7 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
         }
         throw error;
       }
-      if (proj.archived === true || this.deps.isProjectArchived?.(proj.projectId)) {
+      if (!proj.isSystem && (isProjectRecordArchived(proj) || this.deps.isProjectArchived?.(proj.projectId))) {
         throw Object.assign(
           httpError(
             409,
@@ -225,34 +264,7 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
       return proj;
     }
 
-    const botProjectId = typeof bot?.projectId === "string" ? bot.projectId.trim() : "";
-    if (botProjectId) {
-      let botProj: ProjectRecord;
-      try {
-        botProj = this.deps.db.project(botProjectId);
-      } catch (error) {
-        if ((error as { status?: number }).status === 404) {
-          throw Object.assign(
-            httpError(
-              409,
-              `讨论组成员助手绑定的项目（${botProjectId}）不存在或已删除，已阻断执行，请先更新助手绑定项目`,
-            ),
-            { code: "room_bot_project_unavailable" },
-          );
-        }
-        throw error;
-      }
-      if (botProj.archived === true || this.deps.isProjectArchived?.(botProj.projectId)) {
-        throw Object.assign(
-          httpError(
-            409,
-            `讨论组成员助手绑定的项目「${botProj.name}」已归档，已阻断执行，请先取消归档或更换成员`,
-          ),
-          { code: "room_bot_project_archived" },
-        );
-      }
-      return botProj;
-    }
+    if (botProj) return botProj;
 
     return this.deps.ensureBotSystemProject(true);
   }
@@ -401,7 +413,7 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
         const boundProject = this.deps.db.project(initialThread.projectId);
         if (
           !boundProject.isSystem &&
-          (boundProject.archived === true || this.deps.isProjectArchived?.(boundProject.projectId))
+          (isProjectRecordArchived(boundProject) || this.deps.isProjectArchived?.(boundProject.projectId))
         ) {
           return {
             ok: false,
@@ -430,6 +442,16 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
       if (initialThread.botId) {
         try {
           this.deps.assertBotEnabled(initialThread.botId);
+          const boundBot = this.deps.findBot(initialThread.botId);
+          if (boundBot?.archived) {
+            throw httpError(409, `讨论组成员助手「${boundBot.name}」所属项目已归档，已阻断执行`);
+          }
+          if (boundBot?.projectId) {
+            const botProj = this.deps.db.project(boundBot.projectId);
+            if (!botProj.isSystem && (isProjectRecordArchived(botProj) || this.deps.isProjectArchived?.(botProj.projectId))) {
+              throw httpError(409, `讨论组成员助手绑定的项目「${botProj.name}」已归档，已阻断执行`);
+            }
+          }
         } catch (err) {
           return {
             ok: false,
@@ -632,6 +654,9 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
       return null;
     }
     const bot = thread.botId ? this.deps.findBot(thread.botId) : undefined;
+    if (bot?.archived || (bot?.projectId && this.deps.isProjectArchived?.(bot.projectId)) || this.deps.isProjectArchived?.(thread.projectId)) {
+      return null;
+    }
     const { used, size } = measureThreadUsage(this.deps.store, this.deps.getEntry, thread, bot);
     if (size <= 0 || used / size < DEFAULT_ROLLOVER_RATIO) return null;
 

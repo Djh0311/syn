@@ -584,16 +584,17 @@ describe("Phase 1 1D: Two-Level Auto-Switch Controls & Manual Switch Highest Aut
 
   it("3. ThreadAccountSwitchRow unlocks manual switch for removed/off/autoSwitchExcluded/paused/cooldown/exhausted accounts, blocks invalid auth & apikey, and switches Devin CLI accounts cleanly", async () => {
     const futureIso = new Date(Date.now() + 120_000).toISOString();
+    // [旧预期：lenny 下用 factory 账号测试手工换号最高权限 → 新预期：Batch 3 摘除 factory 旧插件后由唯一插件源 warp 验证 lenny 手工换号最高权限 → 依据：Delivery 4 + P1-9]
     vi.spyOn(wb, "loadGatewayRouting").mockResolvedValue(
       makeRoutingBase({
         vendorAutoSwitch: { codex: false },
-        poolExcluded: [{ provider: "factory", account: "removed@example.test" }],
-        autoSwitchExcluded: [{ provider: "factory", account: "noauto@example.test" }],
-        lennyPausedSources: ["warp"],
+        poolExcluded: [{ provider: "warp", account: "removed@example.test" }],
+        autoSwitchExcluded: [{ provider: "warp", account: "noauto@example.test" }],
+        lennyPausedSources: [],
         lennyCooldowns: [
           {
             key: "k-cd",
-            source: "factory",
+            source: "warp",
             accountId: "cool@example.test",
             tier: "quota_exhausted",
             reason: "429",
@@ -608,8 +609,8 @@ describe("Phase 1 1D: Two-Level Auto-Switch Controls & Manual Switch Highest Aut
       machine: makeMachine(),
       sources: [
         {
-          id: "factory",
-          name: "Factory",
+          id: "warp",
+          name: "Warp",
           kind: "lenny",
           health: "ok",
           remainingPct: 60,
@@ -621,17 +622,6 @@ describe("Phase 1 1D: Two-Level Auto-Switch Controls & Manual Switch Highest Aut
             { id: "cool@example.test", label: "cool@example.test", available: false, state: "cooldown", servablePct: 40, windows: [] },
             { id: "exhausted@example.test", label: "exhausted@example.test", available: false, state: "exhausted", servablePct: 0, windows: [] },
             { id: "reauth@example.test", label: "reauth@example.test", available: false, state: "needsLogin", needsReauth: true, authState: "expired", windows: [] },
-          ],
-        },
-        {
-          id: "warp",
-          name: "Warp",
-          kind: "lenny",
-          health: "paused",
-          remainingPct: 50,
-          pools: [],
-          accounts: [
-            { id: "paused@example.test", label: "paused@example.test", available: false, state: "ready", servablePct: 55, windows: [] },
           ],
         },
         {
@@ -689,7 +679,7 @@ describe("Phase 1 1D: Two-Level Auto-Switch Controls & Manual Switch Highest Aut
           threadId: "t-lenny",
           entryId: "lenny",
           threadStatus: "idle",
-          currentAccount: "factory:current@example.test",
+          currentAccount: "warp:current@example.test",
         }),
       ),
     );
@@ -709,13 +699,12 @@ describe("Phase 1 1D: Two-Level Auto-Switch Controls & Manual Switch Highest Aut
     const noAutoBtn = findItem("no***o@example.test");
     const coolBtn = findItem("co***l@example.test");
     const exhaustedBtn = findItem("ex***d@example.test");
-    const pausedBtn = findItem("pa***d@example.test");
     const reauthBtn = findItem("re***h@example.test");
     const apiKeyBtn = findItem("key-1");
 
     expect(currentBtn.disabled).toBe(true);
 
-    // Highest manual switch authority: removed, no-auto-switch, cooldown, exhausted, paused are ALL clickable!
+    // Highest manual switch authority: removed, no-auto-switch, cooldown, exhausted are ALL clickable!
     expect(removedBtn.disabled).toBe(false);
     expect(removedBtn.textContent).toContain("已移出");
 
@@ -728,9 +717,6 @@ describe("Phase 1 1D: Two-Level Auto-Switch Controls & Manual Switch Highest Aut
     expect(exhaustedBtn.disabled).toBe(false);
     expect(exhaustedBtn.textContent).toContain("0%");
 
-    expect(pausedBtn.disabled).toBe(false);
-    expect(pausedBtn.textContent).toContain("已暂停");
-
     // Invalid auth & API key pools remain disabled
     expect(reauthBtn.disabled).toBe(true);
     expect(reauthBtn.textContent).toContain("需重登");
@@ -738,7 +724,7 @@ describe("Phase 1 1D: Two-Level Auto-Switch Controls & Manual Switch Highest Aut
 
     // Clicking removed account triggers manual switch successfully
     await act(async () => removedBtn.click());
-    expect(switchSpy).toHaveBeenCalledWith("n1", "t-lenny", "factory:removed@example.test");
+    expect(switchSpy).toHaveBeenCalledWith("n1", "t-lenny", "warp:removed@example.test");
 
     // Verify Devin official CLI ("devin" and "devin-cli") lists Devin pool accounts and switches via clean_session_bootstrap
     for (const devinEntry of ["devin", "devin-cli"] as const) {

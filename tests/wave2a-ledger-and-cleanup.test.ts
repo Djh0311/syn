@@ -689,6 +689,11 @@ describe("Wave 2A · A3 ledger.ts 与 overviewDecisions.ts 稳定编号及防串
     );
     fs.writeFileSync(path.join(kb, "项目卡-视频工坊.md"), "# 项目卡-视频工坊\n\n## 关键决定\n", "utf8");
     const f = await fixture({ kbDir: kb });
+    // [旧预期：未在工作区落盘成品文件即通过 HTTP accept_artifact → 新预期：W1-D 成品核验 unknown 硬门要求落盘真实匹配文件 → 依据：W1-D 成品核验硬门禁]
+    const videoWsDir = path.join(root, "ws-video-final");
+    fs.mkdirSync(path.join(videoWsDir, "out"), { recursive: true });
+    fs.writeFileSync(path.join(videoWsDir, "out/final.mp4"), "final-cut-v1", "utf8");
+    await f.client.createProject({ name: "视频工坊", cwd: videoWsDir });
 
     const v1Companion = makeCompanion({ date: v1Date, decisionId: "dec-final-cut-v1", version: "v1", sha: v1Sha, mtime: v1Mtime });
     writeCompanion(v1Companion);
@@ -728,6 +733,8 @@ describe("Wave 2A · A3 ledger.ts 与 overviewDecisions.ts 稳定编号及防串
     });
     expect((await readInbox()).items.some((item) => item.id === todoInboxId)).toBe(false);
 
+    // 同步磁盘成品为 v2 内容，与 v2Companion 的 artifactSha256 (v2Sha) 一致
+    fs.writeFileSync(path.join(videoWsDir, "out/final.mp4"), "final-cut-v2", "utf8");
     const v2Companion = makeCompanion({ date: v2Date, decisionId: "dec-final-cut-v2", version: "v2", sha: v2Sha, mtime: v2Mtime });
     writeCompanion(v2Companion);
     expect(readLatestFinalizedCompanion(store)?.featuredDecisions[0]).toMatchObject({

@@ -540,6 +540,11 @@ describe("Phase 1 · Astra Incremental Re-Verification Fixes (All 10 PARTIAL Fin
       missingSources: [],
       projectBriefCount: 1,
     });
+    // [旧预期：未落盘成品文件直接通过 accept_artifact → 新预期：W1-D 成品核验 unknown 硬门要求工作区存在真实匹配成品文件 → 依据：W1-D 成品核验硬门禁]
+    const videoWsDir = path.join(root, "ws-video-workshop");
+    fs.mkdirSync(path.join(videoWsDir, "out"), { recursive: true });
+    fs.writeFileSync(path.join(videoWsDir, "out/intro.mp4"), "intro-v2-bytes", "utf8");
+    const introV2Sha = hashContent("intro-v2-bytes");
     const companion = P.MorningCompanion.parse({
       schemaVersion: 1,
       date: day,
@@ -552,7 +557,7 @@ describe("Phase 1 · Astra Incremental Re-Verification Fixes (All 10 PARTIAL Fin
           title: "开场动画成片",
           summary: "v2 成片",
           options: [],
-          locator: { projectName: "视频工坊", artifactRelPath: "out/intro.mp4", artifactVersion: "v2" },
+          locator: { projectName: "视频工坊", artifactRelPath: "out/intro.mp4", artifactVersion: "v2", artifactSha256: introV2Sha },
         },
         {
           decisionId: "dec-origin-approval",
@@ -583,7 +588,10 @@ describe("Phase 1 · Astra Incremental Re-Verification Fixes (All 10 PARTIAL Fin
     const fakeCtx = {
       dir: root,
       machine: { machineId: "local" },
-      db: { thread: () => ({ archived: false }) },
+      db: {
+        thread: () => ({ archived: false }),
+        projects: () => [{ projectId: "p-video", name: "视频工坊", cwd: videoWsDir, machineId: "local", isSystem: false }],
+      },
       store: { read: () => [] },
       memory: store,
       ledger,

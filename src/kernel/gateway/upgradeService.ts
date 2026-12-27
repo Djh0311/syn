@@ -169,7 +169,7 @@ export class UpgradeService {
     const root = join(this.config, "plugins"),
       deps = read<Row>(join(root, "package.json"), {}).dependencies ?? {};
     const locks = Object.entries(deps)
-      .filter(([k]) => /^@magpie-community\/opencode-[\w-]+-auth$/.test(k))
+      .filter(([k]) => /^@magpie-community\/opencode-[\w-]+-auth$/.test(k) && !/^@magpie-community\/opencode-(?:devin|factory|cursor)-auth$/.test(k))
       .sort();
     if (locks.length) {
       plugins.current = createHash("sha256").update(JSON.stringify(locks)).digest("hex").slice(0, 12);

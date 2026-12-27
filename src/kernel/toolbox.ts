@@ -13,82 +13,10 @@ import { killProcessTree, spawnDetachedProcess, watchProcessTree } from "./proce
 import { assertNotKillingPoracodeHost } from "./gavelGate";
 import { resolveUserEnvConfig } from "./userEnvConfig";
 import { reviewToolInstall } from "../shared/externalInstallReview";
+import { assertProjectRunnable } from "./projectLifecycle";
+import { extractDescription, markProjectToolPromoted } from "./harness/projectHarnessTools";
 
-const BOILERPLATE_COMMENT_RE =
-  /^(?:-\*-\s*coding\s*[:=]|coding\s*[:=]|vim:\s*set\b|shellcheck\b|eslint(?:-disable(?:-next-line|-line)?|-enable)?\b|prettier-ignore\b|type:\s*ignore\b|pyright:|mypy:|ruff:|flake8:|noqa\b|fmt:\s*(?:off|on)\b|@ts-(?:ignore|nocheck|expect-error)\b)/i;
-
-function cleanCommentText(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed || BOILERPLATE_COMMENT_RE.test(trimmed)) return "";
-  const stripped = trimmed.replace(/^[#=\-*~_\s]+|[#=\-*~_\s]+$/g, "").trim();
-  if (!stripped || !/[\p{L}\p{N}]/u.test(stripped)) return "";
-  return stripped;
-}
-
-function firstDocstringSentence(doc: string): string {
-  const firstLine = doc
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find((l) => l.length > 0 && /[\p{L}\p{N}]/u.test(l));
-  if (!firstLine) return "";
-  const match = /^(.+?[。！？!?]|.+?\.(?=\s|$)|[^\r\n]+)/.exec(firstLine);
-  const sentence = (match?.[1] ?? firstLine).trim();
-  return cleanCommentText(sentence);
-}
-
-export function extractDescription(script: string, ext = ""): string {
-  const lines = script.split(/\r?\n/);
-  const firstLineShebang = /^#!(?:\/usr\/bin\/env\s+|[^\n ]*\/)(python3?)(?:\s|$)/.test(lines[0] ?? "");
-  const isPython = ext.toLowerCase() === ".py" || firstLineShebang;
-
-  if (isPython) {
-    let headerComment = "";
-    for (let i = 0; i < lines.length; i++) {
-      const trimmed = lines[i].trim();
-      if (!trimmed) continue;
-      if (i === 0 && trimmed.startsWith("#!")) continue;
-      if (trimmed.startsWith("#")) {
-        if (!headerComment) headerComment = cleanCommentText(trimmed.replace(/^#+/, ""));
-        continue;
-      }
-      const docMatch = /^(?:[rRuUfF]{0,2})("""|''')([\s\S]*)$/.exec(trimmed);
-      if (docMatch) {
-        const quote = docMatch[1];
-        const rest = docMatch[2];
-        const closeSameLine = rest.indexOf(quote);
-        let docBody: string;
-        if (closeSameLine >= 0) {
-          docBody = rest.slice(0, closeSameLine);
-        } else {
-          const collected = [rest];
-          for (let j = i + 1; j < Math.min(lines.length, i + 50); j++) {
-            const idx = lines[j].indexOf(quote);
-            if (idx >= 0) {
-              collected.push(lines[j].slice(0, idx));
-              break;
-            }
-            collected.push(lines[j]);
-          }
-          docBody = collected.join("\n");
-        }
-        const sentence = firstDocstringSentence(docBody);
-        if (sentence) return sentence;
-      }
-      break;
-    }
-    if (headerComment) return headerComment;
-  }
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (i === 0 && /^\s*#!/.test(line)) continue;
-    const match = /^\s*(?:#(?!\!)|\/\/)\s*(.*)$/.exec(line);
-    if (!match) continue;
-    const cleaned = cleanCommentText(match[1]);
-    if (cleaned) return cleaned;
-  }
-  return "";
-}
+export { extractDescription };
 
 export function validateToolCommand(command: string) {
   assertNotKillingPoracodeHost(command);
@@ -277,10 +205,33 @@ export class ToolboxManager {
     this.bus.emit({ type: "tool-updated", tool });
     return tool;
   }
+  private syncPromotedOriginDoc(tool: ToolRecord) {
+    const originKey = tool.originKey?.trim();
+    if (!originKey) return;
+    const parts = originKey.split("/");
+    const originProjectId = parts.length >= 3 ? parts[1]?.trim() : "";
+    const targetProjectId = originProjectId || tool.projectId || "";
+    if (!targetProjectId) return;
+    try {
+      const project = this.db.project(targetProjectId);
+      if (!project.cwd || project.isSystem || project.archived) return;
+      markProjectToolPromoted({
+        projectCwd: project.cwd,
+        dataDir: this.dataDir,
+        projectId: project.projectId,
+        originKey,
+        promotedTo: `toolbox:${tool.toolId}`,
+      });
+    } catch (err) {
+      console.warn("[ToolboxManager] markProjectToolPromoted failed:", tool.toolId, originKey, err);
+    }
+  }
   create(request: CreateToolRequest) {
     const req = CreateToolRequest.parse(request);
     this.validate(req);
-    return this.updated(this.db.createTool({ ...req, purpose: req.purpose ?? "", status: "stopped" }));
+    const created = this.updated(this.db.createTool({ ...req, purpose: req.purpose ?? "", originKey: req.originKey ?? null, status: "stopped" }));
+    this.syncPromotedOriginDoc(created);
+    return created;
   }
   update(id: string, request: UpdateToolRequest) {
     const tool = this.get(id);
@@ -289,7 +240,9 @@ export class ToolboxManager {
     this.validate(next, next.command === tool.command && next.cwd === tool.cwd);
     if (this.runs.has(id) && (tool.command !== next.command || tool.cwd !== next.cwd || tool.kind !== next.kind))
       throw httpError(409, "Stop the tool before editing its process settings");
-    return this.updated(this.db.updateTool(id, patch));
+    const updated = this.updated(this.db.updateTool(id, patch));
+    this.syncPromotedOriginDoc(updated);
+    return updated;
   }
   private file(id: string) { return path.join(this.directory, id + ".log"); }
   private tail(id: string) {
@@ -358,6 +311,7 @@ export class ToolboxManager {
     const tool = this.get(id);
     if (this.disposed || this.deleting.has(id) || this.runs.has(id)) throw httpError(409, "Tool unavailable or running");
     if (tool.kind !== kind) throw httpError(400, "Unexpected tool kind");
+    if (tool.projectId != null) assertProjectRunnable(this.db, tool.projectId);
     this.validate(tool, true);
     this.tail(id).states.clear();
     const began = Date.now();

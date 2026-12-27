@@ -1,3 +1,4 @@
+import { PURE_LABOR_ERROR_CODES } from "../../shared/contracts/apiKeyProviders";
 import { isPureLaborExcludedSegment } from "../../shared/sensitivePaths";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -167,13 +168,46 @@ function repositoryIdentity(repo: string) {
 }
 
 export async function createPureLaborWorkspace(projectDir: string, runtimeDir: string, kbDir?: string | null) {
-  const repo = fs.realpathSync(projectDir);
+  let repo: string;
+  try {
+    repo = fs.realpathSync(projectDir);
+  } catch {
+    throw httpError(
+      409,
+      "当前项目目录不存在或无法访问，无法使用纯苦力隔离沙箱，请检查项目路径或改用普通订阅入口",
+      { code: PURE_LABOR_ERROR_CODES.PROJECT_INELIGIBLE, category: "project_ineligible", retryable: false },
+    );
+  }
   const repoIdentity = repositoryIdentity(repo);
   const excludedPrefixes = knowledgeBasePrefixes(projectDir, repo, kbDir);
   const compare = pathComparison(repo);
-  const gitRoot = (await git(repo, ["rev-parse", "--show-toplevel"], 65_536)).toString("utf8").trim();
-  if (fs.realpathSync(gitRoot) !== repo) throw httpError(409, "苦力 Codex 需要使用当前 Git 项目的根目录");
-  const head = (await git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], 65_536)).toString("utf8").trim();
+  let gitRoot: string;
+  try {
+    gitRoot = (await git(repo, ["rev-parse", "--show-toplevel"], 65_536)).toString("utf8").trim();
+  } catch {
+    throw httpError(
+      409,
+      "当前项目不是 Git 仓库（或无提交记录），无法使用纯苦力隔离沙箱，请直接改用普通订阅入口或先初始化 Git 仓库",
+      { code: PURE_LABOR_ERROR_CODES.PROJECT_INELIGIBLE, category: "project_ineligible", retryable: false },
+    );
+  }
+  if (!gitRoot || fs.realpathSync(gitRoot) !== repo) {
+    throw httpError(
+      409,
+      "苦力 Codex 需要使用当前 Git 项目的根目录，请切换到 Git 根目录或直接改用普通订阅入口",
+      { code: PURE_LABOR_ERROR_CODES.PROJECT_INELIGIBLE, category: "project_ineligible", retryable: false },
+    );
+  }
+  let head: string;
+  try {
+    head = (await git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], 65_536)).toString("utf8").trim();
+  } catch {
+    throw httpError(
+      409,
+      "当前 Git 仓库还没有提交记录（无有效 HEAD 提交），无法使用纯苦力隔离沙箱，请先创建首次提交或改用普通订阅入口",
+      { code: PURE_LABOR_ERROR_CODES.PROJECT_INELIGIBLE, category: "project_ineligible", retryable: false },
+    );
+  }
   fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
   const root = fs.mkdtempSync(path.join(runtimeDir, "labor-"));
   try {

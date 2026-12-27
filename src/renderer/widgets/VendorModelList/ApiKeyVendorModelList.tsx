@@ -3,9 +3,13 @@ import { ChevronDown, ChevronRight, Plus, Search, Sparkles, X } from "lucide-rea
 import {
   formatApiKeyModelId,
   isApiKeyModelEnabled,
-  isFreeApiKeyModel,
   type ApiKeyProviderModel,
+  type ApiKeyProviderPublic,
 } from "../../../shared/contracts/apiKeyProviders";
+import {
+  evaluateCandidateBillingPolicy,
+  type CandidateBillingMode,
+} from "../../../shared/contracts/paidBillingPolicy";
 import { isBooleanRecord, pruneRecordKeys, usePersistedState } from "../../store/persistedState";
 import { groupApiKeyProviderModelsByVendor } from "../../store/apiKeyModelGrouping";
 import { ModelVendorIcon } from "../BrandIcons";
@@ -23,8 +27,10 @@ function formatContextWindow(tokens: number | null | undefined): string | null {
 }
 
 export function ApiKeyVendorModelList({
+  provider,
   providerId,
   providerDisplayName,
+  providerBaseUrl,
   models,
   busy = false,
   onToggleModel,
@@ -33,8 +39,13 @@ export function ApiKeyVendorModelList({
   onRemoveModel,
   showManualAdd = true,
 }: {
+  provider?: Pick<
+    ApiKeyProviderPublic,
+    "providerId" | "displayName" | "baseUrl" | "group" | "allowPaid" | "models" | "hasApiKey" | "defaultHeaders"
+  >;
   providerId: string;
   providerDisplayName: string;
+  providerBaseUrl?: string;
   models: ApiKeyProviderModel[];
   busy?: boolean;
   onToggleModel: (modelId: string, enabled: boolean) => void;
@@ -56,19 +67,49 @@ export function ApiKeyVendorModelList({
   );
   const [manualId, setManualId] = useState("");
 
+  const policyProvider = useMemo(
+    () =>
+      provider ?? {
+        providerId,
+        displayName: providerDisplayName,
+        baseUrl:
+          providerBaseUrl ??
+          (providerId.trim().toLowerCase() === "openrouter" ? "https://openrouter.ai/api/v1" : ""),
+        models,
+        hasApiKey: true,
+      },
+    [provider, providerId, providerDisplayName, providerBaseUrl, models],
+  );
+
+  const billingModeById = useMemo(() => {
+    const map = new Map<string, CandidateBillingMode>();
+    for (const m of models) {
+      map.set(
+        m.id,
+        evaluateCandidateBillingPolicy({
+          provider: policyProvider,
+          upstreamModelId: m.id,
+          model: m,
+          isAutoRouted: true,
+        }).billingMode,
+      );
+    }
+    return map;
+  }, [models, policyProvider]);
+
   const enabledTotal = useMemo(() => models.filter((m) => isApiKeyModelEnabled(m)).length, [models]);
-  const freeTotal = useMemo(() => models.filter((m) => isFreeApiKeyModel(m)).length, [models]);
+  const freeTotal = useMemo(() => models.filter((m) => billingModeById.get(m.id) === "free").length, [models, billingModeById]);
 
   const filteredModels = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return models.filter((m) => {
       if (filter === "enabled" && !isApiKeyModelEnabled(m)) return false;
-      if (filter === "free" && !isFreeApiKeyModel(m)) return false;
+      if (filter === "free" && billingModeById.get(m.id) !== "free") return false;
       if (!needle) return true;
       const hay = `${m.id} ${m.displayName ?? ""} ${m.vendor ?? ""}`.toLowerCase();
       return hay.includes(needle);
     });
-  }, [models, query, filter]);
+  }, [models, query, filter, billingModeById]);
 
   const vendorGroups = useMemo(
     () => groupApiKeyProviderModelsByVendor(filteredModels, providerDisplayName),
@@ -193,7 +234,7 @@ export function ApiKeyVendorModelList({
                   <div className="divide-y divide-border/60 border-t bg-card/40">
                     {groupModels.map((m) => {
                       const enabled = isApiKeyModelEnabled(m);
-                      const isFree = isFreeApiKeyModel(m);
+                      const billingMode = billingModeById.get(m.id) ?? "unknown";
                       const ctx = formatContextWindow(m.contextWindow);
                       const fullRouteId = formatApiKeyModelId(providerId, m.id);
                       const roleTag = lookupModelRoleTag(m.id);
@@ -212,10 +253,20 @@ export function ApiKeyVendorModelList({
                               <span className="truncate font-medium text-foreground">
                                 {m.displayName || m.id}
                               </span>
-                              {isFree && (
+                              {billingMode === "free" && (
                                 <Tag className="border-ok/40 bg-ok/10 px-1.5 py-0 text-[10px] text-ok">
                                   <Sparkles size={9} aria-hidden className="mr-0.5 inline" />
-                                  限免
+                                  免费
+                                </Tag>
+                              )}
+                              {billingMode === "metered" && (
+                                <Tag className="border-amber-500/40 bg-amber-500/10 px-1.5 py-0 text-[10px] text-amber-600 dark:text-amber-400">
+                                  按量
+                                </Tag>
+                              )}
+                              {billingMode === "unknown" && (
+                                <Tag className="px-1.5 py-0 text-[10px] text-muted-foreground">
+                                  未知
                                 </Tag>
                               )}
                               {ctx && (

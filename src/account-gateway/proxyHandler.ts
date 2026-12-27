@@ -17,6 +17,7 @@ import {
   sanitizeErrorText, sanitizeOptionalCorrelationId, sanitizePublicErrorEnvelope, type ErrorAttempt, type ErrorCause,
 } from "../shared/errorEnvelope";
 import { evaluateCandidateEligibility, type LennyProtocolKind } from "../shared/contracts/lenny";
+import { isLegacyPluginSource } from "../shared/gatewayVaultProtocol";
 import { buildTraceHeaders, extractTraceHeaders, sanitizeTraceId } from "../shared/contracts/trace";
 import {
   buildUpstreamPathForChoice,
@@ -35,6 +36,7 @@ import {
 } from "./lenny/nativeProtocol";
 import { RoutedAccount, type AcpModelDescriptor, type AffinityId, type CapabilitySource, type RoutingStrategyId } from "../shared/protocol";
 import { forwardApiKeyChatCompletion, listEnabledApiKeyCatalogModels, listEnabledApiKeyOpenAiModels } from "./apiKeyProviders";
+import { parseManualApiKeySelectionHeader } from "./paidBillingGate";
 import { createPublicStreamSanitizer } from "../shared/redaction";
 import { RenewalPolicyError } from "../shared/renewalOwnership";
 import { maskAccountSecrets } from "./accountVault";
@@ -514,7 +516,8 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
     }
     const requestedRawModel = protoMeta.requestedModel;
     if (!requestedRawModel) { sendGatewayPreflightError(404, "model_not_found", "Unknown model"); return; }
-    if (await forwardApiKeyChatCompletion({ dataDir: engine.dataDir, requestedModel: requestedRawModel, body, req, res, sendJson, callId, requestId, turnId, nativeProto, fetchImpl: deps.fetchImpl, firstChunkMs: deps.firstChunkMs, streamIdleMs: deps.streamIdleMs, logUsage })) return;
+    const manualSelectedTarget = parseManualApiKeySelectionHeader(req);
+    if (await forwardApiKeyChatCompletion({ dataDir: engine.dataDir, requestedModel: requestedRawModel, body, req, res, sendJson, callId, requestId, turnId, nativeProto, fetchImpl: deps.fetchImpl, firstChunkMs: deps.firstChunkMs, streamIdleMs: deps.streamIdleMs, ...(manualSelectedTarget ? { manualSelectedTarget } : {}), logUsage })) return;
 
     if (req.headers["x-syn-pure-labor-only"] === "1") {
       sendGatewayPreflightError(403, "pure_labor_route_required", "苦力 Codex 只允许使用纯苦力网关路由");
@@ -632,6 +635,9 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
       const liveSelector = readSelector(engine.dataDir);
       candidates = offers.flatMap((offer) => {
         assertNotClaudeTeamSource({ provider: offer.provider });
+        if (!isLegacyPluginSource(offer.provider)) {
+          return [];
+        }
         if (threadAccountSpec?.provider && offer.provider.toLowerCase() !== threadAccountSpec.provider.toLowerCase()) {
           return [];
         }
@@ -649,7 +655,7 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
         }
         const scopedAccounts = targetId ? (q?.accounts.filter((a) => a.id.toLowerCase() === targetId.toLowerCase()) ?? []) : (q?.accounts ?? []);
         const usable = scopedAccounts.filter((a) => a.available);
-        const quota = resolveScopedSourceQuota(offer.provider, scopedAccounts, q?.remainingPct);
+        const quota = resolveScopedSourceQuota(offer.provider, scopedAccounts, q?.remainingPct, offer.id);
         const reset = Math.min(...scopedAccounts.flatMap((a) => (a.nextResetAt ? [Date.parse(a.nextResetAt)] : [])));
         const provider = snap.providers.find((p) => p.id === offer.provider);
         const singleAcct = scopedAccounts.length === 1 ? scopedAccounts[0] : undefined;
@@ -712,6 +718,7 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
     for (const matched of staticFallback || !resolved.ok ? [] : resolved.candidates) {
       const { offer } = matched;
       assertNotClaudeTeamSource({ provider: offer.source });
+      if (!isLegacyPluginSource(offer.source)) continue;
       if (threadAccountSpec) {
         if (threadAccountSpec.provider && offer.source.toLowerCase() !== threadAccountSpec.provider.toLowerCase()) continue;
         if (offer.accountKey.toLowerCase() !== threadAccountSpec.accountId.toLowerCase()) continue;
@@ -721,7 +728,7 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
       const acct = q?.accounts.find((a) => a.id.toLowerCase() === offer.accountKey.toLowerCase());
       const acctRow = snap.accounts.find((a) => a.agent === offer.source && a.user.toLowerCase() === offer.accountKey.toLowerCase());
       const vaultRow = engine.vault.list().find((a) => a.provider === offer.source && a.accountId.toLowerCase() === offer.accountKey.toLowerCase());
-      const quota = resolveAccountModelQuota({ source: offer.source, account: acct, sourceRemainingPct: q?.remainingPct });
+      const quota = resolveAccountModelQuota({ source: offer.source, account: acct, sourceRemainingPct: q?.remainingPct, modelId: offer.modelId });
       const rawAuthExpired = Boolean(
         acct?.needsReauth ||
           acctRow?.needsReauth ||

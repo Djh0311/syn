@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -514,6 +515,7 @@ describe("Wave 3 Batch 1: Gateway & Accounts Real-Seam Verification", () => {
       baseUrl: stationA.baseUrl,
       group: "pure_labor",
       autoRotate: true,
+      allowPaid: true,
       urgencyTier: "24h_trial",
       apiKeys: [
         { keyId: "k1", apiKey: "sk-pl-a-key-1111" },
@@ -530,6 +532,7 @@ describe("Wave 3 Batch 1: Gateway & Accounts Real-Seam Verification", () => {
       baseUrl: stationB.baseUrl,
       group: "pure_labor",
       autoRotate: true,
+      allowPaid: true,
       urgencyTier: "long_term",
       apiKey: "sk-pl-b-key-3333",
       models: [
@@ -684,6 +687,7 @@ describe("Wave 3 Batch 1: Gateway & Accounts Real-Seam Verification", () => {
       displayName: "Standard Direct",
       baseUrl: stdUpstream.baseUrl,
       group: "standard",
+      allowPaid: true,
       autoRotate: false,
       apiKey: "sk-std-direct-9999",
       models: [{ id: "gpt-6-astra", enabled: true }],
@@ -733,12 +737,12 @@ describe("Wave 3 Batch 1: Gateway & Accounts Real-Seam Verification", () => {
     const heterogeneous = await startTempGateway({ plugins: { factory: paidPlugin as never } });
     upsertApiKeyProvider(heterogeneous.paths.dataDir, {
       providerId: "pl-xhigh", displayName: "Synthetic first station", baseUrl: stationA.baseUrl,
-      group: "pure_labor", autoRotate: true, apiKey: "sk-fixture-heterogeneous-a",
+      group: "pure_labor", autoRotate: true, allowPaid: true, apiKey: "sk-fixture-heterogeneous-a",
       models: [{ id: "gpt-6-astra", enabled: true }],
     });
     upsertApiKeyProvider(heterogeneous.paths.dataDir, {
       providerId: "pl-second", displayName: "Synthetic second station", baseUrl: stationB.baseUrl,
-      group: "pure_labor", autoRotate: true, apiKey: "sk-fixture-heterogeneous-b",
+      group: "pure_labor", autoRotate: true, allowPaid: true, apiKey: "sk-fixture-heterogeneous-b",
       models: [{ id: "gemini-2.5-pro", enabled: true }, { id: "gpt-4o", enabled: true }],
     });
     for (const [secondModel, secondEffort] of [["gemini-2.5-pro", "high"], ["gpt-4o", undefined]] as const) {
@@ -1079,6 +1083,10 @@ describe("Wave 3 Batch 1: Gateway & Accounts Real-Seam Verification", () => {
     const normalDir = path.join(root, "public-sandbox");
     fs.mkdirSync(sensitiveDir, { recursive: true });
     fs.mkdirSync(normalDir, { recursive: true });
+    // [旧预期：非 Git 临时目录即可建纯苦力对话 → 新预期：W1-C 纯苦力非 Git 前置预检返回 409，为非敏感 normalDir 初始化最小 Git 仓库，保留全部敏感拦截断言不动 → 依据：W1-C 纯苦力三类预检]
+    const gitEnv = { PATH: process.env.PATH, HOME: root, LANG: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" };
+    execFileSync("git", ["init", "-b", "main", normalDir], { env: gitEnv, stdio: "ignore" });
+    execFileSync("git", ["-C", normalDir, "-c", "user.name=QA", "-c", "user.email=qa@example.invalid", "commit", "--allow-empty", "-m", "init"], { env: gitEnv, stdio: "ignore" });
 
     const mockAcpScript = path.join(root, "mock-acp.mjs");
     fs.writeFileSync(

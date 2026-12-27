@@ -9,11 +9,21 @@ import os from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import {
+  hasUnifiedConfigLocal,
+  isUnifiedConfigInitialized,
+  projectSafeSettingsFromUnifiedConfig,
+  readCommittedUnifiedConfig,
+  readUnifiedConfigLocal,
+} from "../infra/config/unifiedConfigStore";
+import { SynHubCodeModeSettingsSchema } from "../shared/contracts/synHubCodeMode";
+import { LennyResumeSettingsSchema } from "../shared/protocol/core";
+import {
   KbPrimaryConfigSchema,
   KbWriteMode,
   MachineDescriptor,
   MachineNodeConfig,
   OpsSettings,
+  PermissionMode,
   ReleaseFeedSettingsSchema,
 } from "../shared/protocol";
 import { z } from "zod";
@@ -37,6 +47,22 @@ export const RuntimeSettings = z.object({
   renewalSyncNode: z.string().min(1).optional(),
   morningOrchestratorNode: z.string().min(1).optional(),
   machineRole: z.enum(["primary", "secondary"]).optional(),
+  defaultAgent: z.string().min(1).optional(),
+  defaultModel: z.string().min(1).optional(),
+  defaultPermissionMode: PermissionMode.optional(),
+  claudeThrottle: z
+    .object({
+      minIntervalMs: z.number(),
+      maxPerMinute: z.number(),
+      maxPerHour: z.number(),
+    })
+    .partial()
+    .optional(),
+  lennyAutoResume: LennyResumeSettingsSchema.partial().optional(),
+  synHubCodeMode: SynHubCodeModeSettingsSchema.partial().optional(),
+  gatewayPrimaryUrl: z.string().min(1).optional(),
+  gatewayRole: z.enum(["primary", "secondary", "standalone"]).optional(),
+  gatewayFallbackTimeoutMs: z.number().int().min(100).max(30000).optional(),
 });
 export type RuntimeSettings = z.infer<typeof RuntimeSettings>;
 export interface SettingsLoadIssue {
@@ -124,12 +150,107 @@ export function resolveKbWriteMode(dir: string = defaultDataDir()): KbWriteMode 
   if (loadRuntimeSettings(dir).kbWriteMode === "read-only") return "read-only";
   return "sync-publish";
 }
-export function loadRuntimeSettings(dir: string = defaultDataDir()): RuntimeSettings {
+function resolveMachineIdForRuntimeSettings(
+  resolvedDir: string,
+  explicitMachineId?: string,
+  fallbackPrimaryId?: string,
+): string | undefined {
+  const trimmed = explicitMachineId?.trim();
+  if (trimmed) return trimmed;
+  const machineFile = path.join(resolvedDir, "machine.json");
+  if (fs.existsSync(machineFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(machineFile, "utf8")) as { machineId?: unknown };
+      if (typeof parsed?.machineId === "string" && parsed.machineId.trim()) {
+        return parsed.machineId.trim();
+      }
+    } catch (err) {
+      console.warn("[syn-config] 读取 machine.json 失败，使用默认主写机 ID:", err);
+    }
+  }
+  return fallbackPrimaryId?.trim() || undefined;
+}
+
+function overlayUnifiedRuntimeSettings(
+  resolvedDir: string,
+  base: Record<string, unknown>,
+  explicitMachineId?: string,
+): RuntimeSettings {
+  const initialized = isUnifiedConfigInitialized(resolvedDir);
+  try {
+    const committed = initialized ? readCommittedUnifiedConfig(resolvedDir) : null;
+    const machineId = resolveMachineIdForRuntimeSettings(
+      resolvedDir,
+      explicitMachineId,
+      committed?.current?.primaryWriterMachineId,
+    );
+    const hasLocal = Boolean(machineId && hasUnifiedConfigLocal(resolvedDir, machineId));
+    if (!initialized && !hasLocal) {
+      return base as RuntimeSettings;
+    }
+    const local = hasLocal && machineId ? readUnifiedConfigLocal(resolvedDir, machineId) : null;
+    const merged: Record<string, unknown> = { ...base };
+
+    if (committed) {
+      const projected = projectSafeSettingsFromUnifiedConfig(committed, local);
+      const projectedKeys = [
+        "kbDir",
+        "kbWriteMode",
+        "kbPublishRemote",
+        "defaultAgent",
+        "defaultModel",
+        "defaultPermissionMode",
+        "claudeThrottle",
+        "lennyAutoResume",
+        "synHubCodeMode",
+        "gatewayPrimaryUrl",
+        "gatewayRole",
+        "gatewayFallbackTimeoutMs",
+      ] as const;
+      for (const key of projectedKeys) {
+        const val = projected[key];
+        if (val !== undefined) {
+          merged[key] = val;
+        }
+      }
+
+      const releaseFeed = committed.domains["entries-and-connections"].releaseFeed;
+      if (releaseFeed !== undefined) merged.releaseFeed = releaseFeed;
+      const heading = committed.domains["roles-and-preferences"].preferences.morningDecisionHeading;
+      if (heading !== undefined) merged.morningDecisionHeading = heading;
+      const morningNode = committed.domains["runtime-and-automation"].automation.morningOrchestratorNode;
+      if (morningNode !== undefined) merged.morningOrchestratorNode = morningNode;
+      const renewalNode = committed.domains["runtime-and-automation"].automation.renewalSyncNode;
+      if (renewalNode !== undefined) merged.renewalSyncNode = renewalNode;
+    } else if (local) {
+      // Secondary offline before initial shared mirror: local/<machineId>.json is still authoritative for local keys.
+      if (local.kbDir !== undefined) merged.kbDir = local.kbDir;
+      if (local.kbWriteMode !== undefined) merged.kbWriteMode = local.kbWriteMode;
+      if (local.kbPublishRemote !== undefined) merged.kbPublishRemote = local.kbPublishRemote;
+      if (local.claudeOfficialStopped !== undefined) merged.claudeOfficialStopped = local.claudeOfficialStopped;
+      if (local.gatewayPrimaryUrl !== undefined) merged.gatewayPrimaryUrl = local.gatewayPrimaryUrl;
+      if (local.gatewayRole !== undefined) merged.gatewayRole = local.gatewayRole;
+      if (local.gatewayFallbackTimeoutMs !== undefined) {
+        merged.gatewayFallbackTimeoutMs = local.gatewayFallbackTimeoutMs;
+      }
+    }
+
+    return merged as RuntimeSettings;
+  } catch (err) {
+    console.warn("[syn-config] 读取统一配置覆盖 RuntimeSettings 失败，沿用旧 settings.json:", err);
+    return base as RuntimeSettings;
+  }
+}
+
+export function loadRuntimeSettings(
+  dir: string = defaultDataDir(),
+  opts?: { machineId?: string },
+): RuntimeSettings {
   const resolvedDir = path.resolve(dir);
   const file = path.join(resolvedDir, "settings.json");
   if (!fs.existsSync(file)) {
     lastSettingsLoadIssues.delete(resolvedDir);
-    return {};
+    return overlayUnifiedRuntimeSettings(resolvedDir, {}, opts?.machineId);
   }
   let rawText: string;
   try {
@@ -143,7 +264,7 @@ export function loadRuntimeSettings(dir: string = defaultDataDir()): RuntimeSett
       message: `读取 settings.json 失败: ${error instanceof Error ? error.message : String(error)}`,
       invalidFields: [],
     });
-    return {};
+    return overlayUnifiedRuntimeSettings(resolvedDir, {}, opts?.machineId);
   }
   let raw: unknown;
   try {
@@ -157,7 +278,7 @@ export function loadRuntimeSettings(dir: string = defaultDataDir()): RuntimeSett
       message: `settings.json JSON 语法损坏: ${error instanceof Error ? error.message : String(error)}`,
       invalidFields: [],
     });
-    return {};
+    return overlayUnifiedRuntimeSettings(resolvedDir, {}, opts?.machineId);
   }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     recordSettingsIssue(resolvedDir, {
@@ -168,7 +289,7 @@ export function loadRuntimeSettings(dir: string = defaultDataDir()): RuntimeSett
       message: "settings.json 顶层必须是 JSON 对象",
       invalidFields: [],
     });
-    return {};
+    return overlayUnifiedRuntimeSettings(resolvedDir, {}, opts?.machineId);
   }
   const source = raw as Record<string, unknown>;
   const result: Record<string, unknown> = {};
@@ -213,7 +334,7 @@ export function loadRuntimeSettings(dir: string = defaultDataDir()): RuntimeSett
   } else {
     lastSettingsLoadIssues.delete(resolvedDir);
   }
-  return result as RuntimeSettings;
+  return overlayUnifiedRuntimeSettings(resolvedDir, result, opts?.machineId);
 }
 const readOnlyMachineCache = new Map<string, { stamp: string; value: boolean; checkedAt: number }>();
 function statStampForConfig(file: string): string {

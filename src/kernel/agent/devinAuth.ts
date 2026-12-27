@@ -1,11 +1,16 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { publicField } from "../../adapters/legacy-magpie/liveFeed";
+import {
+  parseDevinAuthStatusOutput,
+  type DevinAuthStatus,
+} from "../../shared/devinAuthParser";
 import type { Entry } from "../acpEntries";
 import { Rpc, type RpcData } from "../acpRpc";
 import { httpError } from "../db";
 import type { SessionRpc } from "./types";
+
+export { parseDevinAuthStatusOutput, type DevinAuthStatus };
 
 const execFileAsync = promisify(execFile);
 
@@ -19,36 +24,23 @@ const preparedDevinHomeSchema = z.object({
 
 export type PreparedDevinHome = z.infer<typeof preparedDevinHomeSchema>;
 
-export interface DevinAuthStatus {
-  loggedIn: boolean;
-  email?: string;
-  tier?: string;
-}
-
-export function parseDevinAuthStatusOutput(stdout: string): DevinAuthStatus {
-  const loggedIn = /\blogged in\b/i.test(stdout) && !/\bnot logged in\b/i.test(stdout);
-  const emailMatch = stdout.match(/^\s*Email:\s*([^\s\r\n]+@[^\s\r\n]+)\s*$/im);
-  const tierMatch = stdout.match(/^\s*Tier:\s*([^\r\n]+?)\s*$/im);
-  const email = emailMatch?.[1] ? publicField(emailMatch[1]) : undefined;
-  const tier = tierMatch?.[1] ? publicField(tierMatch[1]) : undefined;
-  return {
-    loggedIn,
-    ...(email ? { email } : {}),
-    ...(tier ? { tier } : {}),
-  };
-}
-
-export async function probeDevinAuth(command: string, timeoutMs = 6000): Promise<DevinAuthStatus> {
-  if (!command?.trim()) return { loggedIn: false };
+export async function probeDevinAuth(
+  command: string,
+  timeoutMs = 6000,
+  env?: NodeJS.ProcessEnv,
+): Promise<DevinAuthStatus> {
+  const observedAt = new Date().toISOString();
+  if (!command?.trim()) return { loggedIn: false, observedAt };
   try {
     const { stdout } = await execFileAsync(command, ["auth", "status", "--process-model", "in-process"], {
       timeout: timeoutMs,
       maxBuffer: 256 * 1024,
       windowsHide: true,
+      ...(env ? { env: { ...process.env, ...env } } : {}),
     });
-    return parseDevinAuthStatusOutput(String(stdout ?? ""));
+    return parseDevinAuthStatusOutput(String(stdout ?? ""), observedAt);
   } catch {
-    return { loggedIn: false };
+    return { loggedIn: false, observedAt };
   }
 }
 

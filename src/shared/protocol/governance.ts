@@ -95,6 +95,10 @@ export const CapabilityCatalogEntry = z.object({
   presetArgs: z.record(z.string(), z.unknown()).optional(),
   node: z.string().nullable(),
   machine: z.string(),
+  machineId: z.string().optional(),
+  projectId: z.string().optional(),
+  toolKey: z.string().optional(),
+  originKey: z.string().optional(),
   kind: CapabilityCatalogKind,
   moduleId: z.string(),
   title: z.string(),
@@ -104,8 +108,14 @@ export const CapabilityCatalogEntry = z.object({
   gavelCategory: GavelCategory.optional(),
   redlineReason: z.string().optional(),
   available: z.boolean(),
+  callable: z.boolean().optional(),
   unavailableReason: z.string().optional(),
   source: z.string().optional(),
+  docRelPath: z.string().optional(),
+  entryRelPath: z.string().optional(),
+  evidenceRef: z.string().optional(),
+  observedAt: z.string().optional(),
+  promotedTo: z.string().optional(),
   tags: z.array(z.string()).optional(),
   inputSchema: z.record(z.string(), z.unknown()).optional(),
 });
@@ -113,8 +123,21 @@ export const CapabilityCatalogQuery = z.object({
   includeRemoteNodes: z.boolean().optional(),
   kind: CapabilityCatalogKind.optional(),
   machine: z.string().optional(),
+  machineId: z.string().optional(),
+  projectId: z.string().optional(),
+  callable: z.boolean().optional(),
+  source: z.string().optional(),
   mutating: z.boolean().optional(),
   query: z.string().optional(),
+  limit: z.number().int().min(1).max(500).optional(),
+  offset: z.number().int().min(0).optional(),
+});
+export const CapabilityCatalogRemoteNodeStatus = z.object({
+  nodeId: z.string(),
+  machineId: z.string().optional(),
+  complete: z.boolean(),
+  degraded: z.enum(["legacy_list_tools", "offline", "timeout", "self_loop", "error"]).optional(),
+  reason: z.string().optional(),
 });
 export const CapabilityCatalogResponse = z.object({
   generatedAt: z.string(),
@@ -128,12 +151,15 @@ export const CapabilityCatalogResponse = z.object({
     byKind: z.record(z.string(), z.number()),
     byMachine: z.record(z.string(), z.number()),
   }),
+  incomplete: z.boolean().optional(),
   remoteNodesQueried: z.array(z.string()).optional(),
+  remoteNodeStatuses: z.array(CapabilityCatalogRemoteNodeStatus).optional(),
   warnings: z.array(z.string()).optional(),
 });
 export type CapabilityCatalogKind = z.infer<typeof CapabilityCatalogKind>;
 export type CapabilityCatalogEntry = z.infer<typeof CapabilityCatalogEntry>;
 export type CapabilityCatalogQuery = z.infer<typeof CapabilityCatalogQuery>;
+export type CapabilityCatalogRemoteNodeStatus = z.infer<typeof CapabilityCatalogRemoteNodeStatus>;
 export type CapabilityCatalogResponse = z.infer<typeof CapabilityCatalogResponse>;
 export const RedlineRuleDescriptor = z.object({ ruleId: z.string(), reason: z.string() });
 export const PublicTokenRecord = z.object({ id: z.string(), caller: z.enum(["desktop", "cli", "mcp", "bot", "remote", "feishu", "legacy"]), label: z.string(), prefix: z.string(), createdAt: z.string(), lastUsedAt: z.string().optional(), revokedAt: z.string().optional() });

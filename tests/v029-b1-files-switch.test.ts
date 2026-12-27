@@ -386,8 +386,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           ],
         },
         {
-          id: "cursor",
-          name: "Cursor",
+          id: "warp",
+          name: "Warp",
           health: "ok",
           remainingPct: 90,
           accounts: [
@@ -491,11 +491,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 
     // 4) Lenny switch flow
     const lennyThread = await client.createThread({ projectId: project.projectId, entryId: "lenny" });
-    const lennySwitch = await client.switchThreadAccount(lennyThread.threadId, { account: "cursor:cur-b@example.com" });
+    const lennySwitch = await client.switchThreadAccount(lennyThread.threadId, { account: "warp:cur-b@example.com" });
     expect(lennySwitch.mode).toBe("lenny_thread_override");
     expect(lennySwitch.account).toBe("cur-b@example.com");
     expect(lennySwitch.thread.lastRouteAttribution).toMatchObject({
-      source: "cursor",
+      source: "warp",
       account: "cur-b@example.com",
       why: "手动换号",
     });
@@ -506,7 +506,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       .trim()
       .split("\n")
       .map((l) => JSON.parse(l));
-    expect(callsAfterLenny.some((c) => c.threadAccount === "cursor:cur-b@example.com")).toBe(true);
+    expect(callsAfterLenny.some((c) => c.threadAccount === "warp:cur-b@example.com")).toBe(true);
 
     // 5) Busy thread returns 409
     await client.sendMessage(lennyThread.threadId, { text: "WAIT_BUSY", requestId: randomUUID() });
@@ -520,8 +520,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     const stateDir = path.join(dataDir, "account-gateway");
     const paths = { dataDir, stateDir, configHome: dataDir, lennyHome: dataDir };
     const vault = new AccountVault(paths);
-    vault.upsert({ provider: "cursor", accountId: "a@example.com" }, { access: "tok-a", expires: Date.now() + 300_000 });
-    vault.upsert({ provider: "cursor", accountId: "b@example.com" }, { access: "tok-b", expires: Date.now() + 300_000 });
+    vault.upsert({ provider: "warp", accountId: "a@example.com" }, { access: "tok-a", expires: Date.now() + 300_000 });
+    vault.upsert({ provider: "warp", accountId: "b@example.com" }, { access: "tok-b", expires: Date.now() + 300_000 });
 
     const seenAccounts: string[] = [];
     let failTargetB = false;
@@ -531,7 +531,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       mcpPort: 0,
       onLog() {},
       plugins: {
-        cursor: () => ({
+        warp: () => ({
           provider: {
             async models() {
               return { "gpt-4o": { displayId: "gpt-4o", modelId: "gpt-4o", name: "GPT-4o" } };
@@ -565,8 +565,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     // Explicit provider:account header hits b@example.com directly
     const r1 = await fetch(`${gwUrl}/v1/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "cursor:b@example.com" },
-      body: JSON.stringify({ model: "cursor/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "warp:b@example.com" },
+      body: JSON.stringify({ model: "warp/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
     });
     expect(r1.status).toBe(200);
     expect(r1.headers.get("X-Syn-Account")).toBe("b%40example.com");
@@ -576,7 +576,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     const r2 = await fetch(`${gwUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json", "X-Syn-Thread-Account": "b@example.com" },
-      body: JSON.stringify({ model: "cursor/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+      body: JSON.stringify({ model: "warp/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
     });
     expect(r2.status).toBe(200);
     expect(r2.headers.get("X-Syn-Account")).toBe("b%40example.com");
@@ -586,8 +586,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     failTargetB = true;
     const r3 = await fetch(`${gwUrl}/v1/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "cursor:b@example.com" },
-      body: JSON.stringify({ model: "cursor/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "warp:b@example.com" },
+      body: JSON.stringify({ model: "warp/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
     });
     expect(r3.status).toBe(429);
     expect(seenAccounts).toEqual(["b@example.com"]);
@@ -596,8 +596,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     seenAccounts.length = 0;
     const r4 = await fetch(`${gwUrl}/v1/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "cursor:missing@example.com" },
-      body: JSON.stringify({ model: "cursor/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
+      headers: { "content-type": "application/json", "X-Syn-Thread-Account": "warp:missing@example.com" },
+      body: JSON.stringify({ model: "warp/gpt-4o", messages: [{ role: "user", content: "hi" }] }),
     });
     expect(r4.status).toBe(503);
     expect(seenAccounts).toEqual([]);
@@ -610,8 +610,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     const stateDir = path.join(dataDir, "account-gateway");
     const paths = { dataDir, stateDir, configHome: dataDir, lennyHome: dataDir };
     const vault = new AccountVault(paths);
-    vault.upsert({ provider: "cursor", accountId: "a@example.com" }, { access: "tok-a", expires: Date.now() + 300_000 });
-    vault.upsert({ provider: "cursor", accountId: "b@example.com" }, { access: "tok-b", expires: Date.now() + 300_000 });
+    vault.upsert({ provider: "warp", accountId: "a@example.com" }, { access: "tok-a", expires: Date.now() + 300_000 });
+    vault.upsert({ provider: "warp", accountId: "b@example.com" }, { access: "tok-b", expires: Date.now() + 300_000 });
 
     const seenAccounts: string[] = [];
     let failTargetB = false;
@@ -621,7 +621,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       mcpPort: 0,
       onLog() {},
       plugins: {
-        cursor: () => ({
+        warp: () => ({
           provider: {
             async models() {
               return { "gpt-4o": { displayId: "gpt-4o", modelId: "gpt-4o", name: "GPT-4o" } };
@@ -674,7 +674,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     const res = await fetch(gatewayBase + "/chat/completions", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "cursor/gpt-4o", messages: [{ role: "user", content: params?.prompt?.[0]?.text ?? "hi" }] }),
+      body: JSON.stringify({ model: "warp/gpt-4o", messages: [{ role: "user", content: params?.prompt?.[0]?.text ?? "hi" }] }),
     });
     const bodyText = await res.text();
     fs.appendFileSync(logFile, JSON.stringify({
@@ -696,7 +696,7 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     );
 
     updateSelector(dataDir, (s) => {
-      s.order = { cursor: ["a@example.com", "b@example.com"] };
+      s.order = { warp: ["a@example.com", "b@example.com"] };
     });
 
     const gwService = new GatewayService({
@@ -715,8 +715,8 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
       machine: { machineId: "m1", displayName: "M1", hostname: "m1", osKind: "linux" },
       sources: [
         {
-          id: "cursor",
-          name: "Cursor",
+          id: "warp",
+          name: "Warp",
           health: "ok",
           remainingPct: 90,
           accounts: [
@@ -751,8 +751,8 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     const project = await client.createProject({ name: "lenny-e2e", cwd: repo });
     const thread = await client.createThread({ projectId: project.projectId, entryId: "lenny" });
 
-    // Switch Lenny thread manually to cursor:b@example.com (no X-Syn-Thread-Account sent by child!)
-    const sw = await client.switchThreadAccount(thread.threadId, { account: "cursor:b@example.com" });
+    // Switch Lenny thread manually to warp:b@example.com (no X-Syn-Thread-Account sent by child!)
+    const sw = await client.switchThreadAccount(thread.threadId, { account: "warp:b@example.com" });
     expect(sw.mode).toBe("lenny_thread_override");
     expect(sw.account).toBe("b@example.com");
 

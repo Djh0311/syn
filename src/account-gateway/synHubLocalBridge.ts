@@ -6,6 +6,10 @@ import type { Row } from "../infra/gateway/storage";
 import { redactSecrets } from "../shared/blackbox";
 import { formatCapabilitySummary } from "../shared/capabilitySummaries";
 import { SYN_LOCAL_SINGLE_STEP_ONLY_TOOLS } from "../shared/contracts/synHubCodeMode";
+import {
+  buildSynHubIdentityHeaders,
+  type SynHubCallerIdentity,
+} from "../shared/contracts/synHubAuthz";
 import { describeMcpService } from "../shared/mcpServiceSummaries";
 import { CapabilityDescriptor, MachineNodeConfig } from "../shared/protocol";
 
@@ -284,6 +288,7 @@ export class SynHubLocalBridge {
   async invokeTool(
     bareCapabilityId: string,
     rawArgs: Record<string, unknown>,
+    caller?: SynHubCallerIdentity,
   ): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
     if (!isCapabilityEligibleForSynLocal(bareCapabilityId)) {
       return {
@@ -307,6 +312,11 @@ export class SynHubLocalBridge {
     };
     if (target.token) {
       headers.authorization = `Bearer ${target.token}`;
+    }
+    if (caller) {
+      for (const h of buildSynHubIdentityHeaders(caller)) {
+        headers[h.name] = h.value;
+      }
     }
 
     const { idempotencyKey, gavelTicketId, ...inputArgs } = rawArgs;

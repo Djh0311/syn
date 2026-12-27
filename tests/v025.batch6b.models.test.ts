@@ -46,30 +46,26 @@ function inject(engine: AccountsEngine, source: "cursor" | "warp", accountKey: s
 }
 
 test("F-06 providers picked/noModels semantics feed effective disabled projection and first-edit seeds", () => {
+  // [旧预期：cursor+warp 双插件验证 picked/noModels → 新预期：Batch 3 摘除 cursor 旧插件后由唯一插件源 warp 验证 picked/noModels 与首编种子 → 依据：Delivery 4]
   const root = tmpdir();
   writeJson(path.join(root, "providers.json"), { providers: [
-    { id: "cursor", models: ["A", "B"] },
-    { id: "warp", noModels: true },
+    { id: "warp", models: ["A", "B"] },
+    { id: "cursor", noModels: true },
     { id: "factory" }, { id: "devin" },
   ] });
   writeJson(path.join(root, "unified-catalog.json"), { models: [] });
   writeJson(path.join(root, "logins.json"), [
-    { provider: "cursor", accountId: "cursor-acct", on: true },
     { provider: "warp", accountId: "warp-acct", on: true },
   ]);
   const engine = new AccountsEngine({ configHome: root, lennyHome: root, stateDir: path.join(root, "own") });
-  engine.setExternalAccountsProvider((source) => source === "cursor" ? ["cursor-acct"] : source === "warp" ? ["warp-acct"] : []);
-  inject(engine, "cursor", "cursor-acct", ["A", "B", "C", "D", "E", "F"]);
-  inject(engine, "warp", "warp-acct", ["W1"]);
+  engine.setExternalAccountsProvider((source) => source === "warp" ? ["warp-acct"] : []);
+  inject(engine, "warp", "warp-acct", ["A", "B", "C", "D", "E", "F"]);
   const first = engine.explain();
-  expect(first.effectiveDisabledModels.cursor).toEqual(["C", "D", "E", "F"]);
-  expect(first.effectiveDisabledModels.warp).toEqual(["W1"]);
+  expect(first.effectiveDisabledModels.warp).toEqual(["C", "D", "E", "F"]);
   expect(first.catalogModels.map((m) => m.modelId)).toContain("lenny/A");
   expect(first.catalogModels.map((m) => m.modelId)).not.toContain("lenny/C");
-  expect(first.catalogModels.map((m) => m.modelId)).not.toContain("lenny/W1");
   expect(first.openAiModels.map((m) => m.id)).toContain("lenny/A");
   expect(first.openAiModels.map((m) => m.id)).not.toContain("lenny/C");
-  expect(first.openAiModels.map((m) => m.id)).not.toContain("lenny/W1");
   const resolve = (model: string) => resolveOffersForChatRequest({
     snapshot: first.capabilitySnapshot,
     requestedModel: model,
@@ -78,15 +74,14 @@ test("F-06 providers picked/noModels semantics feed effective disabled projectio
   });
   expect(resolve("A").ok).toBe(true);
   expect(resolve("D").ok).toBe(false);
-  expect(resolve("W1").ok).toBe(false);
-  const revision = first.routing.lenny.sources.find((s) => s.id === "cursor")?.revision;
+  const revision = first.routing.lenny.sources.find((s) => s.id === "warp")?.revision;
   engine.write("/api/routing/models", {
     revision: first.routing.revision,
-    sources: [{ source: "cursor", revision, changes: [{ id: "C", enabled: true }] }],
+    sources: [{ source: "warp", revision, changes: [{ id: "C", enabled: true }] }],
   });
   const next = engine.explain();
-  expect(next.effectiveDisabledModels.cursor).toEqual(["D", "E", "F"]);
-  expect((engine.state.disabledModels.cursor ?? []).sort()).toEqual(["D", "E", "F"]);
+  expect(next.effectiveDisabledModels.warp).toEqual(["D", "E", "F"]);
+  expect((engine.state.disabledModels.warp ?? []).sort()).toEqual(["D", "E", "F"]);
 });
 
 test("F-17/F-06 live offers merge into same-name static management rows and remain individually switchable", () => {

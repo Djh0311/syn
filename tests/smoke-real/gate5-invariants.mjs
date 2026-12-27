@@ -485,8 +485,37 @@ export async function runGate5({ fixture, cdp, front, getGateway, setGateway, ge
     auth: { type: "oauth", access: "sec-warp-acc", refresh: "sec-warp-ref", expires: Date.now() + 3600_000 },
   });
 
+  // [旧预期: Factory 续期经由 opencode-factory-pools 旧插件 mock → 新预期: Batch 3 交付2/4 Factory 已切 Syn 原生 WorkOS 续期，经由本地 loopback mock WorkOS 端到端验证 /api/leases 原生续期与主备隔离 → 依据: Delivery 2 & Delivery 4]
+  let workosSeq = 0;
+  const mockWorkosServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.url === "/authenticate" && req.method === "POST") {
+        const seq = ++workosSeq;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            access_token: `tok-factory-refreshed-${seq}-${Date.now()}`,
+            refresh_token: `tok-factory-rot-${seq}-${Date.now()}`,
+            expires_in: 3600,
+            organization_id: "org-shadow-factory",
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise((resolve) => mockWorkosServer.listen(0, "127.0.0.1", resolve));
+  const mockWorkosUrl = `http://127.0.0.1:${mockWorkosServer.address().port}`;
+
   const sharedKey = "smoke-failover-shared-key-v026";
-  const primaryGw = await startAccountGateway(primaryFx, { SYN_GATEWAY_FAILOVER_KEY: sharedKey });
+  const primaryGw = await startAccountGateway(primaryFx, {
+    SYN_GATEWAY_FAILOVER_KEY: sharedKey,
+    SYN_FACTORY_WORKOS_URL: mockWorkosUrl,
+  });
   let primaryOnline = true;
   const primaryProxy = http.createServer((req, res) => {
     if (!primaryOnline) {
@@ -530,7 +559,10 @@ export async function runGate5({ fixture, cdp, front, getGateway, setGateway, ge
         gatewayFallbackTimeoutMs: 800,
       }),
     );
-    const secondaryGw = await startAccountGateway(secondaryFx, { SYN_GATEWAY_FAILOVER_KEY: sharedKey });
+    const secondaryGw = await startAccountGateway(secondaryFx, {
+      SYN_GATEWAY_FAILOVER_KEY: sharedKey,
+      SYN_FACTORY_WORKOS_URL: mockWorkosUrl,
+    });
     try {
       // 1. Removed /api/failover/* routes must return normal 404
       const failoverStatusRes = await fetch(`${secondaryGw.url}/api/failover/status`);
@@ -578,6 +610,7 @@ export async function runGate5({ fixture, cdp, front, getGateway, setGateway, ge
   } finally {
     await new Promise((resolve) => primaryProxy.close(() => resolve()));
     await primaryGw.stop();
+    await new Promise((resolve) => mockWorkosServer.close(() => resolve()));
     fs.rmSync(failoverRoot, { recursive: true, force: true });
   }
 

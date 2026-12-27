@@ -7,7 +7,13 @@ import * as api from "../../store/workbenchStore";
 
 const billingLabels = { free: "免费", subscription: "订阅已含", metered: "按量 · 实扣未报", unknown: "费用类型与实扣未知" };
 const sourceLabels = { gateway: "网关请求", native: "原生记录", turn: "回合回执" };
+const quotaStatusLabels = { reported: "额度已报", stale: "额度已过期", unknown: "额度未知" } as const;
 const reconciliationLabels = { "native-overlap": "待核 · 可能与原生记录重叠", "turn-coverage": "待核 · 回合与请求用量未对齐", "ownership-conflict": "待核 · 归属冲突" };
+
+function isRowPriceKnown(row: TurnUsageRecord): boolean {
+  if (row.priceStatus !== undefined) return row.priceStatus === "known";
+  return Boolean(row.priceKnown || row.estimatedUsd !== null);
+}
 
 export function UsageRequestDetails({ data, usdLabel, tokensLabel, tokensDetailTitle }: {
   data: UsageSummaryResponse;
@@ -80,19 +86,24 @@ export function UsageRequestDetails({ data, usdLabel, tokensLabel, tokensDetailT
     </details>}
     {rows.length > 0 ? <div className="overflow-x-auto"><table className="m54-table">
       <thead><tr>{["时间", "项目 / 对话", "渠道 / 模型", "账号", "Token", "API 等值", "实扣 / 类型", "结果"].map(label => <th key={label}>{label}</th>)}</tr></thead>
-      <tbody>{rows.map(row => <tr key={`${row.entryId}:${row.threadId}:${row.id}:${row.retryCount}`}>
+      <tbody>{rows.map(row => {
+        const priceKnown = isRowPriceKnown(row);
+        return <tr key={`${row.entryId}:${row.threadId}:${row.id}:${row.retryCount}`}>
         <td>{formatTime(row.recordedAt)}</td>
         <td>{projects.get(row.projectId) ?? "未归属"}{row.linkedThread && nodeId && <> · <button type="button" className="hover:underline" onClick={() => open(row.threadId)}>{work.get(row.threadId)?.title ?? "打开对话"}</button></>}</td>
         <td>{entryLabel(row.provider)} · {row.model ?? "未知"}{row.effort && ` · ${row.effort}`}</td>
         <td title={row.account ?? undefined}>{row.accountAlias ?? row.account ?? "未知"}</td>
-        <td title={tokensDetailTitle(row)}>{tokensLabel(row)}</td>
-        <td>{row.estimatedUsd !== null ? usdLabel(row.estimatedUsd) : row.priceKnown ? "计价数据缺报" : "单价未知"}</td>
+        <td title={tokensDetailTitle(row)}>{tokensLabel(row)}{row.usageStatus === "estimated" && " · 估算"}</td>
+        <td>{row.estimatedUsd !== null ? usdLabel(row.estimatedUsd) : priceKnown ? "计价数据缺报" : "单价未知"}</td>
         <td>{row.chargedUsd != null ? usdLabel(row.chargedUsd) : billingLabels[row.billingMode ?? "unknown"]}</td>
         <td>{runStatusLabel(row.status)} · {sourceLabels[row.requestSource ?? "turn"]}
+          {row.requestObserved === false && " · 未发上游"}
+          {row.quotaStatus && row.quotaStatus !== "unknown" && ` · ${quotaStatusLabels[row.quotaStatus]}`}
           {row.retryCount > 0 && ` · 第 ${row.retryCount} 次重试`}{(row.upstreamAttempt ?? 0) > 1 && ` · 上游尝试 ${row.upstreamAttempt}`}
           {row.usageEvidence === "turn" && <div>用量由回合回执补全</div>}
           {row.reconciliation && <div className="text-warn">{reconciliationLabels[row.reconciliation]}</div>}</td>
-      </tr>)}</tbody>
+      </tr>;
+      })}</tbody>
     </table></div> : <p className="text-xs text-muted-foreground">{billing ? "本期暂无记录。" : "最近还没有逐轮记录。"}</p>}
     {error && <p role="status" className="text-xs text-warn">{error}</p>}
     {billing && nodeId && total > 50 && <div className="flex items-center gap-2 text-xs">

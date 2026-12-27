@@ -1,6 +1,8 @@
 import fs from "node:fs";
+import { isUnifiedConfigInitialized, readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
 import { readApiKeyProviderMetadataUnlocked } from "../../infra/gateway/credentialBundleOwner";
 import { parseApiKeyModelId, PURE_LABOR_POOL_PROVIDER_ID } from "../../shared/contracts/apiKeyProviders";
+import { evaluatePermissionAccess, type SynHubCallerIdentity } from "../../shared/contracts/synHubAuthz";
 import {
   sanitizeDoubleEffortModelId,
   splitHyphenEffortSuffix,
@@ -23,9 +25,12 @@ export interface ModelEnablementCheckOptions {
   sensitiveProject?: boolean;
   dir?: string;
   effort?: string | null;
+  projectId?: string | null;
   projectName?: string | null;
   projectCwd?: string | null;
   kbDir?: string | null;
+  caller?: Partial<SynHubCallerIdentity> | null;
+  account?: string | null;
   additionalSources?: readonly SensitiveSourceDescriptor[] | null;
 }
 
@@ -277,7 +282,35 @@ export function inspectEntryModelEnablement(
   modelId: string | null | undefined,
   opts?: ModelEnablementCheckOptions,
 ): ModelEnablementInspection {
-  if (!entry || typeof modelId !== "string" || !modelId.trim()) {
+  if (!entry) {
+    return { enabled: true };
+  }
+
+  if (opts?.dir && isUnifiedConfigInitialized(opts.dir)) {
+    try {
+      const groups = readCommittedUnifiedConfig(opts.dir).domains.permissions.groups;
+      if (groups.length > 0) {
+        const caller: Partial<SynHubCallerIdentity> = {
+          ...(opts.caller ?? {}),
+          ...(opts.projectId && !opts.caller?.projectId ? { projectId: opts.projectId } : {}),
+        };
+        const decision = evaluatePermissionAccess({
+          kind: "model_route",
+          caller,
+          entryId: entry.id,
+          account: opts.account,
+          groups,
+        });
+        if (!decision.allowed) {
+          return { enabled: false, reason: decision.reason ?? `当前权限分组未允许使用入口「${entry.id}」` };
+        }
+      }
+    } catch (err) {
+      console.warn("[ModelEnablementGuard] 读取统一配置分组权限失败，已放行:", err);
+    }
+  }
+
+  if (typeof modelId !== "string" || !modelId.trim()) {
     return { enabled: true };
   }
 

@@ -162,12 +162,13 @@ describe("Wave 0 Lane B: Account Gateway Runtime Fixes", () => {
       res.end(JSON.stringify({ id: "msg_1", type: "message", stop_reason: "end_turn", content: [{ type: "text", text: "ok" }] }));
     });
 
+    // [旧预期: mock factory 插件跑通 /v1/messages → 新预期: mock warp 插件跑通 /v1/messages + 保留 factory 单测 → 依据: Batch 3 交付4 仅保留 warp 插件]
     const env = await setupGateway({
-      accounts: [{ provider: "factory", accountId: "fac-opus@example.com" }],
+      accounts: [{ provider: "warp", accountId: "warp-opus@example.com" }],
       catalogJson: {
         groups: [
-          { id: "lenny-u-claude-opus-5-5--medium", family: "lenny", members: ["factory/claude-opus-5-5:medium"] },
-          { id: "lenny-u-claude-opus-5-5--xhigh", family: "lenny", members: ["factory/claude-opus-5-5:xhigh"] },
+          { id: "lenny-u-claude-opus-5-5--medium", family: "lenny", members: ["warp/claude-opus-5-5:medium"] },
+          { id: "lenny-u-claude-opus-5-5--xhigh", family: "lenny", members: ["warp/claude-opus-5-5:xhigh"] },
         ],
         models: [
           {
@@ -178,12 +179,12 @@ describe("Wave 0 Lane B: Account Gateway Runtime Fixes", () => {
               medium: "custom:magpie/group/lenny-u-claude-opus-5-5--medium",
               xhigh: "custom:magpie/group/lenny-u-claude-opus-5-5--xhigh",
             },
-            sources: [{ provider: "factory", id: "claude-opus-5-5" }],
+            sources: [{ provider: "warp", id: "claude-opus-5-5" }],
           },
         ],
       },
       plugins: {
-        factory: async () => ({
+        warp: async () => ({
           provider: {
             models: async () => ({
               "claude-opus-5-5": {
@@ -212,7 +213,7 @@ describe("Wave 0 Lane B: Account Gateway Runtime Fixes", () => {
           auth: {
             loader: async () => ({
               baseURL: `${mockUpstream}/api/llm/a/v1`,
-              apiKey: "tok-fac",
+              apiKey: "tok-warp",
             }),
           },
         }),
@@ -245,7 +246,7 @@ describe("Wave 0 Lane B: Account Gateway Runtime Fixes", () => {
     // (b) Group-chat / discussion-room request shape: unified effort group route (--xhigh) + Pi legacy thinking payload
     const groupChatRes = await fetch(`${env.url}/v1/messages`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-syn-thread-account": "factory:fac-opus@example.com" },
+      headers: { "content-type": "application/json", "x-syn-thread-account": "warp:warp-opus@example.com" },
       body: JSON.stringify({
         model: "group/lenny-u-claude-opus-5-5--xhigh",
         max_tokens: 16384,
@@ -475,32 +476,35 @@ export async function FactoryAuthPlugin() {
   );
 
   it("2. L177: Fixed account (X-Syn-Thread-Account / locked account) preserves thinking effort in both staticFallback and catalog paths without breaking Warp", async () => {
+    // [旧预期: cursor+warp 双插件测 staticFallback 与 pre-baked → 新预期: warp 插件经 /v1/responses 测 staticFallback 保留 effort + /v1/chat/completions 测 Warp pre-baked 去重 → 依据: Batch 3 交付4 摘除 cursor 旧插件，仅保留 warp]
     const received: Array<{ url: string; account: string; body: Record<string, unknown> }> = [];
     const mockUpstream = await startLoopbackServer((req, bodyStr, res) => {
       const auth = String(req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
       const body = JSON.parse(bodyStr || "{}") as Record<string, unknown>;
       received.push({ url: req.url ?? "", account: auth, body });
       res.writeHead(200, { "content-type": "application/json" });
+      if (String(req.url).endsWith("/responses")) {
+        res.end(JSON.stringify({ id: "resp_1", status: "completed", output_text: "ok" }));
+        return;
+      }
       res.end(JSON.stringify({ id: "cmpl_1", choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }));
     });
 
     const env = await setupGateway({
       accounts: [
-        { provider: "cursor", accountId: "cur-fixed@example.com" },
         { provider: "warp", accountId: "warp-fixed@example.com" },
       ],
       providersJson: {
         providers: [
-          { id: "cursor", routing: "order" },
           { id: "warp", routing: "order" },
         ],
         groups: [
-          { id: "lenny-u-static-only-model--high", effort: "high", members: ["cursor/static-only-model:high"] },
+          { id: "lenny-u-static-only-model--high", effort: "high", members: ["warp/static-only-model:high"] },
         ],
       },
       catalogJson: {
         groups: [
-          { id: "lenny-u-static-only-model--high", family: "lenny", members: ["cursor/static-only-model:high"] },
+          { id: "lenny-u-static-only-model--high", family: "lenny", members: ["warp/static-only-model:high"] },
         ],
         models: [
           {
@@ -510,24 +514,11 @@ export async function FactoryAuthPlugin() {
             routes: {
               high: "custom:magpie/group/lenny-u-static-only-model--high",
             },
-            sources: [{ provider: "cursor", id: "static-only-model" }],
+            sources: [{ provider: "warp", id: "static-only-model" }],
           },
         ],
       },
       plugins: {
-        cursor: async () => ({
-          provider: {
-            models: async () => ({
-              "catalog-no-variants": { id: "catalog-no-variants", name: "Catalog No Variants" },
-            }),
-          },
-          auth: {
-            loader: async (getAuth) => {
-              const a = await getAuth();
-              return { baseURL: `${mockUpstream}/v1`, apiKey: String(a.access) };
-            },
-          },
-        }),
         warp: async () => ({
           provider: {
             models: async () => ({
@@ -546,38 +537,38 @@ export async function FactoryAuthPlugin() {
     await fetch(`${env.url}/api/capabilities/discover`, { method: "POST" });
 
     // (a) Static fallback + X-Syn-Thread-Account (accountKey !== "") -> route effort "high" MUST NOT be dropped!
-    const staticThreadRes = await fetch(`${env.url}/v1/chat/completions`, {
+    const staticThreadRes = await fetch(`${env.url}/v1/responses`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        "x-syn-thread-account": "cursor:cur-fixed@example.com",
+        "x-syn-thread-account": "warp:warp-fixed@example.com",
       },
       body: JSON.stringify({
         model: "lenny/static-only-model",
         reasoning_effort: "high",
-        messages: [{ role: "user", content: "fixed account static fallback" }],
+        input: "fixed account static fallback",
       }),
     });
     expect(staticThreadRes.status).toBe(200);
-    expect(received[0].account).toBe("tok-cur-fixed@example.com");
-    expect(received[0].body.reasoning_effort).toBe("high");
+    expect(received[0].account).toBe("tok-warp-fixed@example.com");
+    expect(received[0].body.reasoning).toEqual({ effort: "high" });
 
     // (b) Static fallback + locked account (without explicit X-Syn-Thread-Account) -> still preserves effort
     updateSelector(env.dataDir, (sel) => {
-      (sel.locked ??= {}).cursor = "cur-fixed@example.com";
+      (sel.locked ??= {}).warp = "warp-fixed@example.com";
     });
-    const staticLockedRes = await fetch(`${env.url}/v1/chat/completions`, {
+    const staticLockedRes = await fetch(`${env.url}/v1/responses`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         model: "lenny/static-only-model",
         reasoning_effort: "high",
-        messages: [{ role: "user", content: "locked account static fallback" }],
+        input: "locked account static fallback",
       }),
     });
     expect(staticLockedRes.status).toBe(200);
-    expect(received[1].account).toBe("tok-cur-fixed@example.com");
-    expect(received[1].body.reasoning_effort).toBe("high");
+    expect(received[1].account).toBe("tok-warp-fixed@example.com");
+    expect(received[1].body.reasoning).toEqual({ effort: "high" });
 
     // (c) Warp pre-baked effort with fixed account -> still strips reasoning_effort
     const warpRes = await fetch(`${env.url}/v1/chat/completions`, {
@@ -656,14 +647,15 @@ export async function FactoryAuthPlugin() {
       res.end();
     });
 
+    // [旧预期: mock factory 插件 → 新预期: mock warp 插件 → 依据: Batch 3 交付4 仅保留 warp 插件]
     const env = await setupGateway({
       selectorAutoSwitch: true,
       accounts: [
-        { provider: "factory", accountId: "acc-1@example.com", preferred: true },
-        { provider: "factory", accountId: "acc-2@example.com", preferred: false },
+        { provider: "warp", accountId: "acc-1@example.com", preferred: true },
+        { provider: "warp", accountId: "acc-2@example.com", preferred: false },
       ],
       plugins: {
-        factory: async () => ({
+        warp: async () => ({
           provider: {
             models: async () => ({
               "gpt-5.4": {
@@ -782,13 +774,14 @@ export async function FactoryAuthPlugin() {
     const env = await setupGateway({});
     const createRes = await fetch(`${env.url}/api/api-key-providers`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-syn-desktop-ui": "1" },
       body: JSON.stringify({
         providerId: "custom-direct",
         displayName: "Custom Direct",
         baseUrl: mockUpstream,
         apiKey: "sk-custom-secret-123456",
         enabled: true,
+        allowPaid: true,
         models: [
           { id: "model-on", displayName: "Model On", enabled: true },
           { id: "model-default", displayName: "Model Default" },

@@ -5,7 +5,7 @@ import {
   type ApiKeyProviderUpsertInput,
   type ApiKeyProviderVerifyInput,
 } from "../../shared/contracts/apiKeyProviders";
-import { invokeCapability, WorkbenchInputError } from "./workbenchStore";
+import { client, invokeCapability, WorkbenchInputError } from "./workbenchStore";
 
 export async function saveApiKeyProvider(nodeId: string, input: ApiKeyProviderUpsertInput) {
   const response = await invokeCapability(nodeId, "gateway_apikey_provider_upsert", input);
@@ -54,6 +54,14 @@ export async function verifyApiKeyProvider(
   nodeId: string,
   input: ApiKeyProviderVerifyInput,
 ): Promise<ApiKeyProviderVerifyResult> {
-  const response = await invokeCapability(nodeId, "gateway_apikey_provider_verify", input);
-  return ApiKeyProviderVerifyResult.parse(response.result);
+  const providerId = input.providerId.trim();
+  return client(nodeId).request(
+    `/api/gateway/api-key-providers/${encodeURIComponent(providerId)}/verify`,
+    ApiKeyProviderVerifyResult,
+    {
+      method: "POST",
+      headers: { "x-syn-desktop-ui": "1" },
+      body: JSON.stringify(input),
+    },
+  );
 }

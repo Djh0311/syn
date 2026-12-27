@@ -4,6 +4,8 @@ import * as Effect from "../../node_modules/.pnpm/effect@4.1.0/node_modules/effe
 import {
   classifyToolForCodeMode,
   resolveSynHubCodeModeLimits,
+  SYN_LOCAL_SINGLE_STEP_ONLY_TOOLS,
+  type CodeModeCatalogTool,
   type CodeModeTriageTier,
   type SynHubCodeModeSettings,
 } from "../shared/contracts/synHubCodeMode";
@@ -28,18 +30,7 @@ export const CODEMODE_WORKER_VERSION = "2.5.1";
 export const CODEMODE_SETTINGS_TUNING_HINT =
   "可在设置页 → Syn Hub Code Mode 调宽上限（设置 → 智能体与默认值 → Syn Hub 批量短代码保险丝）。";
 
-export interface WorkerCatalogTool {
-  fullToolName: string;
-  serviceId: string;
-  serviceName?: string;
-  serviceDescription?: string;
-  serviceAllowWrite?: boolean;
-  bareToolName: string;
-  description: string;
-  inputSchema: Record<string, unknown>;
-  outputSchema?: Record<string, unknown>;
-  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } | null;
-}
+export type WorkerCatalogTool = CodeModeCatalogTool;
 
 export interface WorkerBlockedTool {
   fullToolName: string;
@@ -47,9 +38,12 @@ export interface WorkerBlockedTool {
   bareToolName: string;
   annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } | null;
   serviceAllowWrite?: boolean;
+  mutating?: boolean;
 }
 
 export interface WorkerRecordedToolCall {
+  callKey?: string;
+  ok: boolean;
   path: string;
   expression: string;
   fullToolName: string;
@@ -246,6 +240,7 @@ export async function executeCodeModeRequest(
   const catalogByPath = new Map<string, WorkerCatalogTool>();
   const blockedByPath = new Map<string, WorkerBlockedTool>();
   const blockedKeys = new Set<string>();
+  const callStateByHookKey = new Map<string, { callKey: string; ok: boolean }>();
   const executedCalls: WorkerRecordedToolCall[] = [];
   const blockedCalls: WorkerBlockedCallRecord[] = [];
 
@@ -311,7 +306,8 @@ export async function executeCodeModeRequest(
             const lease = await semaphore.acquire(signal);
             try {
               const callKey = `${params.requestId}:${context.key}:${++callCounter}`;
-              return await callHostTool({
+              callStateByHookKey.set(context.key, { callKey, ok: false });
+              const result = await callHostTool({
                 requestId: params.requestId,
                 callKey,
                 fullToolName: item.fullToolName,
@@ -320,6 +316,8 @@ export async function executeCodeModeRequest(
                 input,
                 signal,
               });
+              callStateByHookKey.set(context.key, { callKey, ok: true });
+              return result;
             } finally {
               lease.release();
             }
@@ -355,8 +353,13 @@ export async function executeCodeModeRequest(
           bareToolName: meta.bareToolName,
           annotations: meta.annotations,
           serviceAllowWrite: meta.serviceAllowWrite,
+          mutating: meta.mutating,
         });
-        if (!verdict.admitted) {
+        const isHardBlocked =
+          verdict.tier === "hard_blocked_high_risk" ||
+          (meta.serviceId.trim().toLowerCase() === "syn-local" &&
+            SYN_LOCAL_SINGLE_STEP_ONLY_TOOLS.has(meta.bareToolName.trim().toLowerCase()));
+        if (isHardBlocked || (!verdict.admitted && meta.admittedByException !== true)) {
           blockedKeys.add(call.key);
           const reason =
             verdict.reason ?? `工具 ${meta.fullToolName} 未获准进入批量 Code Mode，请改用单步 call_tool。`;
@@ -374,6 +377,8 @@ export async function executeCodeModeRequest(
       },
       "tool.after": (call, outcome) =>
         Effect.sync(() => {
+          const recordedState = callStateByHookKey.get(call.key);
+          callStateByHookKey.delete(call.key);
           if (call.name === "search" || blockedKeys.has(call.key)) return;
           const meta = catalogByPath.get(call.name);
           if (!meta) return;
@@ -382,14 +387,24 @@ export async function executeCodeModeRequest(
             bareToolName: meta.bareToolName,
             annotations: meta.annotations,
             serviceAllowWrite: meta.serviceAllowWrite,
+            mutating: meta.mutating,
           });
+          const isReadOnly =
+            meta.mutating === true
+              ? false
+              : meta.admittedByException === true
+                ? false
+                : verdict.isReadOnly;
+          const ok = outcome.status === "success" && (recordedState ? recordedState.ok : true);
           executedCalls.push({
+            ...(recordedState ? { callKey: recordedState.callKey } : {}),
+            ok,
             path: call.name,
             expression: toolExpression(call.name),
             fullToolName: meta.fullToolName,
             serviceId: meta.serviceId,
             bareToolName: meta.bareToolName,
-            isReadOnly: verdict.isReadOnly,
+            isReadOnly,
             status: outcome.status,
           });
         }),
@@ -423,6 +438,7 @@ export async function executeCodeModeRequest(
           bareToolName: blockedMeta.bareToolName,
           annotations: blockedMeta.annotations,
           serviceAllowWrite: blockedMeta.serviceAllowWrite,
+          mutating: blockedMeta.mutating,
         });
         const reason =
           verdict.reason ??

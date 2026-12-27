@@ -47,13 +47,17 @@ it("distinguishes a disabled assistant from a still running turn and older activ
   set("idle");
   render(h(BotSidebarPane,{mac:false,onSelectBot:vi.fn(),onSelectSchedule:vi.fn()}));
   const state = (id:string) => document.querySelector('[data-bot-row="' + id + '"] [data-bot-row-meta]')?.textContent;
-  expect(state("off")).toContain("已停用");
-  expect(state("old")).not.toContain("停用");
+  const rowText = (id:string) => document.querySelector('[data-bot-row="' + id + '"]')?.textContent ?? "";
+  // [旧预期：禁用助手第一行 [data-bot-row-meta] 重复显示紧凑标 "已停" → 新预期：去掉第一行重复的 "已停" 标，仅在第二行清晰显示 "已停用"，运行中仍在 meta 显示 "运行" → 依据：第 1 批纠偏重构（BotSidebarPane.tsx）]
+  expect(state("off")).not.toContain("已停");
+  expect(rowText("off")).toContain("已停用");
+  expect(rowText("old")).not.toContain("已停用");
   act(()=> { set("error"); });
-  expect(state("off")).toContain("已停用");
+  expect(state("off")).not.toContain("已停");
+  expect(rowText("off")).toContain("已停用");
   expect(document.querySelector('[data-bot-row="off"] [data-bot-row-meta] .text-destructive')).toBeNull();
   act(()=> { set("running"); });
-  expect(state("off")).toContain("本轮收尾");
+  expect(state("off")).toContain("运行");
 });
 
 it("deleting a bot moves it directly to trash without a redundant confirm modal", async () => {
@@ -79,10 +83,12 @@ it("deleting a schedule moves it directly to trash without a redundant confirm m
 it("hides machine names on a single machine and shows them once there are two", () => {
   store.useWorkbench.setState({nodes:{a:online("a","工作站甲")}});
   render(h(BotSidebarPane,{mac:false,onSelectBot:vi.fn(),onSelectSchedule:vi.fn()}));
+  // [旧预期：多机时显示完整节点名 "工作站甲"/"工作站乙" → 新预期：单机隐藏设备标，多机经 formatProjectDeviceShortLabel 输出紧凑短标 "Linux" → 依据：W4-B 老板 14:04 拍板]
   expect(document.body.textContent).not.toContain("工作站甲");
+  expect(document.querySelector('[data-bot-row="b1"] [data-bot-row-meta]')?.textContent).not.toContain("Linux");
   act(() => store.useWorkbench.setState({nodes:{a:online("a","工作站甲"),b:online("b","工作站乙",snapshot([bot("b2","助手乙")]))}}));
-  expect(document.body.textContent).toContain("工作站甲");
-  expect(document.body.textContent).toContain("工作站乙");
+  expect(document.querySelector('[data-bot-row="b1"] [data-bot-row-meta]')?.textContent).toContain("Linux");
+  expect(document.querySelector('[data-bot-row="b2"] [data-bot-row-meta]')?.textContent).toContain("Linux");
 });
 
 it("shows empty states instead of empty grids when there are no bots or schedules", () => {

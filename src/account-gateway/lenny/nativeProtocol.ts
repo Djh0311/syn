@@ -655,6 +655,106 @@ function finitePct(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+export type CursorQuotaPoolKind = "cursor" | "other" | "unknown";
+
+/**
+ * Classifies a requested model ID into its independent Cursor quota pool:
+ * - `"cursor"`: Cursor first-party / Auto bucket (`composer*`, `cursor-*`, `auto`, `default`)
+ * - `"other"`: Third-party frontier models billed against `Other Models`
+ * - `"unknown"`: Unrecognized models stay unknown rather than being misattributed
+ */
+export function classifyCursorModelPool(modelId?: string | null): CursorQuotaPoolKind {
+  if (!modelId || typeof modelId !== "string") return "unknown";
+  const bare = modelId
+    .trim()
+    .replace(/^lenny(?::model)?\//i, "")
+    .replace(/^cursor\//i, "")
+    .replace(/@\d+[km]$/i, "")
+    .toLowerCase();
+  if (!bare) return "unknown";
+  if (/^(?:auto|default|cursor-auto|auto-[a-z0-9._-]+|composer(?:[-._\d].*)?|cursor-(?:small|fast|models?|tab|pro|next)[a-z0-9._-]*)$/.test(bare)) {
+    return "cursor";
+  }
+  if (/^(?:claude|anthropic\/|sonnet|opus|haiku|fable|gpt|openai\/|o[134](?:[-.]|$)|codex|gemini|google\/|grok|x-?ai\/|deepseek|kimi|moonshot|glm|qwen|minimax|mistral|codestral|llama|aws-bedrock|muse-|swe-)/.test(bare)) {
+    return "other";
+  }
+  return "unknown";
+}
+
+function cursorPoolKindOfWindow(w: { id: string; label?: string; group?: string }): "cursor" | "other" | "free" | "ondemand" | "merged" {
+  const hay = `${w.group ?? ""} ${w.id} ${w.label ?? ""}`.toLowerCase();
+  if (/cursor\s*models?|cursor\s*模型/.test(hay)) return "cursor";
+  if (/other\s*models?|其他模型/.test(hay)) return "other";
+  if (/\bfree\b|免费额度/.test(hay)) return "free";
+  if (/on[- ]?demand|按需额度/.test(hay)) return "ondemand";
+  return "merged";
+}
+
+function resolveCursorAccountQuota(
+  windows: ReturnType<typeof modelWindows>,
+  modelId?: string | null,
+): AccountModelQuotaStatus | null {
+  const poolVals = new Map<string, { kind: ReturnType<typeof cursorPoolKindOfWindow>; values: number[]; hasInfinity: boolean }>();
+  for (const w of windows) {
+    const key = (w.group?.trim() || w.id).toLowerCase();
+    const rec = poolVals.get(key) ?? { kind: cursorPoolKindOfWindow(w), values: [], hasInfinity: false };
+    if (w.remainingPct === Infinity) rec.hasInfinity = true;
+    else {
+      const n = finitePct(w.remainingPct);
+      if (n !== null) rec.values.push(n);
+    }
+    poolVals.set(key, rec);
+  }
+  const pools = [...poolVals.values()].map((p) => ({
+    kind: p.kind,
+    hasInfinity: p.hasInfinity,
+    tightest: p.values.length > 0 ? Math.min(...p.values) : null,
+  }));
+  const knownPools = pools.filter((p) => p.tightest !== null || p.hasInfinity);
+  if (!knownPools.length) return null;
+
+  const hasSplitPools = pools.some((p) => p.kind === "cursor" || p.kind === "other");
+  const onDemandPool = pools.find((p) => p.kind === "ondemand");
+  const onDemandExhausted = Boolean(onDemandPool && onDemandPool.tightest !== null && onDemandPool.tightest <= 0);
+  const onDemandAvailable = Boolean(
+    onDemandPool && !onDemandExhausted && (onDemandPool.hasInfinity || (onDemandPool.tightest !== null && onDemandPool.tightest > 0)),
+  );
+
+  if (modelId && hasSplitPools) {
+    const targetKind = classifyCursorModelPool(modelId);
+    if (targetKind === "unknown") {
+      return { kind: "unknown", remainingPct: null };
+    }
+    const matched = pools.filter((p) => p.kind === targetKind);
+    if (!matched.length) {
+      return { kind: "unknown", remainingPct: null };
+    }
+    const matchedVals = matched.flatMap((p) => (p.tightest !== null ? [p.tightest] : []));
+    const tightest = matchedVals.length ? Math.min(...matchedVals) : null;
+    if (tightest !== null && tightest <= 0) {
+      if (onDemandAvailable && onDemandPool) {
+        return onDemandPool.hasInfinity
+          ? { kind: "unlimited", remainingPct: null }
+          : { kind: "available", remainingPct: onDemandPool.tightest! };
+      }
+      return { kind: "exhausted", remainingPct: 0 };
+    }
+    if (matched.some((p) => p.hasInfinity)) return { kind: "unlimited", remainingPct: null };
+    if (tightest !== null && tightest > 0) return { kind: "available", remainingPct: tightest };
+    return { kind: "unknown", remainingPct: null };
+  }
+
+  // Account-level or merged single-pool evaluation: if ANY independent pool has capacity > 0, never mark exhausted.
+  const anyFinitePoolServable = knownPools.filter((p) => p.tightest !== null && p.tightest > 0).map((p) => p.tightest!);
+  const anyTrulyUnlimitedPool = knownPools.some((p) => p.hasInfinity && (p.tightest === null || p.tightest > 0));
+  if (anyTrulyUnlimitedPool) return { kind: "unlimited", remainingPct: null };
+  if (anyFinitePoolServable.length > 0) return { kind: "available", remainingPct: Math.max(...anyFinitePoolServable) };
+  if (knownPools.every((p) => p.tightest !== null && p.tightest <= 0)) {
+    return { kind: "exhausted", remainingPct: 0 };
+  }
+  return { kind: "unknown", remainingPct: null };
+}
+
 /**
  * Single authoritative account x model quota eligibility extractor shared by
  * catalog projection (`modelMetadata.ts`) and runtime routing (`proxyHandler.ts`).
@@ -669,19 +769,24 @@ export function resolveAccountModelQuota(input: {
   account?: AccountQuotaLike | null;
   sourceRemainingPct?: number | null;
   unlimited?: boolean;
+  modelId?: string | null;
 }): AccountModelQuotaStatus {
   const { source, account } = input;
   if (input.unlimited === true) return { kind: "unlimited", remainingPct: null };
 
   if (account) {
     const windows = modelWindows(source, account.windows);
+    if (source.toLowerCase() === "cursor") {
+      const cursorResolved = resolveCursorAccountQuota(windows, input.modelId);
+      if (cursorResolved) return cursorResolved;
+    }
     const hasInfinityWindow = windows.some((w) => w.remainingPct === Infinity);
     const winVals = windows.flatMap((w) => {
       const n = finitePct(w.remainingPct);
       return n !== null ? [n] : [];
     });
     if (winVals.length > 0) {
-      const pct = source.toLowerCase() === "cursor" ? Math.max(...winVals) : Math.min(...winVals);
+      const pct = Math.min(...winVals);
       return pct <= 0 ? { kind: "exhausted", remainingPct: 0 } : { kind: "available", remainingPct: pct };
     }
     if (hasInfinityWindow) return { kind: "unlimited", remainingPct: null };
@@ -714,14 +819,15 @@ export function resolveScopedSourceQuota(
   source: string,
   scopedAccounts: readonly AccountQuotaLike[],
   sourceRemainingPct?: number | null,
+  modelId?: string | null,
 ): AccountModelQuotaStatus {
   if (scopedAccounts.length === 0) {
-    return resolveAccountModelQuota({ source, account: null, sourceRemainingPct });
+    return resolveAccountModelQuota({ source, account: null, sourceRemainingPct, modelId });
   }
   if (scopedAccounts.length === 1) {
-    return resolveAccountModelQuota({ source, account: scopedAccounts[0], sourceRemainingPct });
+    return resolveAccountModelQuota({ source, account: scopedAccounts[0], sourceRemainingPct, modelId });
   }
-  const statuses = scopedAccounts.map((account) => resolveAccountModelQuota({ source, account }));
+  const statuses = scopedAccounts.map((account) => resolveAccountModelQuota({ source, account, modelId }));
   if (statuses.some((s) => s.kind === "unlimited")) return { kind: "unlimited", remainingPct: null };
   const availPcts = statuses.flatMap((s) => (s.kind === "available" ? [s.remainingPct] : []));
   if (availPcts.length > 0) return { kind: "available", remainingPct: Math.max(...availPcts) };

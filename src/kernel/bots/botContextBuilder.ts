@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import {
+  mergeManagedGlobalRulesContent,
+  stripRetiredGlobalRuleBlocks,
+} from "../../infra/config/globalRulesDistribute";
 import type { BotMemoryStoreApi } from "../../shared/contracts/botMemory";
 import type { RoomMember } from "../../shared/contracts/rooms";
 import type { BotRecord, ProjectRecord, TranscriptItem } from "../../shared/protocol";
@@ -504,6 +508,13 @@ export function readBoundedBotMemoryBlock(botMemory: BotMemoryStoreApi | undefin
   }
 }
 
+function sanitizeRecipeForBootstrap(raw: string): string {
+  if (!raw.trim()) return "";
+  const strippedGlobal = mergeManagedGlobalRulesContent(raw, "");
+  const withoutGlobal = strippedGlobal.ok ? strippedGlobal.nextContent : raw;
+  return stripRetiredGlobalRuleBlocks(withoutGlobal).cleaned.trim();
+}
+
 export function buildPrimaryBotBootstrap(opts: {
   bot: BotRecord;
   root: string;
@@ -515,7 +526,9 @@ export function buildPrimaryBotBootstrap(opts: {
   botMemory?: BotMemoryStoreApi;
 }): { context: string; pendingState: PendingCallbacksState } {
   const { bot, root, recipeFile, handoffFile, previous, turns, store, botMemory } = opts;
-  const recipe = fs.existsSync(recipeFile) ? fs.readFileSync(recipeFile, "utf8") : "";
+  const recipe = fs.existsSync(recipeFile)
+    ? sanitizeRecipeForBootstrap(fs.readFileSync(recipeFile, "utf8"))
+    : "";
   const heading = "# 固定配方\n\n";
   const previousItems = previous ? store.read(previous) : undefined;
   const { memoryBlock, pendingBlock, pendingState } = buildPersistentBotCarryoverBlocks({
@@ -590,7 +603,9 @@ export function buildRoomSubchannelBootstrap(opts: {
     ? "\n\n# 讨论组共享记忆\n\n" + excerpt(roomMemTrimmed, ROOM_MEMORY_EXCERPT_LIMIT)
     : "";
 
-  const recipe = opts.recipeFile && fs.existsSync(opts.recipeFile) ? fs.readFileSync(opts.recipeFile, "utf8").trim() : "";
+  const recipe = opts.recipeFile && fs.existsSync(opts.recipeFile)
+    ? sanitizeRecipeForBootstrap(fs.readFileSync(opts.recipeFile, "utf8"))
+    : "";
   const recipeHeading = recipe ? "\n\n# 固定配方\n\n" : "";
 
   const hasHandoff = Boolean(opts.previousThreadId);

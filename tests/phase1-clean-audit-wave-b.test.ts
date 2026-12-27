@@ -682,12 +682,14 @@ describe("Phase 1 · Clean Audit Wave B Fixes", () => {
     );
     expect(recipeReadsDuringSnapshot).toHaveLength(0);
 
-    // Disabling & deleting immediately invalidate the cached signature
+    // [旧预期：对绑定非系统项目的项目助手调 deleteBot 成功后缓存失效 → 新预期：绑定非系统项目的项目助手不可删除（返 409），停用及归档所属项目（PATCH /api/projects/:id { archived: true }）立即失效 assistantBotId 缓存 → 依据：W4-A 老板 13:52 拍板]
     await f.client.updateBot(bot.botId, { enabled: false });
     expect((await f.client.snapshot()).projects.find((p) => p.projectId === projects[0]!.projectId)?.assistantBotId).toBeNull();
     await f.client.updateBot(bot.botId, { enabled: true });
     expect((await f.client.snapshot()).projects.find((p) => p.projectId === projects[0]!.projectId)?.assistantBotId).toBe(bot.botId);
-    await f.client.deleteBot(bot.botId);
+    await expect(f.client.deleteBot(bot.botId)).rejects.toMatchObject({ status: 409 });
+    expect((await f.client.snapshot()).projects.find((p) => p.projectId === projects[0]!.projectId)?.assistantBotId).toBe(bot.botId);
+    await f.client.updateProject(projects[0]!.projectId, { archived: true });
     expect((await f.client.snapshot()).projects.find((p) => p.projectId === projects[0]!.projectId)?.assistantBotId).toBeNull();
   });
 

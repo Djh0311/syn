@@ -572,15 +572,23 @@ test("Lenny switches within the provider, observes retry cap and restores cancel
     restored.dispose();
   }
 });
-test("database schema stays at v1 with 8 tables and zero DDL additions", () => {
+test("database schema stays at v1 with 8 tables and only additive ADD COLUMN migrations", () => {
+  // [旧预期：git diff 4dcb800 -- src/kernel/db.ts 禁止任何 CREATE|ALTER|DROP TABLE 行 → 新预期：保持 CURRENT_DB_SCHEMA_VERSION = 1 与 8 张表，仅豁免幂等增量 ALTER TABLE ... ADD COLUMN，继续严格拦截 CREATE/DROP TABLE 及 DROP/RENAME COLUMN 等破坏性 DDL → 依据：W1-A/W1-D 增量列迁移 & Astra R1 复核收紧]
   const src = fs.readFileSync("src/kernel/db.ts", "utf8");
   expect(src).toContain("CURRENT_DB_SCHEMA_VERSION = 1");
   expect(src.match(/CREATE TABLE IF NOT EXISTS /g)).toHaveLength(8);
   const diff = execFileSync("git", ["diff", "4dcb800", "--", "src/kernel/db.ts"], { encoding: "utf8" });
-  const ddlChanges = diff
+  const disallowedDdl = diff
     .split("\n")
-    .filter((l) => (/^[+-]/.test(l) && !/^[+-]{3}/.test(l)) && /(?:CREATE|ALTER|DROP)\s+TABLE/i.test(l));
-  expect(ddlChanges).toEqual([]);
+    .filter((l) => /^[+-]/.test(l) && !/^[+-]{3}/.test(l))
+    .filter((l) => {
+      if (/(?:CREATE|DROP)\s+TABLE/i.test(l)) return true;
+      if (/ALTER\s+TABLE/i.test(l)) {
+        return !/ALTER\s+TABLE\s+\S+\s+ADD\s+COLUMN\b/i.test(l);
+      }
+      return false;
+    });
+  expect(disallowedDdl).toEqual([]);
 });
 test.each([true, false])(
   "ACP preserves queued work and final settlement through recovery (new route event %s)",

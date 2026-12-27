@@ -61,7 +61,7 @@ export function ledgerRowsToExtraUsageRecords(rows: LedgerRow[], threads: readon
         ...(!r.nestedAttempt ? [r.synCallId, r.callId, r.requestId, ...(r.requestIds ?? []),
           ...(!gateway ? [r.id, r.turnId, ...(r.callIds ?? [])] : [])] : []),
       ].filter((v): v is string => !!v))],
-      explicitFree: !r.requestSource && r.estimatedUsd === 0 && r.usageStatus !== "unknown" && turnCoverage(r) === "complete",
+      explicitFree: !r.requestSource && r.estimatedUsd === 0 && r.priceStatus !== "unknown" && r.usageStatus !== "unknown" && turnCoverage(r) === "complete",
       ...(r.requestSource ? { ledgerRow: r, reconciliation: r.reconciliation, sessionKeys: requestSessionKeys(r),
         ...(gateway && entry !== "unknown" ? { scanProvider: entry } : {}) } : {}),
       projectId: r.projectId,

@@ -1181,7 +1181,7 @@ function Workbench() {
           />
         )}
         <GavelModal/>
-        <Toaster position="top-center" theme={light ? "light" : "dark"} />
+        <Toaster position="top-center" offset={{ top: 56 }} theme={light ? "light" : "dark"} />
       </div>
     </RightPanelContext.Provider></QuotaProvider>
   );

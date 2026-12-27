@@ -17,6 +17,7 @@ import {
   listApiKeyProviders,
   upsertApiKeyProvider,
 } from "./apiKeyProviders";
+import { serializeManualApiKeySelectionHeader } from "./paidBillingGate";
 import { startGateway, type Options } from "./server";
 
 function makeFixture() {
@@ -174,10 +175,10 @@ async function startMockOpenAiUpstream() {
   };
 }
 
-const send = (url: string, method: string, body?: unknown) =>
+const send = (url: string, method: string, body?: unknown, extraHeaders?: Record<string, string>) =>
   fetch(url, {
     method,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...extraHeaders },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
 
@@ -338,12 +339,33 @@ describe("Multi-channel pure API Key gateway", () => {
         "lenny/apikey/openrouter/anthropic/claude-sonnet-4",
       );
 
-      // Non-streaming chat completion with lenny/apikey/ prefix + tools + reasoning passthrough
-      const chatRes = await send(`${gw.url}/v1/chat/completions`, "POST", {
+      // [旧预期：带 API Key 的 127.0.0.1 非 Ollama 本地代理直接放行转发 → 新预期：带密钥本地代理单价未知且不得冒充手选/免费，无手选头且未授权 allowPaid 时 403 拦截；携带本人桌面端手选头（x-syn-desktop-ui: 1 + x-syn-manual-target）后正常放行转发 → 依据：第 1 批纠偏重构（paidBillingPolicy.ts / paidBillingGate.ts）]
+      const upstreamCountBeforeBlocked = upstream.requests.length;
+      const unauthBlockedRes = await send(`${gw.url}/v1/chat/completions`, "POST", {
         model: "lenny/apikey/openrouter/anthropic/claude-sonnet-4",
         messages: [{ role: "user", content: "hi" }],
-        tools: [{ type: "function", function: { name: "search", parameters: { type: "object" } } }],
       });
+      expect(unauthBlockedRes.status).toBe(403);
+      expect(upstream.requests.length).toBe(upstreamCountBeforeBlocked);
+
+      // Non-streaming chat completion with lenny/apikey/ prefix + tools + reasoning passthrough (with desktop owner manual-selection headers)
+      const chatRes = await send(
+        `${gw.url}/v1/chat/completions`,
+        "POST",
+        {
+          model: "lenny/apikey/openrouter/anthropic/claude-sonnet-4",
+          messages: [{ role: "user", content: "hi" }],
+          tools: [{ type: "function", function: { name: "search", parameters: { type: "object" } } }],
+        },
+        {
+          "x-syn-desktop-ui": "1",
+          "x-syn-manual-target": serializeManualApiKeySelectionHeader({
+            providerId: "openrouter",
+            upstreamModelId: "anthropic/claude-sonnet-4",
+            keyId: "default",
+          }),
+        },
+      );
       expect(chatRes.status).toBe(200);
       const chatJson = await chatRes.json();
       expect(chatJson.model).toBe("anthropic/claude-sonnet-4");
@@ -356,12 +378,24 @@ describe("Multi-channel pure API Key gateway", () => {
       expect(lastReq.headers["http-referer"]).toBe("https://syn.app");
       expect(lastReq.headers["x-title"]).toBe("Syn");
 
-      // Streaming SSE chat completion (also verifies unprefixed apikey/ backward compatibility)
-      const streamRes = await send(`${gw.url}/v1/chat/completions`, "POST", {
-        model: "apikey/deepseek/deepseek-reasoner",
-        stream: true,
-        messages: [{ role: "user", content: "stream" }],
-      });
+      // Streaming SSE chat completion (also verifies unprefixed apikey/ backward compatibility, with desktop owner manual-selection headers)
+      const streamRes = await send(
+        `${gw.url}/v1/chat/completions`,
+        "POST",
+        {
+          model: "apikey/deepseek/deepseek-reasoner",
+          stream: true,
+          messages: [{ role: "user", content: "stream" }],
+        },
+        {
+          "x-syn-desktop-ui": "1",
+          "x-syn-manual-target": serializeManualApiKeySelectionHeader({
+            providerId: "deepseek",
+            upstreamModelId: "deepseek-reasoner",
+            keyId: "default",
+          }),
+        },
+      );
       expect(streamRes.status).toBe(200);
       expect(streamRes.headers.get("content-type")).toContain("text/event-stream");
       const sseText = await streamRes.text();

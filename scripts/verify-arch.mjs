@@ -46,6 +46,7 @@ const ALL_RULES = [
   "protocol-schema-ssot",
   "file-size-ratchet",
   "single-writer-boundaries",
+  "unified-config-single-writer",
   "no-private-hardcoding",
   "capability-spec-executors",
   "capability-live-modules",
@@ -1535,6 +1536,87 @@ export function runVerifyArch(repoRoot = process.cwd(), argv = process.argv.slic
             lineAtOffset(offsets, m.index),
             `src/${topDir}/ must not hardcode duplicate capability spec arrays`,
           );
+        }
+      }
+    }
+  }
+
+  if (activeRules.has("unified-config-single-writer")) {
+    const UNIFIED_CONFIG_DIRECT_PATH_RE = /(?:^|[/\\])modules[/\\]config(?:$|[/\\])/i;
+    const UNIFIED_CONFIG_DIRECT_FILE_RE = /(?:^|[/\\])(?:CURRENT\.json|global-rules\.md)$/i;
+    const UNIFIED_CONFIG_WRITER_NAMES =
+      "commitUnifiedConfig|rollbackUnifiedConfig|updateUnifiedConfigLocal|mirrorCommittedRevisionFromPrimary";
+    const UNIFIED_CONFIG_WRITER_ANY_RE = new RegExp(`\\b(?:${UNIFIED_CONFIG_WRITER_NAMES})\\b`, "g");
+    const UNIFIED_CONFIG_WRITER_BARE_RE = new RegExp(`(?<![.\\w$])(?:${UNIFIED_CONFIG_WRITER_NAMES})\\b`, "g");
+    const UNIFIED_CONFIG_JOIN_RESOLVE_RE = /(?:\bpath\s*\.\s*(?:join|resolve)|(?<![.\w$])(?:join|resolve))\s*\(/g;
+
+    for (const file of files) {
+      const relToSrc = toPosix(path.relative(srcDir, file));
+      const { code, strings, imports, offsets } = parsedMap.get(file);
+
+      // (1) Only src/infra/config/** may construct direct filesystem paths to modules/config
+      //     or open createModuleStorage(..., "config").
+      if (!relToSrc.startsWith("infra/config/")) {
+        for (const str of strings) {
+          if (UNIFIED_CONFIG_DIRECT_PATH_RE.test(str.text)) {
+            addViolation(
+              "unified-config-single-writer",
+              file,
+              str.line,
+              `Only src/infra/config/** may construct direct paths to modules/config (found "${str.text}")`,
+            );
+          }
+        }
+        for (const cm of code.matchAll(/\bcreateModuleStorage\s*\(/g)) {
+          const openParen = cm.index + cm[0].length - 1;
+          const args = extractCallArgs(code, openParen);
+          const moduleArg = args[1] ? reconstructStrings(args[1], strings).trim() : "";
+          if (/^["']config["']$/.test(moduleArg)) {
+            addViolation(
+              "unified-config-single-writer",
+              file,
+              lineAtOffset(offsets, cm.index),
+              `Only src/infra/config/** may call createModuleStorage(..., "config")`,
+            );
+          }
+        }
+        for (const pm of code.matchAll(UNIFIED_CONFIG_JOIN_RESOLVE_RE)) {
+          const openParen = pm.index + pm[0].length - 1;
+          const argsExpr = extractCallArgs(code, openParen)
+            .map((arg) => reconstructStrings(arg, strings))
+            .join(" , ");
+          const hasModulesAndConfig =
+            /["']modules["']/.test(argsExpr) && /["']config["']/.test(argsExpr);
+          const hasConfigArtifact =
+            UNIFIED_CONFIG_DIRECT_PATH_RE.test(argsExpr) ||
+            /["'](?:CURRENT\.json|global-rules\.md)["']/.test(argsExpr) ||
+            UNIFIED_CONFIG_DIRECT_FILE_RE.test(argsExpr);
+          if (hasModulesAndConfig || hasConfigArtifact) {
+            addViolation(
+              "unified-config-single-writer",
+              file,
+              lineAtOffset(offsets, pm.index),
+              `Only src/infra/config/** may construct filesystem paths into modules/config (${argsExpr.slice(0, 80)})`,
+            );
+          }
+        }
+      }
+
+      // (2) Only src/infra/config/** and src/kernel/** may import or call unified config writers
+      //     (src/account-gateway/** and other layers remain strictly read-only on unifiedConfigStore;
+      //      HTTP client methods in src/shared/remoteClient/gatewayOps.ts do not import unifiedConfigStore).
+      if (!relToSrc.startsWith("infra/config/") && !relToSrc.startsWith("kernel/")) {
+        const importsStore = imports.some((imp) => /(?:^|\/)unifiedConfigStore(?:\.js)?$/.test(imp.specifier));
+        const writerRe = importsStore ? UNIFIED_CONFIG_WRITER_ANY_RE : UNIFIED_CONFIG_WRITER_BARE_RE;
+        if (relToSrc !== "shared/remoteClient/gatewayOps.ts" || importsStore) {
+          for (const wm of code.matchAll(writerRe)) {
+            addViolation(
+              "unified-config-single-writer",
+              file,
+              lineAtOffset(offsets, wm.index),
+              `Only src/infra/config/** and src/kernel/** may import or call "${wm[0]}" (unified-config-single-writer)`,
+            );
+          }
         }
       }
     }

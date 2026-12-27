@@ -6,7 +6,9 @@ import { redactSecrets } from "../../shared/redaction";
 import { getAppVersion } from "../../shared/serviceUnit";
 import { createModuleStorage } from "../../infra/gateway/moduleStorage";
 import { buildCapabilityCatalog } from "../capabilityCatalog";
+import { fetchRemoteNodeCatalog } from "../capabilityCatalogRemote";
 import { isReadOnlyMachine, loadKernelNodes, saveJson } from "../config";
+import { pullCommittedFromPrimary, resolveDefaultPrimaryWriterMachineId } from "./unifiedConfigRoutes";
 import { now } from "../db";
 import type { CachedMcpToolSnapshot } from "../gateway/ownGatewayBackend";
 import { withModuleFileLock } from "../moduleHost";
@@ -22,6 +24,7 @@ export function createNodeService(
   machine: P.MachineDescriptor,
   origin: () => string,
   observer = false,
+  getProjects?: () => ReturnType<KernelContext["db"]["projects"]>,
 ) {
   const readOnly = () => observer || isReadOnlyMachine(dir);
   function nodeConfigs(saved = loadKernelNodes(dir, readOnly())): P.MachineNodeConfig[] {
@@ -103,8 +106,26 @@ export function createNodeService(
               authorized = true;
             }
             if (!node.isLocal) {
+              const reconnected = wasBackedOff || prevObservation?.online === false || prevObservation === undefined;
               if (wasBackedOff || prevObservation?.online === false) peerBridge.markPeerOnline(node.nodeId);
               else peerBridge.recordSuccess(node.nodeId);
+              if (reconnected && !readOnly() && node.baseUrl) {
+                const primaryId = resolveDefaultPrimaryWriterMachineId(dir, machine, configs, lastNodeStatus);
+                const isThisNodePrimary =
+                  primaryId !== machine.machineId &&
+                  (primaryId === status.machineId ||
+                    primaryId === node.nodeId ||
+                    (primaryId === null && status.osKind === "wsl"));
+                const targetBase = node.baseUrl.trim().replace(/\/+$/, "");
+                if (isThisNodePrimary && targetBase) {
+                  void pullCommittedFromPrimary(
+                    { dir, ...(getProjects ? { db: { projects: getProjects } } : {}) },
+                    { nodeId: node.nodeId, baseUrl: targetBase, ...(token?.trim() ? { token: token.trim() } : {}) },
+                  ).catch((pullErr) => {
+                    console.warn("[machinesNodes] 主写机重连后拉取统一配置与分发全局规则失败:", node.nodeId, pullErr);
+                  });
+                }
+              }
             }
           } else {
             failureKind = "protocol_error";
@@ -249,6 +270,7 @@ export async function readCapabilityCatalog(
         ? {
             online: cached.online,
             reachable: cached.reachable,
+            ...(cached.machineId ? { machineId: cached.machineId } : {}),
             hostname: cached.hostname ?? (cached.osKind ? resolveLocalOpsMachine(cached.osKind) : undefined),
           }
         : {}),
@@ -292,11 +314,14 @@ export async function readCapabilityCatalog(
     {
       localNodeId,
       localMachine,
+      localMachineId: ctx.machine.machineId,
+      dataDir: ctx.dir,
       machineReachability,
       remoteServices: userEnv.ops.remoteServices,
       configuredMachines,
       listCapabilities: () => ctx.capabilities.listCapabilities(),
       listTools: () => ctx.toolbox.list(),
+      listProjects: () => ctx.db.projects(),
       listDistilledCapabilities: () => ctx.memory?.listDistilledCapabilities?.() ?? [],
       listMcpConnections: () => ctx.mcp.list(),
       listGatewayMcpConnections: async () => {
@@ -324,12 +349,23 @@ export async function readCapabilityCatalog(
         return [];
       },
       nodes,
-      fetchRemoteCapabilities: async (nodeId, signal) => {
+      fetchRemoteCatalog: async (nodeId, signal) => {
         const target = configs.find((n) => n.nodeId === nodeId && !n.isLocal);
         if (!target) throw new Error(`Unknown remote node: ${nodeId}`);
-        return getPeerBridge(ctx.dir)
-          .createClient(target)
-          .request("/api/capabilities", P.CapabilityDescriptor.array(), { signal });
+        const cached = cachedById.get(nodeId);
+        const fallbackMachine =
+          cached?.hostname ??
+          (cached?.osKind ? resolveLocalOpsMachine(cached.osKind) : undefined) ??
+          target.label ??
+          nodeId;
+        return fetchRemoteNodeCatalog({
+          nodeId,
+          nodeLabel: target.label,
+          fallbackMachine,
+          localMachineId: ctx.machine.machineId,
+          client: getPeerBridge(ctx.dir).createClient(target),
+          signal,
+        });
       },
     },
     rawQuery,

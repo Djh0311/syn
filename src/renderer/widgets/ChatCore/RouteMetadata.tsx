@@ -45,8 +45,13 @@ function compactTokensLabel(u: TurnUsageRecord): string {
   return "用量未知";
 }
 
+function hasObservedTokens(u?: TurnUsageRecord): boolean {
+  if (!u) return false;
+  return u.totalTokens != null || u.inputTokens != null || u.outputTokens != null;
+}
+
 function tokensDetailTooltip(u?: TurnUsageRecord): string | undefined {
-  if (!u || u.usageStatus === "unknown") return undefined;
+  if (!u || (u.usageStatus === "unknown" && !hasObservedTokens(u))) return undefined;
   const total =
     u.totalTokens ??
     (u.inputTokens != null && u.outputTokens != null ? u.inputTokens + u.outputTokens : undefined);
@@ -87,8 +92,10 @@ export function RouteMetadata({
         : undefined;
   const durationText = settled && effectiveDurationMs != null ? formatDuration(effectiveDurationMs) : "";
   const tokenText = usage ? compactTokensLabel(usage) : undefined;
-  const usageKnown = !!usage && usage.usageStatus !== "unknown" && tokenText !== "用量未知";
-  const costKnown = !!usage && usage.usageStatus !== "unknown" && usage.estimatedUsd != null;
+  const usageKnown = !!usage && usage.usageStatus !== "unknown" && hasObservedTokens(usage) && tokenText !== "用量未知";
+  const priceKnown =
+    !!usage && (usage.priceStatus !== undefined ? usage.priceStatus !== "unknown" : (usage.priceKnown ?? usage.estimatedUsd != null));
+  const costKnown = usageKnown && priceKnown && usage!.estimatedUsd != null;
   const primary = route && routeLabel(route);
   const cliVer = (route?.cliVersion ?? usage?.cliVersion)?.trim();
   const modeText = accessModeLabel(route?.accessMode ?? usage?.accessMode);
@@ -120,7 +127,7 @@ export function RouteMetadata({
     decisionTier,
     route?.failoverFrom && `已从 ${route.failoverFrom} 自动切换至 ${route.alias ?? route.account ?? route.source}`,
     tokensDetailTooltip(usage),
-    costKnown ? `估算 ${usdLabel(usage!.estimatedUsd!)}` : undefined,
+    costKnown ? `估算 ${usdLabel(usage!.estimatedUsd!)}` : usageKnown ? "单价未知" : undefined,
     route?.why ?? usage?.accountWhy,
     route?.decision?.modelId ? `原生模型 ${route.decision.modelId}` : undefined,
     route?.decision?.snapshotVersion ? `能力快照 ${route.decision.snapshotVersion}` : undefined,

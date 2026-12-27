@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { OpsMachineIds, type MachineDescriptor, type ReleaseFeedSettings } from "../shared/protocol";
 import { redactSecrets } from "../shared/redaction";
+import { isUnifiedConfigInitialized, readCommittedUnifiedConfig } from "../infra/config/unifiedConfigStore";
 import {
   defaultDataDir,
   isReadOnlyMachine,
@@ -62,9 +63,20 @@ function nonEmpty(value?: string): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
-/** Resolve user environment configuration from `<dataDir>/settings.json` and env overrides without side effects. */
+/** Resolve user environment configuration from env overrides, unified config layer, and `<dataDir>/settings.json` without side effects. */
 export function resolveUserEnvConfig(dataDir: string = defaultDataDir()): ResolvedUserEnvConfig {
   const settings = loadRuntimeSettings(dataDir);
+  let unifiedReleaseFeed: ReleaseFeedSettings | undefined;
+  let unifiedMorningDecisionHeading: string | undefined;
+  if (isUnifiedConfigInitialized(dataDir)) {
+    try {
+      const committed = readCommittedUnifiedConfig(dataDir);
+      unifiedReleaseFeed = committed.domains["entries-and-connections"].releaseFeed;
+      unifiedMorningDecisionHeading = committed.domains["roles-and-preferences"].preferences.morningDecisionHeading;
+    } catch (err) {
+      console.warn("[userEnvConfig] 读取统一配置失败，回退 settings.json:", err);
+    }
+  }
   const ops = settings.ops ?? {};
   const kbPrimary = settings.kbPrimary;
 
@@ -83,10 +95,12 @@ export function resolveUserEnvConfig(dataDir: string = defaultDataDir()): Resolv
 
   const releaseHost =
     nonEmpty(process.env.SYN_RELEASE_FEED_HOST) ??
+    nonEmpty(unifiedReleaseFeed?.host) ??
     nonEmpty(settings.releaseFeed?.host) ??
     nonEmpty(kbPrimary?.host);
   const releaseFallback =
     nonEmpty(process.env.SYN_RELEASE_FEED_FALLBACK_HOST) ??
+    nonEmpty(unifiedReleaseFeed?.fallbackHost) ??
     nonEmpty(settings.releaseFeed?.fallbackHost) ??
     (releaseHost && kbPrimary?.host === releaseHost ? nonEmpty(kbPrimary.fallbackHost) : undefined) ??
     (releaseHost ? sshFallbackHosts[releaseHost] : undefined);
@@ -105,14 +119,17 @@ export function resolveUserEnvConfig(dataDir: string = defaultDataDir()): Resolv
       ...(releaseFallback ? { fallbackHost: releaseFallback } : {}),
       remoteDir:
         nonEmpty(process.env.SYN_RELEASE_FEED_REMOTE_DIR) ??
+        nonEmpty(unifiedReleaseFeed?.remoteDir) ??
         nonEmpty(settings.releaseFeed?.remoteDir) ??
         "/data/syn-releases",
       localFeedDir:
         nonEmpty(process.env.SYN_RELEASE_FEED_DIR) ??
+        nonEmpty(unifiedReleaseFeed?.localFeedDir) ??
         nonEmpty(settings.releaseFeed?.localFeedDir),
     },
     morningDecisionHeading:
       nonEmpty(process.env.SYN_MORNING_DECISION_HEADING) ??
+      nonEmpty(unifiedMorningDecisionHeading) ??
       nonEmpty(settings.morningDecisionHeading),
     renewalSeedFile:
       nonEmpty(process.env.SYN_RENEWAL_SEED_FILE) ??

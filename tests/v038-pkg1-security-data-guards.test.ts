@@ -590,11 +590,13 @@ describe("v0.3.8 pkg1: data security, origin-bound keys, SSE pre-write redaction
     const dir = makeTempDir("syn-pkg1-sse-redact-");
     const secretKey = "sk-live-secret-chunk-9876543210abcd";
     const bearerSecret = "Bearer sk-extra-bearer-1234567890wxyz";
+    // [旧预期：mock 外部渠道未设 allowPaid 即放行转发 → 新预期：W1-C 外部未知计费渠道默认要求显式 allowPaid: true，本用例测 SSE 脱敏而非付费门禁故显式开启 → 依据：W1-C 按量付费上游前硬拦]
     const provider = upsertApiKeyProvider(dir, {
       providerId: "stream-test",
       displayName: "Stream Test",
       baseUrl: "https://stream-test.example.com/v1",
       apiKey: secretKey,
+      allowPaid: true,
       enabled: true,
       models: [{ id: "gpt-5", enabled: true }],
     });

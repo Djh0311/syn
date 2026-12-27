@@ -5,6 +5,8 @@ import {
   type MorningCompanion,
   type MorningCompanionDecision,
   type MorningCompanionHighlight,
+  type MorningDecisionFollowUp,
+  type MorningDecisionIntent,
   type MorningDecisionOption,
   type MorningDecisionReceipt,
   type MorningMemoryChange,
@@ -70,6 +72,74 @@ export const MISSING_SOURCE_KIND_LABELS: Record<MorningMissingSource["sourceKind
   ops: "设备与服务",
 };
 
+export const MORNING_DECISION_INTENT_LABELS: Record<MorningDecisionIntent, string> = {
+  record: "仅记档",
+  continue: "继续做",
+  rework: "退回修改",
+};
+
+export const MORNING_FOLLOWUP_PHASE_LABELS: Record<MorningDecisionFollowUp["phase"], string> = {
+  recorded: "已记档",
+  assessing: "确认去向中",
+  awaiting_confirmation: "开工前等你确认",
+  ready: "准备继续",
+  dispatched: "已派工",
+  blocked: "已记档 · 未派工",
+  pending_sync: "待同步确认",
+};
+
+export function formatFollowUpDestination(
+  followUp?: MorningDecisionFollowUp,
+  projectName?: string,
+): string | null {
+  if (!followUp) return null;
+  const proj = projectName?.trim() || "该项目";
+  switch (followUp.phase) {
+    case "recorded":
+      return "已记档，不派工";
+    case "dispatched":
+      if (followUp.target?.mode === "waiting_thread") return "已回复原问题继续";
+      if (followUp.target?.mode === "assistant_handoff") return `已交给 ${proj} 项目助手处理`;
+      return "已派工继续处理";
+    case "blocked": {
+      const reason = followUp.blockedReason?.trim() ?? "";
+      if (/(?:原等待会话|原对话|会话|对话).*归档/i.test(reason) || /\b(?:thread|session)\b.*archived/i.test(reason)) {
+        return "原对话已归档，仅记档未唤醒";
+      }
+      if (/项目助手.*归档/.test(reason)) {
+        return reason;
+      }
+      if (/项目.*归档/.test(reason) || /\bproject\b.*archived/i.test(reason)) {
+        return "项目已归档，仅记档未唤醒";
+      }
+      return reason || "暂无法派工，仅已记档";
+    }
+    case "pending_sync":
+      return "决定已暂存，等待同步确认";
+    case "awaiting_confirmation":
+      return "开工前等你确认，确认后立即继续";
+    case "ready":
+      return followUp.target?.mode === "waiting_thread"
+        ? "待回复原问题继续"
+        : `待交给 ${proj} 项目助手处理`;
+    case "assessing":
+      return "正在确认承接去向…";
+    default:
+      return null;
+  }
+}
+
+export type MorningPendingFollowUpItem = NonNullable<MorningReport["pendingFollowUps"]>[number];
+
+export interface MorningTopProjectGroup {
+  groupId: string;
+  title: string;
+  isOtherBucket: boolean;
+  projectNames: string[];
+  decisions: MorningCompanionDecision[];
+  highlights: MorningCompanionHighlight[];
+}
+
 export interface SummarySection {
   heading: string;
   items: string[];
@@ -111,6 +181,11 @@ export interface AdaptedMorningReport {
   companion: MorningCompanion | null;
   featuredDecisions: MorningCompanionDecision[];
   companionHighlights: MorningCompanionHighlight[];
+  topProjectGroups: MorningTopProjectGroup[];
+  staleDecisions: MorningCompanionDecision[];
+  staleHighlights: MorningCompanionHighlight[];
+  staleThresholdDays: number;
+  pendingFollowUps: MorningPendingFollowUpItem[];
   missingSources: MorningMissingSource[];
   coverageNote: string | null;
   editorModel: string | null;
@@ -385,6 +460,77 @@ function parseCompanion(raw: MorningReport["companion"]): MorningCompanion | nul
   return parsed.success ? parsed.data : null;
 }
 
+const DAY_MS = 86_400_000;
+
+function isStaleInventoryItem(
+  item: { staleArchived?: boolean; updatedAt?: string },
+  staleThresholdDays: number,
+  referenceMs: number,
+): boolean {
+  if (item.staleArchived !== undefined) return item.staleArchived;
+  if (!item.updatedAt) return false;
+  const updatedMs = Date.parse(item.updatedAt);
+  if (!Number.isFinite(updatedMs)) return false;
+  return referenceMs - updatedMs > staleThresholdDays * DAY_MS;
+}
+
+export function buildTopProjectGroups(
+  decisions: readonly MorningCompanionDecision[],
+  highlights: readonly MorningCompanionHighlight[],
+): MorningTopProjectGroup[] {
+  const map = new Map<string, MorningTopProjectGroup>();
+  const ensure = (key: string, title: string, projectName?: string): MorningTopProjectGroup => {
+    const existing = map.get(key);
+    if (existing) {
+      if (projectName && !existing.projectNames.includes(projectName)) existing.projectNames.push(projectName);
+      return existing;
+    }
+    const created: MorningTopProjectGroup = {
+      groupId: key,
+      title,
+      isOtherBucket: false,
+      projectNames: projectName ? [projectName] : [],
+      decisions: [],
+      highlights: [],
+    };
+    map.set(key, created);
+    return created;
+  };
+
+  for (const d of decisions) {
+    const projectName = d.locator.projectName.trim() || "综合动态";
+    const key = `top-proj:${projectName.toLowerCase()}`;
+    ensure(key, projectName, projectName).decisions.push(d);
+  }
+  for (const hl of highlights) {
+    const projectName = hl.locator?.projectName?.trim();
+    const label = projectName || COMPANION_HIGHLIGHT_SECTION_LABELS[hl.section] || "综合动态";
+    const key = projectName ? `top-proj:${projectName.toLowerCase()}` : `top-topic:${hl.section}`;
+    ensure(key, label, projectName).highlights.push(hl);
+  }
+
+  const sorted = [...map.values()].sort((a, b) => {
+    const scoreA = a.decisions.length * 10 + a.highlights.length;
+    const scoreB = b.decisions.length * 10 + b.highlights.length;
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return a.title.localeCompare(b.title, "zh-CN");
+  });
+
+  if (sorted.length <= 4) return sorted;
+
+  const topThree = sorted.slice(0, 3);
+  const tail = sorted.slice(3);
+  const otherGroup: MorningTopProjectGroup = {
+    groupId: "top-group:other",
+    title: "其他项目与动态",
+    isOtherBucket: true,
+    projectNames: Array.from(new Set(tail.flatMap((g) => (g.projectNames.length > 0 ? g.projectNames : [g.title])))),
+    decisions: tail.flatMap((g) => g.decisions),
+    highlights: tail.flatMap((g) => g.highlights),
+  };
+  return [...topThree, otherGroup];
+}
+
 export function adaptMorningReport(report: MorningReport, now?: Date): AdaptedMorningReport {
   const companion = parseCompanion(report.companion);
   const artifactMutations = report.artifactMutations ?? {};
@@ -392,6 +538,29 @@ export function adaptMorningReport(report: MorningReport, now?: Date): AdaptedMo
     const mut = artifactMutations[d.decisionId];
     if (mut) DECISION_MUTATIONS.set(d, mut);
   }
+  const staleThresholdDays = report.staleThresholdDays ?? 3;
+  const parsedFinalized = companion?.finalizedAt ? Date.parse(companion.finalizedAt) : Number.NaN;
+  const referenceMs = now
+    ? now.getTime()
+    : Number.isFinite(parsedFinalized)
+      ? parsedFinalized
+      : Date.now();
+  const allFeaturedDecisions = companion?.featuredDecisions ?? [];
+  const allCompanionHighlights = companion?.highlights ?? [];
+  const activeDecisions: MorningCompanionDecision[] = [];
+  const staleDecisions: MorningCompanionDecision[] = [];
+  for (const d of allFeaturedDecisions) {
+    if (isStaleInventoryItem(d, staleThresholdDays, referenceMs)) staleDecisions.push(d);
+    else activeDecisions.push(d);
+  }
+  const activeHighlights: MorningCompanionHighlight[] = [];
+  const staleHighlights: MorningCompanionHighlight[] = [];
+  for (const hl of allCompanionHighlights) {
+    if (isStaleInventoryItem(hl, staleThresholdDays, referenceMs)) staleHighlights.push(hl);
+    else activeHighlights.push(hl);
+  }
+  const topProjectGroups = buildTopProjectGroups(activeDecisions, activeHighlights);
+  const pendingFollowUps = report.pendingFollowUps ?? [];
   const markdownContent = typeof report.markdownContent === "string" ? report.markdownContent : null;
   const effectiveSummaryLines =
     report.summaryLines.length > 0
@@ -421,8 +590,13 @@ export function adaptMorningReport(report: MorningReport, now?: Date): AdaptedMo
     companionRelPath: report.companionRelPath ?? null,
     markdownContent,
     companion,
-    featuredDecisions: companion?.featuredDecisions ?? [],
-    companionHighlights: companion?.highlights ?? [],
+    featuredDecisions: allFeaturedDecisions,
+    companionHighlights: allCompanionHighlights,
+    topProjectGroups,
+    staleDecisions,
+    staleHighlights,
+    staleThresholdDays,
+    pendingFollowUps,
     missingSources: companion?.missingSources ?? [],
     coverageNote: companion?.coverageNote ?? null,
     editorModel: companion?.editorModel ?? null,
@@ -462,14 +636,14 @@ export function resolveTargetProject(
   if (locator.projectId) {
     const byId = projects.find((p) => p.projectId === locator.projectId);
     if (byId) return { status: "matched", projectId: byId.projectId };
-    return { status: "ambiguous_or_missing", reason: `未在机器 ${targetNodeId} 找到项目「${locator.projectName}」（${locator.projectId}），请先核对出处` };
+    return { status: "ambiguous_or_missing", reason: `未在对应机器上找到项目「${locator.projectName}」，请先核对出处` };
   }
   const needle = locator.projectName.trim().toLowerCase();
   if (!needle) return { status: "ambiguous_or_missing", reason: "缺少项目名称，无法确定目标项目" };
   const matches = projects.filter((p) => p.name.trim().toLowerCase() === needle);
   if (matches.length === 1) return { status: "matched", projectId: matches[0].projectId };
   if (matches.length > 1) return { status: "ambiguous_or_missing", reason: `存在 ${matches.length} 个同名项目「${locator.projectName}」，请先核对出处后再打开` };
-  return { status: "ambiguous_or_missing", reason: `未在机器 ${targetNodeId} 找到名为「${locator.projectName}」的在线项目，请先核对出处` };
+  return { status: "ambiguous_or_missing", reason: `未在对应机器上找到名为「${locator.projectName}」的在线项目，请先核对出处` };
 }
 
 export function formatThreadDeliveryNote(delivery?: MorningThreadDeliveryReceipt): string | null {

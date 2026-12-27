@@ -3,7 +3,7 @@ import { z } from "zod";
 import * as P from "../shared/protocol";
 import type { SpawnSubagentRequest } from "../shared/protocol/core";
 import { executeSpawnSubagent } from "./spawnSubagent";
-import { checkSecrets, redactSecrets } from "../shared/redaction";
+import { checkSecrets } from "../shared/redaction";
 import { RemoteKernelClient } from "../shared/remoteClient";
 import type { CachedMcpToolSnapshot } from "./gateway/ownGatewayBackend";
 import {
@@ -20,6 +20,17 @@ import { resolveToolboxId, type ToolboxTarget } from "./toolboxTarget";
 import type { UserEnvRemoteServices } from "./userEnvConfig";
 import { invokeRemoteTool, queryRemoteTools } from "./remoteTools";
 import type { InvokeRemoteToolRequest, QueryRemoteToolsRequest } from "../shared/contracts/remoteTools";
+import {
+  mergeRemoteCatalogNodes,
+  type RemoteCatalogFetchResult,
+  type RemoteNodeDescriptor,
+} from "./capabilityCatalogRemote";
+import {
+  buildExternalProjectToolCatalogEntries,
+  deduplicateCatalogEntriesByOriginKey,
+} from "./harness/projectHarnessTools";
+
+export type { RemoteCatalogFetchResult, RemoteNodeDescriptor };
 
 export interface LocalCapabilityItem {
   id: string;
@@ -52,15 +63,6 @@ export type LocalSynMcpItem =
       transport?: { type: string };
     };
 
-export interface RemoteNodeDescriptor {
-  nodeId: string;
-  label?: string;
-  isLocal?: boolean;
-  online?: boolean;
-  reachable?: boolean;
-  hostname?: string;
-}
-
 export interface DistilledCapabilityRecord {
   itemId: string;
   subKind: "tool" | "remote_service";
@@ -82,10 +84,13 @@ export interface DistilledCapabilityRecord {
 export interface CapabilityCatalogDeps {
   localNodeId: string;
   localMachine: string;
+  localMachineId?: string;
+  dataDir?: string;
   readOnlyObserver?: boolean;
   machineReachability?: Record<string, { reachable: boolean; reason?: string }>;
   listCapabilities: () => LocalCapabilityItem[];
   listTools?: () => P.ToolRecord[];
+  listProjects?: () => Array<{ projectId: string; name: string; cwd: string; archived?: boolean; isSystem?: boolean }>;
   listDistilledCapabilities?: () => DistilledCapabilityRecord[];
   listMcpConnections?: () => LocalSynMcpItem[];
   listGatewayMcpConnections?: () => Promise<P.GatewayMcpConnection[]>;
@@ -93,6 +98,7 @@ export interface CapabilityCatalogDeps {
   nodes?: RemoteNodeDescriptor[];
   remoteServices?: UserEnvRemoteServices;
   configuredMachines?: readonly string[];
+  fetchRemoteCatalog?: (nodeId: string, signal: AbortSignal) => Promise<RemoteCatalogFetchResult>;
   fetchRemoteCapabilities?: (nodeId: string, signal: AbortSignal) => Promise<P.CapabilityDescriptor[]>;
   remoteTimeoutMs?: number;
 }
@@ -371,21 +377,6 @@ function gatewayConnectionAvailability(conn: P.GatewayMcpConnection): {
   return { available: true };
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, controller: AbortController): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        reject(new Error(`Remote node timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-    }),
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
-}
-
 function matchesQuery(entry: P.CapabilityCatalogEntry, tokens: readonly string[]): boolean {
   if (tokens.length === 0) return true;
   const preset = entry.presetArgs;
@@ -397,6 +388,9 @@ function matchesQuery(entry: P.CapabilityCatalogEntry, tokens: readonly string[]
     entry.kind,
     entry.moduleId,
     entry.machine,
+    ...(entry.machineId ? [entry.machineId] : []),
+    ...(entry.projectId ? [entry.projectId] : []),
+    ...(entry.toolKey ? [entry.toolKey] : []),
     ...(entry.node ? [entry.node] : []),
     ...(entry.source ? [entry.source] : []),
     ...(typeof preset?.serverId === "string" ? [preset.serverId] : []),
@@ -449,6 +443,7 @@ export async function buildCapabilityCatalog(
       invokeCapabilityId: cap.id,
       node: cap.node ?? deps.localNodeId,
       machine: cap.machine ?? deps.localMachine,
+      ...(deps.localMachineId ? { machineId: deps.localMachineId } : {}),
       kind: "capability",
       moduleId: cap.moduleId,
       title: cap.title,
@@ -458,18 +453,24 @@ export async function buildCapabilityCatalog(
       ...(cap.gavelCategory ? { gavelCategory: cap.gavelCategory } : {}),
       ...(cap.redlineReason ? { redlineReason: cap.redlineReason } : {}),
       available: true,
+      callable: true,
       source: "kernel",
     });
   }
 
   // 2. Toolbox tools
   for (const tool of deps.listTools?.() ?? []) {
+    const isError = tool.status === "error";
     items.push({
       id: `tool:${tool.toolId}`,
-      invokeCapabilityId: tool.kind === "daemon" ? "toolbox.start" : "toolbox.run",
+      invokeCapabilityId: tool.kind === "daemon" ? "start_tool" : "run_tool",
       presetArgs: { toolId: tool.toolId },
       node: deps.localNodeId,
       machine: deps.localMachine,
+      ...(deps.localMachineId ? { machineId: deps.localMachineId } : {}),
+      ...(tool.projectId ? { projectId: tool.projectId } : {}),
+      ...(tool.originKey ? { originKey: tool.originKey } : {}),
+      toolKey: tool.toolId,
       kind: "tool",
       moduleId: "toolbox",
       title: tool.name,
@@ -478,10 +479,23 @@ export async function buildCapabilityCatalog(
         : `${tool.kind} 工具（${tool.status}）`,
       mutating: true,
       permission: "normal",
-      available: true,
+      available: !isError,
+      ...(isError ? { unavailableReason: tool.errorMessage || "工具箱条目当前处于异常状态" } : {}),
+      callable: true,
       source: "toolbox",
       tags: ["tool", tool.kind, tool.status],
     });
+  }
+  if (deps.listProjects) {
+    items.push(
+      ...buildExternalProjectToolCatalogEntries({
+        localNodeId: deps.localNodeId,
+        localMachine: deps.localMachine,
+        localMachineId: deps.localMachineId ?? deps.localMachine,
+        projects: deps.listProjects(),
+        dataDir: deps.dataDir,
+      }),
+    );
   }
 
   // 3. Non-blocking MCP snapshot (Syn McpRegistry + Gateway connections + cachedTools)
@@ -626,6 +640,7 @@ export async function buildCapabilityCatalog(
       presetArgs,
       node: deps.localNodeId,
       machine: rec.machine,
+      ...(rec.machine === deps.localMachine && deps.localMachineId ? { machineId: deps.localMachineId } : {}),
       kind: rec.subKind,
       moduleId: rec.subKind === "remote_service" ? "machines" : "toolbox",
       title: rec.name,
@@ -633,7 +648,11 @@ export async function buildCapabilityCatalog(
       mutating: rec.subKind === "tool",
       permission: "normal",
       available: true,
+      callable: false,
       source: "memory-distill",
+      ...(rec.docRelPath ? { docRelPath: rec.docRelPath } : {}),
+      ...(rec.threadId ? { evidenceRef: `thread:${rec.threadId}` } : {}),
+      ...(rec.updatedAt ? { observedAt: rec.updatedAt } : {}),
       tags: ["memory-distill", rec.subKind, rec.machine, rec.projectName],
     });
   }
@@ -641,83 +660,63 @@ export async function buildCapabilityCatalog(
   // 5. Routine cross-machine ops actions
   items.push(...buildOpsActionEntries(deps.localNodeId, deps.localMachine, availFor, deps.configuredMachines));
 
+  if (deps.localMachineId) {
+    for (const entry of items) {
+      if (!entry.machineId && entry.machine === deps.localMachine) {
+        entry.machineId = deps.localMachineId;
+      }
+    }
+  }
+
   // 6. Optional multi-node remote capability merge (1500ms short timeout)
   let remoteNodesQueried: string[] | undefined;
-  if (query.includeRemoteNodes === true && deps.nodes?.length && deps.fetchRemoteCapabilities) {
-    const timeoutMs = deps.remoteTimeoutMs ?? DEFAULT_REMOTE_TIMEOUT_MS;
-    const remoteTargets = deps.nodes.filter((n) => !n.isLocal);
-    const onlineTargets: RemoteNodeDescriptor[] = [];
-    for (const node of remoteTargets) {
-      if (node.online === false || node.reachable === false) {
-        warnings.push(`远程节点 ${node.label || node.nodeId} 当前离线，已跳过能力目录拉取。`);
-      } else {
-        onlineTargets.push(node);
-      }
-    }
-    remoteNodesQueried = onlineTargets.map((n) => n.nodeId);
-    const results = await Promise.allSettled(
-      onlineTargets.map(async (node) => {
-        const controller = new AbortController();
-        const caps = await withTimeout(
-          deps.fetchRemoteCapabilities!(node.nodeId, controller.signal),
-          timeoutMs,
-          controller,
-        );
-        return { node, caps };
-      }),
-    );
-    for (let i = 0; i < results.length; i++) {
-      const res = results[i];
-      const node = onlineTargets[i];
-      if (res.status === "rejected") {
-        const reason = redactSecrets(res.reason instanceof Error ? res.reason.message : String(res.reason))
-          .split(/\r?\n/, 1)[0]
-          .slice(0, 120);
-        warnings.push(`远程节点 ${node.label || node.nodeId} 能力目录拉取失败或超时（${reason || "timeout"}）。`);
-        continue;
-      }
-      const remoteMachine = node.hostname ?? node.label ?? node.nodeId;
-      for (const cap of res.value.caps) {
-        if (cap.id === "issue_token") continue;
-        const rawDesc = cap.description && cap.description !== cap.id ? cap.description : CAPABILITY_SUMMARIES[cap.id];
-        items.push({
-          id: `remote:${node.nodeId}:${cap.id}`,
-          invokeCapabilityId: cap.id,
-          node: node.nodeId,
-          machine: cap.machine ?? remoteMachine,
-          kind: "capability",
-          moduleId: cap.moduleId,
-          title: cap.title,
-          description: singleLineSummary(rawDesc, cap.title || cap.id),
-          mutating: cap.mutating,
-          permission: cap.permission,
-          ...(cap.gavelCategory ? { gavelCategory: cap.gavelCategory } : {}),
-          ...(cap.redlineReason ? { redlineReason: cap.redlineReason } : {}),
-          available: true,
-          source: `remote:${node.nodeId}`,
-          tags: ["remote", node.nodeId, cap.moduleId],
-        });
-      }
-    }
+  let remoteNodeStatuses: P.CapabilityCatalogRemoteNodeStatus[] | undefined;
+  let incomplete: boolean | undefined;
+  if (
+    query.includeRemoteNodes === true &&
+    deps.nodes?.length &&
+    (deps.fetchRemoteCatalog || deps.fetchRemoteCapabilities)
+  ) {
+    const remote = await mergeRemoteCatalogNodes({
+      nodes: deps.nodes,
+      localMachineId: deps.localMachineId,
+      timeoutMs: deps.remoteTimeoutMs ?? DEFAULT_REMOTE_TIMEOUT_MS,
+      fetchRemoteCatalog: deps.fetchRemoteCatalog,
+      fetchRemoteCapabilities: deps.fetchRemoteCapabilities,
+    });
+    items.push(...remote.items);
+    warnings.push(...remote.warnings);
+    remoteNodesQueried = remote.remoteNodesQueried;
+    remoteNodeStatuses = remote.remoteNodeStatuses;
+    incomplete = remote.incomplete;
   }
 
   if (deps.readOnlyObserver) {
     for (const entry of items) {
       if ((entry.kind === "ops_action" || entry.kind === "remote_service") && entry.mutating) {
         entry.available = false;
+        entry.callable = false;
         entry.unavailableReason = "只读观察者模式不可执行写动作";
       }
     }
   }
 
-  items.sort((a, b) => KIND_SORT_PRIORITY[a.kind] - KIND_SORT_PRIORITY[b.kind]);
+  const dedupedItems = deduplicateCatalogEntriesByOriginKey(items);
+  dedupedItems.sort((a, b) => KIND_SORT_PRIORITY[a.kind] - KIND_SORT_PRIORITY[b.kind]);
 
-  // 7. Filter & summarize
+  // 7. Filter, summarize & paginate
   const queryTokens = tokenizeCatalogQuery(query.query ?? "");
   const machineFilter = query.machine?.trim().toLowerCase();
-  const filtered = items.filter((entry) => {
+  const machineIdFilter = query.machineId?.trim().toLowerCase();
+  const projectIdFilter = query.projectId?.trim();
+  const sourceFilter = query.source?.trim().toLowerCase();
+  const filtered = dedupedItems.filter((entry) => {
     if (query.kind !== undefined && entry.kind !== query.kind) return false;
     if (machineFilter && entry.machine.toLowerCase() !== machineFilter) return false;
+    if (machineIdFilter && (entry.machineId ?? "").toLowerCase() !== machineIdFilter) return false;
+    if (projectIdFilter && entry.projectId !== projectIdFilter) return false;
+    if (query.callable !== undefined && (entry.callable ?? entry.available) !== query.callable) return false;
+    if (sourceFilter && (entry.source ?? "").toLowerCase() !== sourceFilter) return false;
     if (query.mutating !== undefined && entry.mutating !== query.mutating) return false;
     if (queryTokens.length > 0 && !matchesQuery(entry, queryTokens)) return false;
     return true;
@@ -734,11 +733,19 @@ export async function buildCapabilityCatalog(
     byMachine[entry.machine] = (byMachine[entry.machine] ?? 0) + 1;
   }
 
+  const offset = query.offset ?? 0;
+  const pagedItems =
+    query.limit !== undefined
+      ? filtered.slice(offset, offset + query.limit)
+      : offset > 0
+        ? filtered.slice(offset)
+        : filtered;
+
   return P.CapabilityCatalogResponse.parse({
     generatedAt: new Date().toISOString(),
     localNodeId: deps.localNodeId,
     localMachine: deps.localMachine,
-    items: filtered,
+    items: pagedItems,
     summary: {
       total: filtered.length,
       availableCount,
@@ -746,7 +753,9 @@ export async function buildCapabilityCatalog(
       byKind,
       byMachine,
     },
+    ...(incomplete !== undefined ? { incomplete } : {}),
     ...(remoteNodesQueried !== undefined ? { remoteNodesQueried } : {}),
+    ...(remoteNodeStatuses !== undefined ? { remoteNodeStatuses } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
   });
 }
@@ -870,6 +879,9 @@ bindHandler<{ relPath: string; content: string; summary?: string; expectedFileHa
 bindHandler("workflows_list", ({ client }) => client.getWorkflows());
 bindHandler("renewals_list", ({ client }) => client.getRenewals());
 bindHandler<z.infer<typeof P.MorningQuery>>("get_morning_report", ({ client }, q) => client.getMorningReport(q));
+bindHandler<Partial<P.CrossProjectOverviewQuery>>("get_cross_project_overview", ({ client }, q) =>
+  client.getCrossProjectOverview(q),
+);
 bindHandler<z.infer<typeof P.MaterialQuery>>("list_distill_materials", ({ client }, q) => client.listDistillMaterials(q));
 bindHandler<{ date?: string; since?: string }>("get_distill_digest", ({ client }, q) => client.getDistillDigest(q));
 bindHandler<P.ResolveDistillItemRequest & { itemId: string }>(
@@ -987,10 +999,6 @@ bindHandler<z.infer<typeof readThreadInputSchema>>(
           }
         : undefined,
     );
-  },
-  {
-    description:
-      "读取对话详情与消息记录；支持 tail + beforeItemId 分页、maxChars 单条限长、itemId + around 邻近回读，或 userOnly=true 提取全部完整用户原话",
   },
 );
 bindHandler<P.CreateThreadRequest>("create_thread", ({ client }, req) => client.createThread(req));
@@ -1112,51 +1120,42 @@ bindHandler<{ id: string }>("retry_job", ({ client }, a) => client.retryJob(a.id
 bindHandler<{ id: string }>("cancel_job", ({ client }, a) => client.cancelJob(a.id));
 bindHandler("get_settings", ({ client }) => client.getSettings());
 bindHandler<P.SafeSettingsPatch>("update_settings", ({ client }, a) => client.updateSettings(a));
+bindHandler<{ includeRevisions?: boolean; includeGlobalRules?: boolean; machineId?: string }>("get_unified_config", ({ client }, a) => client.getUnifiedConfig(a));
+bindHandler<{ baseRev?: number; domains?: Record<string, unknown>; globalRulesMd?: string; summary?: string; localPatch?: Record<string, unknown>; machineId?: string }>(
+  "update_unified_config",
+  ({ client }, { localPatch, machineId, ...commitBody }) => {
+    const hasShared = commitBody.baseRev !== undefined || commitBody.domains !== undefined || commitBody.globalRulesMd !== undefined;
+    if (localPatch !== undefined && hasShared) {
+      throw Object.assign(new Error("共享配置更新与本机 localPatch 不可混在同一请求中，请分别提交"), {
+        status: 400, statusCode: 400, code: "INVALID_CONFIG_INPUT",
+      });
+    }
+    return localPatch !== undefined ? client.updateUnifiedConfigLocal(localPatch, machineId) : client.commitUnifiedConfig(commitBody);
+  },
+);
+bindHandler<{ baseRev: number; targetRev: number; summary?: string }>("rollback_unified_config", ({ client }, a) => client.rollbackUnifiedConfig(a));
 bindHandler("list_mcp_connections", ({ client }) => client.listMcpConnectionRecords());
 bindHandler<P.CreateMcpConnectionRequest>("create_mcp_connection", ({ client }, a) => client.createMcpConnection(a));
-bindHandler<Partial<P.CreateMcpConnectionRequest> & { id: string }>(
-  "update_mcp_connection",
-  ({ client }, { id, ...patch }) => client.updateMcpConnection(id, patch),
-);
+bindHandler<Partial<P.CreateMcpConnectionRequest> & { id: string }>("update_mcp_connection", ({ client }, { id, ...patch }) => client.updateMcpConnection(id, patch));
 bindHandler<{ id: string }>("delete_mcp_connection", ({ client }, a) => client.deleteMcpConnection(a.id));
-bindHandler<Partial<P.CreateMcpConnectionRequest> & { id?: string }>("probe_mcp_connection", ({ client }, a) =>
-  client.probeMcpConnection(a),
-);
-bindHandler<P.ReplayNotificationsRequest>("replay_notifications", ({ client }, a) =>
-  client.replayNotificationDeliveries(a),
-);
-bindHandler<P.ConsumerAck>("ack_notifications", ({ client }, a) =>
-  client.ackNotificationDeliveries(a.consumerId, a.cursor),
-);
+bindHandler<Partial<P.CreateMcpConnectionRequest> & { id?: string }>("probe_mcp_connection", ({ client }, a) => client.probeMcpConnection(a));
+bindHandler<P.ReplayNotificationsRequest>("replay_notifications", ({ client }, a) => client.replayNotificationDeliveries(a));
+bindHandler<P.ConsumerAck>("ack_notifications", ({ client }, a) => client.ackNotificationDeliveries(a.consumerId, a.cursor));
 bindHandler<P.DispatchNotificationRequest>("dispatch_notification", ({ client }, a) => client.dispatchNotification(a));
 bindHandler<{ id: string }>("get_gavel_ticket", ({ client }, a) => client.getGavelTicket(a.id));
 bindHandler<P.CreateBotRequest>("create_bot", ({ client }, a) => client.createBot(a));
-bindHandler<P.UpdateBotRequest & { botId: string }>("update_bot", ({ client }, { botId, ...patch }) =>
-  client.updateBot(botId, patch),
-);
+bindHandler<P.UpdateBotRequest & { botId: string }>("update_bot", ({ client }, { botId, ...patch }) => client.updateBot(botId, patch));
 bindHandler<P.CreateWorkflowRequest>("create_workflow", ({ client }, a) => client.createWorkflow(a));
-bindHandler<P.UpdateWorkflowRequest & { id: string }>("update_workflow", ({ client }, { id, ...patch }) =>
-  client.updateWorkflow(id, patch),
-);
+bindHandler<P.UpdateWorkflowRequest & { id: string }>("update_workflow", ({ client }, { id, ...patch }) => client.updateWorkflow(id, patch));
 bindHandler<{ id: string }>("delete_workflow", ({ client }, a) => client.deleteWorkflow(a.id));
 bindHandler<P.CreateRenewalRequest>("create_renewal", ({ client }, a) => client.createRenewal(a));
-bindHandler<P.UpdateRenewalRequest & { id: string }>("update_renewal", ({ client }, { id, ...patch }) =>
-  client.updateRenewal(id, patch),
-);
+bindHandler<P.UpdateRenewalRequest & { id: string }>("update_renewal", ({ client }, { id, ...patch }) => client.updateRenewal(id, patch));
 bindHandler<{ id: string }>("delete_renewal", ({ client }, a) => client.deleteRenewal(a.id));
-bindHandler<P.MarkRenewedRequest & { id: string }>("mark_renewal_renewed", ({ client }, { id, ...patch }) =>
-  client.markRenewalRenewed(id, patch),
-);
-bindHandler<P.ReconcileGatewayRenewalsRequest>("reconcile_gateway_renewals", ({ client }, args) =>
-  client.reconcileGatewayRenewals(args),
-);
+bindHandler<P.MarkRenewedRequest & { id: string }>("mark_renewal_renewed", ({ client }, { id, ...patch }) => client.markRenewalRenewed(id, patch));
+bindHandler<P.ReconcileGatewayRenewalsRequest>("reconcile_gateway_renewals", ({ client }, args) => client.reconcileGatewayRenewals(args));
 bindHandler<{ threadId: string }>("read_queue", ({ client }, { threadId }) => client.getQueuedMessages(threadId));
-bindHandler<{ threadId: string; mutation: P.QueueMutation }>("mutate_queue", ({ client }, { threadId, mutation }) =>
-  client.mutateQueue(threadId, mutation),
-);
-bindHandler<{ threadId: string } & z.infer<typeof P.SessionMcpRequest>>("set_session_mcp", ({ client }, { threadId, ...body }) =>
-  client.setSessionMcp(threadId, body),
-);
+bindHandler<{ threadId: string; mutation: P.QueueMutation }>("mutate_queue", ({ client }, { threadId, mutation }) => client.mutateQueue(threadId, mutation));
+bindHandler<{ threadId: string } & z.infer<typeof P.SessionMcpRequest>>("set_session_mcp", ({ client }, { threadId, ...body }) => client.setSessionMcp(threadId, body));
 
 export const capabilityTools: ReadonlyMap<string, CapabilityTool> = toolCatalog;
 export function listFallbackCapabilityDescriptors(): LocalCapabilityItem[] {

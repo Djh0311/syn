@@ -4,6 +4,10 @@ import { maskAccountSecrets } from "./accountVault";
 import { turnPrice } from "../infra/gateway/pricing";
 import type { Row } from "../infra/gateway/storage";
 import type { ApiKeyExecutionCandidate, ApiKeyStreamObservedUsage } from "./welfareLaborPool";
+import {
+  evaluateCandidateBillingPolicy,
+  type CandidateBillingPolicyResult,
+} from "./paidBillingGate";
 import { publicReceiptId, usageReceiptFields } from "./usageReceipts";
 import { createHash, randomUUID } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
@@ -40,25 +44,40 @@ export function apiKeyUsageCorrelation(callId: string, turnId: string | undefine
     turnId, runId: trace.runId, threadId: trace.threadId, sessionId, sessionKey };
 }
 
-export function startApiKeyUsageAttempt(candidate: ApiKeyExecutionCandidate, correlation: Row = {}): Row {
+export function startApiKeyUsageAttempt(
+  candidate: ApiKeyExecutionCandidate,
+  correlation: Row = {},
+  billingDecision?: Pick<CandidateBillingPolicyResult, "billingMode" | "executionMode">,
+): Row {
   const { synCallId, callId, requestId, runId, turnId, threadId, sessionId, sessionKey } = correlation;
+  const billing =
+    billingDecision ??
+    evaluateCandidateBillingPolicy({
+      provider: candidate.provider,
+      upstreamModelId: candidate.upstreamModelId,
+      apiKey: candidate.apiKey,
+      keyId: candidate.keyId,
+    });
   return {
     synCallId, callId, requestId, runId, turnId, threadId, sessionId, sessionKey,
     t: new Date().toISOString(), provider: `apikey:${candidate.provider.providerId}`,
     upstreamModel: candidate.upstreamModelId, account: candidate.provider.displayName,
     accountKey: `${candidate.provider.providerId}:${candidate.keyId}`,
-    billingMode: candidate.provider.group === "pure_labor" ? "free" : "metered",
+    billingMode: billing.billingMode,
+    executionMode: billing.executionMode,
     status: 502,
   };
 }
 
 export function apiKeyUsageReceipt(attempts: Row[], usage: ApiKeyStreamObservedUsage | null, upstreamReceiptId: string | undefined): Row {
   const final = attempts.at(-1);
-  const { accountKey, billingMode, upstreamModel, effort } = final ?? {};
+  const { accountKey, billingMode, executionMode, upstreamModel, effort } = final ?? {};
   return {
     requestObserved: !!final, usage: usage ?? final?.usage, effort,
     ...usageReceiptFields(upstreamReceiptId ?? final?.upstreamReceiptId, final?.upstreamReceiptIds),
-    upstreamAttempt: attempts.length, accountKey, billingMode, unitPrice: turnPrice(upstreamModel),
+    upstreamAttempt: attempts.length, accountKey, billingMode,
+    ...(executionMode ? { executionMode } : {}),
+    unitPrice: turnPrice(upstreamModel),
     ...(attempts.length > 1 ? { upstreamAttempts: attempts.slice(0, -1) } : {}),
   };
 }

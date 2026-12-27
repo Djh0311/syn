@@ -10,7 +10,7 @@ import { findArtifactDecisionReceipt, sameArtifactDecisionIdentity } from "./art
 import {
   DEFAULT_DEFER_SNOOZE_MS, type DecisionDeliveryContext, type DecisionDeliveryHints,
   type OverviewScopeResolution, type ProjectWorkspaceResolver,
-  canonicalDecisionText, classifyArtifactVerdict, classifyAuthorizeOnceFreeText, classifyAuthorizeOnceOption,
+  assertArtifactAcceptanceAllowed, canonicalDecisionText, classifyArtifactVerdict, classifyAuthorizeOnceFreeText, classifyAuthorizeOnceOption,
   cleanDecisionClause, compareArtifactVersions, deferredNoteToRuntimeReceipt, deliverDecisionToWaitingThread,
   detectArtifactMutation, findDecisionBulletIndex, guardDecisionFiles, isDeferralOnlyAnswer,
   isExplicitRejectionText, isExplicitReproposal, isReceiptBoundToDifferentInstance, localDay, matchesDecisionBullet,
@@ -376,26 +376,32 @@ export function expandOverviewItemWithCompanionSubQuestions(
   });
 }
 
+export function computeNextDecisionRev(
+  prev: Pick<P.MorningDecisionReceipt, "decisionRev" | "amendedAt" | "status" | "artifactVersion" | "artifactSha256"> | undefined,
+  next: Pick<P.MorningPersistedDecisionReceipt, "decisionRev" | "amendedAt" | "status" | "artifactVersion" | "artifactSha256">,
+  opts?: { isAmend?: boolean; isNewInstance?: boolean },
+): number {
+  if (next.decisionRev !== undefined) return next.decisionRev;
+  if (!prev) return 1;
+  const artifactChanged = Boolean((next.artifactVersion?.trim() && next.artifactVersion.trim() !== prev.artifactVersion?.trim()) || (next.artifactSha256?.trim() && next.artifactSha256.trim() !== prev.artifactSha256?.trim()));
+  const isNewRev = Boolean(opts?.isAmend || opts?.isNewInstance || (next.amendedAt && next.amendedAt !== prev.amendedAt) || (prev.status === "revoked" && next.status !== "revoked") || artifactChanged);
+  return isNewRev ? (prev.decisionRev ?? 1) + 1 : (prev.decisionRev ?? 1);
+}
+
 export function buildLedgerEdit(
-  store: Pick<MarkdownStore, "readOptional">,
-  _allReceipts: Record<string, P.MorningDecisionReceipt>,
-  decisionId: string,
-  nextReceipt: P.MorningPersistedDecisionReceipt,
-  nowIso: string,
-  removeDeferredIds: readonly string[] = [],
-): { relPath: string; content: string; expectedFileHash?: string } {
+  store: Pick<MarkdownStore, "readOptional">, _allReceipts: Record<string, P.MorningDecisionReceipt>,
+  decisionId: string, nextReceipt: P.MorningPersistedDecisionReceipt, nowIso: string,
+  removeDeferredIds: readonly string[] = [], opts?: { isAmend?: boolean; isNewInstance?: boolean },
+): { edit: { relPath: string; content: string; expectedFileHash?: string }; receipt: P.MorningPersistedDecisionReceipt } {
   const prevRaw = store.readOptional(MORNING_DECISIONS_LEDGER_REL);
-  const validated = P.MorningPersistedDecisionReceipt.parse(nextReceipt);
+  const prev = parseMorningDecisionsLedgerRaw(prevRaw).doc.receipts[decisionId];
+  const validated = P.MorningPersistedDecisionReceipt.parse({ ...nextReceipt, decisionRev: computeNextDecisionRev(prev, nextReceipt, opts) });
   const content = serializeMorningDecisionsLedger(prevRaw, nowIso, ({ receipts, deferredNotes }) => {
     receipts[decisionId] = validated;
     delete deferredNotes[decisionId];
     for (const rid of removeDeferredIds) if (rid) delete deferredNotes[rid];
   });
-  return {
-    relPath: MORNING_DECISIONS_LEDGER_REL,
-    content,
-    ...(prevRaw !== null ? { expectedFileHash: hashContent(prevRaw) } : {}),
-  };
+  return { edit: { relPath: MORNING_DECISIONS_LEDGER_REL, content, ...(prevRaw !== null ? { expectedFileHash: hashContent(prevRaw) } : {}) }, receipt: validated };
 }
 
 export function buildDeferredLedgerEdit(
@@ -457,33 +463,30 @@ export function buildDeliveryHints(
   };
 }
 
-/** Persist the `threadDelivery` outcome onto an existing `MorningDecisionReceipt` in KB if not superseded. */
-export function updateReceiptThreadDelivery(
-  store: MarkdownStore,
-  decisionId: string,
-  delivery: P.MorningThreadDeliveryReceipt,
-  changeId?: string,
-  expectedDecidedAt?: string,
+function patchPersistedReceipt(
+  store: MarkdownStore, decisionId: string, patch: Partial<P.MorningPersistedDecisionReceipt>,
+  summary: string, changeId?: string, expectedDecidedAt?: string, expectedDecisionRev?: number,
 ): P.MorningDecisionReceipt | undefined {
   const prevRaw = store.readOptional(MORNING_DECISIONS_LEDGER_REL);
   const doc = readMorningDecisionsLedgerDoc(store);
   const current = doc.receipts[decisionId];
-  if (!current) return undefined;
-  if (changeId && current.changeId && current.changeId !== changeId) return undefined;
-  if (expectedDecidedAt && current.decidedAt !== expectedDecidedAt) return undefined;
+  if (!current || (changeId && current.changeId && current.changeId !== changeId) || (expectedDecidedAt && current.decidedAt !== expectedDecidedAt) || (expectedDecisionRev !== undefined && (current.decisionRev ?? 1) !== expectedDecisionRev)) return undefined;
   const newerDeferred = doc.deferredNotes?.[decisionId];
-  if (newerDeferred && Date.parse(newerDeferred.decidedAt) > Date.parse(current.amendedAt ?? current.decidedAt)) {
-    return undefined;
-  }
-  const updated: P.MorningPersistedDecisionReceipt = { ...current, ...(changeId && !current.changeId ? { changeId } : {}), threadDelivery: delivery };
-  const content = serializeMorningDecisionsLedger(prevRaw, new Date().toISOString(), ({ receipts }) => {
-    receipts[decisionId] = updated;
-  });
-  store.applyBatchChanges(
-    [{ relPath: MORNING_DECISIONS_LEDGER_REL, content, ...(prevRaw !== null ? { expectedFileHash: hashContent(prevRaw) } : {}) }],
-    { by: "user", summary: `记录原对话投递状态 ${decisionId}` },
-  );
+  if (newerDeferred && Date.parse(newerDeferred.decidedAt) > Date.parse(current.amendedAt ?? current.decidedAt)) return undefined;
+  const updated: P.MorningPersistedDecisionReceipt = { ...current, ...(changeId && changeId !== "already-decided" && !current.changeId ? { changeId } : {}), ...patch, decisionRev: current.decisionRev ?? expectedDecisionRev ?? 1 };
+  const content = serializeMorningDecisionsLedger(prevRaw, new Date().toISOString(), ({ receipts }) => { receipts[decisionId] = updated; });
+  store.applyBatchChanges([{ relPath: MORNING_DECISIONS_LEDGER_REL, content, ...(prevRaw !== null ? { expectedFileHash: hashContent(prevRaw) } : {}) }], { by: "user", summary });
   return updated;
+}
+
+/** Persist the `threadDelivery` outcome onto an existing `MorningDecisionReceipt` in KB if not superseded. */
+export function updateReceiptThreadDelivery(store: MarkdownStore, decisionId: string, delivery: P.MorningThreadDeliveryReceipt, changeId?: string, expectedDecidedAt?: string, expectedDecisionRev?: number): P.MorningDecisionReceipt | undefined {
+  return patchPersistedReceipt(store, decisionId, { threadDelivery: delivery }, `记录原对话投递状态 ${decisionId}`, changeId, expectedDecidedAt, expectedDecisionRev);
+}
+
+/** Persist lightweight follow-up assessment & dispatch state onto an existing `MorningDecisionReceipt`. */
+export function updateReceiptFollowUp(store: MarkdownStore, decisionId: string, followUp: P.MorningDecisionFollowUp, changeId?: string, expectedDecidedAt?: string, delivery?: P.MorningThreadDeliveryReceipt, expectedDecisionRev?: number): P.MorningDecisionReceipt | undefined {
+  return patchPersistedReceipt(store, decisionId, { followUp, intent: followUp.intent, ...(delivery ? { threadDelivery: delivery } : {}) }, `更新晨报后续衔接状态 ${decisionId}`, changeId, expectedDecidedAt, expectedDecisionRev);
 }
 
 export interface ResolvedDecisionMeta {
@@ -682,7 +685,7 @@ export function resolveDecisionMeta(
       crossEntry?.status === "artifact_rejected",
   );
 
-  // Determine artifact verdict cleanly without ever defaulting unknown free text to pass.
+  // Determine artifact verdict from structured kind/resolution first without guessing acceptance from free text.
   let isArtifactRejectIntent = false; let forceArtifactDefer = false;
   let resolvedArtifactKind: "accept_artifact" | "reject_artifact" | undefined;
   if (!explicitDefer && (input.kind === "accept_artifact" || input.kind === "reject_artifact")) {
@@ -690,28 +693,18 @@ export function resolveDecisionMeta(
     if (guarded.deferFreeText) forceArtifactDefer = true;
     else { resolvedArtifactKind = guarded.kind; isArtifactRejectIntent = guarded.kind === "reject_artifact"; }
   } else if (!explicitDefer && (matchedOption?.kind === "accept_artifact" || matchedOption?.kind === "reject_artifact")) {
-    resolvedArtifactKind = matchedOption.kind;
-    isArtifactRejectIntent = matchedOption.kind === "reject_artifact";
+    resolvedArtifactKind = matchedOption.kind; isArtifactRejectIntent = matchedOption.kind === "reject_artifact";
   } else if (!explicitDefer && cardIsAcceptArtifact && input.kind !== "revoke") {
-    if (matchedOption) {
-      if (matchedOption.resolution === "rejected" || /(?:^|[-_])(?:reject|return|rework)(?:$|[-_])/i.test(matchedOption.optionId)) {
-        resolvedArtifactKind = "reject_artifact";
-        isArtifactRejectIntent = true;
-      } else {
-        const optVerdict = classifyArtifactVerdict(`${matchedOption.label} ${matchedOption.decisionText}`);
-        if (optVerdict === "ambiguous") {
-          throw httpError(400, "该成品选项语义不明确，请选择明确的验收通过或退回修改");
-        }
-        resolvedArtifactKind = optVerdict === "reject" ? "reject_artifact" : "accept_artifact";
-        isArtifactRejectIntent = optVerdict === "reject";
-      }
+    const isRejectRes = matchedOption?.resolution === "rejected" || input.resolution === "rejected" || Boolean(matchedOption && /(?:^|[-_])(?:reject|return|rework)(?:$|[-_])/i.test(matchedOption.optionId));
+    if (isRejectRes) {
+      resolvedArtifactKind = "reject_artifact"; isArtifactRejectIntent = true;
+    } else if (input.kind === "amend" && input.resolution === "confirmed" && (!matchedOption || matchedOption.kind !== "decide")) {
+      resolvedArtifactKind = "accept_artifact";
     } else {
-      const freeVerdict = classifyArtifactVerdict(input.decision);
-      if (freeVerdict === "ambiguous") {
-        throw httpError(400, "该成品验收未明确通过或退回结论，请点击「验收通过」或「退回修改」");
-      }
-      resolvedArtifactKind = freeVerdict === "reject" ? "reject_artifact" : "accept_artifact";
-      isArtifactRejectIntent = freeVerdict === "reject";
+      const verdict = classifyArtifactVerdict(matchedOption ? `${matchedOption.label} ${matchedOption.decisionText}` : input.decision);
+      if (verdict === "ambiguous") throw httpError(400, matchedOption ? "该成品选项语义不明确，请选择明确的验收通过或退回修改" : "该成品验收未明确通过或退回结论，请点击「验收通过」或「退回修改」");
+      resolvedArtifactKind = verdict === "reject" ? "reject_artifact" : "accept_artifact";
+      isArtifactRejectIntent = verdict === "reject";
     }
   }
 
@@ -757,10 +750,11 @@ export function resolveDecisionMeta(
     existingDirect = crossEntry;
   }
 
-  const artifactRelPath = input.artifactRelPath ?? matchedCompanion?.locator.artifactRelPath;
-  const artifactVersion = input.artifactVersion ?? matchedCompanion?.locator.artifactVersion;
-  const artifactSha256 = input.artifactSha256 ?? matchedCompanion?.locator.artifactSha256;
-  const artifactMtimeMs = input.artifactMtimeMs ?? matchedCompanion?.locator.artifactMtimeMs;
+  const loc = matchedCompanion && cardIsAcceptArtifact ? matchedCompanion.locator : undefined;
+  const artifactRelPath = loc ? loc.artifactRelPath?.trim() : (matchedCompanion?.locator.artifactRelPath?.trim() || input.artifactRelPath);
+  const artifactVersion = loc ? loc.artifactVersion?.trim() : (matchedCompanion?.locator.artifactVersion?.trim() || input.artifactVersion);
+  const artifactSha256 = loc ? loc.artifactSha256?.trim() : (matchedCompanion?.locator.artifactSha256?.trim() || input.artifactSha256);
+  const artifactMtimeMs = loc ? loc.artifactMtimeMs : (matchedCompanion?.locator.artifactMtimeMs ?? input.artifactMtimeMs);
 
   const existingActive =
     existingDirect && crossEntry && existingDirect.artifactVersion && crossEntry.artifactVersion &&
@@ -798,17 +792,18 @@ export function resolveDecisionMeta(
           existingReceipt: (!isNewInstance && existingActive && existingActive.status !== "revoked" ? existingActive : undefined) ?? matchingDeferred,
           isAuthorizeOnce,
         });
+  const requestedArtifactVersion = input.artifactVersion?.trim() || artifactVersion;
   if (
     effectiveKind === "revoke" &&
     existingActive &&
     existingActive.status !== "revoked" &&
-    artifactVersion &&
+    requestedArtifactVersion &&
     existingActive.artifactVersion &&
-    compareArtifactVersions(artifactVersion, existingActive.artifactVersion) === -1
+    compareArtifactVersions(requestedArtifactVersion, existingActive.artifactVersion) === -1
   ) {
     throw httpError(
       409,
-      `该成品已有更新版本（${existingActive.artifactVersion}）的验收回执，旧版本（${artifactVersion}）入口不能撤回新版记录`,
+      `该成品已有更新版本（${existingActive.artifactVersion}）的验收回执，旧版本（${requestedArtifactVersion}）入口不能撤回新版记录`,
     );
   }
 
@@ -838,9 +833,9 @@ export function resolveDecisionMeta(
     existingActive &&
     existingActive.status !== "revoked" &&
     !isNewInstance &&
-    artifactVersion &&
+    requestedArtifactVersion &&
     existingActive.artifactVersion &&
-    compareArtifactVersions(artifactVersion, existingActive.artifactVersion) === -1
+    compareArtifactVersions(requestedArtifactVersion, existingActive.artifactVersion) === -1
   ) {
     idempotentHit = buildIdempotentHit(existingActive);
   }
@@ -851,29 +846,22 @@ export function resolveDecisionMeta(
       matchedCompanion?.options.some((o) => o.requiresHighRiskConfirm && o.resolution !== "rejected" && o.resolution !== "deferred"),
   );
   const changesApproval = isAuthorizeOnce && (effectiveResolution === "confirmed" || effectiveResolution === "rejected");
-  if (!idempotentHit && !isDeferred && changesApproval && opts?.callerCanAuthorize === false) throw httpError(403, "请由本人在桌面端审批");
+  if (!idempotentHit && !isDeferred && changesApproval && opts?.callerCanAuthorize !== undefined && opts.callerCanAuthorize !== true) throw httpError(403, "请由本人在桌面端审批");
   if (!idempotentHit && !isDeferred && isAuthorizeOnce && requiresHighRiskConfirm && input.highRiskConfirmed !== true && effectiveResolution === "confirmed") {
     throw Object.assign(httpError(409, "该单次授权涉及费用或高风险操作，需先明确确认风险后再提交"), {
       code: "HIGH_RISK_CONFIRM_REQUIRED",
     });
   }
 
-  if (
-    !idempotentHit &&
-    !isDeferred &&
-    (effectiveKind === "accept_artifact" || (effectiveKind === "amend" && cardIsAcceptArtifact && !isArtifactRejectIntent)) &&
-    artifactRelPath
-  ) {
-    const mutation = detectArtifactMutation({
+  if (!idempotentHit && !isDeferred && (effectiveKind === "accept_artifact" || (effectiveKind === "amend" && cardIsAcceptArtifact && !isArtifactRejectIntent))) {
+    assertArtifactAcceptanceAllowed({
       artifactRelPath, artifactVersion, artifactSha256, artifactMtimeMs,
       finalizedAt: companionCtx?.companion.finalizedAt,
       projectId: matchedCompanion?.locator.projectId,
-      projectName: input.projectName ?? matchedCompanion?.locator.projectName, nodeId: boundIdentity.sourceNodeId, threadId: boundIdentity.sourceThreadId,
-      resolveWorkspaceDir: opts?.resolveWorkspaceDir,
+      projectName: loc ? matchedCompanion?.locator.projectName : (matchedCompanion?.locator.projectName ?? input.projectName),
+      nodeId: boundIdentity.sourceNodeId, threadId: boundIdentity.sourceThreadId,
+      resolveWorkspaceDir: opts?.resolveWorkspaceDir, callerCanAuthorize: opts?.callerCanAuthorize,
     });
-    if (mutation.mutated) {
-      throw httpError(409, mutation.reason ?? "工作区文件已更新为新内容，旧版无法直接记为验收通过");
-    }
   }
 
   let subQuestionClause = input.subQuestionClause ?? matchedCompanion?.subQuestionClause;
@@ -1017,15 +1005,17 @@ export function executeRevokeDecision(
     });
     if (restored !== null) files.push({ relPath: "总览.md", content: restored, expectedFileHash: hashContent(overviewText) });
   }
+  const { followUp: _clearedFollowUp, ...existingWithoutFollowUp } = existingDirect;
   const revokedReceipt: P.MorningPersistedDecisionReceipt = {
-    ...existingDirect,
+    ...existingWithoutFollowUp,
     status: "revoked",
     resolution: existingDirect.resolution === "deferred" ? undefined : existingDirect.resolution,
     decisionText: oneLineDecisionText(input.decision),
     ...(input.reason?.trim() ? { reason: oneLineDecisionText(input.reason) } : {}),
     revokedAt: nowIso,
   };
-  files.push(buildLedgerEdit(store, allReceipts, targetDecisionId, revokedReceipt, nowIso));
+  const ledgerWrite = buildLedgerEdit(store, allReceipts, targetDecisionId, revokedReceipt, nowIso);
+  files.push(ledgerWrite.edit);
   guardDecisionFiles(files);
   const change = store.applyBatchChanges(files, { by: "user", summary: `撤回晨间决定 ${targetDecisionId}` });
   return {
@@ -1033,7 +1023,7 @@ export function executeRevokeDecision(
     changeId: change.changeId,
     ...(existingDirect.writtenTo ? { writtenTo: existingDirect.writtenTo } : {}),
     ...(change.kbSync ? { kbSync: change.kbSync } : {}),
-    decisionReceipt: { ...revokedReceipt, changeId: change.changeId },
+    decisionReceipt: { ...ledgerWrite.receipt, changeId: change.changeId },
   };
 }
 

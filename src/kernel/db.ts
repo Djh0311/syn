@@ -10,19 +10,27 @@ import { randomUUID } from "node:crypto";
 export const now = () => new Date().toISOString();
 const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
 const snake = (s: string) => s.replace(/[A-Z]/g, (c) => "_" + c.toLowerCase());
-const booleanColumns = new Set(["archived", "is_system", "enabled", "auto_archive_on_success", "resolved"]);
+const booleanColumns = new Set(["archived", "rollover_retired", "is_system", "enabled", "auto_archive_on_success", "resolved"]);
 function record(row: Record<string, unknown>) {
-  return Object.fromEntries(Object.entries(row).map(([key, value]) => {
+  const entries = Object.entries(row).map(([key, value]) => {
     if (key === "max_native_compacts") return ["maxNativeCompacts", Math.min(2, Math.max(0, Number(value)))];
     if (key === "allowed_commands_json") return ["allowedCommands", JSON.parse(String(value))];
     if (booleanColumns.has(key)) return [camel(key), Boolean(value)];
     if ((key === "run_id" || (key === "model_id" && "thread_id" in row)) && value === null)
       return [camel(key), undefined];
     return [camel(key), value];
-  }));
+  });
+  const out = Object.fromEntries(entries);
+  if ("project_id" in row && "archive_state" in row && !("thread_id" in row) && !("schedule_id" in row) && !("tool_id" in row)) {
+    out.archived = row.archive_state !== "active";
+  }
+  return out;
 }
 
-export type ThreadPatch = Partial<Omit<ThreadRecord, "modelId">> & { modelId?: string | null };
+export type ThreadPatch = Partial<Omit<ThreadRecord, "modelId">> & {
+  modelId?: string | null;
+  rolloverRetired?: boolean;
+};
 type ModuleTable = "schedules" | "toolbox_items" | "bots" | "notifications";
 const column = (key: string) => key === "allowedCommands" ? "allowed_commands_json" : snake(key);
 function sqlValue(value: unknown) {
@@ -97,6 +105,54 @@ export function inspectDatabaseSchemaVersion(dir: string) {
     needsMigration: exists && version < supportedVersion };
 }
 
+const ADDITIVE_TABLE_COLUMNS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  projects: {
+    is_system: "INTEGER NOT NULL DEFAULT 0",
+    archive_state: "TEXT NOT NULL DEFAULT 'active'",
+    archive_epoch: "INTEGER NOT NULL DEFAULT 0",
+    archive_batch_id: "TEXT",
+  },
+  threads: {
+    origin_kind: "TEXT NOT NULL DEFAULT 'user'",
+    origin_id: "TEXT",
+    bot_id: "TEXT",
+    previous_thread_id: "TEXT",
+    bootstrap_context: "TEXT",
+    queued_count: "INTEGER NOT NULL DEFAULT 0",
+    archive_batch_id: "TEXT",
+    rollover_retired: "INTEGER NOT NULL DEFAULT 0",
+  },
+  bots: {
+    archived: "INTEGER NOT NULL DEFAULT 0",
+    archive_batch_id: "TEXT",
+    suspended_thread_id: "TEXT",
+  },
+  schedules: {
+    paused_by_batch: "TEXT",
+    schedule_rev: "INTEGER NOT NULL DEFAULT 1",
+  },
+  toolbox_items: { origin_key: "TEXT" },
+  touched_files: { run_id: "TEXT" },
+};
+
+function missingAdditiveColumns(sql: DatabaseSync): Array<{ table: string; name: string; definition: string }> {
+  const missing: Array<{ table: string; name: string; definition: string }> = [];
+  for (const [table, columns] of Object.entries(ADDITIVE_TABLE_COLUMNS)) {
+    const existing = new Set(sql.prepare(`PRAGMA table_info(${table})`).all().map(row => String(row.name)));
+    if (existing.size === 0) continue;
+    for (const [name, definition] of Object.entries(columns)) {
+      if (!existing.has(name)) missing.push({ table, name, definition });
+    }
+  }
+  return missing;
+}
+
+function ensureAdditiveColumns(sql: DatabaseSync) {
+  for (const { table, name, definition } of missingAdditiveColumns(sql)) {
+    sql.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+  }
+}
+
 function migrateToV1(sql: DatabaseSync) {
   sql.exec(`
     CREATE TABLE IF NOT EXISTS projects(project_id TEXT PRIMARY KEY,machine_id TEXT NOT NULL,name TEXT NOT NULL,cwd TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
@@ -130,20 +186,7 @@ function migrateToV1(sql: DatabaseSync) {
       dedup_key TEXT, project_id TEXT, thread_id TEXT, resolved INTEGER NOT NULL,
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     );`);
-  const migrations = {
-    projects: { is_system: "INTEGER NOT NULL DEFAULT 0" },
-    threads: {
-      origin_kind: "TEXT NOT NULL DEFAULT 'user'", origin_id: "TEXT", bot_id: "TEXT",
-      previous_thread_id: "TEXT", bootstrap_context: "TEXT", queued_count: "INTEGER NOT NULL DEFAULT 0",
-    },
-    touched_files: { run_id: "TEXT" },
-  };
-  for (const [table, columns] of Object.entries(migrations)) {
-    const existing = new Set(sql.prepare(`PRAGMA table_info(${table})`).all().map(row => row.name));
-    for (const [name, definition] of Object.entries(columns)) {
-      if (!existing.has(name)) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
-    }
-  }
+  ensureAdditiveColumns(sql);
 }
 
 type MigrationRegistry = Readonly<Record<number, (sql: DatabaseSync) => void>>;
@@ -201,6 +244,8 @@ export class IndexDb {
           }
           this.sql.exec(`PRAGMA user_version = ${target}`);
         });
+      } else if (from >= 1 && missingAdditiveColumns(this.sql).length > 0) {
+        this.transaction(() => ensureAdditiveColumns(this.sql));
       }
       this.sql.exec("PRAGMA journal_mode=WAL");
     } catch (error) {
@@ -275,7 +320,10 @@ export class IndexDb {
   }
   createThread(p: string, entry: string, title: string, model?: string | null,
     meta: Omit<CreateThreadRequest, "projectId" | "entryId" | "modelId" | "title"> = {}) {
-    this.project(p);
+    const proj = this.project(p);
+    if (proj.archiveState && proj.archiveState !== "active") {
+      throw httpError(409, `项目「${proj.name}」已归档或正在归档中，无法新建对话`, { code: "PROJECT_ARCHIVED" });
+    }
     const id = randomUUID(),
       at = now();
     this.sql
@@ -463,5 +511,5 @@ export class IndexDb {
     };
   }
 }
-export const httpError = (status: number, message: string) =>
-  Object.assign(new Error(message), { status });
+export const httpError = (status: number, message: string, extras?: Record<string, unknown>) =>
+  Object.assign(new Error(message), { status }, extras);
