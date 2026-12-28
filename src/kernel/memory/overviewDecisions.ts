@@ -95,6 +95,7 @@ export function computeStableLedgerId(
   namespace: string,
   scope: string,
   rawText: string,
+  anchor?: { projectId?: string; sourceThreadId?: string; sourceItemId?: string; overviewDecisionId?: string },
 ): { id: string; legacyRawId: string; explicitId: string | null; normalizedKey: string } {
   const { explicitId, strippedText } = extractExplicitDecisionTag(rawText);
   const cleanText = cleanDecisionClause(strippedText);
@@ -102,11 +103,13 @@ export function computeStableLedgerId(
     JSON.stringify(namespace === "overview_awaiting" ? [scope, cleanText] : [namespace, scope, cleanText]),
   );
   const normalizedKey = normalizeConservativeDecisionKey(scope, cleanText);
-  const id = explicitId
+  const sourceId = anchor?.projectId && anchor.sourceThreadId && anchor.sourceItemId
+    ? hashContent(JSON.stringify([namespace, anchor.projectId, anchor.sourceThreadId, anchor.sourceItemId])) : undefined;
+  const id = anchor?.overviewDecisionId || sourceId || (explicitId
     ? explicitId
     : namespace === "overview_awaiting"
       ? legacyRawId
-      : hashContent(JSON.stringify([namespace, normalizedKey]));
+      : hashContent(JSON.stringify([namespace, normalizedKey])));
   return {
     id,
     legacyRawId,

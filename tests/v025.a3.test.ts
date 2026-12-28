@@ -34,7 +34,8 @@ import { runDoctorChecks } from "../src/kernel/doctor";
 import { OwnGatewayBackend } from "../src/kernel/gateway/ownGatewayBackend";
 import { updateSelector } from "../src/infra/gateway/selector";
 import { accountHealth } from "../src/renderer/features/usage/AccountManagerPanel";
-import { migrations, type MigrationContext } from "../src/adapters/external-bridges/lennyMigrationBridge";
+import type { MigrationContext } from "../src/shared/migrations";
+import { prepareAgyMigration, finishAgyMigration, preflightAgyMigration, detectAgyMigration } from "../scripts/switch-lenny-native-patches.mjs";
 import {
   loadRenewalOwnershipPolicy,
   RenewalOwnershipPolicy,
@@ -151,7 +152,6 @@ describe("v0.2.5 A3 (WP-3 + K-1 + N-1 + N-5 + N-6 + N-7 + D-3)", () => {
     initMinimalKernelDb(dataDir);
 
     writeAgyLauncherTree(lennyHome, "v024");
-    const mig2 = migrations.get(2)!;
     const migCtx: MigrationContext = {
       home: path.join(root, "user-home"),
       lennyRoot: lennyHome,
@@ -159,8 +159,8 @@ describe("v0.2.5 A3 (WP-3 + K-1 + N-1 + N-5 + N-6 + N-7 + D-3)", () => {
       backupRoot: lennyBackupRoot,
       platform: process.platform,
     };
-    const migReceipts = await mig2.prepare(migCtx);
-    await mig2.upgrade(migCtx, migReceipts);
+    const migReceipts = await prepareAgyMigration(migCtx.lennyRoot, migCtx.backupRoot);
+    await finishAgyMigration(migCtx.lennyRoot, migCtx.backupRoot, migReceipts, false);
 
     // Distinct synthetic sentinels — must NEVER appear outside encrypted vault.json and managed AGY home token files!
     const agyAlphaRefresh = "SYN_SENTINEL_RT_AGY_ALPHA_9f8e7d6c5b4a3210";
@@ -884,7 +884,6 @@ print(json.dumps({
 
     // Verify acp_bridge.py K-1 <1800s pre-turn lease reopen window AND v0.2.4 Gateway rollback compatibility!
     writeAgyLauncherTree(lennyHome, "v024");
-    const mig2 = migrations.get(2)!;
     const migCtx: MigrationContext = {
       home: path.join(root, "home"),
       lennyRoot: lennyHome,
@@ -892,7 +891,7 @@ print(json.dumps({
       backupRoot: path.join(root, "lenny-bk"),
       platform: process.platform,
     };
-    await mig2.upgrade(migCtx, await mig2.prepare(migCtx));
+    finishAgyMigration(migCtx.lennyRoot, migCtx.backupRoot, prepareAgyMigration(migCtx.lennyRoot, migCtx.backupRoot), false);
 
     let v024LeaseReqs: Record<string, unknown>[] = [];
     const mockV024Server = http.createServer(async (req, res) => {
@@ -996,9 +995,6 @@ print("ok")
     const root = fs.mkdtempSync(path.join(tmpdir(), "syn-v025-a3-c4-"));
     onTestFinished(() => fs.rmSync(root, { recursive: true, force: true }));
 
-    expect([...migrations.keys()]).toEqual([1, 2, 3]);
-    const mig2 = migrations.get(2)!;
-    expect(mig2.id).toBe(2);
 
     // 1. not-applicable on absent lennyRoot
     const emptyCtx: MigrationContext = {
@@ -1008,18 +1004,18 @@ print("ok")
       backupRoot: path.join(root, "backups-empty"),
       platform: process.platform,
     };
-    expect(await mig2.detect(emptyCtx)).toEqual({ state: "not-applicable", reason: "未安装 AGY 启动器组件" });
-    expect(await mig2.prepare(emptyCtx)).toEqual([]);
+    expect(await detectAgyMigration(emptyCtx.lennyRoot)).toEqual({ state: "not-applicable", reason: "未安装 AGY 启动器组件" });
+    expect(await prepareAgyMigration(emptyCtx.lennyRoot, emptyCtx.backupRoot)).toEqual([]);
 
     // 2. blocked on relative path or symlinked target file
-    expect(await mig2.detect({ ...emptyCtx, lennyRoot: "relative/lenny" })).toMatchObject({ state: "blocked" });
+    expect(detectAgyMigration("relative/lenny")).toMatchObject({ state: "blocked" });
     const symlinkLenny = path.join(root, "lenny-symlink");
     writeAgyLauncherTree(symlinkLenny, "v024");
     const realStart = path.join(symlinkLenny, "scripts/start_agy.py");
     const movedStart = path.join(root, "external_start_agy.py");
     fs.renameSync(realStart, movedStart);
     fs.symlinkSync(movedStart, realStart);
-    expect(await mig2.detect({ ...emptyCtx, lennyRoot: symlinkLenny })).toMatchObject({ state: "blocked" });
+    expect(detectAgyMigration(symlinkLenny)).toMatchObject({ state: "blocked" });
 
     // 3. Test full lifecycle on BOTH unpatched upstream AND v0.2.4-patched launcher copies with custom permission bits!
     const customModes: Record<string, number> = {
@@ -1053,10 +1049,10 @@ print("ok")
         platform: process.platform,
       };
 
-      expect(await mig2.detect(ctx)).toEqual({ state: "pending", reason: expectedReason });
-      expect(await mig2.preflight(ctx)).toEqual({ state: "pending", reason: expectedReason });
+      expect(await detectAgyMigration(ctx.lennyRoot)).toEqual({ state: "pending", reason: expectedReason });
+      expect(await preflightAgyMigration(ctx.lennyRoot, ctx.backupRoot)).toEqual({ state: "pending", reason: expectedReason });
 
-      const prepared = await mig2.prepare(ctx);
+      const prepared = await prepareAgyMigration(ctx.lennyRoot, ctx.backupRoot);
       expect(prepared.length).toBe(4);
       expect(prepared.every((r) => r.migration === 2 && r.status === "prepared")).toBe(true);
       const backupCountAfterPrepare = fs.readdirSync(backupRoot).length;
@@ -1067,13 +1063,13 @@ print("ok")
       const raceTarget = path.join(lennyDir, "scripts/start_agy.py");
       const raceBefore = fs.readFileSync(raceTarget, "utf8");
       fs.writeFileSync(raceTarget, raceBefore + "\n# external post-prepare edit\n");
-      await expect(mig2.upgrade(ctx, prepared)).rejects.toThrow(/外部变更|并发修改/);
+      expect(() => finishAgyMigration(ctx.lennyRoot, ctx.backupRoot, prepared, false)).toThrow(/外部变更|并发修改/);
       expect(fs.readFileSync(raceTarget, "utf8")).toBe(raceBefore + "\n# external post-prepare edit\n");
       fs.writeFileSync(raceTarget, raceBefore, { mode: beforeModes.get("scripts/start_agy.py") });
 
-      const applied = await mig2.upgrade(ctx, prepared);
+      const applied = await finishAgyMigration(ctx.lennyRoot, ctx.backupRoot, prepared, false);
       expect(applied.every((r) => r.status === "applied")).toBe(true);
-      expect(await mig2.detect(ctx)).toEqual({ state: "matched", reason: "v0.2.5-native-refresh" });
+      expect(await detectAgyMigration(ctx.lennyRoot)).toEqual({ state: "matched", reason: "v0.2.5-native-refresh" });
 
       // Verify N-7 in upgraded acp_bridge.py & mode preservation across all 4 files
       const upgradedBridge = fs.readFileSync(path.join(lennyDir, "adapters/agy/acp_bridge.py"), "utf8");
@@ -1084,21 +1080,21 @@ print("ok")
       }
 
       // Idempotent re-run: returns [] and creates ZERO new backup files
-      expect(await mig2.prepare(ctx)).toEqual([]);
+      expect(await prepareAgyMigration(ctx.lennyRoot, ctx.backupRoot)).toEqual([]);
       expect(fs.readdirSync(backupRoot).length).toBe(backupCountAfterPrepare);
-      const reApplied = await mig2.upgrade(ctx, prepared);
+      const reApplied = await finishAgyMigration(ctx.lennyRoot, ctx.backupRoot, prepared, false);
       expect(reApplied.every((r) => r.status === "applied")).toBe(true);
       expect(fs.readdirSync(backupRoot).length).toBe(backupCountAfterPrepare);
 
       // Restore: exact byte-for-byte SHA-256 and permission bits restored!
-      const restored = await mig2.restore(ctx, applied);
+      const restored = await finishAgyMigration(ctx.lennyRoot, ctx.backupRoot, applied, true);
       expect(restored.every((r) => r.status === "restored")).toBe(true);
       for (const rel of AGY_MIGRATION_FILES) {
         const f = path.join(lennyDir, rel);
         expect(sha256File(f)).toBe(beforeHashes.get(rel));
         expect(fs.statSync(f).mode & 0o7777).toBe(beforeModes.get(rel));
       }
-      expect(await mig2.detect(ctx)).toEqual({ state: "pending", reason: expectedReason });
+      expect(await detectAgyMigration(ctx.lennyRoot)).toEqual({ state: "pending", reason: expectedReason });
     }
 
     // 4. External drift refusal (both pre-detect drift AND mid-flight drift between prepare and upgrade)
@@ -1119,8 +1115,8 @@ print("ok")
       backupRoot: driftedBackup,
       platform: process.platform,
     };
-    expect((await mig2.detect(driftedCtx)).state).toBe("drifted");
-    await expect(mig2.prepare(driftedCtx)).rejects.toThrow(/漂移/);
+    expect((await detectAgyMigration(driftedCtx.lennyRoot)).state).toBe("drifted");
+    expect(() => prepareAgyMigration(driftedCtx.lennyRoot, driftedCtx.backupRoot)).toThrow(/漂移/);
     for (const rel of AGY_MIGRATION_FILES) {
       expect(sha256File(path.join(driftedLenny, rel))).toBe(driftedBefore.get(rel));
       expect(fs.statSync(path.join(driftedLenny, rel)).mode & 0o7777).toBe(customModes[rel]);
@@ -1137,13 +1133,13 @@ print("ok")
       backupRoot: midDriftBackup,
       platform: process.platform,
     };
-    const midReceipts = await mig2.prepare(midCtx);
+    const midReceipts = await prepareAgyMigration(midCtx.lennyRoot, midCtx.backupRoot);
     const bridgeTarget = path.join(midDriftLenny, "adapters/agy/acp_bridge.py");
     fs.appendFileSync(bridgeTarget, "\n# external edit after prepare\n");
     const midHashesBeforeUpgrade = new Map(
       AGY_MIGRATION_FILES.map((rel) => [rel, sha256File(path.join(midDriftLenny, rel))]),
     );
-    await expect(mig2.upgrade(midCtx, midReceipts)).rejects.toThrow(/外部变更/);
+    expect(() => finishAgyMigration(midCtx.lennyRoot, midCtx.backupRoot, midReceipts, false)).toThrow(/外部变更/);
     for (const rel of AGY_MIGRATION_FILES) {
       expect(sha256File(path.join(midDriftLenny, rel))).toBe(midHashesBeforeUpgrade.get(rel));
       expect(fs.statSync(path.join(midDriftLenny, rel)).mode & 0o7777).toBe(customModes[rel]);
@@ -1346,7 +1342,6 @@ print("ok")
     fs.mkdirSync(e2eRunHomes, { recursive: true, mode: 0o700 });
 
     writeAgyLauncherTree(e2eLenny, "v024");
-    const mig2 = migrations.get(2)!;
     const e2eMigCtx: MigrationContext = {
       home: path.join(root, "user-home"),
       lennyRoot: e2eLenny,
@@ -1354,8 +1349,8 @@ print("ok")
       backupRoot: path.join(root, "e2e-lenny-backup"),
       platform: process.platform,
     };
-    const e2eReceipts = await mig2.prepare(e2eMigCtx);
-    await mig2.upgrade(e2eMigCtx, e2eReceipts);
+    const e2eReceipts = await prepareAgyMigration(e2eMigCtx.lennyRoot, e2eMigCtx.backupRoot);
+    await finishAgyMigration(e2eMigCtx.lennyRoot, e2eMigCtx.backupRoot, e2eReceipts, false);
 
     const k1Email = "k1-multi@example.test";
     const initialAccess = "agy-short-access-0";

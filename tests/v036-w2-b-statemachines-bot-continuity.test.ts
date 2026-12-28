@@ -248,7 +248,7 @@ describe("Syn v0.3.6 W2-B: 4 explicit state machines", () => {
   });
 });
 
-describe("Syn v0.3.6 W2-B: Bot continuity (35% ratio & >2h idle rollover)", () => {
+describe("Syn v0.3.6 W2-B: Bot continuity (70% high water, no idle rollover)", () => {
   function createBotFixture(opts: {
     nowFn?: () => number;
     idleThresholdMs?: number;
@@ -308,7 +308,7 @@ describe("Syn v0.3.6 W2-B: Bot continuity (35% ratio & >2h idle rollover)", () =
       archiveThread: vi.fn(async (id) => {
         db.update(id, { archived: true });
       }),
-      runNativeCompact: vi.fn(async () => ({ ok: false })),
+      runNativeCompact: vi.fn(async () => ({ ok: true, afterUsed: 69_000, usageSize: 100_000 })),
       summarizeHandoff: vi.fn(async () => "核心交接摘要：已完成状态机定稿，待验收。"),
       botMemory,
     };
@@ -320,9 +320,9 @@ describe("Syn v0.3.6 W2-B: Bot continuity (35% ratio & >2h idle rollover)", () =
     return { dir, db, store, deps, manager, getMemory: () => memContent };
   }
 
-  it("defaults rollover ratios to 0.35, migrates legacy defaults to 0.35, and rolls over at >= 35% with handoff + memory", async () => {
-    const { db, store, manager } = createBotFixture();
-    expect(DEFAULT_ROLLOVER_RATIO).toBe(0.35);
+  it("keeps compact at 35%, defaults high water to 70%, and preserves custom ratios", async () => {
+    const { db, store, manager, deps } = createBotFixture({ nativeCompact: true });
+    expect(DEFAULT_ROLLOVER_RATIO).toBe(0.7);
 
     // Seed legacy 0.5/0.55 and custom 0.72/0.78 bots before initDefaults
     const legacy = db.createBot({
@@ -354,9 +354,9 @@ describe("Syn v0.3.6 W2-B: Bot continuity (35% ratio & >2h idle rollover)", () =
 
     manager.initDefaults();
     expect(manager.get(legacy.botId)).toMatchObject({
-      compactTriggerRatio: 0.35,
-      postCompactRolloverRatio: 0.35,
-      fallbackRolloverRatio: 0.35,
+      compactTriggerRatio: 0.5,
+      postCompactRolloverRatio: 0.5,
+      fallbackRolloverRatio: 0.55,
     });
     expect(manager.get(custom.botId)).toMatchObject({
       compactTriggerRatio: 0.72,
@@ -367,21 +367,22 @@ describe("Syn v0.3.6 W2-B: Bot continuity (35% ratio & >2h idle rollover)", () =
     const bot = manager.create({ name: "连续助手", mode: "persistent", entryId: "agy", recipeContent: "持续值守" });
     expect(bot).toMatchObject({
       compactTriggerRatio: 0.35,
-      postCompactRolloverRatio: 0.35,
-      fallbackRolloverRatio: 0.35,
+      postCompactRolloverRatio: 0.70,
+      fallbackRolloverRatio: 0.70,
     });
 
     const { thread: t1 } = await manager.sendMessage(bot.botId, { requestId: randomUUID(), text: "第一轮" });
     store.append({ itemId: randomUUID(), threadId: t1.threadId, type: "user", text: "请总结进展", createdAt: now() });
     store.append({ itemId: randomUUID(), threadId: t1.threadId, type: "assistant", status: "completed", text: "已梳理 4 个状态机", createdAt: now() });
 
-    // Below 35% (34%) -> does NOT rollover
-    await manager.onThreadSettled(db.update(t1.threadId, { usageUsed: 34_000, usageSize: 100_000 }), "ok");
+    // Below 70% (69%) -> does NOT rollover
+    await manager.onThreadSettled(db.update(t1.threadId, { usageUsed: 69_000, usageSize: 100_000 }), "ok");
     expect(db.bot(bot.botId).activeThreadId).toBe(t1.threadId);
     expect(db.thread(t1.threadId).archived).toBe(false);
 
-    // At 35% -> rolls over seamlessly with handoff summary, botMemory, and previousThreadId chain
-    await manager.onThreadSettled(db.update(t1.threadId, { usageUsed: 35_000, usageSize: 100_000 }), "ok");
+    // At 70% -> rolls over seamlessly with handoff summary, botMemory, and previousThreadId chain
+    vi.mocked(deps.runNativeCompact).mockResolvedValueOnce({ ok: true, afterUsed: 70_000, usageSize: 100_000 });
+    await manager.onThreadSettled(db.update(t1.threadId, { usageUsed: 85_000, usageSize: 100_000 }), "ok");
     expect(db.thread(t1.threadId).archived).toBe(true);
     const updatedBot = db.bot(bot.botId);
     expect(updatedBot.previousThreadId).toBe(t1.threadId);
@@ -395,9 +396,9 @@ describe("Syn v0.3.6 W2-B: Bot continuity (35% ratio & >2h idle rollover)", () =
     expect(bootstrap).toContain("请总结进展");
   });
 
-  it("triggers idle rollover after >2h with lightweight token threshold, while skipping <2h or exact 2h", async () => {
+  it("keeps low usage windows and explicit memory intact across idle sweeps", async () => {
     expect(DEFAULT_IDLE_ROLLOVER_THRESHOLD_MS).toBe(2 * 60 * 60 * 1000);
-    expect(DEFAULT_IDLE_TOKEN_THRESHOLD).toBe(1);
+    expect(DEFAULT_IDLE_TOKEN_THRESHOLD).toBe(0);
     let fakeNow = Date.parse("2026-12-11T10:00:00.000Z");
     const { db, store, manager, getMemory } = createBotFixture({ nowFn: () => fakeNow });
     manager.initDefaults();
@@ -425,19 +426,15 @@ describe("Syn v0.3.6 W2-B: Bot continuity (35% ratio & >2h idle rollover)", () =
     await manager.sweepIdleBots();
     expect(db.thread(t1.threadId).archived).toBe(false);
 
-    // >2h (2h + 1m) with only 150 tokens -> triggers seamless rollover and refreshes idle memory!
+    const originalMemory = getMemory();
     db.update(t1.threadId, {
       lastActivityAt: new Date(fakeNow - (2 * 60 * 60 * 1000 + 60_000)).toISOString(),
     });
     await manager.sweepIdleBots();
-    expect(db.thread(t1.threadId).archived).toBe(true);
+    expect(db.thread(t1.threadId).archived).toBe(false);
     const nextId = db.bot(bot.botId).activeThreadId!;
-    expect(nextId).not.toBe(t1.threadId);
-    expect(db.thread(nextId).previousThreadId).toBe(t1.threadId);
-    expect(db.getThreadBootstrapContext(nextId)).toContain("核心交接摘要：已完成状态机定稿，待验收。");
-    expect(getMemory()).toContain("<!-- auto:idle-rollover -->");
-
-    // Newly rolled-over empty thread >2h later MUST NOT rollover endlessly without a settled turn
+    expect(nextId).toBe(t1.threadId);
+    expect(getMemory()).toBe(originalMemory);
     fakeNow += 3 * 60 * 60 * 1000;
     await manager.sweepIdleBots();
     expect(db.bot(bot.botId).activeThreadId).toBe(nextId);
@@ -549,7 +546,7 @@ describe("Syn v0.3.6 W2-B: transcriptHistoryStore seamless previousThreadId pagi
     expect(getThreadDetail).toHaveBeenCalledTimes(4);
   });
 
-  it("guards against previousThreadId cycles and enforces depth cap 12", async () => {
+  it("guards against previousThreadId cycles and loads the entire 15-window chain", async () => {
     installMockNode("n-cycle", {
       t3: {
         items: [mkItem("t3", "c-3", "current")],
@@ -571,7 +568,7 @@ describe("Syn v0.3.6 W2-B: transcriptHistoryStore seamless previousThreadId pagi
     // Cycle detected: stops cleanly instead of revisiting t3
     expect(useWorkbench.getState().oldestPageCursor).toBeUndefined();
 
-    // Depth cap 12 test on 15-node chain
+    // No fixed depth cap on 15-node chain
     const deepPages: Record<string, { items: TranscriptItem[]; hasMoreBefore: boolean; previousThreadId: string | null }> = {};
     for (let i = 15; i >= 1; i--) {
       deepPages[`d${i}`] = {
@@ -587,12 +584,12 @@ describe("Syn v0.3.6 W2-B: transcriptHistoryStore seamless previousThreadId pagi
       await loadEarlierMessages(() => {});
       hops++;
     }
-    expect(hops).toBe(12);
+    expect(hops).toBe(14);
     expect(useWorkbench.getState().oldestPageCursor).toBeUndefined();
-    expect(useWorkbench.getState().items).toHaveLength(13); // root d15 + 12 predecessors
+    expect(useWorkbench.getState().items.map(i => i.itemId)).toEqual(Array.from({ length: 15 }, (_, i) => `item-${i + 1}`));
   });
 
-  it("retains predecessor cursor when switching away and revisiting the same bot thread", async () => {
+  it("retains the loaded predecessor when switching away and revisiting the same bot thread", async () => {
     installMockNode("n-revisit", {
       t2: {
         items: [mkItem("t2", "t2-1", "第2窗")],
@@ -616,13 +613,11 @@ describe("Syn v0.3.6 W2-B: transcriptHistoryStore seamless previousThreadId pagi
     expect(useWorkbench.getState().items.map((i) => i.itemId)).toEqual(["t1-1", "t2-1"]);
     expect(useWorkbench.getState().oldestPageCursor).toBeUndefined();
 
-    // Switch to another thread, then revisit t2: t2 detail returns t2-1 only -> cursor to t1 must still be available!
+    // The cached prefix includes t1. Revisiting must restore both messages without fetching t1 again.
     await selectThread("n-revisit", "other");
     expect(useWorkbench.getState().items.map((i) => i.itemId)).toEqual(["o-1"]);
 
     await selectThread("n-revisit", "t2");
-    expect(useWorkbench.getState().oldestPageCursor).toBe(`${PREV_THREAD_CURSOR_PREFIX}t1`);
-    await loadEarlierMessages(() => {});
     expect(useWorkbench.getState().items.map((i) => i.itemId)).toEqual(["t1-1", "t2-1"]);
     expect(useWorkbench.getState().oldestPageCursor).toBeUndefined();
   });

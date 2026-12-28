@@ -33,18 +33,17 @@ export const CAPABILITY_SUMMARIES: Readonly<Record<string, string>> = {
   cloud_compute_tasks: "查询云沙盒与 G4 云任务账本，可按需对账远端状态",
   cloud_task_dispatch: "经敏感项目与外发许可校验后派发 Simular Box、InstaBox 或 G4 云任务",
   cloud_task_finish: "对账、收集、取消或验收云任务并检查资源回收状态",
-  clip_hub_query:
-    "查询或维护剪藏中心 Clip Hub（位于已配置的远程主机或本地知识库）：支持 status / list_recent / search / failed 查询，以及 restart 重启服务",
   intel_radar_query:
     "查询或维护情报雷达 Intel Radar（位于已配置的远程主机）：支持 status / digest_status / claim_status / candidates / timers 查询，以及 collect 触发采集与 restart_timers 重启定时器",
-  doctor: "检查当前机器或目标节点内核与后端健康状态",
+  doctor: "检查节点内核与后端健康状态",
   get_startup_context: "读取当前对话开工画像与查证引导",
   get_cross_project_overview: "跨项目按需分层只读查询：在干的活、项目现态与产物定位、跨机与项目工具清单、自动化实态与产物健康",
-  kb_search: "搜索知识库 .md 笔记（参数：query；图片/PDF 请走文件预览）",
-  kb_read: "读取知识库 .md 笔记（参数：path；附件请走文件预览）",
-  kb_write: "直接写入或更新知识库文档（允许《我是谁.md》等文档；禁止直写《体检.md》《想法台账.md》）",
+  kb_search: "搜索知识库 .md 笔记（参数：query）",
+  kb_read: "读取知识库 .md 笔记（参数：path）",
+  kb_write: "写入或更新知识库文档（禁直写《体检.md》《想法台账.md》）",
   workflows_list: "查看知识库工作流清单",
   renewals_list: "查看资产续费台账与到期提醒",
+  record_project_fact: "记录用户确认的项目状态并核销旧待办（不代授权）",
   get_morning_report: "读取指定日期晨报摘要（参数：date）",
   list_distill_materials: "查看归档沉淀素材列表",
   get_distill_digest: "只读聚合 08:00 晨报三类归档素材与 UNKNOWN 回溯清单",
@@ -72,13 +71,12 @@ export const CAPABILITY_SUMMARIES: Readonly<Record<string, string>> = {
   gateway_account_set_order: "调整指定引擎账号优先级顺序",
   gateway_quotas: "查看各账号渠道额度汇总",
   gateway_routing: "查看网关当前路由策略、各引擎账号顺序、可用模型与 MCP 连接状态",
-  gateway_realtime_state:
-    "只读汇总网关实时状态（默认 summary 精简返回号池健康/余量、入口可用性与短标签；支持 detail=full/includePermissions/entryId/source）",
+  gateway_realtime_state: "只读汇总网关号池健康、余量与入口状态",
   list_nodes: "列出本机与已配对远程节点及在线状态",
   query_remote_tools: "按名称查询已配对目标的实际工具及跨机只读可用性（参数：targetNode, name）",
   invoke_remote_tool: "复核配对、在线、实际工具、两端项目目录、权限与占用后调用目标只读工具（参数：targetNode, name, sourceProjectId, targetProjectId, input）",
   list_entries: "列出可用 AI 入口与探测状态（agy/codex/claude/opencode/omp/lenny）",
-  list_projects: "列出所有项目及当前运行/待审批对话数",
+  list_projects: "列出项目及对话状态",
   get_project: "查看项目详情、活跃对话与改动文件（参数：projectId）",
   create_project: "创建新项目（参数：name, cwd）",
   update_project: "更新项目名称或目录（参数：projectId）",
@@ -91,9 +89,9 @@ export const CAPABILITY_SUMMARIES: Readonly<Record<string, string>> = {
   fork_thread: "从指定消息处分叉新对话（参数：threadId）",
   compact_thread: "压缩对话上下文（参数：threadId）",
   handoff_thread: "将对话交接给其他入口/模型继续（参数：threadId）",
-  list_threads: "列出对话列表，可按 projectId 过滤",
-  read_thread: "读取对话详情与消息（支持 tail/beforeItemId、itemId+around 或 userOnly=true）",
-  spawn_subagent: "创建受控子代理并立即投递主管任务书；非敏感任务默认使用纯苦力按序池（参数：task，可选 projectId、parentThreadId、workflowIds）",
+  list_threads: "列出对话（可按 projectId 过滤）",
+  read_thread: "读取对话消息（tail/beforeItemId/itemId/userOnly）",
+  spawn_subagent: "派发受控子代理并投递任务书（非敏感默认走纯苦力池）",
   create_thread: "在项目中新建对话（参数：projectId, entryId）",
   send_message:
     "向对话发送消息（支持可选 delivery: auto 自动｜steer 立即插话/打断｜queue 排队等说完发；默认 auto 输出中排队、思考/调工具中直接插话；参数：threadId, text, delivery?）",
@@ -109,12 +107,12 @@ export const CAPABILITY_SUMMARIES: Readonly<Record<string, string>> = {
   update_schedule: "更新定时调度任务",
   run_schedule: "立即触发执行指定定时任务（参数：scheduleId）",
   delete_schedule: "删除指定定时任务（参数：scheduleId）",
-  list_tools: "列出工具箱已登记工具（含一键/常驻工具）",
+  list_tools: "列出工具箱已登记工具",
   create_tool: "向工具箱登记新工具",
   update_tool: "更新工具箱工具配置（参数：toolId）",
   start_tool: "启动常驻工具（参数：toolId）",
   stop_tool: "停止运行中的常驻工具（参数：toolId）",
-  run_tool: "运行工具箱一键工具（支持传 toolId 或工具名）",
+  run_tool: "运行工具箱一键工具（toolId/工具名）",
   delete_tool: "删除工具箱工具（参数：toolId）",
   read_tool_logs: "读取工具箱工具运行日志（参数：toolId）",
   list_bots: "列出全部助手 Bot 及其状态",
@@ -124,8 +122,8 @@ export const CAPABILITY_SUMMARIES: Readonly<Record<string, string>> = {
   list_commands: "列出内核可用命令清单",
   invoke_command: "按 commandId 调用内核命令",
   list_capabilities: "列出本机内核注册的能力描述符",
-  list_capability_catalog: "按机器、类型、读写属性或关键词检索跨机统一能力与工具目录",
-  invoke_capability: "按 list_capability_catalog 返回的 capability id 与 input 参数调用任意能力",
+  list_capability_catalog: "检索跨机统一能力与工具目录",
+  invoke_capability: "按 capability id 与 input 调用任意能力",
   list_gavel_tickets: "列出待处理或历史落槌确认单",
   reject_gavel_ticket: "拒绝指定落槌确认单（参数：id）",
   list_redlines: "列出不可逾越安全红线规则",
@@ -197,8 +195,8 @@ export const CAPABILITY_SUMMARIES: Readonly<Record<string, string>> = {
   manus_config_set: "更新或清除加密存储的 Manus API Key",
   manus_config_test: "测试 Manus API 连接可用性",
   manus_tasks_list: "列出本机有界 Manus 任务账本记录",
-  browser_inspect: "采集内置多 Space 浏览器 @N 快照或增量差分",
-  browser_act: "在内置浏览器执行多步操作（含幂等回执与黑名单拦截）",
+  browser_inspect: "采集内置浏览器 @N 快照或差分",
+  browser_act: "在内置浏览器执行多步操作",
   gateway_apikey_providers_list: "列出多渠道纯 API Key 通用网关配置",
   gateway_apikey_provider_upsert: "新增或更新纯 API Key 通用网关渠道（密钥加密存储）",
   gateway_apikey_provider_delete: "删除指定的纯 API Key 通用网关渠道及其加密密钥（需落槌确认）",
@@ -218,6 +216,10 @@ export const CAPABILITY_SUMMARIES: Readonly<Record<string, string>> = {
   entry_model_visibility_get: "读取直连入口模型的用户显式开关覆写表（参数：entryId?）",
   entry_model_visibility_update: "更新或重置直连入口模型的用户显式开关并广播刷新（参数：entryId, updates?, resetToDefault?）",
   get_project_harness_plan: "只读获取指定项目的计划总纲、阶段进度、待办清单与想法箱（参数：projectId）",
+  kb_recall_status: "查看 02-Topics 剪藏主动召回开关、30 天零引用计数与预算配置",
+  kb_recall_proactive: "记录外层技能主动选用外部剪藏路径，用于 30 天零引用自动停推计数",
+  kb_recall_cite: "记录外部剪藏在真实成品中的引用，自动维持或恢复主动召回开关",
+  propose_ai_idea: "经高门槛权重与元工程自嗨过滤向项目想法箱提交 AI 高权提案",
 };
 
 export function formatCapabilitySummary(rawDescription: string | undefined, id: string): string {
@@ -231,7 +233,7 @@ export function formatCapabilitySummary(rawDescription: string | undefined, id: 
 
 export function resolveCapabilityModuleId(id: string): string {
   if (["cloud_compute_tasks", "cloud_task_dispatch", "cloud_task_finish"].includes(id)) return "machines";
-  if (id.startsWith("ops_") || ["g4_call", "clip_hub_query", "intel_radar_query"].includes(id)) return "machines";
+  if (id.startsWith("ops_") || ["g4_call", "intel_radar_query"].includes(id)) return "machines";
   if (
     id === "doctor" ||
     id === "list_modules" ||
@@ -244,7 +246,8 @@ export function resolveCapabilityModuleId(id: string): string {
   if (/bot|schedule/.test(id)) return "automation";
   if (/workflow|renewal/.test(id)) return "workflows";
   if (/terminal/.test(id)) return "terminal";
-  if (/morning|overview|distill|kb_|startup_context|whoami/.test(id)) return "memory";
+  if (id === "propose_ai_idea") return "evolution";
+  if (/record_project_fact|morning|overview|distill|kb_|startup_context|whoami/.test(id)) return "memory";
   if (id === "spawn_subagent" || id === "cancel_auto_resume" || /project|thread|file_preview|message/.test(id)) return "conversations";
   if (/notification|notify/.test(id)) return "notifications";
   if (/gateway|entries|entry_model_visibility|opencode_auth|official_account|usage/.test(id)) return "gateway";

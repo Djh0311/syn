@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -16,14 +16,11 @@ import { httpError, now, type IndexDb } from "../db";
 import type { EventBus } from "../eventBus";
 import type { JobQueue } from "../jobQueue";
 import {
-  DailySummaryService,
-  DistillationPipeline,
   LedgerStore,
   MarkdownStore,
   type DistillModelRunner,
   type ReadOnlyShelf,
 } from "../memory";
-import { BotMemoryStore } from "../bots/botMemoryStore";
 import { invalidateKbSyncStatusCache } from "../memory/kbGitSync";
 import { KbMirrorCoordinator } from "../memory/kbMirror";
 import { kbVersions } from "../memory/markdownStore";
@@ -32,7 +29,6 @@ import { WorkflowStore } from "../memory/workflows";
 import type { ModuleHost } from "../moduleHost";
 import type { ModuleRegistry } from "../moduleRegistry";
 import { createModuleStorage } from "../../infra/gateway/moduleStorage";
-import { createContextFreeAcpRunner } from "../modules/memory";
 import type { ToolboxManager } from "../toolbox";
 import type { ReadModelIndex } from "./readModelIndex";
 
@@ -111,7 +107,7 @@ export interface KnowledgeDomain {
 
 /**
  * Knowledge domain: KB VaultRepository (`MarkdownStore`), mirror coordinator,
- * workflows, tolerant renewals ledger, distillation, and daily overview.
+ * workflows, tolerant renewals ledger, and read-only overview.
  */
 export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomain {
   const { db, dir, machine, bus, audit, commands, notify, healthy, readModelIndex } = deps;
@@ -121,20 +117,10 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
   const changes = new AsyncLocalStorage<MemoryWrite[]>();
   const memoryRequester = new AsyncLocalStorage<{ caller: string; tokenId?: string }>();
   const reversions = new AsyncLocalStorage<Pick<MemoryWrite, "versionFiles">[]>();
-  type Replies = Map<string, Awaited<ReturnType<DistillModelRunner["runPrompt"]>>>;
-  const deferredReplies = new Map<string, Replies>();
-  const jobRun = new AsyncLocalStorage<{
-    jobId: string;
-    accountKey?: string;
-    signal: AbortSignal;
-    failure?: Error;
-    replies: Replies;
-  }>();
+  const jobRun = new AsyncLocalStorage<{ jobId: string; signal: AbortSignal }>();
 
   function checkJob() {
-    const run = jobRun.getStore();
-    run?.signal.throwIfAborted();
-    if (run?.failure) throw run.failure;
+    jobRun.getStore()?.signal.throwIfAborted();
   }
 
   const isMemoryJob = (job: P.BackgroundJob) =>
@@ -180,8 +166,6 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
   let ledger: LedgerStore;
   let kbMirror: KbMirrorCoordinator | undefined;
   let mirrorRenewalVersion: string | undefined;
-  let distiller: DistillationPipeline;
-  let dailySummary: DailySummaryService;
 
   function publishMemory(reason: string, overview = false) {
     const updatedAt = now();
@@ -241,75 +225,11 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
     return kbMirror?.ensureFresh(opts);
   }
 
-  const runner: DistillModelRunner = {
-    async runPrompt(input) {
-      checkJob();
-      const run = jobRun.getStore();
-      const signal = run?.signal ?? deps.shutdownSignal;
-      const promptKey = createHash("sha256").update(JSON.stringify(input)).digest("hex");
-      const previous = run?.replies.get(promptKey);
-      if (previous) return previous;
-      try {
-        let result;
-        if (deps.distillModelRunner) {
-          const botId = input.botId ?? "archive-distiller";
-          const resolved =
-            deps.distillModelRunner.resolveEntry?.(botId) ?? deps.selectBackground(botId).entry;
-          const resolvedId = "entryId" in resolved! ? resolved.entryId : resolved?.id;
-          if (
-            !resolved ||
-            resolved.automationAllowed === false ||
-            /^(?:devin|devin-cli)$/i.test(resolvedId ?? "")
-          ) {
-            throw Object.assign(Error("该入口未开放后台自动化"), { code: "automation_not_allowed" });
-          }
-          result = await deps.distillModelRunner.runPrompt({ ...input, signal });
-        } else {
-          const choice = deps.selectBackground(input.botId ?? "archive-distiller");
-          const key = choice.entry && deps.account(choice.entry.id);
-          if (key) {
-            if (run && run.accountKey === key) run.accountKey = undefined;
-            else {
-              const limit = deps.getJobs().throttler.checkAndRecord(key);
-              if (!limit.allowed) {
-                throw Object.assign(Error("Claude 自动化受账号限频"), {
-                  retryAfterMs: limit.retryAfterMs,
-                });
-              }
-            }
-          }
-          result = await createContextFreeAcpRunner(dir, () => choice, signal).runPrompt(input);
-        }
-        signal.throwIfAborted();
-        if (!result.ok) {
-          throw Object.assign(Error(result.error || "Model call failed"), {
-            code: "model_call_failed",
-          });
-        }
-        run?.replies.set(promptKey, result);
-        return result;
-      } catch (error) {
-        if (run) run.failure = error instanceof Error ? error : Error(String(error));
-        throw error;
-      }
-    },
-  };
-
   let nodeConfigs = deps.nodeConfigs ?? (() => loadKernelNodes(dir, true));
   function initializeMemory(getNodes?: KnowledgeDomainDeps["nodeConfigs"]) {
     if (getNodes) nodeConfigs = getNodes;
     initializeMarkdown();
     ledger ??= new LedgerStore(memory, dir);
-    distiller ??= new DistillationPipeline(memory, ledger, runner, {
-      workflows,
-      toolbox: deps.getToolbox(),
-      localMachine: machine.machineId,
-    });
-    dailySummary ??= new DailySummaryService(distiller, {
-      dataDir: dir,
-      botMemoryStore: new BotMemoryStore(dir),
-      detectiveRunner: runner,
-    });
   }
 
   let syncedRenewalVersion: string | undefined;
@@ -459,50 +379,13 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
   }
 
   const pending = new Map<string, Promise<P.DistillResult>>();
-  let refresh: Promise<P.OverviewPayload> | undefined;
 
-  function distill(id: string, reason: string) {
-    const thread = db.thread(id);
-    if (!deps.eligible(thread)) throw httpError(400, "内部对话不能沉淀");
-    const { items, complete } = deps.transcript(id);
-    const input = {
-      thread,
-      project: db.project(thread.projectId),
-      items,
-      transcriptComplete: complete,
-      touchedFiles: db.touched(id),
-    };
-    const task = Promise.allSettled([pending.get(id), refresh]).then(async () => {
-      const result = await distiller.distillThread(input, thread.archived ? "archive" : "active", { readOnly: true });
-      publishMemory(reason, true);
-      return result;
-    });
-    pending.set(id, task);
-    const clean = () => {
-      if (pending.get(id) === task) pending.delete(id);
-    };
-    void task.then(clean, clean);
-    return task;
+  async function distill(_id: string, _reason: string): Promise<P.DistillResult> {
+    throw httpError(410, "旧版对话沉淀已停用");
   }
 
-  function refreshOverview() {
-    return (refresh ??= Promise.allSettled(pending.values())
-      .then(async () => {
-        const metaThreads = deps.getEngine().meta.read().threads ?? {};
-        const isSubagent = (threadId: string) => Boolean(metaThreads[threadId]?.parentThreadId);
-        await dailySummary.runDailySummary({
-          threads: db.threads().filter((t) => deps.eligible(t) && !isSubagent(t.threadId)),
-          projects: db.projects(),
-          isSubagent,
-          readTranscript: deps.transcript,
-          readTouchedFiles: (id) => db.touched(id),
-        });
-        publishMemory("daily-summary", true);
-        return getOverview();
-      })
-      .finally(() => {
-        refresh = undefined;
-      }));
+  async function refreshOverview(): Promise<P.OverviewPayload> {
+    return getOverview();
   }
 
   commands.registerModule("memory-kb", [
@@ -624,26 +507,10 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
   }
 
   async function runMemoryJob<T>(job: P.BackgroundJob, signal: AbortSignal, run: () => Promise<T>) {
-    const replies = deferredReplies.get(job.id) ?? new Map();
-    deferredReplies.delete(job.id);
-    try {
-      return await changes.run([], () =>
-        jobRun.run(
-          {
-            jobId: job.id,
-            replies,
-            accountKey: job.accountKey,
-            signal: AbortSignal.any([deps.shutdownSignal, signal]),
-          },
-          run,
-        ),
-      );
-    } catch (error) {
-      if (!signal.aborted && error instanceof Error && "retryAfterMs" in error && replies.size) {
-        deferredReplies.set(job.id, replies);
-      }
-      throw error;
-    }
+    return changes.run([], () => jobRun.run({
+      jobId: job.id,
+      signal: AbortSignal.any([deps.shutdownSignal, signal]),
+    }, run));
   }
 
   function finishDistillation(jobId: string, value: P.DistillResult) {
@@ -664,8 +531,6 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
     slot = randomUUID() as string,
     requester = memoryRequester.getStore(),
   ) {
-    const bot = kind === "memory.distill" ? "archive-distiller" : "daily-summarizer";
-    const selected = deps.distillModelRunner ? undefined : deps.selectBackground(bot).entry;
     const jobs = deps.getJobs();
     const submission = jobs.enqueue({
       kind,
@@ -675,7 +540,6 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
         ...(id && { id, reason }),
         ...(requester && { requester: { caller: requester.caller, requesterId: requester.tokenId } }),
       },
-      accountKey: selected && deps.account(selected.id),
     });
     const { job } = submission;
     void Promise.resolve()
@@ -734,11 +598,8 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
   }
 
   async function queueMemory(kind: string, id?: string, reason?: string) {
-    if (id && !deps.eligible(db.thread(id))) throw httpError(400, "内部对话不能沉淀");
-    let { job, deduplicated } =
-      kind === "overview.refresh"
-        ? startOverviewJob()
-        : enqueueMemory(kind, id, reason, id ? String(db.thread(id).updatedAt) : undefined);
+    if (kind === "memory.distill") return distill(id ?? "", reason ?? "");
+    const { job, deduplicated } = startOverviewJob();
     const savedResult = (task: typeof job) => {
       const saved = task.result;
       if (saved && typeof saved === "object") {
@@ -751,18 +612,6 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
       }
       return saved;
     };
-    while (reason === "manual-distill" && deduplicated && job.status === "completed") {
-      const prior = savedResult(job);
-      if (
-        !prior ||
-        typeof prior !== "object" ||
-        !("coverageStatus" in prior) ||
-        prior.coverageStatus !== "UNKNOWN"
-      ) {
-        break;
-      }
-      ({ job, deduplicated } = enqueueMemory(kind, id, reason, "retry-" + job.id));
-    }
     const accepted = acceptedMemoryJob(job.id, deduplicated);
     if (deduplicated && !terminalJob(job)) return accepted;
     const done = terminalJob(job) ? job : await waitForMemoryJob(job.id);
@@ -811,7 +660,7 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
       return ledger;
     },
     get refresh() {
-      return refresh;
+      return undefined;
     },
     pending,
     changes,
@@ -833,9 +682,7 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
     queueMemory,
     startQueuedOverview,
     runMemoryJob,
-    clearDeferredReply: (jobId) => {
-      deferredReplies.delete(jobId);
-    },
+    clearDeferredReply: () => undefined,
     dispose: () => {
       kbMirror?.dispose();
     },

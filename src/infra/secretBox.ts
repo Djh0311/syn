@@ -25,11 +25,12 @@ export function sealGcm(
   key: Buffer,
   plaintext: Buffer | string,
   aad?: Buffer | string,
+  nonceBytes: 12 | 16 = 12,
 ): SealedGcmBox {
   if (!Buffer.isBuffer(key) || key.length !== 32) {
     throw new Error("AES-256-GCM requires a 32-byte key");
   }
-  const nonce = randomBytes(12);
+  const nonce = randomBytes(nonceBytes);
   const cipher = createCipheriv("aes-256-gcm", key, nonce);
   if (aad !== undefined) {
     cipher.setAAD(typeof aad === "string" ? Buffer.from(aad) : aad);
@@ -45,12 +46,14 @@ export function sealGcm(
 
 /**
  * Canonical AES-256-GCM decryption primitive (L2).
- * Accepts both `{ nonce, tag, data }` and `{ iv, tag, ciphertext }` envelopes (with optional `alg`).
+ * Accepts both `{ nonce, tag, data }` and `{ iv, tag, ciphertext }` envelopes (with optional `alg`),
+ * supporting both 12-byte standard GCM nonces and 16-byte external CLI keyfile-v2 nonces.
  */
 export function unsealGcm(
   key: Buffer,
   box: GcmBoxInput,
   aad?: Buffer | string,
+  expectedNonceBytes: 12 | 16 = 12,
 ): Buffer {
   if (!Buffer.isBuffer(key) || key.length !== 32) {
     throw new Error("AES-256-GCM requires a 32-byte key");
@@ -66,7 +69,7 @@ export function unsealGcm(
   const nonce = Buffer.from(nonceB64, "base64");
   const tag = Buffer.from(box.tag, "base64");
   const data = Buffer.from(dataB64, "base64");
-  if (nonce.length !== 12 || tag.length !== 16) {
+  if (nonce.length !== expectedNonceBytes || tag.length !== 16) {
     throw new Error("Invalid GCM nonce or auth tag length");
   }
   const decipher = createDecipheriv("aes-256-gcm", key, nonce, { authTagLength: 16 });

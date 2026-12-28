@@ -125,18 +125,6 @@ export function resolveSubagentRootThread(
     visited.add(parent.threadId);
     current = parent;
   }
-  if (current.parentThreadId && !visited.has(current.parentThreadId)) {
-    const parent = byId.get(current.parentThreadId);
-    if (parent && (parent.botId || parent.originKind === "bot")) {
-      if (parent.archived && parent.botId) {
-        const activeBotThread = [...threads]
-          .filter((t) => !t.archived && t.botId === parent.botId)
-          .sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt))[0];
-        if (activeBotThread) return activeBotThread;
-      }
-      return parent;
-    }
-  }
   return current;
 }
 
@@ -175,29 +163,15 @@ export function collectSubagentChildren(
 ): ThreadRecord[] {
   if (!rootThread || !threads?.length) return [];
   if (rootThread.botId || rootThread.originKind === "bot") {
-    const botThreadIds = new Set(
-      rootThread.botId
-        ? threads
-            .filter((t) => t.botId === rootThread.botId || t.threadId === rootThread.threadId)
-            .map((t) => t.threadId)
-        : [rootThread.threadId],
-    );
-    const collectedIds = new Set<string>();
-    const frontier = new Set<string>(botThreadIds);
-    const children: ThreadRecord[] = [];
-    while (frontier.size > 0) {
-      const nextFrontier = new Set<string>();
-      for (const candidate of threads) {
-        if (candidate.archived || candidate.botId || candidate.originKind === "bot") continue;
-        if (collectedIds.has(candidate.threadId)) continue;
-        if (!candidate.parentThreadId || !frontier.has(candidate.parentThreadId)) continue;
-        collectedIds.add(candidate.threadId);
-        nextFrontier.add(candidate.threadId);
-        children.push(candidate);
-      }
-      frontier.clear();
-      for (const id of nextFrontier) frontier.add(id);
-    }
+    const archivedWindows = new Set(threads
+      .filter(t => rootThread.botId && t.botId === rootThread.botId && t.archived && t.originKind !== "room")
+      .map(t => t.threadId));
+    const children = threads.filter(t => {
+      if (t.archived || t.botId || t.originKind === "bot" || !t.parentThreadId) return false;
+      if (t.parentThreadId === rootThread.threadId && !rootThread.archived) return true;
+      return archivedWindows.has(t.parentThreadId) &&
+        ["running", "waiting_approval", "error", "load_error"].includes(t.status);
+    });
     return children.sort(
       (a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt) || a.threadId.localeCompare(b.threadId),
     );
@@ -206,6 +180,12 @@ export function collectSubagentChildren(
   return [...(descendantsByRoot.get(rootThread.threadId) ?? [])].sort(
     (a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt) || a.threadId.localeCompare(b.threadId),
   );
+}
+
+export function subagentScope(thread?: ThreadRecord, snapshot?: KernelSnapshot) {
+  const root = resolveSubagentRootThread(thread, snapshot?.threads, snapshot?.projects);
+  const children = collectSubagentChildren(root, snapshot?.threads, snapshot?.projects);
+  return { root, children };
 }
 
 export function formatSubagentSummaryFragment(
@@ -267,8 +247,8 @@ export function SubagentPanel({
   );
 
   const nodeIdForHook = node?.config.nodeId;
-  const rootThreadForHook =
-    node && thread ? (resolveSubagentRootThread(thread, node.snapshot?.threads, node.snapshot?.projects) ?? thread) : undefined;
+  const scope = subagentScope(thread, node?.snapshot);
+  const rootThreadForHook = scope.root;
   const spawnKey = nodeIdForHook && rootThreadForHook ? `${nodeIdForHook}:${rootThreadForHook.threadId}` : "";
   const prevSpawnKeyRef = useRef(spawnKey);
   const lastRequestedSeqRef = useRef(0);
@@ -419,7 +399,7 @@ export function SubagentPanel({
   const currentSpawnDraft = (spawnKey ? spawnDrafts[spawnKey] : undefined) ?? EMPTY_SPAWN_DRAFT;
   const { prompt, title, entryOverride } = currentSpawnDraft;
   const viewingChild = rootThread.threadId !== thread.threadId;
-  const children = collectSubagentChildren(rootThread, snap?.threads, snap?.projects);
+  const children = scope.children;
   const threadById = new Map((snap?.threads ?? []).map((t) => [t.threadId, t]));
   const projectById = new Map((snap?.projects ?? []).map((p) => [p.projectId, p]));
   const eligibleTargetProjects = (snap?.projects ?? []).filter((p) => !p.isSystem && !p.archived);
@@ -551,8 +531,8 @@ export function SubagentPanel({
             <span className="truncate font-medium text-foreground" title={rootThread.title}>
               {rootThread.title}
             </span>
-            <span className="num shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-[10px] text-muted-foreground">
-              {children.length} 子
+            <span title={isBotThread ? "仅直属子代理，旧窗口仅保留运行中或报错的任务" : "当前主管下未归档的子代理"} className="num shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-[10px] text-muted-foreground">
+              {children.length} {isBotThread ? "直属子代理" : "子代理"}
             </span>
           </div>
           {viewingChild && (

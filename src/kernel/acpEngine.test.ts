@@ -276,7 +276,7 @@ it("strips persisted ACP output before any delta, tool write or usage update and
       expect(latest?.text).toBe(prompt === "first" ? "old answer" : prompt === "second" ? "new answer" : "检测到 ACP 历史重放，已拦截重复内容");
     } finally { emitted.mockRestore(); }
   }
-  expect(fs.readFileSync(path.join(f.dataDir,"logs/ux-friction.jsonl"),"utf8")).toContain("acp_history_replay");
+  expect(fs.existsSync(path.join(f.dataDir, "logs/ux-friction.jsonl"))).toBe(false);
 });
 
 it("shares one pending probe, sends a prompt before probe completion and preserves the last catalog on failure", async () => {
@@ -398,7 +398,6 @@ it.each([
     expect(events.mock.calls.filter(([e]) => e.type === "assistant-delta")).toHaveLength(0);
     if (mismatch) {
       expect(fs.readFileSync(path.join(f.dataDir,"logs/kernel.log"),"utf8").split("\n").filter(l=>l.includes(replayWarning))).toHaveLength(1);
-      expect(fs.readFileSync(path.join(f.dataDir,"logs/ux-friction.jsonl"),"utf8").trim().split("\n")).toHaveLength(1);
     }
   } finally { events.mockRestore(); }
 });

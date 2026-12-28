@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { detectSelector } from "../../adapters/external-bridges/lennyMigrationBridge";
+import { detectSelector } from "../../adapters/external-bridges/selectorDetection";
 import { selectorPath } from "../../infra/gateway/selector";
 import { resolveLegacyLennyDir, resolveLegacyUserHome, resolveMagpieConfigDir } from "../../adapters/legacy-magpie/paths";
 

@@ -1,3 +1,7 @@
+import { registerRedactionSecrets } from "../../shared/redaction";
+import { loadCliAdapter } from "./cliAdapterLoader";
+import type { CliAdapterModule } from "../../shared/contracts/cliAdapter";
+import builtin, { readFactoryAccess } from "./adapters/factoryDefaultAdapter";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -18,6 +22,7 @@ const preparedFactoryHomeSchema = z.object({
   provider: z.literal("factory"),
   accountId: z.string().min(1),
   homeDir: z.string().min(1),
+  authFingerprintPath: z.string().optional(),
   authMode: z.enum(["oauth", "api-key"]),
 });
 
@@ -37,6 +42,8 @@ export interface ResolvedNativeVaultAccount {
 }
 
 export interface NativeAccountRpcOptions {
+  factoryAdapter?: CliAdapterModule;
+  accountResolved?: boolean;
   onResolvedAccount?: (accountId: string) => void;
 }
 
@@ -265,11 +272,7 @@ async function postGatewayJson(url: string, body: Record<string, unknown>, label
 }
 
 export function withFactorySafeArgs(args?: string[]): string[] {
-  const base = args?.length ? [...args] : ["acp"];
-  if (!base.includes("acp")) return base;
-  if (!base.includes("--no-telemetry")) base.push("--no-telemetry");
-  if (!base.includes("--no-cloud-sync")) base.push("--no-cloud-sync");
-  return base;
+  return builtin.buildSpawnArgs({ provider: "factory", command: "droid", args }).args;
 }
 
 /**
@@ -348,6 +351,29 @@ export function withCursorAntiHangEnv(entry: Pick<Entry, "id" | "command">, env?
   return { ...(env ?? {}), NO_OPEN_BROWSER: "1" };
 }
 
+export async function prepareGatewayFactoryCredential(accountId: string, dir: string, ownGatewayUrl?: string) {
+  const base = gatewayBaseUrl(ownGatewayUrl, dir);
+  const prepared = preparedFactoryHomeSchema.parse(
+    await postGatewayJson(
+      `${base}/api/native/factory/prepare-home`,
+      { provider: "factory", accountId },
+      "准备 Factory 账号环境",
+    ),
+  );
+  let factoryApiKey: string | undefined;
+  if (prepared.authMode === "api-key") {
+    const lease = leaseIssueSchema.parse(
+      await postGatewayJson(
+        `${base}/api/leases`,
+        { provider: "factory", accountId: prepared.accountId, requester: "syn-factory-acp", ttlSec: 900 },
+        "获取 Factory API Key",
+      ),
+    );
+    factoryApiKey = lease.access;
+  }
+  return { prepared, factoryApiKey };
+}
+
 export class FactoryAccountRpc implements SessionRpc {
   private inner?: Rpc;
   private closed = false;
@@ -375,41 +401,26 @@ export class FactoryAccountRpc implements SessionRpc {
   }
 
   private async loadFactoryCredential(accountId: string) {
-    const base = gatewayBaseUrl(this.ownGatewayUrl, this.dir);
-    const prepared = preparedFactoryHomeSchema.parse(
-      await postGatewayJson(
-        `${base}/api/native/factory/prepare-home`,
-        { provider: "factory", accountId },
-        "准备 Factory 账号环境",
-      ),
-    );
-    let factoryApiKey: string | undefined;
-    let fingerprint: string | undefined;
-    if (prepared.authMode === "api-key") {
-      const lease = leaseIssueSchema.parse(
-        await postGatewayJson(
-          `${base}/api/leases`,
-          { provider: "factory", accountId: prepared.accountId, requester: "syn-factory-acp", ttlSec: 900 },
-          "获取 Factory API Key",
-        ),
-      );
-      factoryApiKey = lease.access;
-      fingerprint = sha256Hex(lease.access);
-    } else {
-      fingerprint = readFileFingerprint(path.join(prepared.homeDir, ".factory", "auth.json"));
-    }
-    return { prepared, factoryApiKey, fingerprint };
+    const { prepared, factoryApiKey } = await prepareGatewayFactoryCredential(accountId, this.dir, this.ownGatewayUrl);
+    const adapter = this.opts?.factoryAdapter ?? (await loadCliAdapter(this.dir)).adapter;
+    const credentials = factoryApiKey ? { apiKey: factoryApiKey } : readFactoryAccess(prepared.homeDir);
+    registerRedactionSecrets(["apiKey" in credentials ? credentials.apiKey : credentials.accessToken]);
+    const auth = await adapter.prepareAuth({
+      provider: "factory", homeDir: prepared.homeDir, ...credentials, authMode: prepared.authMode,
+    });
+    const authFingerprintPath = auth.authFingerprintPath ?? prepared.authFingerprintPath ??
+      path.join(prepared.homeDir, ".factory", "auth.v2.file");
+    const fingerprint = factoryApiKey ? sha256Hex(factoryApiKey) : readFileFingerprint(authFingerprintPath);
+    return { prepared, auth, fingerprint };
   }
 
   async init() {
     if (this.closed) throw Error("RPC closed");
     if (!this.inner) {
-      const isolatedEntry: Entry = {
-        ...this.entry,
-        args: withFactorySafeArgs(this.entry.args),
-      };
+      const adapter = this.opts?.factoryAdapter ?? (await loadCliAdapter(this.dir)).adapter;
+      this.opts = { ...this.opts, factoryAdapter: adapter };
       let targetAccountId = this.explicitAccountId;
-      if (!targetAccountId) {
+      if (!targetAccountId && !this.opts.accountResolved) {
         const resolved = await resolveNativeVaultAccount({
           provider: "factory",
           ownGatewayUrl: this.ownGatewayUrl,
@@ -418,22 +429,22 @@ export class FactoryAccountRpc implements SessionRpc {
         targetAccountId = resolved?.accountId;
       }
       if (this.closed) throw Error("RPC closed");
-      if (!targetAccountId) {
-        this.inner = new Rpc(isolatedEntry, this.cwd, this.dir, this.receive, this.exit, this.env);
-      } else {
-        const { prepared, factoryApiKey, fingerprint } = await this.loadFactoryCredential(targetAccountId);
-        if (this.closed) throw Error("RPC closed");
+      const credential = targetAccountId ? await this.loadFactoryCredential(targetAccountId) : undefined;
+      if (this.closed) throw Error("RPC closed");
+      const spawn = adapter.buildSpawnArgs({ provider: "factory", command: this.entry.command,
+        args: this.entry.args, env: credential?.auth.env ?? this.env });
+      const isolatedEntry = { ...this.entry, args: withFactorySafeArgs(spawn.args) };
+      const env: NodeJS.ProcessEnv = { ...this.env, ...spawn.env, ...credential?.auth.env, FACTORY_DISABLE_KEYRING: "1" };
+      if (credential) {
+        const { prepared, auth, fingerprint } = credential;
         this.resolvedAccountId = prepared.accountId;
         this.authMode = prepared.authMode;
         this.credentialFingerprint = fingerprint;
-        this.opts?.onResolvedAccount?.(prepared.accountId);
-        this.inner = new Rpc(isolatedEntry, this.cwd, this.dir, this.receive, this.exit, {
-          ...this.env,
-          HOME: prepared.homeDir,
-          USERPROFILE: prepared.homeDir,
-          ...(factoryApiKey ? { FACTORY_API_KEY: factoryApiKey } : {}),
-        });
+        this.opts.onResolvedAccount?.(prepared.accountId);
+        env.HOME = env.USERPROFILE = prepared.homeDir;
+        env.FACTORY_API_KEY = auth.env.FACTORY_API_KEY ?? "";
       }
+      this.inner = new Rpc(isolatedEntry, this.cwd, this.dir, this.receive, this.exit, env);
     }
     return this.inner.init();
   }

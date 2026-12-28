@@ -101,6 +101,7 @@ export async function assemble(
   const machine = config.machine;
   const started = Date.now();
   const shutdown = new AbortController();
+  const gavelExecutions = new Set<Promise<unknown>>();
   let closing = false;
   let baseUrl = "";
 
@@ -209,7 +210,7 @@ export async function assemble(
           return { ...event, project: sessionsDomain.engine.meta.project(event.project) };
         }
         if (event.type === "transcript-item") {
-          return { ...event, item: stampTranscriptItemOrigin({ db, machine }, event.item) };
+          return { ...event, item: stampTranscriptItemOrigin({ db, machine, engine: sessionsDomain?.engine }, event.item) };
         }
         return event;
       },
@@ -271,6 +272,13 @@ export async function assemble(
     SYN_V2_URL: baseUrl,
     SYN_V2_DATA_DIR: dir,
   });
+  function appendOnce(item: P.TranscriptItem) {
+    const { store, engine } = sessionsDomain;
+    if (store.read(item.threadId).some((row) => row.itemId === item.itemId)) return;
+    const stamped = stampTranscriptItemOrigin({ db, machine, engine }, item);
+    store.append(stamped);
+    bus.emit({ type: "transcript-item", item: stamped });
+  }
   const manusResults = createManusResults({
     dir,
     intervalMs: options.manusPollIntervalMs,
@@ -284,13 +292,7 @@ export async function assemble(
         return undefined;
       }
     },
-    appendOnce: (item) => {
-      const store = sessionsDomain.store;
-      if (store.read(item.threadId).some((row) => row.itemId === item.itemId)) return;
-      const stamped = stampTranscriptItemOrigin({ db, machine }, item);
-      store.append(stamped);
-      bus.emit({ type: "transcript-item", item: stamped });
-    },
+    appendOnce,
   });
 
   const systemDomain = createSystemDomain({
@@ -388,6 +390,20 @@ export async function assemble(
   });
 
   mcpDomain.attachEngine(sessionsDomain.engine);
+  for (const ticket of gavel.drainStartupInterruptedTickets()) {
+    bus.emit({ type: "gavel-resolved", ticket });
+    if (!ticket.originThreadId || !ticket.execution) continue;
+    try {
+      const thread = db.thread(ticket.originThreadId);
+      if (ticket.originProjectId && thread.projectId !== ticket.originProjectId) throw Error("来源项目不匹配");
+      appendOnce({
+        type: "assistant", status: "completed", itemId: "gavel-" + ticket.id, threadId: thread.threadId,
+        createdAt: ticket.execution.executedAt, text: "【系统回执】" + ticket.summary + " · 执行失败：" + ticket.execution.error,
+      });
+    } catch (error) {
+      console.warn("[gavel] 中断回执写入失败", ticket.id, error);
+    }
+  }
 
   automationDomain = createAutomationDomain({
     db,
@@ -573,7 +589,6 @@ export async function assemble(
     capabilitySpine,
     readModelIndex,
     invalidateClaudeStatusCache: gatewayDomain.invalidateClaudeStatusCache,
-    alignMigrations: systemDomain.alignMigrations,
     opsDeps: options.opsDeps,
     gatewayInitError: gatewayDomain.gatewayInitError,
     publishGatewayMcp: mcpDomain.publishGatewayMcp,
@@ -635,7 +650,13 @@ export async function assemble(
     nodeStatus: systemDomain.nodeStatus,
     nodeNeedsReprobe: systemDomain.nodeNeedsReprobe,
     startQueuedOverview: knowledgeDomain.startQueuedOverview,
+    gavelExecutions,
+    // Raw command responses stay off the event bus and disk. Only the confirming
+    // desktop can retrieve its short-lived result for the original typed request.
+    gavelResults: new Map<string, { actor: string; data: unknown }>(),
     get refresh() {
+      // server.dispose awaits this barrier before closing the database.
+      if (closing && gavelExecutions.size) return Promise.allSettled([...gavelExecutions]).then(() => knowledgeDomain.refresh);
       return knowledgeDomain.refresh;
     },
     distill: knowledgeDomain.distill,

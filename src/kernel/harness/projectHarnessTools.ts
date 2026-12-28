@@ -1,3 +1,5 @@
+import { redactSecrets } from "../../shared/redaction";
+import { createSkillCatalog } from "../skills/skillCatalog";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -32,7 +34,7 @@ const FORBIDDEN_DOC_NAMES_LOWER = new Set(["agents.md", "claude.md"]);
 const INTERNAL_SYSTEM_BOT_IDS = new Set(["archive-distiller", "daily-summarizer"]);
 const DEFAULT_EXCLUDES = new Set([
   "node_modules", ".git", "dist", "build", "out", ".next", ".cache", "tmp", "temp", ".tmp",
-  "coverage", "__pycache__", ".venv", "venv", ".worktrees", ".syn", ".harness", ".agents",
+  "coverage", "__pycache__", ".venv", "venv", ".worktrees", ".syn", ".harness",
   ".claude", ".codex", "target", "vendor",
 ]);
 const DEFAULT_SCRIPT_EXTS = new Set([".sh", ".mjs", ".cjs", ".js", ".ts", ".py", ".ps1", ".rb", ".go", ".bat"]);
@@ -571,6 +573,30 @@ function parseToolLine(
   };
 }
 
+function projectSkills(project: ProjectInput, machineId: string): ParsedProjectExternalTool[] {
+  if (project.archived || project.isSystem || !resolveContainedProjectPath(project.cwd, ".agents/skills", { mustBeDir: true })) return [];
+  // Limit the existing catalog to this workspace. Never promote home/global skills as project tools.
+  const catalog = createSkillCatalog({ machineId, machineName: machineId, homes: [project.cwd] });
+  return catalog.listSkills().items.flatMap(skill => {
+    const rel = path.relative(project.cwd, skill.path).replaceAll("\\", "/");
+    if (!rel.startsWith(".agents/skills/") || !resolveContainedProjectPath(project.cwd, rel, { mustBeFile: true })) return [];
+    const toolKey = normalizeStableToolId(rel);
+    return [{
+      projectId: project.projectId, projectName: project.name, machineId, toolKey,
+      originKey: [machineId, project.projectId, toolKey].join("/"),
+      title: skill.name, description: skill.summaryZh || skill.description || skill.name,
+      docRelPath: rel, entryRelPath: rel, observedAt: skill.updatedAt,
+    }];
+  });
+}
+
+export function projectToolBrief(project: ProjectInput, dataDir?: string): string {
+  const tools = listProjectExternalTools({ projects: [project], machineId: "local", dataDir });
+
+  return redactSecrets(tools.map(t => t.title + " (" + t.docRelPath + ") " + t.description.slice(0, 320))
+    .join("\n").slice(0, 12000));
+}
+
 export function listProjectExternalTools(params: {
   machineId: string;
   projects: Array<ProjectInput>;
@@ -579,10 +605,21 @@ export function listProjectExternalTools(params: {
 }): ParsedProjectExternalTool[] {
   const results: ParsedProjectExternalTool[] = [];
   for (const project of params.projects) {
+    results.push(...projectSkills(project, params.machineId || "local"));
     const doc = readProjectToolDoc(project, params.dataDir, params.onReadError);
     if (!doc) continue;
     try {
       const byOrigin = new Map<string, ParsedProjectExternalTool>();
+      const lines = doc.content.split(/\r?\n/);
+      const strategy = lines.filter(line => /渠道|策略|channel|routing/i.test(line)).join(" ").trim();
+      if (strategy) {
+        const toolKey = normalizeStableToolId(doc.docRelPath + "/strategy");
+        const originKey = [params.machineId, project.projectId, toolKey].join("/");
+        byOrigin.set(originKey, {
+          machineId: params.machineId, projectId: project.projectId, projectName: project.name, toolKey, originKey,
+          title: "项目工具与渠道策略", docRelPath: doc.docRelPath, description: redactSecrets(strategy).slice(0, 1200),
+        });
+      }
       let inCandidateSection = false;
       let inAutomationSection = false;
       for (const line of doc.content.split(/\r?\n/)) {

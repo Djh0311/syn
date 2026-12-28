@@ -675,8 +675,8 @@ describe("v0.2.7.1 gateway, desktop proxy, OAuth relay, and CLI fixes", () => {
     fs.writeFileSync(path.join(dir, "kernel.lock"), JSON.stringify({ pid: process.pid }));
 
     try {
+      // v0.3.20 D6：旧 migrate 子命令已随 lennyMigrationBridge 物理清退，继续校验 upgrade stage 与 kb migrate-legacy-distill。
       const cases = [
-        ["migrate", "reconcile", "--data-dir", dir],
         ["upgrade", "stage", "--version", "9.9.9", "--from", dir, "--data-dir", dir],
         ["kb", "migrate-legacy-distill", "--kb-dir", path.join(dir, "kb"), "--data-dir", dir],
       ];

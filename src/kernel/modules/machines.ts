@@ -14,7 +14,6 @@ import { memoryBill, releaseIdleMemory } from "../ops/memoryBill";
 import { getResticBackupSummary } from "../ops/resticBackup";
 import {
   assertG4CallActionArgs,
-  executeClipHubQuery,
   executeG4Call,
   executeIntelRadarQuery,
   executeOpsBackupRun,
@@ -432,51 +431,6 @@ async function handleOps(ctx: KernelContext, req: DomainRequest) {
       );
       if (res instanceof OperationFailure) return res;
       result = res; break;
-    }
-    case "POST /api/ops/clip-hub": {
-      const parsed = P.ClipHubQueryRequest.parse(req.data ?? {});
-      const isWrite = parsed.action === "restart";
-      if (isWrite && isReadOnlyMachine(ctx.dir)) throw httpError(403, "整机只读");
-      const clipCfg = resolveUserEnvConfig(ctx.dir).ops.remoteServices.clipHub;
-      const target = `${clipCfg?.machine ?? "unconfigured"}:${clipCfg?.service ?? "clip-hub.service"}`;
-      const res = await runAuditedOpsAction(
-        ctx,
-        req,
-        {
-          capabilityId: "clip_hub_query",
-          target,
-          auditWrite: isWrite,
-          errorSummary: (msg) => `Clip Hub ${parsed.action} 失败：${msg}`,
-          errorParams: (durationMs) => ({
-            action: parsed.action,
-            result: "error",
-            durationMs,
-          }),
-          auditFromResult: (r) => ({
-            summary: r.summary,
-            target,
-            status: r.ok ? "ok" : "error",
-            ...(r.ok ? {} : { error: r.raw || r.summary }),
-            paramsPreview: {
-              action: r.action,
-              machine: r.machine,
-              transport: r.transport,
-              result: r.ok ? "ok" : "failed",
-              durationMs: r.durationMs,
-            },
-          }),
-        },
-        () =>
-          executeClipHubQuery(parsed, {
-            dataDir: ctx.dir,
-            runner: ctx.opsDeps?.exec,
-            kbDir: ctx.memory?.kbDir,
-          }),
-      );
-      if (res instanceof OperationFailure) return res;
-      if (!isWrite) return res;
-      result = res;
-      break;
     }
     case "POST /api/ops/intel-radar": {
       const parsed = P.IntelRadarQueryRequest.parse(req.data ?? {});

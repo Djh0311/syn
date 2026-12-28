@@ -12,9 +12,9 @@ import {EventBus} from "../src/kernel/eventBus";
 import {ClaudeCliRunner} from "../src/kernel/claudeAdapter";
 import {GatewayService} from "../src/kernel/gateway/gatewayService";
 import {JobQueue} from "../src/kernel/jobQueue";
-import {DailySummaryService} from "../src/kernel/memory";
 import {kbVersions, MarkdownStore} from "../src/kernel/memory/markdownStore";
 import type {BackgroundJob, GavelTicket} from "../src/shared/protocol";
+import * as domains from "../src/kernel/domains";
 import {fixture} from "./kernelFixture";
 
 const machine = {machineId:"m57",displayName:"M57 fixture",hostname:"fixture",osKind:"linux" as const};
@@ -29,6 +29,20 @@ const deferred = () => {
   const wait = new Promise<void>(resolve => { release = resolve; });
   return {wait,release};
 };
+
+// Exercise audit persistence through the active overview job without depending on daily summaries.
+function onOverviewRefresh(run: (store: MarkdownStore) => Promise<void>) {
+  const create = domains.createKnowledgeDomain;
+  vi.spyOn(domains, "createKnowledgeDomain").mockImplementation(deps => {
+    const domain = create(deps);
+    const refresh = domain.refreshOverview;
+    domain.refreshOverview = async () => {
+      await run(domain.memory);
+      return refresh();
+    };
+    return domain;
+  });
+}
 function tmp() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "syn-m57-tail-"));
   onTestFinished(() => fs.rmSync(root,{recursive:true,force:true}));
@@ -168,12 +182,10 @@ it("F22: native deletion binds the authenticated gavel to storage identity", asy
 it("F13: a timed-out refresh and its deduplicated caller share one complete durable audit", async () => {
   const gate = deferred();
   const writes: ReturnType<MarkdownStore["writeDoc"]>[] = [];
-  vi.spyOn(DailySummaryService.prototype,"runDailySummary").mockImplementation(async function(this: DailySummaryService) {
+  onOverviewRefresh(async store => {
     await gate.wait;
-    const store = this.pipeline.store;
     writes.push(store.writeDoc("a.md","alpha",info));
     writes.push(store.applyBatchChanges([{relPath:"a.md",content:"alpha 2"},{relPath:"b.md",content:"beta"}],info));
-    return {date:"2026-01-01",updatedAt:new Date().toISOString(),coverageStatus:"full",relPath:"b.md"};
   });
   const token = randomUUID();
   const f = await fixture({authToken:token,memoryJobWaitMs:10});
@@ -194,7 +206,7 @@ it("F13: a timed-out refresh and its deduplicated caller share one complete dura
   } finally {gate.release();}
 });
 
-it("F13: archive does not auto-distill and explicit distill records the write without an HTTP waiter", async () => {
+it("F13: archive does not auto-distill and explicit distill is retired", async () => {
   const f = await fixture({distillModelRunner:{runPrompt:async () => emptyExtraction}});
   vi.useFakeTimers({toFake:["Date"]});
   vi.setSystemTime(new Date(2026,10,29,12));
@@ -209,18 +221,9 @@ it("F13: archive does not auto-distill and explicit distill records the write wi
   await f.done(threadId);
   await f.client.updateThread(threadId,{archived:true});
   expect((await f.client.listJobs()).filter(j=>j.kind==="memory.distill")).toHaveLength(0);
-  await f.client.distillThread(threadId);
-  await expect.poll(async () => {
-    const job = (await f.client.listJobs()).find(j=>j.kind==="memory.distill");
-    return {status:job?.status, lastError:job?.lastError};
-  }).toEqual({status:"completed",lastError:undefined});
-  const job = (await f.client.listJobs()).find(j=>j.kind==="memory.distill")!;
-  const memory = new MarkdownStore(f.dataDir,path.join(f.dataDir,"kb-sandbox"));
-  // v0.2.7.1: memory.distill converges to read-only (no background auto-write to local-distill or KB)
-  expect(memory.readOptional("本机沉淀/2026-11-29-t12345674.md")).toBeNull();
-  expect(fs.existsSync(path.join(f.dataDir,"kb-sandbox","沉淀"))).toBe(false);
-  expect(fs.existsSync(path.join(f.dataDir,"modules/memory/distill/2026-11-29-t12345674.md"))).toBe(false);
-  expect(jobAudits(f.dataDir,job.id)).toMatchObject([{caller:"legacy",capabilityId:"distill_thread",status:"ok"}]);
+  await expect(f.client.distillThread(threadId)).rejects.toMatchObject({ status: 410 });
+  expect((await f.client.listJobs()).filter(j=>j.kind==="memory.distill")).toHaveLength(0);
+  expect(fs.readdirSync(path.join(f.dataDir, "modules/memory/distill"))).toEqual([]);
 });
 
 it("F13: a restarted worker audits earlier commits plus resumed writes even if it fails partway", async () => {
@@ -228,12 +231,12 @@ it("F13: a restarted worker audits earlier commits plus resumed writes even if i
   const firstBatch = deferred(), finishFirst = deferred();
   let runs = 0;
   const writes: ReturnType<MarkdownStore["writeDoc"]>[] = [];
-  vi.spyOn(DailySummaryService.prototype,"runDailySummary").mockImplementation(async function(this: DailySummaryService) {
+  onOverviewRefresh(async store => {
     if (++runs === 1) {
-      writes.push(this.pipeline.store.writeDoc("first.md","first batch",info));
+      writes.push(store.writeDoc("first.md","first batch",info));
       firstBatch.release();
       await finishFirst.wait;
-    } else writes.push(this.pipeline.store.writeDoc("second.md","second batch",info));
+    } else writes.push(store.writeDoc("second.md","second batch",info));
     throw Error("fixture stopped after commit");
   });
   const f = await fixture({memoryJobWaitMs:10});

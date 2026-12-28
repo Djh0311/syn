@@ -158,11 +158,18 @@ function tryDecryptFactoryV2(filePath: string, buf: Buffer): Row | undefined {
   const keyPath = path.join(path.dirname(filePath), "auth.v2.key");
   if (!fs.existsSync(keyPath)) return undefined;
   try {
-    const keyRaw = fs.readFileSync(keyPath, "utf8").trim();
+    const keyRaw = readBoundedFile(keyPath).text.trim();
     const key = Buffer.from(keyRaw, "base64");
     if (key.length !== 32) return undefined;
     // Try base64 JSON envelope or iv(12)+tag(16)+ct / iv(12)+ct+tag layouts
     const text = buf.toString("utf8").trim();
+    const parts = text.split(":");
+    if (parts.length === 3 && parts.every((part) => /^[A-Za-z0-9+/]+={0,2}$/.test(part))) {
+      const [nonce, tag, data] = parts;
+      if (Buffer.from(nonce, "base64").length !== 16 || Buffer.from(tag, "base64").length !== 16) return undefined;
+      const parsed = JSON.parse(unsealGcm(key, { nonce, tag, data }, undefined, 16).toString("utf8"));
+      return isRow(parsed) ? parsed : undefined;
+    }
     const raw = /^[A-Za-z0-9+/=_-]+$/.test(text) ? Buffer.from(text, "base64") : buf;
     if (raw.length < 29) return undefined;
     const iv = raw.subarray(0, 12);
@@ -519,7 +526,7 @@ function parseCredentialPayload(
   const orgId = provider === "factory" ? publicAccountText(inner.orgId ?? raw.orgId) : undefined;
   const activeOrganizationId =
     provider === "factory"
-      ? publicAccountText(inner.activeOrganizationId ?? inner.organization_id ?? raw.activeOrganizationId ?? raw.organization_id)
+      ? publicAccountText(inner.activeOrganizationId ?? inner.active_organization_id ?? inner.organization_id ?? raw.active_organization_id ?? raw.activeOrganizationId ?? raw.organization_id)
       : undefined;
   const region = provider === "factory" ? publicAccountText(inner.region ?? raw.region) : undefined;
   const auth: Row = {

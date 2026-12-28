@@ -155,7 +155,6 @@ export interface SynDesktopApi {
   readClipboardFiles?: () => Promise<string[]>;
   stageTempFileCopy?: (opts: StageTempFileCopyOptions) => Promise<{ tempPath: string }>;
   trashLocalItem?: (localPath: string) => Promise<{ ok: boolean; error?: string }>;
-  flushUxSensor: (events: unknown[]) => Promise<{ written: number; rejected: number }>;
   reportRendererCrash: (payload: unknown) => Promise<void>;
   getTelemetryConfig: () => Promise<TelemetryConfig>;
   setTelemetryConfig: (patch: unknown) => Promise<{ config: TelemetryConfig; persisted: boolean }>;

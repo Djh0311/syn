@@ -12,12 +12,13 @@ const category = z.enum([
 export const GavelCategory = category;
 export type GavelCategory = z.infer<typeof GavelCategory>;
 export const GavelExecutionReceipt = z.object({
-  status: z.enum(["succeeded", "failed", "skipped_legacy"]),
+  status: z.enum(["running", "succeeded", "failed", "skipped_legacy"]),
   summary: z.string().optional(),
   error: z.string().optional(),
   errorCode: z.string().optional(),
   auditId: z.string().optional(),
   durationMs: z.number().int().nonnegative().optional(),
+  startedAt: z.string().optional(),
   executedAt: z.string(),
 });
 export type GavelExecutionReceipt = z.infer<typeof GavelExecutionReceipt>;
@@ -34,10 +35,14 @@ export const GavelTicket = z.object({
   status: z.enum(["pending", "confirmed", "rejected", "consumed", "expired"]),
   actor: z.string().optional(),
   reason: z.string().optional(),
+  originThreadId: z.string().optional(),
+  originNodeId: z.string().optional(),
+  originProjectId: z.string().optional(),
   hasFrozenCommand: z.boolean().optional(),
   execution: GavelExecutionReceipt.optional(),
 });
 export const GavelConfirmResponse = GavelTicket.extend({
+  asyncAccepted: z.boolean().optional(),
   executionData: z.unknown().optional(),
 });
 export type GavelConfirmResponse = z.infer<typeof GavelConfirmResponse>;

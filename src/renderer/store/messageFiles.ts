@@ -159,6 +159,16 @@ export interface OpenMessageFileTargetInput {
   shell?: MessageShellKind;
 }
 
+// Only in-app file clicks inherit the view. Direct openFilePreview requests keep their navigation contract.
+let botsViewActive = false;
+export function bindMessageFileView(view: string) {
+  botsViewActive = view === "bots";
+  return () => { botsViewActive = false; };
+}
+export function preserveFileClickSelection() {
+  return botsViewActive;
+}
+
 function detectWindowShell(): MessageShellKind {
   if (typeof window === "undefined" || typeof window.location?.search !== "string") return "main";
   return new URLSearchParams(window.location.search).get("window") === "spotlight" ? "spotlight" : "main";
@@ -191,7 +201,7 @@ export async function openMessageFileTarget(target: OpenMessageFileTargetInput):
     threadId: target.threadId,
     line: target.line,
     kbRelPath: target.kbRelPath,
-    preserveMainSelection: target.preserveMainSelection ?? shell === "bot_shortcut",
+    preserveMainSelection: target.preserveMainSelection ?? (shell === "bot_shortcut" || preserveFileClickSelection()),
   });
 }
 

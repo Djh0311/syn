@@ -493,7 +493,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       }
       let raw!: P.ProjectRecord;
       db.transaction(() => {
-        raw = db.createProject(machine.machineId, p.name, cwd);
+        raw = db.createProject(machine.machineId, p.name, cwd, false, p.workspaceGroupId);
         if (p.defaultPermissionMode) engine.meta.setProject(raw.projectId, p.defaultPermissionMode);
       });
       if (p.enableProjectAssistant === false && !raw.isSystem) {

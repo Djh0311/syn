@@ -175,6 +175,13 @@ const inside = (root: string, target: string) => {
   const rel = path.relative(root, target);
   return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
 };
+/** Stamp lexical provenance only. Opening still requires the normal access checks. */
+export function messageAbsolutePath(root?: string, relative = ""): string | undefined {
+  if (!root || !path.isAbsolute(root) || path.isAbsolute(relative) || relative.includes("\0")) return;
+  const absolute = path.resolve(root, relative);
+  return inside(root, absolute) && absolute.length <= 2048 ? absolute : undefined;
+}
+
 const fileError = (status: number, message: string, code: string) => Object.assign(httpError(status, message), { code });
 const sensitiveError = () => fileError(403, "出于安全考虑，不能访问凭据、内核数据目录或逃逸的符号链接", FILE_ERROR_CODES.SENSITIVE_PATH);
 const missingFs = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");

@@ -1,8 +1,6 @@
-import { createHash } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { inspectMigrationDiagnostics, type MigrationName } from "../../adapters/external-bridges/lennyMigrationBridge";
+import { getUnifiedConfigCacheStamp } from "../../infra/config/unifiedConfigStore";
 import { SingleflightSwrCache } from "../../infra/singleflight";
 import { readApiKeyProviderMetadataUnlocked } from "../../infra/gateway/credentialBundleOwner";
 import { parseApiKeyModelId, PURE_LABOR_POOL_PROVIDER_ID } from "../../shared/contracts/apiKeyProviders";
@@ -11,6 +9,7 @@ import { hasPrebakedEffortModelId } from "../../shared/modelIdentity";
 import { doctorOrigin } from "../../shared/remoteClient";
 import type { AcpEngine } from "../acpEngine";
 import { agyCatalogModels, describe, entries, lennyModels, type Entry } from "../acpEntries";
+import { cliAdapterStatus } from "../agent/cliAdapterLoader";
 import { applyDevinCatalogEfforts } from "../agent/modelCatalog";
 import { createCliAuthWatcher, type CliAuthWatcher, type DirectCliAuthEntryId } from "../agent/cliAuthWatch";
 import { applyEntryModelVisibility } from "../agent/opencodeAuth";
@@ -291,72 +290,6 @@ export function createGatewayDomain(deps: GatewayDomainDeps): GatewayDomain {
   }
   const gateway = options.gatewayService ?? control;
 
-  let lennyDriftAlert: { signature: string; names: MigrationName[] } | undefined;
-  function resolveLennyDriftNotifications(exceptKey?: string) {
-    for (const item of db
-      .notifications()
-      .filter((n) => !n.resolved && n.dedupKey?.startsWith("lenny.drift:") && n.dedupKey !== exceptKey)) {
-      const notification = db.updateNotification(item.notificationId, { resolved: true });
-      bus.emit({ type: "notification-resolved", notification });
-    }
-  }
-
-  async function checkLennyDrift() {
-    try {
-      if (deps.isClosing() || readOnly()) return;
-      const home = path.resolve(
-        control.selectorClosureOptions.userHome ?? process.env.HOME ?? os.homedir(),
-      );
-      const lennyRoot = path.resolve(
-        control.selectorClosureOptions.lennyDir ??
-          process.env.LENNY_HOME ??
-          path.join(home, ".local/share/lenny"),
-      );
-      if (!fs.existsSync(lennyRoot)) {
-        lennyDriftAlert = undefined;
-        return;
-      }
-      const diagnostics = await inspectMigrationDiagnostics({
-        home,
-        lennyRoot,
-        dataDir: path.resolve(dir),
-        backupRoot: path.resolve(dir, "modules", "migrations", "backups"),
-        platform: process.platform,
-      });
-      const watched = diagnostics.items.filter(
-        (item) => item.name === "pi_gateway_cutover" || item.name === "agy_native_refresh",
-      );
-      const drifted = watched.filter((item) => item.state === "drifted");
-      if (!drifted.length) {
-        const byName = new Map(watched.map((item) => [item.name, item]));
-        if (lennyDriftAlert?.names.every((name) => byName.get(name)?.state === "matched")) {
-          lennyDriftAlert = undefined;
-          resolveLennyDriftNotifications();
-        }
-        return;
-      }
-      const signature = drifted
-        .map((item) => item.name)
-        .sort()
-        .join("|");
-      if (lennyDriftAlert?.signature === signature) return;
-      lennyDriftAlert = { signature, names: drifted.map((item) => item.name) };
-      const signatureHash = createHash("sha256").update(signature).digest("hex").slice(0, 16);
-      const dedupKey = "lenny.drift:" + signatureHash;
-      resolveLennyDriftNotifications(dedupKey);
-      const driftedNames = drifted.map((item) => item.name).join("、");
-      if (deps.isClosing()) return;
-      notify({
-        dedupKey,
-        title: "Lenny 网关补丁已漂移",
-        message: `检测到 Lenny 同步覆盖了 Syn 网关补丁（${driftedNames}），本机 Lenny 可能报登录失效。请执行恢复补丁以切回 Syn 自建网关。`,
-        level: "error",
-      });
-    } catch (err) {
-      console.warn("checkLennyDrift 检查失败:", err);
-    }
-  }
-
   function isPureLaborCatalogModel(modelId: string, desc?: Pick<P.AcpModelDescriptor, "apiKeyGroup">): boolean {
     if (desc?.apiKeyGroup === "pure_labor") return true;
     const parsed = parseApiKeyModelId(modelId);
@@ -534,6 +467,7 @@ export function createGatewayDomain(deps: GatewayDomainDeps): GatewayDomain {
             : baseCached;
         if (cached.defaultModelId && !item.defaultModelId) item.defaultModelId = cached.defaultModelId;
         if (cached.version && !item.version) item.version = cached.version;
+        if (cached.updatedAt) item.probeCachedAt = cached.updatedAt;
         item.capabilitySource ??= "static_seed";
       }
     }
@@ -552,19 +486,32 @@ export function createGatewayDomain(deps: GatewayDomainDeps): GatewayDomain {
   hydrateCatalogDefaults(deps.getCatalog());
 
   const probing = new Map<string, Promise<P.AcpEntryDescriptor>>();
+  const probingKeys = new Map<string, string>();
   function probe(id: string) {
     if (readOnly()) return Promise.resolve(descriptors().find((e) => e.id === id)!);
-    const existing = probing.get(id);
-    if (existing) return existing;
     const current = deps.getCatalog();
     const snapshot = { ...entry(id) };
-    const job = deps
+    let adapterSha = "";
+    if (id === "factory" || id === "droid") {
+      try {
+        adapterSha = cliAdapterStatus(dir).manifest.providers.factory?.active?.sha256 ?? "";
+      } catch (err) {
+        console.warn("[gatewayDomain] 读取 Factory 适配器指纹失败:", err);
+      }
+    }
+    const probeKey = JSON.stringify([id, snapshot.command, snapshot.version ?? "", getUnifiedConfigCacheStamp(dir), adapterSha]);
+    if (probing.has(id) && probingKeys.get(id) === probeKey) return probing.get(id)!;
+    const job: Promise<P.AcpEntryDescriptor> = deps
       .getEngine()
       .probe(snapshot, dir)
       .then(async () => {
+        // Identity also guards against A → B → A while the first A is still running.
+        if (probingKeys.get(id) !== probeKey || probing.get(id) !== job)
+          return descriptors().find((e) => e.id === id) ?? describe(entry(id));
         if (current === deps.getCatalog() && !deps.isClosing()) {
           const backing = Array.from(deps.getCatalog().values()).find((e) => e.id === id)!;
           const probeOk = snapshot.probeSucceeded === true;
+          const nowIso = new Date().toISOString();
           Object.assign(backing, {
             ...(id === "lenny"
               ? {}
@@ -574,11 +521,12 @@ export function createGatewayDomain(deps: GatewayDomainDeps): GatewayDomain {
                     defaultModelId: snapshot.defaultModelId,
                     capabilities: snapshot.capabilities,
                   }
-                : backing.capabilitySource === "session_verified"
+                : snapshot.authState === "logged_out" && backing.capabilitySource === "session_verified"
                   ? { models: [], defaultModelId: undefined }
                   : {}),
             probeSucceeded: snapshot.probeSucceeded,
             probeError: snapshot.probeError,
+            probeCachedAt: probeOk ? nowIso : (snapshot.probeCachedAt ?? backing.probeCachedAt),
             capabilitySource:
               id === "lenny" && backing.managedCatalog
                 ? "gateway_snapshot"
@@ -599,7 +547,13 @@ export function createGatewayDomain(deps: GatewayDomainDeps): GatewayDomain {
         }
         return descriptors().find((e) => e.id === id) ?? describe(entry(id));
       })
-      .finally(() => probing.delete(id));
+      .finally(() => {
+        if (probing.get(id) === job) {
+          probing.delete(id);
+          probingKeys.delete(id);
+        }
+      });
+    probingKeys.set(id, probeKey);
     probing.set(id, job);
     return job;
   }
@@ -992,11 +946,6 @@ export function createGatewayDomain(deps: GatewayDomainDeps): GatewayDomain {
   function startBackgroundTasks(): void {
     cliAuthWatch.start();
     deps.getJobs().registerPeriodic({
-      id: "lenny.drift-watch",
-      intervalMs: 15 * 60 * 1000,
-      run: checkLennyDrift,
-    });
-    deps.getJobs().registerPeriodic({
       id: "gateway.agent-auto-updater",
       intervalMs: 15 * 60 * 1000,
       run: () => {
@@ -1004,11 +953,6 @@ export function createGatewayDomain(deps: GatewayDomainDeps): GatewayDomain {
         return agentUpdater.maybeRunScheduledCycle();
       },
     });
-    if (process.env.SYN_V2_DISABLE_AUTO_PROBE !== "1" && !process.env.VITEST) {
-      setTimeout(() => {
-        void checkLennyDrift();
-      }, 5000).unref();
-    }
 
     const claudeEntry = deps.getCatalog().get("claude");
     if (

@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
+import { assertAdapterWriter, cliAdapterStatus, writeCliAdapter } from "../src/kernel/agent/cliAdapterLoader";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1554,6 +1556,20 @@ describe("Wave 3B: Unified Config Layer, Backup Whitelist, Multi-Kernel Single-P
     });
     expect(primIndep4.status).toBe(200);
 
+    // C18: seed only the primary. The secondary must receive the bytes via its normal GET.
+    const writer = { dataDir: primaryDir, machineId: "wsl-primary", primaryWriterMachineId: "wsl-primary" };
+    const source = "export default { provider: 'factory' };";
+    const active = writeCliAdapter(writer, source);
+    expect(active.sha256).toBe(createHash("sha256").update(source).digest("hex"));
+    fs.writeFileSync(assertAdapterWriter(writer).file, JSON.stringify({ updatedAt: active.updatedAt,
+      primaryWriterMachineId: writer.machineId, providers: { factory: { active } } }));
+    const exported = await fetch(primaryFx.url + "/api/settings/unified-config?includeGlobalRules=true", {
+      headers: { authorization: "Bearer " + primaryToken },
+    });
+    expect(await exported.json()).toMatchObject({ cliAdapterBundle: {
+      manifest: { providers: { factory: { active } } }, files: { [active.file]: source },
+    } });
+    expect(cliAdapterStatus(secondaryDir).activeValid).toBeNull();
     const secGet4 = await fetch(`${secondaryFx.url}/api/settings/unified-config`, {
       headers: { authorization: `Bearer ${secondaryToken}` },
     });
@@ -1564,6 +1580,11 @@ describe("Wave 3B: Unified Config Layer, Backup Whitelist, Multi-Kernel Single-P
       local: { notes: Record<string, string> };
     };
     expect(secGet4Json.current.currentRev).toBe(4);
+    expect(secGet4Json).not.toHaveProperty("cliAdapterBundle");
+    expect(cliAdapterStatus(secondaryDir)).toMatchObject({
+      activeValid: true, manifest: { providers: { factory: { active } } },
+    });
+    expect(() => writeCliAdapter({ ...writer, dataDir: secondaryDir, machineId: "mac-secondary" }, source)).toThrow(/主写机/);
     expect(secGet4Json.globalRulesMd).toBe("# Primary Independent Rev 4\n");
     expect(readCommittedUnifiedConfig(secondaryDir).current?.currentRev).toBe(4);
     expect(secGet4Json.local.notes.keepLocal).toBe("untouched-mac");

@@ -282,37 +282,32 @@ function stripTopicClipMountPrefix(relPath: string): string {
     .replace(/^02-Topics\//i, "");
 }
 
-/** Shared SSOT filter: allow only designated clip/note files under `02-Topics` / `主题剪藏收件箱`. */
-export function isAllowedTopicClipRelPath(relPath: string): boolean {
-  const stripped = stripTopicClipMountPrefix(relPath);
-  if (!stripped || stripped === "情报雷达" || stripped.startsWith("情报雷达/")) return false;
-  const segments = stripped.split("/").filter(Boolean);
-  if (segments.length === 0) return false;
-  const base = segments.at(-1)!;
-  if (!/\.md$/i.test(base)) return false;
-  if (segments.length === 1) return DESIGNATED_TOPIC_CLIP_FILE_RE.test(base);
-  return DESIGNATED_TOPIC_CLIP_DIRS.has(segments[0]!);
+function isAllowedTopicClipMountTraversal(relative: string, includeAllTopicClips = true): boolean {
+  const segments = relative.normalize("NFC").replaceAll("\\", "/").split("/");
+  if (segments.some(part => !part || part.startsWith(".") || isIgnoredKbSegment(part) || /^assets$/i.test(part))
+    || segments[0] === "情报雷达") return false;
+  return includeAllTopicClips || DESIGNATED_TOPIC_CLIP_DIRS.has(segments[0])
+    || (segments.length === 1 && DESIGNATED_TOPIC_CLIP_FILE_RE.test(segments[0]));
 }
 
-function isAllowedTopicClipMountTraversal(relPath: string): boolean {
-  const stripped = stripTopicClipMountPrefix(relPath);
-  if (!stripped || stripped === "情报雷达" || stripped.startsWith("情报雷达/")) return false;
-  const segments = stripped.split("/").filter(Boolean);
-  if (segments.length === 0) return false;
-  const base = segments.at(-1)!;
-  if (/\.md$/i.test(base)) return isAllowedTopicClipRelPath(stripped);
-  return DESIGNATED_TOPIC_CLIP_DIRS.has(segments[0]!);
+/** Accept mount paths and paths relative to the Topics directory. */
+export function isAllowedTopicClipRelPath(relPath: string, includeAllTopicClips = true): boolean {
+  const relative = stripTopicClipMountPrefix(relPath);
+  return /\.md$/i.test(relative) && isAllowedTopicClipMountTraversal(relative, includeAllTopicClips);
 }
 
 /** Resolve a relative path under a KB root while rejecting symlinks, hardlinks, and escapes. */
-export function resolveChecked(root: string, rel: string): string {
+export function resolveChecked(root: string, rel: string, includeAllTopicClips?: boolean): string {
   const realRoot = fs.realpathSync(root);
   if (realRoot !== root) throw Error("KB root changed");
-  if (topicClipMountRoots.has(realRoot) && !isAllowedTopicClipMountTraversal(rel)) {
+  const topic = includeAllTopicClips !== undefined || topicClipMountRoots.has(realRoot);
+  const key = normalized(rel);
+  if (topic && (!isAllowedTopicClipMountTraversal(rel, includeAllTopicClips) ||
+      !isAllowedTopicClipMountTraversal(key, includeAllTopicClips))) {
     return path.join(realRoot, `.syn-clip-excluded-${randomUUID()}`);
   }
   let target = root;
-  for (const part of normalized(rel).split("/")) {
+  for (const part of key.split("/")) {
     target = path.join(target, part);
     const stat = fs.lstatSync(target, { throwIfNoEntry: false });
     if (
@@ -322,20 +317,21 @@ export function resolveChecked(root: string, rel: string): string {
         path.relative(root, fs.realpathSync(target)).split(path.sep)[0] === "..")
     )
       throw httpError(400, "Unsafe KB path");
+    if (topic && stat?.isFile() && !/\.md$/i.test(part)) throw httpError(400, "Invalid topic document");
   }
   return target;
 }
 
 /** Safely read a regular, single-link file under a verified KB root. */
-export function readCheckedFile(root: string, rel: string) {
-  const target = resolveChecked(root, rel);
+export function readCheckedFile(root: string, rel: string, includeAllTopicClips?: boolean) {
+  const target = resolveChecked(root, rel, includeAllTopicClips);
   const fd = fs.openSync(
     target,
     fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
   );
   try {
     const stat = fs.fstatSync(fd);
-    const current = fs.statSync(resolveChecked(root, rel));
+    const current = fs.statSync(resolveChecked(root, rel, includeAllTopicClips));
     if (!stat.isFile() || stat.nlink !== 1 || stat.ino !== current.ino || stat.dev !== current.dev)
       throw Error("KB file changed");
     return { content: fs.readFileSync(fd, "utf8"), stat };
@@ -349,12 +345,12 @@ export function safeDirectory(dir: string): boolean {
   return Boolean(fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() && fs.realpathSync(dir) === dir);
 }
 
-function hasClipFilesOrDir(topicsDir: string): boolean {
+function hasClipFilesOrDir(topicsDir: string, includeAllTopicClips = true): boolean {
   try {
     return fs.readdirSync(topicsDir, { withFileTypes: true }).some(
       (entry) =>
-        (entry.isFile() && isAllowedTopicClipRelPath(entry.name)) ||
-        (entry.isDirectory() && DESIGNATED_TOPIC_CLIP_DIRS.has(entry.name.normalize("NFC"))),
+        (entry.isFile() && isAllowedTopicClipRelPath(entry.name, includeAllTopicClips)) ||
+        (entry.isDirectory() && isAllowedTopicClipMountTraversal(entry.name, includeAllTopicClips)),
     );
   } catch (err) {
     console.warn("[markdownStorePaths] scan 02-Topics clips failed:", topicsDir, err);
@@ -363,7 +359,7 @@ function hasClipFilesOrDir(topicsDir: string): boolean {
 }
 
 /** Discover read-only radar and topic-clip mounts relative to the KB directory. */
-export function radarMounts(kbDir: string, configured?: string): ReadOnlyShelf[] {
+export function radarMounts(kbDir: string, configured?: string, opts?: { includeAllTopicClips?: boolean }): ReadOnlyShelf[] {
   const selected = process.env.SYN_V2_RADAR_DIR || configured;
   const dirs = selected ? [selected] : [path.resolve(kbDir, "../02-Topics/情报雷达")];
   const dir = dirs.map((d) => path.resolve(d)).find(safeDirectory);
@@ -376,7 +372,7 @@ export function radarMounts(kbDir: string, configured?: string): ReadOnlyShelf[]
     !topicsDir.startsWith(realKb + path.sep) &&
     !realKb.startsWith(topicsDir + path.sep) &&
     !fs.existsSync(path.join(realKb, TOPIC_CLIPS_MOUNT_PREFIX)) &&
-    hasClipFilesOrDir(topicsDir)
+    hasClipFilesOrDir(topicsDir, opts?.includeAllTopicClips)
   ) {
     topicClipMountRoots.add(fs.realpathSync(topicsDir));
     mounts.push({ dir: topicsDir, shelf: "主题剪藏", mountPrefix: TOPIC_CLIPS_MOUNT_PREFIX });

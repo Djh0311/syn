@@ -1,20 +1,12 @@
 import { OfficialAccountChoice, OfficialAccountQuery, OfficialAccountRemoveInput } from "../../shared/contracts/officialAccounts";
-import os from "node:os";
-import path from "node:path";
 import { z } from "zod";
-import {
-  applyMigrationsOrdered,
-  inspectMigrationDiagnostics,
-  reconcileInterruptedMigrations,
-} from "../../adapters/external-bridges/lennyMigrationBridge";
 import * as P from "../../shared/protocol";
-import { ALL_MIGRATION_IDS, type MigrationId } from "../../shared/migrations";
 import { readUpgradeState } from "../../shared/selfUpgrade";
 import { AuditStore } from "../auditStore";
 import type { CapabilityDefinition, CapabilityRegistry } from "../capabilityRegistry";
 import { isReadOnlyMachine } from "../config";
 import { httpError, type IndexDb } from "../db";
-import { clearDoctorCaches, runDoctorChecks } from "../doctor";
+import { runDoctorChecks } from "../doctor";
 import type { EventBus } from "../eventBus";
 import type { ModuleHost } from "../moduleHost";
 import { ModuleRegistry } from "../moduleRegistry";
@@ -70,17 +62,6 @@ export interface SystemDomain {
   upgradeHealth(): { activeVersion: string | null; upgradeStateError?: boolean };
   registerCapabilityCommands(): void;
   runDoctorFast(deps: Parameters<typeof runDoctorChecks>[0]): Promise<P.DoctorReport>;
-  alignMigrations(opts?: {
-    home?: string;
-    lennyDir?: string;
-    ids?: readonly MigrationId[];
-  }): Promise<{
-    ok: boolean;
-    requestedIds: MigrationId[];
-    appliedIds: MigrationId[];
-    skippedIds: MigrationId[];
-    diagnostics: Awaited<ReturnType<typeof inspectMigrationDiagnostics>>;
-  }>;
 }
 
 /**
@@ -270,49 +251,6 @@ export function createSystemDomain(deps: SystemDomainDeps): SystemDomain {
     }
   }
 
-  async function alignMigrations(opts?: { home?: string; lennyDir?: string; ids?: readonly MigrationId[] }) {
-    if (isReadOnlyMachine(dir)) {
-      throw httpError(403, "整机只读，无法执行迁移对齐");
-    }
-    if (opts?.ids && opts.ids.length === 0) {
-      throw httpError(400, "ids 不能为空");
-    }
-    const targetIds = opts?.ids?.length
-      ? ALL_MIGRATION_IDS.filter((id) => opts.ids!.includes(id))
-      : [...ALL_MIGRATION_IDS];
-    const resolvedHome = path.resolve(opts?.home ?? process.env.HOME ?? os.homedir());
-    const resolvedLennyRoot = path.resolve(
-      opts?.lennyDir ?? process.env.LENNY_HOME ?? path.join(resolvedHome, ".local/share/lenny"),
-    );
-    const resolvedBackupRoot = path.resolve(dir, "modules", "migrations", "backups");
-    const migCtx = {
-      home: resolvedHome,
-      lennyRoot: resolvedLennyRoot,
-      dataDir: path.resolve(dir),
-      backupRoot: resolvedBackupRoot,
-      platform: process.platform,
-    };
-    const before = await inspectMigrationDiagnostics(migCtx);
-    if (before.interrupted) {
-      await reconcileInterruptedMigrations(migCtx);
-    }
-    const applied = await applyMigrationsOrdered(migCtx, targetIds);
-    clearDoctorCaches();
-    const diagnostics = await inspectMigrationDiagnostics(migCtx);
-    const targetSet = new Set(targetIds);
-    return {
-      ok:
-        !diagnostics.interrupted &&
-        diagnostics.items
-          .filter((i) => targetSet.has(i.id))
-          .every((i) => i.state === "matched" || i.state === "not-applicable"),
-      requestedIds: applied.requestedIds,
-      appliedIds: applied.appliedIds,
-      skippedIds: applied.skippedIds,
-      diagnostics,
-    };
-  }
-
   return {
     settings,
     outbox,
@@ -337,6 +275,5 @@ export function createSystemDomain(deps: SystemDomainDeps): SystemDomain {
     upgradeHealth,
     registerCapabilityCommands,
     runDoctorFast: (doctorDeps) => runDoctorChecks(doctorDeps),
-    alignMigrations,
   };
 }

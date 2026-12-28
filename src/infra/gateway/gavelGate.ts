@@ -10,12 +10,13 @@ const category = z.enum(["spend_or_billing", "architecture_or_service_switch", "
 export type GavelCategory = z.infer<typeof category>;
 
 export const gavelExecutionReceiptSchema = z.object({
-  status: z.enum(["succeeded", "failed", "skipped_legacy"]),
+  status: z.enum(["running", "succeeded", "failed", "skipped_legacy"]),
   summary: z.string().optional(),
   error: z.string().optional(),
   errorCode: z.string().optional(),
   auditId: z.string().optional(),
   durationMs: z.number().int().nonnegative().optional(),
+  startedAt: z.string().optional(),
   executedAt: z.string(),
 });
 export type GavelExecutionReceipt = z.infer<typeof gavelExecutionReceiptSchema>;
@@ -32,6 +33,9 @@ const frozenInvocationSchema = z.object({
   originalTokenId: z.string(),
   targetNode: z.string().optional(),
   accountTarget: z.string().optional(),
+  originThreadId: z.string().optional(),
+  originNodeId: z.string().optional(),
+  originProjectId: z.string().optional(),
   method: z.string().optional(),
   urlPath: z.string().optional(),
   body: z.unknown().optional(),
@@ -51,6 +55,9 @@ export function digestFrozenInvocation(frozen: Omit<FrozenGavelInvocation, "froz
     argsDigest: frozen.argsDigest,
     originalCaller: frozen.originalCaller,
     originalTokenId: frozen.originalTokenId,
+    ...(frozen.originThreadId ? { originThreadId: frozen.originThreadId } : {}),
+    ...(frozen.originNodeId ? { originNodeId: frozen.originNodeId } : {}),
+    ...(frozen.originProjectId ? { originProjectId: frozen.originProjectId } : {}),
     targetNode: frozen.targetNode ?? null,
     accountTarget: frozen.accountTarget ?? null,
     method: frozen.method ?? null,
@@ -110,6 +117,9 @@ const storedTicketSchema = z.object({
   status: z.enum(["pending", "confirmed", "rejected", "consumed", "expired"]),
   actor: z.string().optional(),
   reason: z.string().optional(),
+  originThreadId: z.string().optional(),
+  originNodeId: z.string().optional(),
+  originProjectId: z.string().optional(),
   accountDeleteRedeemed: z.literal(true).optional(),
   frozenInvocation: frozenInvocationSchema.optional(),
   execution: gavelExecutionReceiptSchema.optional(),
@@ -216,14 +226,18 @@ export async function redeemConsumedAccountDeleteViaKernel(opts: {
 
 const DEFAULT_EXPIRED_TICKET_RETENTION_MS = 24 * 60 * 60_000;
 
+type TicketOrigin = Pick<FrozenGavelInvocation, "originThreadId" | "originNodeId" | "originProjectId">;
+
 export class GavelGate {
+  resolveOrigin?: () => TicketOrigin;
   private storage;
   private readOnly: boolean;
   private expiredRetentionMs: number;
+  private startupInterruptedTickets: GavelTicket[];
   constructor(
     dataDir = defaultGovernanceDataDir(),
     private ttlMs = 600_000,
-    opts?: { readOnly?: boolean; expiredRetentionMs?: number },
+    opts?: { readOnly?: boolean; expiredRetentionMs?: number; reconcileInterrupted?: boolean },
   ) {
     if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) throw Error("Invalid ticket TTL");
     const retention = opts?.expiredRetentionMs ?? DEFAULT_EXPIRED_TICKET_RETENTION_MS;
@@ -231,6 +245,26 @@ export class GavelGate {
     this.storage = createModuleStorage(dataDir, "governance");
     this.readOnly = opts?.readOnly === true;
     this.expiredRetentionMs = retention;
+    this.startupInterruptedTickets = opts?.reconcileInterrupted === true ? this.reconcileInterruptedExecutions() : [];
+  }
+  reconcileInterruptedExecutions(): GavelTicket[] {
+    if (this.readOnly) return [];
+    return this.transaction((rows) => {
+      const interrupted: GavelTicket[] = [];
+      for (const ticket of rows) {
+        if (ticket.execution?.status !== "running") continue;
+        ticket.execution = {
+          status: "failed", startedAt: ticket.execution.startedAt, executedAt: new Date().toISOString(),
+          errorCode: "KERNEL_RESTART_INTERRUPTED",
+          error: "内核重启导致后台执行中断，结果未知，请核对实际状态后按需重试",
+        };
+        interrupted.push(toPublicGavelTicket(ticket));
+      }
+      return interrupted;
+    });
+  }
+  drainStartupInterruptedTickets(): GavelTicket[] {
+    return this.startupInterruptedTickets.splice(0);
   }
   private transaction<T>(fn: (rows: StoredGavelTicket[]) => SyncOnlyResult<T>): T {
     return withGovernanceLock(this.storage, "gavel.json", () => {
@@ -244,8 +278,14 @@ export class GavelGate {
       try { return fn(rows); } finally { if (before !== JSON.stringify(rows)) this.storage.writeJson("gavel.json", rows); }
     });
   }
-  requestTicket(input: { capabilityId: string; category: GavelCategory; caller: string; summary: string; args: unknown; frozenInvocation?: FrozenGavelInvocation }) {
+  requestTicket(input: TicketOrigin & { capabilityId: string; category: GavelCategory; caller: string; summary: string; args: unknown; frozenInvocation?: FrozenGavelInvocation }) {
     const parsedFrozen = input.frozenInvocation ? frozenInvocationSchema.parse(structuredClone(input.frozenInvocation)) : undefined;
+    const current = this.resolveOrigin?.();
+    const origin = {
+      originThreadId: input.originThreadId ?? parsedFrozen?.originThreadId ?? current?.originThreadId,
+      originProjectId: input.originProjectId ?? parsedFrozen?.originProjectId ?? current?.originProjectId,
+      originNodeId: input.originNodeId ?? parsedFrozen?.originNodeId ?? current?.originNodeId,
+    };
     const createdAt = Date.now();
     const argsDigest = digestArgs(input.args);
     const sanitizedArgs = sanitizeGavelPayload(input.args);
@@ -265,6 +305,7 @@ export class GavelGate {
       }
       const sanitizedFrozen: Omit<FrozenGavelInvocation, "frozenIntegrityDigest"> = {
         ...parsedFrozen,
+        ...origin,
         args: sanitizedFrozenArgs,
         ...(sanitizedRawInput !== undefined ? { rawInput: sanitizedRawInput } : {}),
         ...(sanitizedBody !== undefined ? { body: sanitizedBody } : {}),
@@ -274,12 +315,13 @@ export class GavelGate {
     }
     const ticket = storedTicketSchema.parse({
       capabilityId: input.capabilityId, category: input.category, caller: input.caller,
-      frozenInvocation, id: randomUUID(), argsDigest,
+      ...origin, frozenInvocation, id: randomUUID(), argsDigest,
       argsPreview: redactSecrets(JSON.stringify(sanitizedArgs)).slice(0, 2048),
       summary: redactSecrets(input.summary), createdAt, expiresAt: createdAt + this.ttlMs, status: "pending",
     });
     return this.transaction((rows) => {
-      const pending = rows.find((t) => t.status === "pending" && t.caller === ticket.caller && t.capabilityId === ticket.capabilityId && t.category === ticket.category && t.argsDigest === ticket.argsDigest);
+      const pending = rows.find((t) => t.status === "pending" && t.caller === ticket.caller && t.capabilityId === ticket.capabilityId && t.category === ticket.category && t.argsDigest === ticket.argsDigest &&
+        t.originThreadId === ticket.originThreadId && t.originProjectId === ticket.originProjectId && t.originNodeId === ticket.originNodeId);
       if (pending) return toPublicGavelTicket(pending);
       rows.push(ticket);
       return toPublicGavelTicket(ticket);
@@ -392,6 +434,9 @@ export class GavelGate {
           (frozen.secretsRedacted === true || digest === frozen.argsDigest) &&
           frozen.capabilityId === ticket.capabilityId &&
           frozen.originalTokenId === ticket.caller &&
+          frozen.originThreadId === ticket.originThreadId &&
+          frozen.originProjectId === ticket.originProjectId &&
+          frozen.originNodeId === ticket.originNodeId &&
           integrityMatches &&
           httpBindingMatches;
       } catch {
@@ -412,6 +457,8 @@ export class GavelGate {
       }
       ticket.status = "consumed";
       ticket.actor = actor;
+      const nowIso = new Date().toISOString();
+      ticket.execution = { status: "running", summary: "后台执行中…", startedAt: nowIso, executedAt: nowIso };
       return { mode: "execute", ticket: toPublicGavelTicket(ticket), frozen: structuredClone(frozen) };
     });
   }
@@ -427,7 +474,7 @@ export class GavelGate {
       const ticket = rows.find((row) => row.id === id);
       if (!ticket || ticket.status !== "consumed")
         throw Object.assign(Error("确认单未被消费，无法记录执行结果"), { status: 409, statusCode: 409, code: "GAVEL_INVALID" });
-      ticket.execution = safe;
+      ticket.execution = { ...safe, startedAt: ticket.execution?.startedAt ?? safe.startedAt };
       return toPublicGavelTicket(ticket);
     });
   }

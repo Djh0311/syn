@@ -26,6 +26,7 @@ export interface FloatingThreadInfo {
   totalNodeCount?: number;
   nodeId?: string;
   threadId?: string;
+  isBotThread?: boolean;
   entryId?: string;
   threadStatus?: string;
   currentAccount?: string | null;
@@ -173,7 +174,11 @@ export function FloatingActionCard({
     .join(" · ");
   const botSummary = panel?.botRunning ? "总控助理运行中" : "总控助理快捷对话";
   const projectSummary = threadInfo?.projectName ? `${threadInfo.projectName} · 阶段、验收与待办` : "项目阶段、验收与后续清单";
-  const subagentSummary = subagentCount > 0 ? `当前对话 ${subagentCount} 个子代理` : "收纳与派生 AI 子对话";
+  const subagentSummary = subagentCount > 0
+    ? (threadInfo?.isBotThread
+      ? `直属 ${subagentCount} 个子代理（含运行/报错兜底）`
+      : `当前子树 ${subagentCount} 个未归档子代理`)
+    : (threadInfo?.isBotThread ? "查看直属派出的子代理" : "收纳与派生 AI 子对话");
   const browserSummary = "多 Space 隔离 · 一键接管";
 
   const descriptions: Record<FloatingPanelMode, string> = {

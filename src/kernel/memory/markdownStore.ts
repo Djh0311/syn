@@ -1,3 +1,4 @@
+import { loadKnowledgeRecallConfig } from "./kbRecallPolicy";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -29,16 +30,10 @@ import {
 import { KbMirrorCoordinator } from "./kbMirror";
 import { KbPrimaryClient, KbPrimaryError } from "./kbPrimary";
 import {
-  DEPRECATED_LEDGER_DOC,
-  DEPRECATED_LEDGER_MESSAGE,
-  KB_HISTORY_FILE,
-  KB_HISTORY_RETENTION_LIMIT,
-  KB_META_DIR,
-  KB_PROFILE_DOC,
-  LOCAL_DAILY_SUMMARY_FALLBACK_MOUNT,
-  LOCAL_DAILY_SUMMARY_MOUNT,
-  LOCAL_DISTILL_FALLBACK_MOUNT,
-  LOCAL_DISTILL_MOUNT,
+  DEPRECATED_LEDGER_DOC, DEPRECATED_LEDGER_MESSAGE, KB_HISTORY_FILE, KB_HISTORY_RETENTION_LIMIT,
+  KB_META_DIR, KB_PROFILE_DOC,
+  LOCAL_DAILY_SUMMARY_FALLBACK_MOUNT, LOCAL_DAILY_SUMMARY_MOUNT,
+  LOCAL_DISTILL_FALLBACK_MOUNT, LOCAL_DISTILL_MOUNT,
   KbReadOnlyError,
   READ_ONLY_KB_MESSAGE,
   assertBusinessDocsCleanOfSecrets,
@@ -46,7 +41,7 @@ import {
   diff,
   ensurePrivateMemorySubdir,
   hashContent,
-  isIgnoredKbSegment,
+  isIgnoredKbSegment, isAllowedTopicClipRelPath, TOPIC_CLIPS_MOUNT_PREFIX,
   isInternalKbMetaPath,
   jobWriteSchema,
   kbVersions,
@@ -59,13 +54,8 @@ import {
   shelfOf,
   writePrivateMemoryDoc,
   writePrivateMemoryJson,
-  type ChangeInfo,
-  type FileEdit,
-  type KbStorageMode,
-  type Mutation,
-  type ReadOnlyShelf,
-  type StoreTxState,
-  type VersionFile,
+  type ChangeInfo, type FileEdit, type KbStorageMode, type Mutation, type ReadOnlyShelf,
+  type StoreTxState, type VersionFile,
 } from "./markdownStorePaths";
 import {
   buildStartupContextPayload,
@@ -75,10 +65,8 @@ import {
   listDistilledCapabilitiesFromDocs,
   listGitHistoryFromKb,
   listPendingDistillItemsFromDocs,
-  searchKbDocuments,
-  type DistillDocCache,
-  type GitHistoryCache,
-  type KbQueryHost,
+  searchKbDocuments, rebuildKbSearchIndex, warmKbSearchIndex,
+  type KbDocumentSearchOptions, type DistillDocCache, type GitHistoryCache, type KbQueryHost,
 } from "./markdownStoreQueries";
 import {
   buildPrimaryStatusProjectionFromOutcome,
@@ -88,9 +76,7 @@ import {
   recoverLocalJournal,
   recoverPrimaryJournal,
   revertStoreChange,
-  type MutationHost,
-  type PrimaryOutcome,
-  type PrimarySyncHost,
+  type MutationHost, type PrimaryOutcome, type PrimarySyncHost,
 } from "./markdownStoreSync";
 import {
   DailyState,
@@ -98,13 +84,8 @@ import {
   MemoryChange,
   MemoryChangeDetail,
   ThreadContextState,
-  type KbEntry,
-  type KbPrimaryConfig,
-  type KbSearchHit,
-  type KbSyncPublishResult,
-  type KbSyncStatus,
-  type KbWriteMode,
-  type StartupContextPayload,
+  type KbEntry, type KbPrimaryConfig, type KbSearchHit, type KbSyncPublishResult, type KbSyncStatus,
+  type KbWriteMode, type StartupContextPayload,
 } from "../../shared/protocol";
 import { DEFAULT_OPENING_DOCS } from "../../shared/openingDocsDefaults";
 import { resolveConfiguredOrDefaultKbDir, seedDefaultLocalKbTemplates } from "./defaultKbBootstrap";
@@ -138,6 +119,8 @@ export {
 /** File-backed Markdown knowledge base store with primary/local/read-only modes and git history support. */
 export class MarkdownStore {
   readonly kbDir: string;
+  private includeAllTopicClips: boolean;
+  private readonly discoverTopics: boolean;
   private readonly mounts: ReadOnlyShelf[];
   private readonly startupMissingMounts: ReadOnlyShelf[] = [];
   readonly snapshotDataDir: string;
@@ -193,6 +176,8 @@ export class MarkdownStore {
     this.failSafeSettingsIssue = !hasExplicitKbDir && settingsIssue ? settingsIssue : null;
     const kbDir = resolveConfiguredOrDefaultKbDir(dataDir, kbDirArg);
     this.snapshotDataDir = snapshotDataDir;
+    this.discoverTopics = !extraReadOnlyShelves;
+    this.includeAllTopicClips = loadKnowledgeRecallConfig(snapshotDataDir).includeAllTopicClips;
     this.explicitWriteMode = kbWriteMode;
     if (fs.lstatSync(kbDir, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error("Unsafe KB root");
     if (!fs.existsSync(kbDir)) {
@@ -236,8 +221,8 @@ export class MarkdownStore {
 
     const configuredRadarDir = process.env.SYN_V2_RADAR_DIR || runtimeSettings.radarDir;
     const configuredMounts =
-      extraReadOnlyShelves ?? radarMounts(this.kbDir, runtimeSettings.radarDir);
-    if (!extraReadOnlyShelves && configuredRadarDir && configuredMounts.length === 0) {
+      extraReadOnlyShelves ?? radarMounts(this.kbDir, runtimeSettings.radarDir, { includeAllTopicClips: this.includeAllTopicClips });
+    if (!extraReadOnlyShelves && configuredRadarDir && !configuredMounts.some(m => m.mountPrefix === "情报雷达收件箱")) {
       this.startupMissingMounts.push({
         dir: path.resolve(configuredRadarDir),
         shelf: "情报雷达",
@@ -355,7 +340,15 @@ export class MarkdownStore {
     };
   }
 
+  private refreshTopicMount() {
+    this.includeAllTopicClips = loadKnowledgeRecallConfig(this.snapshotDataDir).includeAllTopicClips;
+    if (!this.discoverTopics || this.mounts.some(m => m.mountPrefix === TOPIC_CLIPS_MOUNT_PREFIX)) return;
+    const topic = radarMounts(this.kbDir, undefined, { includeAllTopicClips: this.includeAllTopicClips })
+      .find(m => m.mountPrefix === TOPIC_CLIPS_MOUNT_PREFIX);
+    if (topic) this.mounts.push(topic);
+  }
   private queryHost(): KbQueryHost {
+    this.refreshTopicMount();
     const self = this;
     return {
       kbDir: this.kbDir,
@@ -526,14 +519,14 @@ export class MarkdownStore {
   }
 
   private resolve(rel: string) {
-    const { root, key } = this.location(rel);
+    const { root, key, mount } = this.location(rel);
     if (!key && fs.realpathSync(root) === root) return root;
-    return resolveChecked(root, key);
+    return resolveChecked(root, key, mount?.mountPrefix === TOPIC_CLIPS_MOUNT_PREFIX ? this.includeAllTopicClips : undefined);
   }
 
   private readChecked(rel: string) {
-    const { root, key } = this.location(rel);
-    return readCheckedFile(root, key);
+    const { root, key, mount } = this.location(rel);
+    return readCheckedFile(root, key, mount?.mountPrefix === TOPIC_CLIPS_MOUNT_PREFIX ? this.includeAllTopicClips : undefined);
   }
 
   private getStoreTx(create = false): StoreTxState | undefined {
@@ -819,6 +812,8 @@ export class MarkdownStore {
         if (isIgnoredKbSegment(e.name) || e.isSymbolicLink()) continue;
         const key = prefix ? prefix + "/" + e.name : e.name;
         if (!prefix && this.mounts.some((m) => m.mountPrefix === key)) continue;
+        if (e.isFile() && key.startsWith(TOPIC_CLIPS_MOUNT_PREFIX + "/") &&
+          !isAllowedTopicClipRelPath(key, this.includeAllTopicClips)) continue;
         if (e.isDirectory()) walk(key);
         else if (e.isFile() && include(key) && /\.md$/i.test(key)) {
           try {
@@ -835,6 +830,7 @@ export class MarkdownStore {
   }
 
   listShelves(include: (path: string) => boolean = () => true, skipUnreadable = false) {
+    this.refreshTopicMount();
     const groups = new Map<string, KbEntry[]>();
     this.walkDocs(
       (key) => {
@@ -863,8 +859,25 @@ export class MarkdownStore {
     })).sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name, "zh"));
   }
 
-  searchKb(query: string, limit = 30): KbSearchHit[] {
-    return searchKbDocuments(this.queryHost(), query, limit);
+  rebuildSearchIndex() { return rebuildKbSearchIndex(this.queryHost()); }
+
+  private searchWarmupScheduled = false;
+
+  scheduleSearchIndexWarmup(): void {
+    if (this.searchWarmupScheduled) return;
+    this.searchWarmupScheduled = true;
+    setTimeout(() => {
+      try {
+        warmKbSearchIndex(this.queryHost());
+      } catch {
+        // A manual search will retry the incremental sync and can fall back to walking the KB.
+        this.searchWarmupScheduled = false;
+      }
+    }, 1500).unref?.();
+  }
+
+  searchKb(query: string, limit?: number, opts?: KbDocumentSearchOptions): KbSearchHit[] {
+    return searchKbDocuments(this.queryHost(), query, limit, opts);
   }
 
   getStartupContext(): StartupContextPayload {

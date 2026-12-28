@@ -149,8 +149,8 @@ describe("v0.3.4 W-1 SubagentPanel & /new reset UI", () => {
 
     // Historical rolled-over bot's active subagent is still visible under current bot thread!
     expect(collectSubagentChildren(botCur, allThreads, projects).map((t) => t.threadId)).toEqual(["t-sub-old"]);
-    // Viewing the subagent resolves root back to current active bot thread t-bot-2
-    expect(resolveSubagentRootThread(childFromOldWindow, allThreads, projects)?.threadId).toBe("t-bot-2");
+    // The supervisor owns its own subtree, even when surfaced from an older bot window.
+    expect(resolveSubagentRootThread(childFromOldWindow, allThreads, projects)?.threadId).toBe("t-sub-old");
 
     localStorage.setItem("syn-ui:subagent-target-project:local", "p-work-b");
     const createSpy = vi.spyOn(workbench, "createThread").mockResolvedValue(

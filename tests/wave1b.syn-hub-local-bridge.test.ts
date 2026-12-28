@@ -323,8 +323,8 @@ describe("Wave 1B: syn-local stateless capability bridge, P0-2 high-risk annotat
       });
       expect(blockedLocalWrite.ok).toBe(false);
 
-      // v0.3.14：旧 14 项 → 新 16 项，增加苦力派生与线程等待。
-      expect(CORE_MCP_TOOL_NAMES).toHaveLength(16);
+      expect(CORE_MCP_TOOL_NAMES).toContain("record_project_fact");
+      expect(CORE_MCP_TOOL_NAMES).toHaveLength(17);
       expect(CORE_MCP_TOOL_NAMES).toContain("spawn_subagent");
       expect(CORE_MCP_TOOL_NAMES).toContain("wait_threads");
       expect(CORE_MCP_TOOL_NAMES).toContain("invoke_capability");

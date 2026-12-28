@@ -1,3 +1,4 @@
+import { getKbRecallStatus, recordProactiveClipRecall } from "../memory/kbRecallPolicy";
 import { reconcileInterruptedQueues } from "../agent/queueJournal";
 import { isReadOnlyToolKind } from "../agent/types";
 import { hasPureLaborWorkspace } from "../agent/pureLaborReviewStore";
@@ -305,6 +306,23 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
       const initial = readLegacyThreadContextSafe(memory, threadId)?.workflowIds;
       if (!initial?.length || store.read(threadId).some((item) => item.type === "user")) return [];
       return workflows.resolveWorkflowsForPrompt(initial, scope);
+    },
+    recallOpeningKnowledge({ query, projectName }) {
+      const memory = deps.getMemory();
+      if (!memory || !healthy("memory")) return null;
+      const compact = query.replace(/[\s\p{P}\p{S}]/gu, "");
+      if (Array.from(compact).length < 6 || /^(?:你好|您好|在吗|在不在|hello|hi|hey|ok|早上好|晚上好|谢谢)+$/i.test(compact)) return null;
+      // A project match can strengthen a prompt match, but cannot trigger recall by itself.
+      if (!process.env.VITEST && process.env.NODE_ENV !== "test") memory.scheduleSearchIndexWarmup?.();
+      const status = getKbRecallStatus(dir);
+      const hits = memory.searchKb(query.trim().slice(0, 160), status.maxTotalHits, {
+        minScore: 25, opening: { projectName: projectName?.trim().slice(0, 48) }, skipIfIndexCold: true,
+      }).filter(hit => status.proactiveEnabled || (!hit.untrustedReference && hit.recallTier === "personal_note"));
+      if (!hits.length) return null;
+      const clips = hits.filter(h => h.untrustedReference).map(h => h.relPath);
+      if (clips.length) recordProactiveClipRecall(dir, "opening", clips);
+      return ["[相关知识库定位提示，仅作参考]", ...hits.map(h => h.untrustedReference
+        ? `- ${h.recallTier}\n${h.snippet}` : `- ${h.recallTier} | ${h.relPath} | ${h.title.slice(0, 80)} | ${h.snippet}`)].join("\n");
     },
     resolveOpeningDocs(thread) {
       const memory = deps.getMemory();

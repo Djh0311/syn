@@ -41,6 +41,8 @@ import {
 } from "../../shared/contracts/rooms";
 import { buildQuotedDiscussionPrompt } from "./roomQuoteBuilder";
 import {
+  buildSeatHistory,
+  serializeRoomTask,
   buildJudgePrompt,
   buildLightweightHistoryContext,
   buildSeatPromptText,
@@ -147,9 +149,9 @@ export class RoomRunner {
   private readonly roundStates = new Map<string, RoomRoundState>();
   private readonly latestRoundIdByRoom = new Map<string, string>();
   private readonly activeStreamsByRoom = new Map<string, Map<string, InternalRoomStreamState>>();
-  private readonly memberQueues = new Map<string, Promise<unknown>>();
-  private readonly stewardQueues = new Map<string, Promise<unknown>>();
-  private readonly roundCompletionQueues = new Map<string, Promise<unknown>>();
+  private readonly memberQueues = new Map<string, Promise<void>>();
+  private readonly stewardQueues = new Map<string, Promise<void>>();
+  private readonly roundCompletionQueues = new Map<string, Promise<void>>();
   private readonly activeSeats = new Map<string, ActiveSeatController>();
   private readonly roundTrackers = new Map<string, RoundDispatchTracker>();
   private readonly machineId: string;
@@ -294,16 +296,8 @@ export class RoomRunner {
   private seatKey(roomId: string, roundId: string, memberId: string): string { return `${roomId}::${roundId}::${memberId}`; }
   private trackerKey(roomId: string, roundId: string): string { return `${roomId}::${roundId}`; }
 
-  private enqueueMemberTurn<T>(roomId: string, memberId: string, fn: () => Promise<T>): Promise<T> {
-    const key = `${roomId}::${memberId}`;
-    const prev = this.memberQueues.get(key) ?? Promise.resolve();
-    const next = prev.then(fn, fn);
-    const cleanup = next.then(
-      () => { if (this.memberQueues.get(key) === cleanup) this.memberQueues.delete(key); },
-      () => { if (this.memberQueues.get(key) === cleanup) this.memberQueues.delete(key); },
-    );
-    this.memberQueues.set(key, cleanup);
-    return next;
+  private enqueueMemberTurn<T>(roomId: string, memberId: string, fn: () => Promise<T>) {
+    return serializeRoomTask(this.memberQueues, JSON.stringify([roomId, memberId]), fn);
   }
 
   private transitionRound(roomId: string, event: RoomRoundEvent) {
@@ -352,6 +346,9 @@ export class RoomRunner {
   private registerRoundStreams(roomId: string, roundId: string, kind: ActiveRoomStreamingKind, members: readonly RoomMember[], masked: boolean) {
     let roomMap = this.activeStreamsByRoom.get(roomId);
     if (!roomMap) { roomMap = new Map(); this.activeStreamsByRoom.set(roomId, roomMap); }
+    if (members.some(member => roomMap.has(`${roundId}::${member.memberId}`))) {
+      throw httpError(409, "本轮该席位仍在作答");
+    }
     const created = new Map<string, InternalRoomStreamState>();
     const startedAt = new Date().toISOString();
     for (const member of members) {
@@ -437,7 +434,7 @@ export class RoomRunner {
     const stagedBlockedIds = this.collectStagedMessageIds(p.meta);
     const eligibleMsgs = p.room.messages.filter((m) => {
       if (p.maxSeqLimit !== undefined && (m.seq ?? 0) > p.maxSeqLimit) return false;
-      if (m.roundId === p.roundId) return false;
+      if (m.roundId === p.roundId || stagedBlockedIds.has(m.messageId)) return false;
       if (unrevealedSet.has(m.roundId) && m.kind !== "user") return false;
       return true;
     });
@@ -446,7 +443,9 @@ export class RoomRunner {
       userPrompt: p.userPrompt, quotedMessageIds: p.quotedMessageIds, quotedRoundId: p.quotedRoundId, blockedMessageIds: stagedBlockedIds,
     });
     const deltaMsgs = eligibleMsgs.filter((m) => (m.seq ?? 0) > p.effectiveLastSeenSeq);
-    const historyContext = buildLightweightHistoryContext(deltaMsgs, ROOM_MENTION_CONTEXT_BUDGET_CHARS);
+    const historyContext = p.effectiveLastSeenSeq > 0
+      ? buildLightweightHistoryContext(deltaMsgs, ROOM_MENTION_CONTEXT_BUDGET_CHARS)
+      : buildSeatHistory(deltaMsgs);
     const prompt = buildSeatPromptText({
       room: p.room, member: p.member, mode: p.mode, historyContext, isIncremental: p.effectiveLastSeenSeq > 0,
       userPromptOrQuoted: quoted.promptText, hasQuotes: quoted.hasQuotes,
@@ -499,7 +498,8 @@ export class RoomRunner {
         seatCtrl.subThreadId = ensured.thread.threadId;
         if (signal.aborted) return;
 
-        const effectiveLastSeenSeq = ensured.recreated ? 0 : (binding?.lastSeenSeq ?? 0);
+        const freshSeat = ensured.recreated || binding?.activeThreadId !== ensured.thread.threadId;
+        const effectiveLastSeenSeq = freshSeat ? 0 : binding.lastSeenSeq;
         let promptText = p.fixedPrompt;
         let maxSeqIncluded = Math.max(effectiveLastSeenSeq, p.userMsgSeq ?? 0);
         if (promptText === undefined) {
@@ -509,6 +509,12 @@ export class RoomRunner {
           });
           promptText = built.prompt;
           maxSeqIncluded = built.maxSeqIncluded;
+        }
+
+        if (p.fixedPrompt && freshSeat && p.kind === "judge_summary") {
+          const history = buildSeatHistory(room.messages.filter(m =>
+            m.roundId !== p.roundId && !meta.unrevealedRoundIds.includes(m.roundId)));
+          if (history) promptText = history + "\n\n" + promptText;
         }
 
         const ledger: RoomLedgerTag = {
@@ -523,13 +529,20 @@ export class RoomRunner {
         });
         const nextThreadId = outcome.rolledOverToThreadId ?? outcome.threadId;
         const previousThreadId = ensured.previousThreadId ?? (outcome.rolledOverToThreadId ? outcome.threadId : binding?.previousThreadId ?? null);
-        await this.roomService.upsertSubchannelBinding(p.roomId, {
-          memberId: liveMember.memberId, botId: liveMember.botId ?? null, entryId: liveMember.entryId,
-          modelId: liveMember.modelId ?? null, effort: liveMember.effort ?? null, accountOverride: liveMember.accountOverride ?? null,
-          activeThreadId: nextThreadId, previousThreadId, lastSeenSeq: outcome.ok ? maxSeqIncluded : effectiveLastSeenSeq, updatedAt: new Date().toISOString(),
-        });
-        if (liveMember.memberId !== STEWARD_MEMBER_ID && outcome.account !== undefined) {
-          await this.roomService.updateMemberAccountState(p.roomId, liveMember.memberId, { lastAccount: outcome.account });
+        const seenSeq = outcome.ok && outcome.content.trim() && !signal.aborted ? maxSeqIncluded : effectiveLastSeenSeq;
+        try {
+          await this.roomService.upsertSubchannelBinding(p.roomId, {
+            memberId: liveMember.memberId, botId: liveMember.botId ?? null, entryId: liveMember.entryId,
+            modelId: liveMember.modelId ?? null, effort: liveMember.effort ?? null, accountOverride: liveMember.accountOverride ?? null,
+            activeThreadId: nextThreadId, previousThreadId, lastSeenSeq: outcome.rolledOverToThreadId ? 0 : seenSeq,
+            updatedAt: new Date().toISOString(),
+          });
+          if (liveMember.memberId !== STEWARD_MEMBER_ID && outcome.account !== undefined) {
+            await this.roomService.updateMemberAccountState(p.roomId, liveMember.memberId, { lastAccount: outcome.account });
+          }
+        } catch (error) {
+          // A metadata failure must not replace a completed answer with an error.
+          console.warn("[RoomRunner] seat metadata update failed:", error);
         }
       });
     } catch (err) {
@@ -576,28 +589,12 @@ export class RoomRunner {
     };
   }
 
-  private enqueueStewardSynthesis<T>(roomId: string, roundId: string, fn: () => Promise<T>): Promise<T> {
-    const key = this.trackerKey(roomId, roundId);
-    const prev = this.stewardQueues.get(key) ?? Promise.resolve();
-    const next = prev.then(fn, fn);
-    const cleanup = next.then(
-      () => { if (this.stewardQueues.get(key) === cleanup) this.stewardQueues.delete(key); },
-      () => { if (this.stewardQueues.get(key) === cleanup) this.stewardQueues.delete(key); },
-    );
-    this.stewardQueues.set(key, cleanup);
-    return next;
+  private enqueueStewardSynthesis<T>(roomId: string, roundId: string, fn: () => Promise<T>) {
+    return serializeRoomTask(this.stewardQueues, this.trackerKey(roomId, roundId), fn);
   }
 
-  private async withRoundCompletionLock<T>(roomId: string, roundId: string, fn: () => Promise<T>): Promise<T> {
-    const key = this.trackerKey(roomId, roundId);
-    const prev = this.roundCompletionQueues.get(key) ?? Promise.resolve();
-    const run = prev.catch(() => undefined).then(fn);
-    const tail = run.then(() => undefined, () => undefined);
-    this.roundCompletionQueues.set(key, tail);
-    tail.finally(() => {
-      if (this.roundCompletionQueues.get(key) === tail) this.roundCompletionQueues.delete(key);
-    });
-    return run;
+  private withRoundCompletionLock<T>(roomId: string, roundId: string, fn: () => Promise<T>) {
+    return serializeRoomTask(this.roundCompletionQueues, this.trackerKey(roomId, roundId), fn);
   }
 
   private async handleSeatCompletion(p: {
@@ -761,7 +758,9 @@ export class RoomRunner {
       status: "ok", createdAt: new Date().toISOString(),
     };
     const { room: roomWithUser, appended } = await this.roomService.appendMessages(
-      p.roomId, [userMsg], p.mode === "blind" ? { unrevealedRoundId: roundId } : undefined,
+      p.roomId,
+      [userMsg],
+      { ...(p.mode === "blind" ? { unrevealedRoundId: roundId } : {}), requireNotArchived: true },
     );
     const persistedUserMsg = appended[0] ?? userMsg;
     const streams = this.registerRoundStreams(p.roomId, roundId, p.kind, participants, p.mode === "blind");
@@ -783,7 +782,7 @@ export class RoomRunner {
             const stream = streams.get(member.memberId)!;
             const rawReply = await this.runSeatSubchannelTurn({
               roomId: p.roomId, roundId, mode: p.mode, kind: p.kind, member, stream, fallbackError: p.fallbackError,
-              messageId: stream.attemptId, retryRelation: "initial", userPrompt: p.promptText, userMsgSeq: persistedUserMsg.seq,
+              messageId: stream.attemptId, retryRelation: "initial", userPrompt: p.promptText, userMsgSeq: persistedUserMsg.seq, maxSeqLimit: persistedUserMsg.seq,
               quotedMessageIds: p.quotedMessageIds, quotedRoundId: p.quotedRoundId,
             });
             return this.handleSeatCompletion({
@@ -1079,21 +1078,18 @@ export class RoomRunner {
       if (!answers.length && !opts.allowEmpty) throw httpError(404, "该轮没有可汇总的有效回答");
 
       const roundUserMsg = roundMsgs.find((m) => m.kind === "user");
-      const userQuestion = opts.extraPrompt?.trim() || (roundUserMsg?.content ?? "");
+      const userQuestion = roundUserMsg?.content ?? opts.extraPrompt?.trim() ?? "";
       const mode: RoomMode = roundUserMsg?.mode ?? "blind";
       const existingSteward = roundMsgs.findLast((m) => m.kind === "steward_summary");
       const mergedLateSeats = [...new Set([...(existingSteward?.steward?.lateUpdatedFromSeats ?? []), ...(opts.lateUpdatedFromSeats ?? [])])];
       const host = resolveStewardHostMember(room, opts.stewardMemberId);
       const meta = this.roomService.getRoomMeta(roomId);
-      const referencedContext =
-        answers.length === 0
-          ? buildStewardReferencedContext({
-              room, unrevealedRoundIds: meta.unrevealedRoundIds, stagedMessageIds: this.collectStagedMessageIds(meta),
-              roundId: opts.roundId, userQuestion,
-              quotedMessageIds: opts.quotedMessageIds ?? roundUserMsg?.quotedMessageIds,
-              quotedRoundId: opts.quotedRoundId ?? roundUserMsg?.quotedRoundId,
-            })
-          : undefined;
+      const referencedContext = buildStewardReferencedContext({
+        room, unrevealedRoundIds: meta.unrevealedRoundIds, stagedMessageIds: this.collectStagedMessageIds(meta),
+        roundId: opts.roundId, userQuestion,
+        quotedMessageIds: opts.quotedMessageIds ?? roundUserMsg?.quotedMessageIds,
+        quotedRoundId: opts.quotedRoundId ?? roundUserMsg?.quotedRoundId,
+      });
       const stewardPrompt = buildStewardSynthesisPrompt({
         room, roundId: opts.roundId, userQuestion, answers, partial: opts.partial,
         lateUpdatedFromSeats: opts.lateUpdatedFromSeats, extraPrompt: opts.extraPrompt, referencedContext,

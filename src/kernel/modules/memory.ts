@@ -1,3 +1,7 @@
+import { listReworkEvolution, recordReworkOccurrence, recordTaskOpportunity } from "../evolution/reworkEvolution";
+import { getKbRecallStatus, recordKbArtifactCitation, recordProactiveClipRecall } from "../memory/kbRecallPolicy";
+import { KbArtifactCitationEventSchema, KbProactiveRecallEventSchema } from "../../shared/contracts/kbRecall";
+import { recordProjectFact, clearedByFact, listProjectFacts } from "../memory/projectFactStore";
 import { isLocalNodeRef } from "../../shared/nodeIdentity";
 import { isOwnerPersonalActionAuthorized } from "../agent/userOriginPolicy";
 import { MorningService, listDistillMaterials } from "../memory/morningReport";
@@ -145,6 +149,36 @@ function createProjectWorkspaceResolver(
 export async function handle(ctx: KernelContext, req: DomainRequest): Promise<any> {
   const { store, db, memory, publishMemory, syncRenewalNotifications, getOverview, ledger } = ctx;
   const { section, id, action, sub, rest, url, method, data } = req;
+  if (section === "memory" && id === "project-facts" && !action && method === "POST") {
+    if (isReadOnlyMachine(ctx.dir)) throw httpError(403, "只读节点不能更新项目事实");
+    const result = recordProjectFact(ctx.dir, data, db, ctx.store);
+    const { fact } = result;
+    if (fact.sourceKind !== "ai_inference") {
+      try {
+        const issueKey = `${fact.projectId}:${fact.topicKey}`;
+        if (fact.status === "rework") {
+          recordReworkOccurrence(ctx.dir, {
+            issueKey, title: `${fact.topicKey} 返工`, summary: fact.summary,
+            threadId: fact.sourceThreadId ?? "project-fact", itemId: fact.sourceItemId ?? fact.id,
+            ownerQuote: fact.ownerQuoteExcerpt || fact.summary, at: fact.ownerQuoteAt ?? fact.updatedAt,
+            projectId: fact.projectId, sourceKind: fact.sourceKind,
+            sourceRefs: fact.sourceThreadId && fact.sourceItemId
+              ? [`thread:${fact.sourceThreadId}#${fact.sourceItemId}`] : [`fact:${fact.id}`],
+          });
+        } else if (fact.status === "done" && listReworkEvolution(ctx.dir, Date.now(), true).entries.some(
+          entry => entry.issueKey === issueKey && !["archived", "retired", "expired"].includes(entry.status),
+        )) {
+          recordTaskOpportunity(ctx.dir, { issueKey, reworkOccurred: false, at: fact.updatedAt });
+        }
+      } catch (error) {
+        console.warn("[memory] 项目事实已保存，返工记录联动失败", error);
+      }
+    }
+    for (const key of result.clearedNotificationIds)
+      ctx.bus.emit({ type: "notification-resolved", notification: db.notification(key) });
+    publishMemory("record_project_fact", true);
+    return result;
+  }
   if (
     section === "memory" &&
     id === "distill" &&
@@ -607,6 +641,22 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
   if (section === "memory" && id === "publish-jobs") {
     throw httpError(404, "Not found");
   }
+  if (section === "kb" && !sub) {
+    if (id === "recall" && action === "status" && method === "GET") return getKbRecallStatus(ctx.dir);
+    if (id === "recall" && action === "cite" && method === "POST") {
+      if (isReadOnlyMachine(ctx.dir)) throw httpError(403, "整机只读");
+      const { relPath, artifactRef } = KbArtifactCitationEventSchema.omit({ at: true }).strict().parse(data);
+      return recordKbArtifactCitation(ctx.dir, relPath, artifactRef);
+    }
+    // Manual kb_search never counts as a proactive selection. The outer skill confirms actual use separately.
+    if (id === "recall" && action === "proactive" && method === "POST") {
+      if (isReadOnlyMachine(ctx.dir)) throw httpError(403, "整机只读");
+      const { trigger, relPaths } = KbProactiveRecallEventSchema.omit({ at: true })
+        .extend({ relPaths: KbProactiveRecallEventSchema.shape.relPaths.min(1) }).strict().parse(data);
+      return recordProactiveClipRecall(ctx.dir, trigger, relPaths);
+    }
+    if (id === "index" && action === "rebuild" && method === "POST") return memory.rebuildSearchIndex();
+  }
   if (section === "kb" && id === "clip-append" && !action && method === "POST") {
     const parsed = z
       .object({
@@ -820,7 +870,11 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     }
   }
   if (section === "overview") {
-    if (!id && method === "GET") return getOverview();
+    if (!id && method === "GET") {
+      const overview = getOverview();
+      const facts = listProjectFacts(ctx.dir);
+      return { ...overview, decisions: overview.decisions.filter(d => !clearedByFact(facts, d.projectId, [d.itemId], d.updatedAt)) };
+    }
     if (id === "cross-project" && !action && !sub && method === "GET") {
       const parseBool = (raw: string | null): boolean | undefined => {
         if (raw === null) return undefined;
@@ -983,11 +1037,35 @@ export function createContextFreeAcpRunner(
   };
 }
 
+// Upgrade only the old built-in templates. Keep the user's sync command, vault
+// path and unrelated schedules intact. Scheduler.update also advances scheduleRev.
+function migrateBackgroundReports(ctx: KernelContext) {
+  if (isReadOnlyMachine(ctx.dir) || typeof ctx.db?.schedules !== "function") return;
+  for (const s of ctx.db.schedules()) {
+    const daily = s.cron === "35 7 * * *" && s.name.includes("第二大脑") && s.prompt.includes("每日任务说明.md");
+    const weekly = s.cron === "0 20 * * 0" && s.name.includes("第二大脑") && s.prompt.includes("每周体检说明.md");
+    if (!daily && !weekly) continue;
+    const prompt = daily
+      ? s.prompt.replace(/并输出\s*4\s*板块《早间驾驶舱》[（(]同步推送 Syn 晨报与飞书[）)]。?$/,
+        "。仅后台整理并刷新精华层，将整理收据写入工具/每日任务记录/YYYYMMDD.md。忽略说明中的前台汇报步骤，不生成早报正文，不发送通知、晨报或飞书。")
+      : s.prompt.replace(/最后按里面的格式给出报告。?$/,
+        "后台静默完成体检并更新体检.md，不发通知或飞书。仅发现异常时在最终回执首行写【体检异常】及原因，供周一晨报引用。");
+    if (prompt === s.prompt) continue;
+    try {
+      ctx.scheduler.update(s.scheduleId, { prompt, name: daily ? s.name.replace(/和?早间驾驶舱/, "（后台整理）") : s.name });
+    } catch (error) {
+      console.warn("[memory] 后台整理调度升级失败", s.scheduleId, error);
+    }
+  }
+}
+
 function init(ctx: KernelContext) {
   // Before listen(), the node service cannot yet derive a local ID from the bound port.
   ctx.initializeMemory(() => ctx.baseUrl === "" ? [] : ctx.nodeConfigs());
+  if (!process.env.VITEST && process.env.NODE_ENV !== "test") ctx.memory.scheduleSearchIndexWarmup?.();
   const id = "memory";
   const { jobs, distill, refreshOverview, runMemoryJob } = ctx;
+  migrateBackgroundReports(ctx);
   // v0.2.7: retired thread.archived -> memory.distill auto-distill; v0.2.9 B1.4: retired 12k-char blind pendingConfirmation extraction.
   jobs.registerHandler("memory.distill", (job, { signal }) => {
     if (!ctx.healthy(id)) throw httpError(503, "Memory module unavailable");

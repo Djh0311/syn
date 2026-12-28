@@ -848,7 +848,7 @@ describe("Wave 2A · B04 维护运行保护与晨报超 500 字发言采集回�
           installed: true,
           command: "agent",
           models: [],
-          capabilities: { nativeCompact: false, mcp: true, loadSession: true, cancel: true },
+          capabilities: { nativeCompact: true, mcp: true, loadSession: true, cancel: true },
         }),
         isThreadBusy: vi.fn(() => false),
         startThreadTurn: vi.fn<BotManagerDeps["startThreadTurn"]>(async () => ({ runId: randomUUID() })),
@@ -857,7 +857,9 @@ describe("Wave 2A · B04 维护运行保护与晨报超 500 字发言采集回�
           db.update(id, { archived: true });
         }),
         runNativeCompact: vi.fn<BotManagerDeps["runNativeCompact"]>(async () => ({
-          ok: false,
+          ok: true,
+          afterUsed: 90,
+          usageSize: 100,
         })),
         summarizeHandoff: vi.fn<NonNullable<BotManagerDeps["summarizeHandoff"]>>(async () => {
           entered.release();

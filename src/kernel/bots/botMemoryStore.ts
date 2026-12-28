@@ -25,9 +25,7 @@ import type { ApprovedRoomConclusionWriteInput, RoomBotMemoryWriter } from "../r
 
 const BOT_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
-const DONE_ARCHIVE_RE = /^done-archive-\d{8}-\d{6}(?:-\d{2})?\.md$/;
-const MAX_DONE_ARCHIVE_FILES = 10;
-const MAX_SINGLE_ARCHIVE_BYTES = 256 * 1024;
+const DONE_ARCHIVE_RE = /^done-archive-(?:\d{4}-\d{2}|\d{8}-\d{6}(?:-\d{2})?)\.md$/;
 const DONE_COMMENT_PREFIX = "<!-- done:";
 const DONE_COMMENT_SUFFIX = " -->";
 
@@ -41,14 +39,6 @@ function sanitizeInline(text: string): string {
     .replace(/<!--/g, "< !--")
     .replace(/-->/g, "—>")
     .trim();
-}
-
-function formatArchiveStamp(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return (
-    `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-` +
-    `${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
-  );
 }
 
 function matchesDay(timestamp: string, day: string): boolean {
@@ -196,14 +186,13 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function cleanupMemorySpacing(text: string): string {
-  return text.replace(/\n{3,}/g, "\n\n").trim();
-}
-
 function readDayDoneEntries(botId: string, botDir: string, activeEntries: BotDoneEntry[], day: string): BotDoneEntry[] {
   const collected: BotDoneEntry[] = [];
   if (fs.existsSync(botDir)) {
-    const names = fs.readdirSync(botDir, { withFileTypes: true }).filter((e) => e.isFile() && DONE_ARCHIVE_RE.test(e.name)).map((e) => e.name).sort();
+    const names = fs.readdirSync(botDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && DONE_ARCHIVE_RE.test(e.name) &&
+        (/^done-archive-\d{8}-/.test(e.name) || e.name === "done-archive-" + day.slice(0, 7) + ".md"))
+      .map((e) => e.name).sort();
     for (const name of names) {
       const archivePath = path.resolve(botDir, name);
       if (assertSafeFile(archivePath)) collected.push(...parseDoneLines(botId, fs.readFileSync(archivePath, "utf8")));
@@ -295,6 +284,7 @@ export class BotMemoryStore implements BotMemoryStoreApi, RoomBotMemoryWriter {
     const { filePath } = this.resolveBotFile(botId, "memory.md");
     const st = assertSafeFile(filePath);
     if (!st) return BotMemoryDocSchema.parse({ botId, content: "", bytes: 0, maxBytes: BOT_MEMORY_MAX_BYTES, updatedAt: null });
+    if (st.size > BOT_MEMORY_MAX_BYTES) throw httpError(409, "现有记忆本超过 8KB，请先精简原文件，避免覆盖未读取的内容");
     const fd = fs.openSync(filePath, "r");
     let offset = 0;
     const buf = Buffer.allocUnsafe(BOT_MEMORY_MAX_BYTES + 4);
@@ -311,8 +301,61 @@ export class BotMemoryStore implements BotMemoryStoreApi, RoomBotMemoryWriter {
     });
   }
 
-  writeMemory(botId: string, content: string): BotMemoryDoc {
+  private withMemoryLock<T>(botId: string, action: () => T): T {
+    const lock = path.join(this.ensureBotDir(botId), ".memory.lock");
+    try {
+      fs.mkdirSync(lock, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const busy = () => httpError(409, "记忆本正在写入，请重新读取后再保存");
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs <= 30_000) throw busy();
+        fs.rmdirSync(lock);
+      } catch (cleanupError) {
+        // 原持有者可能已在检查期间释放锁。
+        if ((cleanupError as NodeJS.ErrnoException).code !== "ENOENT") throw cleanupError;
+      }
+      try {
+        fs.mkdirSync(lock, { mode: 0o700 });
+      } catch (retryError) {
+        if ((retryError as NodeJS.ErrnoException).code === "EEXIST") throw busy();
+        throw retryError;
+      }
+    }
+    try {
+      return action();
+    } finally {
+      fs.rmdirSync(lock);
+    }
+  }
+
+  writeMemory(botId: string, content: string, expectedUpdatedAt?: string | null): BotMemoryDoc {
     if (typeof content !== "string") throw httpError(400, "薄记忆本内容必须为字符串");
+    if (Buffer.byteLength(content, "utf8") > BOT_MEMORY_MAX_BYTES) throw httpError(400, "薄记忆本超出 8KB 上限，请精简后再保存");
+    return this.withMemoryLock(botId, () => {
+      const current = this.readMemory(botId);
+      if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== current.updatedAt) {
+        throw httpError(409, "记忆本已更新，请重新读取后合并修改");
+      }
+      if (content !== current.content) {
+        const room = /<!-- auto:room-conclusion:([^ >]+) -->[\s\S]*?<!-- \/auto:room-conclusion:\1 -->/g;
+        const manual = content.replace(room, "").trim();
+        if (content.match(room)?.some((block) => !current.content.includes(block))) {
+          throw httpError(400, "讨论组拍板只能从讨论组确认后写入");
+        }
+        if (expectedUpdatedAt === undefined && current.content.match(room)?.some((block) => !content.includes(block))) {
+          throw httpError(409, "记忆本包含讨论组拍板，请重新读取并保留拍板内容");
+        }
+        if (manual && (!/\b\d{4}-\d{2}-\d{2}\b/.test(manual) ||
+          !/(?:来源|出处|参考|source|ref)\s*[:：]\s*\S|https?:\/\/\S+/i.test(manual))) {
+          throw httpError(400, "记忆本仅记录长期事实，请注明日期（YYYY-MM-DD）和来源或出处");
+        }
+      }
+      return this.saveMemory(botId, content);
+    });
+  }
+
+  private saveMemory(botId: string, content: string): BotMemoryDoc {
     const bytes = Buffer.byteLength(content, "utf8");
     if (bytes > BOT_MEMORY_MAX_BYTES) throw httpError(400, "薄记忆本超出 8KB 上限，请精简后再保存");
     const botDir = this.ensureBotDir(botId);
@@ -325,7 +368,7 @@ export class BotMemoryStore implements BotMemoryStoreApi, RoomBotMemoryWriter {
   }
 
   async appendApprovedRoomConclusion(botId: string, input: ApprovedRoomConclusionWriteInput): Promise<void> {
-    await this.serializeBotWrite(botId, () => {
+    await this.serializeBotWrite(botId, () => this.withMemoryLock(botId, () => {
       const existing = this.readMemory(botId).content;
       const safeRoomId = input.roomId.replace(/[^a-zA-Z0-9._:-]/g, "_") || "room";
       const safeRoundId = input.roundId.replace(/[^a-zA-Z0-9._:-]/g, "_") || "round";
@@ -346,51 +389,20 @@ export class BotMemoryStore implements BotMemoryStoreApi, RoomBotMemoryWriter {
       };
 
       const initialBlock = buildBlock(ROOM_BOT_MEMORY_BLOCK_MAX_BYTES);
-      if (!initialBlock) return;
+      if (!initialBlock) throw httpError(400, "讨论组拍板超出单条容量，请精简标题或正文");
 
       const exactBlockRe = new RegExp(`${escapeRegExp(startTag)}[\\s\\S]*?${escapeRegExp(endTag)}`);
-      let nextContent = exactBlockRe.test(existing)
-        ? existing.replace(exactBlockRe, initialBlock)
+      if (existing.includes(startTag) && (!exactBlockRe.test(existing) || existing.indexOf(startTag) !== existing.lastIndexOf(startTag))) {
+        throw httpError(409, "讨论组拍板缺少结束标记，请修复后重试");
+      }
+      const nextContent = exactBlockRe.test(existing)
+        ? existing.replace(exactBlockRe, () => initialBlock)
         : existing.trimEnd()
           ? `${existing.trimEnd()}\n\n${initialBlock}`
           : initialBlock;
 
-      if (Buffer.byteLength(nextContent, "utf8") > BOT_MEMORY_MAX_BYTES) {
-        const anyRoomBlockRe = /<!-- auto:room-conclusion:([^ >]+) -->[\s\S]*?<!-- \/auto:room-conclusion:\1 -->/g;
-        const otherMatches: Array<{ index: number; length: number }> = [];
-        for (const match of nextContent.matchAll(anyRoomBlockRe)) {
-          if (match[1] !== blockKey && match.index !== undefined) {
-            otherMatches.push({ index: match.index, length: match[0].length });
-          }
-        }
-        // Evict oldest auto:room-conclusion blocks first while preserving manual notes.
-        let working = nextContent;
-        for (const target of otherMatches) {
-          if (Buffer.byteLength(working, "utf8") <= BOT_MEMORY_MAX_BYTES) break;
-          const idx = working.indexOf(nextContent.slice(target.index, target.index + target.length));
-          if (idx >= 0) {
-            working = cleanupMemorySpacing(working.slice(0, idx) + working.slice(idx + target.length));
-          }
-        }
-        nextContent = working;
-      }
-
-      if (Buffer.byteLength(nextContent, "utf8") > BOT_MEMORY_MAX_BYTES) {
-        const withoutNew = cleanupMemorySpacing(nextContent.replace(exactBlockRe, ""));
-        const sep = withoutNew ? "\n\n" : "";
-        const remaining = BOT_MEMORY_MAX_BYTES - Buffer.byteLength(withoutNew + sep, "utf8");
-        const shrunkBlock = buildBlock(Math.min(ROOM_BOT_MEMORY_BLOCK_MAX_BYTES, remaining));
-        if (shrunkBlock) {
-          nextContent = `${withoutNew}${sep}${shrunkBlock}`;
-        } else if (Buffer.byteLength(withoutNew, "utf8") <= BOT_MEMORY_MAX_BYTES) {
-          nextContent = withoutNew;
-        } else {
-          return;
-        }
-      }
-
-      this.writeMemory(botId, nextContent);
-    });
+      this.saveMemory(botId, nextContent);
+    }));
   }
 
   readDoneLog(botId: string, opts?: { limit?: number; day?: string }): BotDoneLog {
@@ -441,40 +453,24 @@ export class BotMemoryStore implements BotMemoryStoreApi, RoomBotMemoryWriter {
   }
 
   private archiveOverflowEntries(botId: string, botDir: string, overflow: BotDoneEntry[]): void {
-    const stamp = formatArchiveStamp(new Date());
-    let targetName = `done-archive-${stamp}.md`;
-    let targetPath = path.resolve(botDir, targetName);
-    let existingSt = assertSafeFile(targetPath);
-
-    if (existingSt && existingSt.size >= MAX_SINGLE_ARCHIVE_BYTES) {
-      for (let idx = 1; idx <= 99; idx++) {
-        const candidateName = `done-archive-${stamp}-${String(idx).padStart(2, "0")}.md`;
-        const candidatePath = path.resolve(botDir, candidateName);
-        const st = assertSafeFile(candidatePath);
-        if (!st || st.size < MAX_SINGLE_ARCHIVE_BYTES) {
-          targetName = candidateName;
-          targetPath = candidatePath;
-          existingSt = st;
-          break;
-        }
-      }
+    const months = new Map<string, BotDoneEntry[]>();
+    for (const entry of overflow) {
+      const date = new Date(entry.timestamp);
+      if (!Number.isFinite(date.getTime())) throw httpError(400, "完工记录时间无效，已保留原账");
+      const month = localDay(date).slice(0, 7);
+      const entries = months.get(month) ?? [];
+      entries.push(entry);
+      months.set(month, entries);
     }
-
-    const priorEntries = existingSt ? parseDoneLines(botId, fs.readFileSync(targetPath, "utf8")) : [];
-    const merged = [...priorEntries, ...overflow];
-    writeAtomic(botDir, targetPath, renderDoneDoc(botId, merged));
-
-    const archives = fs
-      .readdirSync(botDir, { withFileTypes: true })
-      .filter((entry) => entry.isFile() && DONE_ARCHIVE_RE.test(entry.name))
-      .map((entry) => entry.name)
-      .sort();
-    while (archives.length > MAX_DONE_ARCHIVE_FILES) {
-      const oldest = archives.shift();
-      if (!oldest) break;
-      const oldestPath = path.resolve(botDir, oldest);
-      assertSafeFile(oldestPath);
-      fs.rmSync(oldestPath, { force: true });
+    for (const [month, entries] of months) {
+      const file = path.join(botDir, "done-archive-" + month + ".md");
+      const prior = assertSafeFile(file) ? fs.readFileSync(file, "utf8") : "";
+      // 先归档再缩短活跃账本。中途退出重试时保留旧文本并避免重复追加。
+      const existing = new Set(prior.split("\n"));
+      const additions = entries.map(formatDoneLine).filter((line) => !existing.has(line));
+      if (!additions.length) continue;
+      const prefix = prior || "# 完工单 (" + botId + ")\n\n";
+      writeAtomic(botDir, file, prefix + (prefix.endsWith("\n") ? "" : "\n") + additions.join("\n") + "\n");
     }
   }
 
@@ -522,7 +518,7 @@ export function registerBotMemoryCapabilities(deps: {
     id: "update_bot_memory",
     moduleId: "automation",
     title: "更新助手薄记忆本",
-    description: "原子写入指定助手的本机薄记忆本 memory.md（严格限制 ≤ 8192 UTF-8 字节）",
+    description: "仅明确写入长期事实，须含 YYYY-MM-DD 和来源或出处，保留讨论组拍板。memory.md 上限 8192 UTF-8 字节",
     inputSchema: UpdateBotMemoryInputSchema,
     permission: "normal",
     mutating: true,

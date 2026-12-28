@@ -102,7 +102,7 @@ describe("v0.3.13 Round 2 Package C: C4 gateway-only MCP deletion & C1 gavel con
       const sharedId = localConn.id;
 
       const ticket = issueGatewayMcpDeleteTicket(f.dataDir, sharedId);
-      const confirmed = await f.client.confirmGavelTicket(ticket.id);
+      const confirmed = await f.client.confirmGavelTicket(ticket.id, { sync: true });
 
       expect(confirmed.status).toBe("consumed");
       expect(confirmed.execution?.status).toBe("succeeded");
@@ -130,7 +130,7 @@ describe("v0.3.13 Round 2 Package C: C4 gateway-only MCP deletion & C1 gavel con
       enabled: false,
     });
     const tDown = issueGatewayMcpDeleteTicket(fDown.dataDir, localConn1.id);
-    const resDown = await fDown.client.confirmGavelTicket(tDown.id);
+    const resDown = await fDown.client.confirmGavelTicket(tDown.id, { sync: true });
 
     expect(resDown.status).toBe("consumed");
     expect(resDown.execution?.status).toBe("failed");
@@ -149,7 +149,7 @@ describe("v0.3.13 Round 2 Package C: C4 gateway-only MCP deletion & C1 gavel con
         enabled: false,
       });
       const tErr = issueGatewayMcpDeleteTicket(fErr.dataDir, localConn2.id);
-      const resErr = await fErr.client.confirmGavelTicket(tErr.id);
+      const resErr = await fErr.client.confirmGavelTicket(tErr.id, { sync: true });
 
       expect(resErr.status).toBe("consumed");
       expect(resErr.execution?.status).toBe("failed");

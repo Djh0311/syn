@@ -23,6 +23,11 @@ export class RemoteKernelGatewayOpsClient extends RemoteKernelTransportBase {
   invokeCapabilityWithReceipt(...args: Parameters<RemoteKernelGatewayOpsClient["invokeCapability"]>) {
     return this.invokeCapability(...args);
   }
+  getGavelExecution(id: string) {
+    return this.request("/api/gavel/" + encodeURIComponent(id) + "/execution", M3.GavelConfirmResponse, {
+      signal: AbortSignal.timeout(5000), cache: "no-store",
+    });
+  }
   getGavelTicket(id: string) { return this.request("/api/gavel/" + encodeURIComponent(id), M3.GavelTicket, { signal: AbortSignal.timeout(5000) }); }
   recoverModule(id: string) { return this.request("/api/modules/" + encodeURIComponent(id) + "/recover", M3.ModuleState, { method: "POST" }); }
   listModules() { return this.request("/api/modules", M3.ModuleState.array()); }
@@ -171,7 +176,7 @@ export class RemoteKernelGatewayOpsClient extends RemoteKernelTransportBase {
     return this.request("/api/capabilities/" + encodeURIComponent(id) + "/invoke", z.object({ result: z.unknown(), idempotentReplay: z.boolean(), receipt: M3.ActionReceipt.optional() }), { method: "POST", headers, body: JSON.stringify({ input, ...body }) });
   }
   listGavelTickets() { return this.request(`/api/gavel`, M3.GavelTicket.array()); }
-  confirmGavelTicket(id: string, options?: { autoExecute?: boolean }, opts?: { desktopUiAuthorized?: boolean }) {
+  confirmGavelTicket(id: string, options?: { autoExecute?: boolean; sync?: boolean }, opts?: { desktopUiAuthorized?: boolean }) {
     return this.request(`/api/gavel/${encodeURIComponent(id)}/confirm`, M3.GavelConfirmResponse, {
       method: "POST",
       ...(opts?.desktopUiAuthorized ? { headers: { "x-syn-desktop-ui": "1" } } : {}),
@@ -319,13 +324,6 @@ export class RemoteKernelGatewayOpsClient extends RemoteKernelTransportBase {
   }
   cloudTaskFinish(input: z.input<typeof M3.CloudTaskFinishRequest>, signal?: AbortSignal): Promise<M3.CloudTaskFinishResponse> {
     return this.request("/api/ops/cloud-tasks/finish", M3.CloudTaskFinishResponse, { method: "POST", body: JSON.stringify(M3.CloudTaskFinishRequest.parse(input)), signal });
-  }
-  clipHubQuery(input: M3.ClipHubQueryRequest, signal?: AbortSignal): Promise<M3.ClipHubQueryResponse> {
-    return this.request("/api/ops/clip-hub", M3.ClipHubQueryResponse, {
-      method: "POST",
-      body: JSON.stringify(M3.ClipHubQueryRequest.parse(input)),
-      signal,
-    });
   }
   intelRadarQuery(input: M3.IntelRadarQueryRequest, signal?: AbortSignal): Promise<M3.IntelRadarQueryResponse> {
     return this.request("/api/ops/intel-radar", M3.IntelRadarQueryResponse, {

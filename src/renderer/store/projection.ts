@@ -1,4 +1,11 @@
-import { appendTextBlock, type KernelSnapshot, type TranscriptItem, type WsEventPayload } from "../../shared/protocol";
+import { appendTextBlock, type GavelTicket, type KernelSnapshot, type TranscriptItem, type WsEventPayload } from "../../shared/protocol";
+
+// An HTTP acknowledgement can arrive after the websocket already delivered the result.
+export function projectGavelReceipt(previous: GavelTicket | undefined, incoming: GavelTicket): GavelTicket {
+  if (!previous?.execution) return incoming;
+  if (!incoming.execution || previous.execution.status !== "running") return previous;
+  return incoming;
+}
 
 export function upsert<T>(rows: T[], row: T, key: keyof T): T[] {
   return rows.some(x => x[key] === row[key]) ? rows.map(x => x[key] === row[key] ? row : x) : [...rows, row];

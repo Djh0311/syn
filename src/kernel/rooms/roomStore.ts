@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { isBackupExcludedSegment } from "../backup";
+import { serializeRoomTask } from "./roomRoundHelpers";
 import { httpError } from "../db";
 import {
   CreateRoomRequestSchema, DiscussionRoomSchema, DiscussionRoomSummarySchema, RoomApprovalRecordSchema,
@@ -426,7 +427,7 @@ export class RoomStore {
   readonly roomsDir: string;
   readonly indexFile: string;
   readonly maxRooms: number;
-  private readonly writeChainByRoom = new Map<string, Promise<void>>();
+  private static readonly writeChainByRoom = new Map<string, Promise<void>>();
   private readonly jsonlCache = new Map<string, RoomJsonlCacheEntry>();
 
   constructor(dataDir: string, options: RoomStoreOptions = {}) {
@@ -906,19 +907,9 @@ export class RoomStore {
   }
 
   async withRoomWriteLock<T>(roomId: string, fn: () => Promise<T> | T): Promise<T> {
-    const safeId = assertSafeRoomId(roomId);
-    const prev = this.writeChainByRoom.get(safeId) ?? Promise.resolve();
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
-    const tail = prev.then(() => gate);
-    this.writeChainByRoom.set(safeId, tail);
-    await prev;
-    try {
-      return await fn();
-    } finally {
-      release();
-      if (this.writeChainByRoom.get(safeId) === tail) this.writeChainByRoom.delete(safeId);
-    }
+    // Multiple services can open the same room. Serialize by physical store and room.
+    const safeId = path.join(this.roomsDir, assertSafeRoomId(roomId));
+    return serializeRoomTask(RoomStore.writeChainByRoom, safeId, fn);
   }
 
   async appendMessagesAtomic(roomId: string, msgs: RoomMessage[], opts?: { unrevealedRoundId?: string }) {
@@ -931,6 +922,12 @@ export class RoomStore {
     const prep = this.prepareJsonlForWrite(paths.safeId, paths.jsonlFile, baseMeta, realRooms);
     const now = new Date().toISOString();
     let lastSeq = prep.meta.lastSeq;
+    // Replay treats a repeated ID as an update. Never silently overwrite an append.
+    const ids = new Set(prep.messages.map(m => m.messageId));
+    for (const msg of msgs) {
+      if (ids.has(msg.messageId)) throw httpError(409, "讨论组消息编号重复");
+      ids.add(msg.messageId);
+    }
     const appended = msgs.map((m) => RoomMessageSchema.parse({ ...m, seq: ++lastSeq }));
     const unrevealed = new Set(prep.meta.unrevealedRoundIds);
     if (opts?.unrevealedRoundId) unrevealed.add(opts.unrevealedRoundId);
@@ -987,6 +984,7 @@ export class RoomStore {
         }
         for (const msg of sequenced) {
           const idx = idxById.get(msg.messageId);
+          if (idx !== undefined && rawEv.op === "append") throw httpError(409, "讨论组消息编号重复");
           if (idx !== undefined) nextMessages[idx] = msg;
           else { idxById.set(msg.messageId, nextMessages.length); nextMessages.push(msg); }
         }
@@ -1113,6 +1111,10 @@ export class RoomStore {
     const valid = RoomSubchannelBindingSchema.parse(binding);
     return this.withRoomWriteLock(roomId, () => {
       const { meta, realRooms } = this.ensureMaterializedMetaOnly(roomId);
+      const prior = meta.subchannels[valid.memberId];
+      if (prior?.activeThreadId === valid.activeThreadId) {
+        valid.lastSeenSeq = Math.max(prior.lastSeenSeq, valid.lastSeenSeq);
+      }
       const nextMeta: RoomMetaFile = { ...meta, subchannels: { ...meta.subchannels, [valid.memberId]: valid } };
       atomicWriteJson(this.roomPaths(roomId).metaFile, nextMeta, realRooms);
       return valid;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, Bot, Maximize2, X } from "lucide-react";
 import { toast } from "sonner";
 import { DEFAULT_OPENING_DOCS } from "../../../shared/openingDocsDefaults";
@@ -29,6 +29,8 @@ import { WorkflowChips, WorkflowPicker } from "../ChatCore/WorkflowPicker";
 import { SelectMenu, cn, Btn, Dot, EmptyState } from "../../ui";
 
 const fail = (e: unknown) => toast.error(errorLabel(e));
+
+const EMPTY_ITEMS: never[] = [];
 
 export function BotShortcut({
   openFull,
@@ -68,12 +70,58 @@ export function BotShortcut({
   const key = cleanSelected ?? row?.key ?? "";
   const draftKey = key ? `bot:${key}` : undefined;
   const attachmentKey = draftKey ?? "bot:none";
+  const panel = useRef<HTMLElement>(null);
+  const [hiddenInDom, setHiddenInDom] = useState(false);
+  useLayoutEffect(() => {
+    const element = panel.current;
+    if (!open || !element) {
+      setHiddenInDom(!open);
+      return;
+    }
+    const isDomHidden = (el: HTMLElement): boolean => {
+      let cur: HTMLElement | null = el;
+      while (cur) {
+        if (cur.hidden) return true;
+        if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+          const cs = window.getComputedStyle(cur);
+          if (cs.display === "none" || cs.visibility === "hidden") return true;
+        }
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+    const measure = () => {
+      if (isDomHidden(element)) {
+        setHiddenInDom(true);
+        return;
+      }
+      setHiddenInDom(false);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect && rect.width === 0 && rect.height === 0) {
+        setHiddenInDom(true);
+      } else {
+        measure();
+      }
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [open]);
+  const visible = open && !hiddenInDom;
+  const snapshot = row?.node.snapshot;
+  // The retained bot view already consumes live frames. Keep the initial
+  // read watermark stable until this view opens or the connection changes.
+  const readSeq = useMemo(() => snapshot?.seq,
+    [visible, id, row?.bot.activeThreadId, row?.node.connectionGeneration, snapshot?.epoch]);
   const controller = useBotChatController({
     scopeKey: attachmentKey,
     nodeId: id,
-    node: row?.node,
+    node: row && snapshot && readSeq !== undefined ? { ...row.node, snapshot: { ...snapshot, seq: readSeq } } : row?.node,
     bot: row?.bot,
-    active: open,
+    active: visible,
     eagerThreadPermission: true,
     onLoadError: fail,
   });
@@ -86,11 +134,11 @@ export function BotShortcut({
   const needsApproval = controller.needsApproval;
   const busy = controller.busy;
   const { scroll, content, sentinel, detached, newCount, toBottom, scrollProps } = useTranscriptScroll(
-    id ?? "",
-    tid ?? "",
-    items ?? [],
+    visible && id ? `bot-shortcut:${id}` : "",
+    visible && tid ? tid : "",
+    items ?? EMPTY_ITEMS,
     undefined,
-    false,
+    !visible || Boolean(tid && !items),
     false,
   );
   const field = useRef<HTMLTextAreaElement>(null);
@@ -252,6 +300,7 @@ export function BotShortcut({
 
   return (
     <section
+      ref={panel}
       aria-label="机器人常驻面板"
       className={cn("flex min-h-0 flex-1 flex-col", fullHeight ? "h-full" : "h-[280px]")}
       onKeyDown={(e) => {

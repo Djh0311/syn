@@ -60,7 +60,7 @@ function createBotManagerFixture() {
 }
 
 describe("v0.2.6 P2 bot backend reuse", () => {
-  it("migrates legacy (0.60, 0.58, 0.65) & (0.85, 0.80, 0.85) bots to (0.50, 0.50, 0.55), preserves custom thresholds, and never injects allowedCommands", async () => {
+  it("preserves stored thresholds, defaults new bots to 70% high water and omits allowedCommands", async () => {
     const { db, manager, deps } = createBotManagerFixture();
     // Seed legacy default bot + custom threshold bot before initDefaults()
     const legacy = db.createBot({
@@ -107,16 +107,16 @@ describe("v0.2.6 P2 bot backend reuse", () => {
     });
     expect(created).toMatchObject({
       compactTriggerRatio: 0.35,
-      postCompactRolloverRatio: 0.35,
-      fallbackRolloverRatio: 0.35,
+      postCompactRolloverRatio: 0.7,
+      fallbackRolloverRatio: 0.7,
       maxNativeCompacts: 2,
     });
 
-    // Legacy (0.60, 0.58, 0.65) bot migrated to (0.35, 0.35, 0.35)
+    // Startup preserves persisted values even if they matched earlier defaults.
     expect(manager.get(legacy.botId)).toMatchObject({
-      compactTriggerRatio: 0.35,
-      postCompactRolloverRatio: 0.35,
-      fallbackRolloverRatio: 0.35,
+      compactTriggerRatio: 0.6,
+      postCompactRolloverRatio: 0.58,
+      fallbackRolloverRatio: 0.65,
     });
     // Custom thresholds remain untouched
     expect(manager.get(custom.botId)).toMatchObject({
@@ -164,13 +164,17 @@ describe("v0.2.6 P2 bot backend reuse", () => {
       script,
       mockSrc.replace(
         "update(p.sessionId,{sessionUpdate:\"usage_update\",used:10,size:100});",
-        'update(p.sessionId,{sessionUpdate:"usage_update",used:text==="rollover-now"?90:10,size:100});',
+        'update(p.sessionId,{sessionUpdate:"usage_update",used:text==="rollover-now"?90:text==="/compact"?80:10,size:100});',
       ),
     );
+    fs.writeFileSync(path.join(f.root, "entries.json"), JSON.stringify([{
+      id: "compact", command: process.execPath, args: [script],
+      capabilities: { nativeCompact: true, mcp: true, cancel: true, loadSession: true },
+    }]));
     await f.restart();
 
     const bot = await f.client.createBot({
-      entryId: "mock",
+      entryId: "compact",
       name: "持续助手",
       mode: "persistent",
       recipeContent: "我是持续助手配方",
@@ -204,7 +208,7 @@ describe("v0.2.6 P2 bot backend reuse", () => {
     fs.writeFileSync(path.join(f.root, "finish"), "");
     await f.done(t1);
 
-    // Trigger rollover (>= 0.85 -> 90/100) while gating summarizeHandoff to hold bot in "maintaining"
+    // Trigger rollover (90/100 -> 80/100 after compact) while gating summarizeHandoff to hold bot in "maintaining"
     let releaseFlush!: () => void;
     const origFlush = AcpEngine.prototype.runInternalFlush;
     const enteredFlush = new Promise<void>((resolve) => {

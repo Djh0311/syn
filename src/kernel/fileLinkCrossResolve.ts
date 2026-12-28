@@ -10,7 +10,8 @@ import { EventBus } from "./eventBus";
 import type { KernelContext } from "./modules/context";
 import { isManagedAttachmentPath } from "./filePreview";
 import { filesRoot } from "./projectFilesRoot";
-import { isWslPathNegativelyCached, resolveLocalNodeFileCandidates, resolveNodeFileCandidates } from "./nodeFileLocator";
+import { effectiveThreadCwd } from "./gitWorktree";
+import { messageAbsolutePath, isWslPathNegativelyCached, resolveLocalNodeFileCandidates, resolveNodeFileCandidates } from "./nodeFileLocator";
 
 export function resolveThreadFiles(ctx: KernelContext, projectId: string, req: ResolveFilesRequest): Promise<ResolveFilesResponse> {
   const id = req.threadId ?? null;
@@ -45,7 +46,7 @@ export function resolveThreadFiles(ctx: KernelContext, projectId: string, req: R
 const originStampedStores = new WeakSet<object>();
 const originStampedBuses = new WeakSet<object>();
 
-type OriginStampCtx = Pick<KernelContext, "db"> & { machine?: { machineId?: string } };
+type OriginStampCtx = Pick<KernelContext, "db"> & { engine?: KernelContext["engine"]; machine?: { machineId?: string } };
 
 export function buildMessageSourceOrigin(ctx: OriginStampCtx, threadId: string, projectId?: string): MessageSourceOrigin {
   let resolvedProjectId = projectId;
@@ -58,30 +59,54 @@ export function buildMessageSourceOrigin(ctx: OriginStampCtx, threadId: string, 
       }
     }
   }
+  let machineId = ctx.machine?.machineId;
+  let absolutePath: string | undefined;
+  if (resolvedProjectId && ctx.db.project) {
+    try {
+      const project = ctx.db.project(resolvedProjectId);
+      machineId ??= project.machineId;
+      const worktree = ctx.engine?.meta.requireReadable().threads[threadId]?.worktree;
+      absolutePath = messageAbsolutePath(effectiveThreadCwd(project.cwd, worktree));
+    } catch (error) {
+      // A retired worktree must never redirect a message to another directory.
+      console.warn("[fileLinkCrossResolve] message root unavailable:", error);
+    }
+  }
   return {
-    ...(ctx.machine?.machineId ? { machineId: ctx.machine.machineId } : {}),
+    ...(absolutePath ? { absolutePath } : {}),
+    ...(machineId ? { machineId } : {}),
     ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
     threadId,
   };
 }
 
-export function stampAttachmentsSourceOrigin<T extends { sourceOrigin?: MessageSourceOrigin }>(
+function completeOrigin(saved: MessageSourceOrigin | undefined, local: MessageSourceOrigin): MessageSourceOrigin {
+  if (!saved) return local;
+  if ((saved.machineId && saved.machineId !== local.machineId) ||
+      (saved.projectId && saved.projectId !== local.projectId) ||
+      (saved.threadId && saved.threadId !== local.threadId)) return saved;
+  return { ...local, ...saved };
+}
+
+export function stampAttachmentsSourceOrigin<T extends { relPath?: string; sourceOrigin?: MessageSourceOrigin }>(
   attachments: T[] | undefined,
   origin: MessageSourceOrigin,
 ): T[] | undefined {
   if (!attachments?.length) return attachments;
-  return attachments.map((att) => (att.sourceOrigin ? att : { ...att, sourceOrigin: origin }));
+  return attachments.map(att => {
+    const { absolutePath: root, ...owner } = origin;
+    const absolutePath = att.relPath && messageAbsolutePath(root, att.relPath);
+    return { ...att, sourceOrigin: completeOrigin(att.sourceOrigin, { ...owner, ...(absolutePath ? { absolutePath } : {}) }) };
+  });
 }
 
 export function stampTranscriptItemOrigin(ctx: OriginStampCtx, item: TranscriptItem): TranscriptItem {
   if (item.type !== "user" && item.type !== "assistant") return item;
-  const origin = item.sourceOrigin ?? buildMessageSourceOrigin(ctx, item.threadId);
+  const origin = completeOrigin(item.sourceOrigin, buildMessageSourceOrigin(ctx, item.threadId));
   if (item.type === "user") {
     const attachments = stampAttachmentsSourceOrigin(item.attachments, origin);
-    if (item.sourceOrigin && attachments === item.attachments) return item;
     return { ...item, sourceOrigin: origin, ...(attachments ? { attachments } : {}) };
   }
-  if (item.sourceOrigin) return item;
   return { ...item, sourceOrigin: origin };
 }
 

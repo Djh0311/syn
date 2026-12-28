@@ -158,7 +158,7 @@ function makeMockEditorOutput(params: {
     schemaVersion: 1,
     date: params.day,
     finalizedAt: `${params.day}T07:52:00.000Z`,
-    editorModel: "gpt-6.3-astra[high]",
+    editorModel: "gpt-5",
     featuredDecisions: params.featuredDecisions ?? [],
     highlights: params.highlights ?? [],
     missingSources: params.missingSources ?? [],
@@ -337,7 +337,7 @@ describe("Phase 1 · 2-W2 Project Assistant Fleet & 07:50 Morning Orchestrator",
     expect(second.assistants.every((a) => a.reused && !a.created)).toBe(true);
   });
 
-  it("2. Runs project assistants in parallel with NO artificial timeout, records offline nodes in missingSources, and triggers codex + gpt-6.3-astra[high] editor immediately after all settle", async () => {
+  it("2. Runs project assistants in parallel with NO artificial timeout, records offline nodes in missingSources, and triggers codex + gpt-5 editor immediately after all settle", async () => {
     const f = await fixture();
     const ctx = getKernelCtx(f);
     const nowMs = Date.parse("2026-12-14T07:50:00+08:00");
@@ -462,7 +462,7 @@ describe("Phase 1 · 2-W2 Project Assistant Fleet & 07:50 Morning Orchestrator",
     expect(editorStartedAt).toBeGreaterThanOrEqual(slowEndedAt);
     expect(events.at(-1)).toBe("start:editor");
     expect(capturedEditorInput?.entryId).toBe("codex");
-    expect(capturedEditorInput?.modelId).toBe("gpt-6.3-astra[high]");
+    expect(capturedEditorInput?.modelId).toBe("gpt-5");
     expect(capturedEditorInput?.prompt).toContain("Windows WSL");
     expect(result.status).toBe("finalized");
     expect(result.projectBriefsGenerated).toBe(2);
@@ -529,10 +529,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     return reply(id, {
       sessionId: boundSid,
       models: {
-        currentModelId: entryArg === "agy" ? "gemini-4-neon-high" : "gpt-6.3-astra",
+        currentModelId: entryArg === "agy" ? "gemini-4-neon-high" : "gpt-5",
         availableModels: [
           { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon" },
-          { modelId: "gpt-6.3-astra", name: "GPT-6.3 Astra" },
+          { modelId: "gpt-5", name: "GPT-5" },
         ],
       },
     });
@@ -575,7 +575,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       schemaVersion: 1,
       date: ${JSON.stringify(day)},
       finalizedAt: "${day}T07:53:00.000Z",
-      editorModel: "gpt-6.3-astra[high]",
+      editorModel: "gpt-5",
       featuredDecisions: [
         {
           decisionId: "dec-release-order",
@@ -644,7 +644,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       models:
         id === "agy"
           ? [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon" }]
-          : [{ modelId: "gpt-6.3-astra", name: "GPT-6.3 Astra" }],
+          : [{ modelId: "gpt-5", name: "GPT-5" }],
     }));
 
     const f = await fixture({ dataDir, gatewayService: gw, entries });
@@ -990,7 +990,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     expect(statusRes.day).toBe(day);
     expect(statusRes.schedule.cron).toBe("0 8 * * *");
     expect(statusRes.schedule.editorEntryId).toBe("codex");
-    expect(statusRes.schedule.editorModelId).toBe("gpt-6.3-astra[high]");
+    expect(statusRes.schedule.editorModelId).toBe("gpt-5");
     expect(statusRes.schedule.projectAssistantEntryId).toBe("agy");
     expect(statusRes.schedule.projectAssistantModelId).toBe("gemini-4-neon-high");
 

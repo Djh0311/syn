@@ -1,12 +1,5 @@
 import { compactThreadRuntime, isActiveThreadRuntime } from "../runtimeCatalogs";
 import { ZodError } from "zod";
-import {
-  AlignMigrationsRequest,
-  MigrationBatchError,
-  MigrationDriftError,
-  MigrationPreflightError,
-  normalizeMigrationIds,
-} from "../../shared/migrations";
 import * as P from "../../shared/protocol";
 import { SessionHistoryStore, assertResume, historySummary } from "../sessionHistoryStore";
 import { UiMetaStore } from "../uiMetaStore";
@@ -104,34 +97,6 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         force,
       }),
     );
-  }
-  if (section === "doctor" && id === "migrations" && req.action === "align" && method === "POST") {
-    const rawBody = req.data && typeof req.data === "object" && !Array.isArray(req.data) ? req.data : {};
-    const queryIds = url.searchParams.get("ids");
-    const parsed = AlignMigrationsRequest.parse(
-      rawBody.ids !== undefined
-        ? { ids: rawBody.ids }
-        : queryIds !== null
-          ? { ids: queryIds.split(",").map((s) => s.trim()).filter(Boolean) }
-          : {},
-    );
-    const ids = parsed.ids ? normalizeMigrationIds(parsed.ids) : undefined;
-    try {
-      return await ctx.alignMigrations({
-        home: control.selectorClosureOptions.userHome,
-        lennyDir: control.selectorClosureOptions.lennyDir,
-        ...(ids ? { ids } : {}),
-      });
-    } catch (error) {
-      if (
-        error instanceof MigrationPreflightError ||
-        error instanceof MigrationDriftError ||
-        error instanceof MigrationBatchError
-      ) {
-        throw Object.assign(httpError(409, error.message), { code: error.code });
-      }
-      throw error;
-    }
   }
   if (section === "snapshot" && !id && method === "GET") {
     return kernelSnapshot(ctx);
@@ -257,7 +222,10 @@ function buildKernelSnapshot(
             ? row.runtime : compactThreadRuntime(row.runtime)]] : [],
         ),
       ),
-      projects: db.projects().map((p) => engine.meta.project(p, meta, global)),
+      projects: db.projects().map((p) => ({
+        ...engine.meta.project(p, meta, global),
+        workspaceGroupId: p.workspaceGroupId,
+      })),
       threads,
       schedules: db.schedules(),
       tools: db.tools(),

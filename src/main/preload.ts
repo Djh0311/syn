@@ -39,7 +39,6 @@ ipcRenderer.on("syn:spotlight-open-file", (_event, target: unknown) => {
   for (const listener of spotlightFileListeners) listener(parsed);
 });
 const api = {
-  flushUxSensor: (events: unknown[]): Promise<{ written: number; rejected: number }> => ipcRenderer.invoke("syn:ux-sensor-flush", events),
   reportRendererCrash: (payload: unknown): Promise<void> => ipcRenderer.invoke("syn:report-renderer-crash", payload),
   getTelemetryConfig: (): Promise<TelemetryConfig> => ipcRenderer.invoke("syn:telemetry-get-config"),
   setTelemetryConfig: (patch: unknown): Promise<{ config: TelemetryConfig; persisted: boolean }> => ipcRenderer.invoke("syn:telemetry-set-config", patch),

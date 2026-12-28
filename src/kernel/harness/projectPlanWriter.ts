@@ -1,3 +1,4 @@
+import { AI_HIGH_BAR_IDEA_TAG } from "../../shared/contracts/evolution";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -824,4 +825,26 @@ export async function syncRoomConclusionsToProjectHarness(
     skippedDuplicates,
     skippedReason: null,
   };
+}
+
+export async function appendGatedAiIdeaToHarness(projectCwd: string, formattedLine: string): Promise<boolean> {
+  const datePrefix = /^- \[\d{4}-\d{2}-\d{2}\] /;
+  if (!datePrefix.test(formattedLine) || !formattedLine.replace(datePrefix, "").startsWith(AI_HIGH_BAR_IDEA_TAG + " ") ||
+      /[\r\n\u2028\u2029]/.test(formattedLine) || !/ \[score:\d+(?:\.\d+)?\]$/.test(formattedLine)) {
+    throw httpError(400, "AI 高权提案须为带来源和分数标记的单行");
+  }
+  const key = (line: string) => normalizeMatchText(line.trim().replace(datePrefix, "").replace(/ \[score:[\d.]+\]$/, ""));
+  const target = key(formattedLine);
+  return withHarnessPlanWriteLock(projectCwd, ({ realProjectRoot }) =>
+    mutateFileWithCas(realProjectRoot, "docs/harness/ideas.md", (current, exists) => {
+      let found = false;
+      iterateNonFencedLines(current, line => {
+        if (key(line) === target) {
+          found = true;
+          return false;
+        }
+      });
+      return found ? { changed: false, nextContent: current } :
+        { changed: true, nextContent: appendIdeaLinesToIdeaBoxMarkdown(current, exists, [formattedLine]) };
+    }));
 }

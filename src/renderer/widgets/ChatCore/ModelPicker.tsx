@@ -776,20 +776,21 @@ export function ModelPicker({
                   </div>
                 )}
                 {tabEntry &&
-                  !tabEntry.managedCatalog &&
-                  !isClaudeCliTab &&
-                  !isSearching &&
+                  (!isSearching || tabEntry.probeError || tabEntry.probeSucceeded === false) &&
                   tabEntry.probeSucceeded !== true &&
-                  (tabEntry.probeSucceeded === false ||
+                  (tabEntry.probeSucceeded === false || tabEntry.probeError || tabEntry.probeCachedAt ||
                     tabEntry.capabilitySource === "probe_failed" ||
-                    tabEntry.capabilitySource === "static_seed") && (() => {
-                    const isFailed = tabEntry.capabilitySource === "probe_failed" || tabEntry.probeSucceeded === false;
-                    const probeMsg = isFailed
-                      ? (tabEntry.probeError ? `模型探测失败：${tabEntry.probeError}` : "模型清单探测未完成，请点击连接读取后再显式选模型")
-                      : "当前展示预设清单，按需点连接读取实际会话能力";
+                    (!tabEntry.managedCatalog && !isClaudeCliTab && tabEntry.capabilitySource === "static_seed")) && (() => {
+                    const isFailed = Boolean(tabEntry.probeError || tabEntry.capabilitySource === "probe_failed" || tabEntry.probeSucceeded === false);
+                    const cached = tabEntry.probeCachedAt ? new Date(tabEntry.probeCachedAt).toLocaleString("zh-CN", { hour12: false }) : "";
+                    const probeMsg = [
+                      isFailed ? `模型探测失败：${tabEntry.probeError || "未收到有效模型清单，请重新连接"}` : "",
+                      cached ? `${tabEntry.models.length ? "当前使用缓存" : "上次探测成功"}，更新于 ${cached}`
+                        : tabEntry.models.length ? "显示已有清单，缓存时间未知" : "",
+                    ].filter(Boolean).join("。") || "当前展示预设清单，请连接读取实际会话能力";
                     return (
-                      <div data-testid="model-picker-probe-status" className="flex shrink-0 items-center justify-between gap-2 border-b bg-accent/35 px-2.5 py-1 text-[10.5px] text-muted-foreground">
-                        <span title={probeMsg} className="truncate">{probeMsg}</span>
+                      <div role="status" data-testid="model-picker-probe-status" className="flex shrink-0 items-center justify-between gap-2 border-b bg-amber-50 px-3 py-2 text-sm font-medium text-amber-950 dark:bg-amber-950 dark:text-amber-100">
+                        <span title={probeMsg} className="max-h-28 min-w-0 overflow-y-auto break-words">{probeMsg}</span>
                         {onRefreshEntry && tabEntry.installed && (
                           <button type="button" disabled={refreshing} onClick={() => void onRefreshEntry(tabEntry.id)} className="shrink-0 rounded border px-1.5 py-0.5 text-[10px] text-foreground hover:bg-accent">
                             {isFailed ? "重新探测" : "连接读取"}

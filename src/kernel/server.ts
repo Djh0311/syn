@@ -206,7 +206,7 @@ async function listen(
   options: KernelOptions,
   unlock: () => void,
 ) {
-  const gavel = new GavelGate(dir);
+  const gavel = new GavelGate(dir, undefined, { reconcileInterrupted: true });
   const capabilities = new CapabilityRegistry({ dataDir: dir, gavelGate: gavel,
     onGavelResolved: (ticket): void => { ctx.bus.emit({type: "gavel-resolved", ticket}); },
   });

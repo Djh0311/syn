@@ -1,3 +1,4 @@
+import { KbRecallTierSchema } from "../contracts/kbRecall";
 import { z } from "zod";
 import { count, id, KbSyncPublishResult, KbSyncStatus, timestamp, workflowIds } from "./core";
 import { ActionReceipt } from "./governance";
@@ -65,7 +66,12 @@ export const KbReadQuery = z.object({ path: id, fresh: z.boolean().optional() })
 export type KbSearchQuery = z.infer<typeof KbSearchQuery>;
 export type KbReadQuery = z.infer<typeof KbReadQuery>;
 export const KbSearchHit = KbEntry.pick({ relPath: true, title: true, shelf: true }).extend({
-  line: z.int().positive(), snippet: z.string(), score: count,
+  line: z.int().positive(),
+  snippet: z.string(),
+  score: count,
+  recallTier: KbRecallTierSchema.optional(),
+  untrustedReference: z.boolean().optional(),
+  hasOwnerAnnotation: z.boolean().optional(),
 });
 export const CoverageStatus = z.enum(["full", "segmented", "UNKNOWN"]);
 export const LedgerAuthor = z.enum(["user", "ai", "automation", "UNKNOWN"]);

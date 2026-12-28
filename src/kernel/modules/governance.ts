@@ -79,6 +79,14 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       ...(body.verifyOnly === true ? { verified: true } : {}),
     });
   }
+  if (section === "gavel" && method === "GET" && id && action === "execution" && !req.sub) {
+    assertOwnerPersonalAction({ caller: auth.caller, headers: req.headers }, "读取落槌执行结果");
+    const result = ctx.gavelResults.get(id);
+    const ticket = gavel.getTicket(id);
+    if (!ticket || !result || result.actor !== auth.tokenId) throw httpError(404, "执行数据不可用");
+    ctx.gavelResults.delete(id);
+    return { ...ticket, executionData: result.data };
+  }
   if (section === "gavel" && method === "GET" && id && !action)
     return (
       gavel.getTicket(id) ??
@@ -118,75 +126,122 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       bus.emit({ type: "gavel-resolved", ticket });
       return ticket;
     }
-    const autoExecute = z.object({ autoExecute: z.boolean().optional() }).parse(data ?? {}).autoExecute !== false;
+    const { autoExecute = true, sync } = z.object({ autoExecute: z.boolean().optional(), sync: z.boolean().optional() }).parse(data ?? {});
     if (!autoExecute) {
       const ticket = gavel.confirmTicket(id, auth.tokenId);
       bus.emit({ type: "gavel-resolved", ticket });
       return ticket;
     }
+    if (ctx.closing) throw httpError(503, "正在关机，暂时无法执行");
     const claim = gavel.claimPendingForExecution(id, auth.tokenId);
     if (claim.mode === "legacy") {
       bus.emit({ type: "gavel-resolved", ticket: claim.ticket });
       return claim.ticket;
     }
-    const startedAt = Date.now();
-    let execution: P.GavelExecutionReceipt;
-    let rawResult: unknown;
-    try {
-      if (!ctx.executeFrozenGavel) throw Object.assign(Error("冻结命令执行器尚未就绪"), { code: "GAVEL_EXECUTOR_UNAVAILABLE" });
-      rawResult = await ctx.executeFrozenGavel(claim.frozen, { ticketId: id, actor: auth.tokenId });
-      const record = rawResult && typeof rawResult === "object" ? rawResult as Record<string, unknown> : {};
-      const result = record.result && typeof record.result === "object" ? record.result as Record<string, unknown> : {};
-      const actionReceipt = record.receipt && typeof record.receipt === "object" ? record.receipt as Record<string, unknown> :
-        result.receipt && typeof result.receipt === "object" ? result.receipt as Record<string, unknown> : {};
-      const failedPayload = record.ok === false ? record : result.ok === false ? result : undefined;
-      if (failedPayload) {
-        const jobObj = failedPayload.job && typeof failedPayload.job === "object"
-          ? failedPayload.job as Record<string, unknown>
-          : undefined;
-        const rawErr = failedPayload.error ?? jobObj?.error ?? failedPayload.message ?? "执行未成功";
-        const errMessage = typeof rawErr === "string"
-          ? rawErr
-          : rawErr && typeof rawErr === "object" && typeof (rawErr as Record<string, unknown>).message === "string"
-            ? String((rawErr as Record<string, unknown>).message)
-            : String(rawErr);
-        const rawCode = failedPayload.errorCode ?? failedPayload.code ?? jobObj?.errorCode ?? jobObj?.code;
+    bus.emit({ type: "gavel-resolved", ticket: claim.ticket });
+    const execute = async () => {
+      const startedAt = Date.now();
+      let execution: P.GavelExecutionReceipt;
+      let rawResult: unknown;
+      try {
+        if (!ctx.executeFrozenGavel) throw Object.assign(Error("冻结命令执行器尚未就绪"), { code: "GAVEL_EXECUTOR_UNAVAILABLE" });
+        rawResult = await ctx.executeFrozenGavel(claim.frozen, { ticketId: id, actor: auth.tokenId });
+        const record = rawResult && typeof rawResult === "object" ? rawResult as Record<string, unknown> : {};
+        const result = record.result && typeof record.result === "object" ? record.result as Record<string, unknown> : {};
+        const actionReceipt = record.receipt && typeof record.receipt === "object" ? record.receipt as Record<string, unknown> :
+          result.receipt && typeof result.receipt === "object" ? result.receipt as Record<string, unknown> : {};
+        const runObj = (record.run && typeof record.run === "object" ? record.run : result.run && typeof result.run === "object" ? result.run : undefined) as Record<string, unknown> | undefined;
+        const runFailed = Boolean(
+          runObj && (
+            runObj.status === "fail" ||
+            runObj.status === "failed" ||
+            runObj.status === "error" ||
+            runObj.status === "timeout" ||
+            (typeof runObj.exitCode === "number" && runObj.exitCode !== 0)
+          ),
+        );
+        const failedPayload = record.ok === false ? record : result.ok === false ? result : runFailed ? runObj : undefined;
+        if (failedPayload) {
+          const jobObj = failedPayload.job && typeof failedPayload.job === "object"
+            ? failedPayload.job as Record<string, unknown>
+            : undefined;
+          const exitCodeFallback = typeof failedPayload.exitCode === "number" && failedPayload.exitCode !== 0
+            ? `命令执行失败（退出码 ${failedPayload.exitCode}）`
+            : "执行未成功";
+          const rawErr = failedPayload.error ?? jobObj?.error ?? failedPayload.message ?? (runFailed ? (failedPayload.summary || exitCodeFallback) : exitCodeFallback);
+          const errMessage = typeof rawErr === "string"
+            ? rawErr
+            : rawErr && typeof rawErr === "object" && typeof (rawErr as Record<string, unknown>).message === "string"
+              ? String((rawErr as Record<string, unknown>).message)
+              : String(rawErr);
+          const rawCode = failedPayload.errorCode ?? failedPayload.code ?? jobObj?.errorCode ?? jobObj?.code;
+          execution = {
+            status: "failed",
+            error: redactSecrets(errMessage),
+            ...(typeof rawCode === "string" && rawCode ? { errorCode: redactSecrets(rawCode) } : {}),
+            ...(typeof actionReceipt.auditId === "string" ? { auditId: actionReceipt.auditId } : {}),
+            durationMs: Math.max(0, Date.now() - startedAt),
+            executedAt: new Date().toISOString(),
+          };
+        } else {
+          const summary = typeof record.summary === "string" ? record.summary :
+            typeof actionReceipt.summary === "string" ? actionReceipt.summary :
+            typeof result.summary === "string" ? result.summary : "已按冻结命令执行";
+          execution = {
+            status: "succeeded",
+            summary,
+            ...(typeof actionReceipt.auditId === "string" ? { auditId: actionReceipt.auditId } : {}),
+            durationMs: Math.max(0, Date.now() - startedAt),
+            executedAt: new Date().toISOString(),
+          };
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const errorCode = error && typeof error === "object" && "code" in error ? Reflect.get(error, "code") : undefined;
         execution = {
           status: "failed",
-          error: redactSecrets(errMessage),
-          ...(typeof rawCode === "string" && rawCode ? { errorCode: redactSecrets(rawCode) } : {}),
-          ...(typeof actionReceipt.auditId === "string" ? { auditId: actionReceipt.auditId } : {}),
-          durationMs: Math.max(0, Date.now() - startedAt),
-          executedAt: new Date().toISOString(),
-        };
-      } else {
-        const summary = typeof record.summary === "string" ? record.summary :
-          typeof actionReceipt.summary === "string" ? actionReceipt.summary :
-          typeof result.summary === "string" ? result.summary : "已按冻结命令执行";
-        execution = {
-          status: "succeeded",
-          summary,
-          ...(typeof actionReceipt.auditId === "string" ? { auditId: actionReceipt.auditId } : {}),
+          error: message,
+          ...(typeof errorCode === "string" ? { errorCode } : {}),
           durationMs: Math.max(0, Date.now() - startedAt),
           executedAt: new Date().toISOString(),
         };
       }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const errorCode = error && typeof error === "object" && "code" in error ? Reflect.get(error, "code") : undefined;
-      execution = {
-        status: "failed",
-        error: message,
-        ...(typeof errorCode === "string" ? { errorCode } : {}),
-        durationMs: Math.max(0, Date.now() - startedAt),
-        executedAt: new Date().toISOString(),
-      };
-    }
-    const ticket = gavel.recordExecutionResult(id, execution);
-    bus.emit({ type: "gavel-resolved", ticket });
-    return execution.status === "succeeded" && rawResult !== undefined
-      ? { ...ticket, executionData: rawResult }
-      : ticket;
+      const ticket = gavel.recordExecutionResult(id, execution);
+      if (!sync && execution.status === "succeeded" && rawResult !== undefined && ctx.gavelResults) {
+        ctx.gavelResults.set(id, { actor: auth.tokenId, data: rawResult });
+        setTimeout(() => ctx.gavelResults.delete(id), 30_000).unref();
+      }
+      bus.emit({ type: "gavel-resolved", ticket });
+      if (ticket.originThreadId) {
+        try {
+          const thread = ctx.db.thread(ticket.originThreadId);
+          if (ticket.originProjectId && thread.projectId !== ticket.originProjectId) throw Error("来源项目不匹配");
+          const receipt = ticket.execution!;
+          const text = receipt.status === "failed" ? "执行失败：" + receipt.error : "执行成功：" + receipt.summary;
+          const item: P.TranscriptItem = {
+            type: "assistant", status: "completed", itemId: "gavel-" + ticket.id, threadId: thread.threadId,
+            createdAt: receipt.executedAt, text: "【系统回执】" + ticket.summary + " · " + text,
+          };
+          ctx.store.append(item);
+          bus.emit({ type: "transcript-item", item });
+        } catch (error) {
+          console.warn("[gavel] 来源对话回执写入失败", id, error);
+        }
+      }
+      return execution.status === "succeeded" && rawResult !== undefined
+        ? { ...ticket, executionData: rawResult }
+        : ticket;
+    };
+    if (sync) return execute();
+    const task = new Promise<void>(resolve => setImmediate(resolve)).then(execute);
+    const executions = ctx.gavelExecutions ??= new Set<Promise<unknown>>();
+    executions.add(task);
+    const release = () => executions.delete(task);
+    task.then(release, error => {
+      release();
+      console.error("[gavel] 后台执行回执失败", id, error);
+    });
+    return { ...claim.ticket, asyncAccepted: true };
   }
   if (section === "trash" && method === "DELETE" && id && !action) {
     trash.permanentlyDelete(id);

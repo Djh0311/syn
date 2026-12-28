@@ -12,7 +12,6 @@ import notifications from "./notifications";
 import settingsMcp from "./settingsMcp";
 import jobs from "./jobs";
 import evolution from "./evolution";
-import friction from "./friction";
 import rooms from "./rooms";
 import { httpError } from "../db";
 
@@ -31,7 +30,6 @@ export const domains = [
   settingsMcp,
   jobs,
   evolution,
-  friction,
   rooms,
 ];
 export function domainFor(section: string) {

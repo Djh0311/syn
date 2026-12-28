@@ -139,6 +139,7 @@ export const RolesAndPreferencesDomainSchema = z.object({
       autoArchiveOnSuccess: z.boolean().optional(),
     })
     .default({}),
+  modelAliases: z.record(z.string(), z.string().trim().min(1).max(200)).optional(),
 });
 export type RolesAndPreferencesDomain = z.infer<typeof RolesAndPreferencesDomainSchema>;
 
@@ -212,6 +213,63 @@ export const ClaudeThrottleConfigSchema = z
   })
   .partial();
 
+export const PromptsHotConfigSchema = z.object({
+  morningEditorPromptOverride: z.string().max(80_000).optional(),
+  morningCardRulesOverride: z.string().max(80_000).optional(),
+  closeoutPromptOverride: z.string().max(80_000).optional(),
+  morningPromptFile: z.string().trim().min(1).max(160).optional(),
+  morningCardRulesFile: z.string().trim().min(1).max(160).optional(),
+  closeoutPromptFile: z.string().trim().min(1).max(160).optional(),
+});
+export type PromptsHotConfig = z.infer<typeof PromptsHotConfigSchema>;
+
+export const BotMaintenanceHotConfigSchema = z.object({
+  idleRolloverEnabled: z.boolean().default(false),
+  autoSummaryOverwriteMemory: z.boolean().default(false),
+  highWaterRolloverRatio: z.number().min(0.4).max(0.95).default(0.7),
+  maxPrevThreadWindows: z.number().int().min(0).max(500).default(0),
+});
+export type BotMaintenanceHotConfig = z.infer<typeof BotMaintenanceHotConfigSchema>;
+
+export const NotificationsHotConfigSchema = z.object({
+  infoTtlDays: z.number().int().min(1).max(365).default(7),
+  ownerDecisionNeverExpire: z.boolean().default(true),
+  autoClearResolvedFaults: z.boolean().default(true),
+});
+export type NotificationsHotConfig = z.infer<typeof NotificationsHotConfigSchema>;
+
+export const AiIdeaHighBarConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  minWeightScore: z.number().int().min(0).max(100).default(85),
+  requireActivePriorityLink: z.boolean().default(true),
+  requireHardEvidence: z.boolean().default(true),
+  rejectSelfTinkeringPenalty: z.boolean().default(true),
+});
+export type AiIdeaHighBarConfig = z.infer<typeof AiIdeaHighBarConfigSchema>;
+
+export const EvolutionHotConfigSchema = z.object({
+  reworkMinCount: z.number().int().min(1).max(20).default(2),
+  aiInferenceArchiveDays: z.number().int().min(1).max(180).default(14),
+  aiIdeaHighBar: AiIdeaHighBarConfigSchema.default(() => AiIdeaHighBarConfigSchema.parse({})),
+});
+export type EvolutionHotConfig = z.infer<typeof EvolutionHotConfigSchema>;
+
+export const KnowledgeRecallHotConfigSchema = z.object({
+  includeAllTopicClips: z.boolean().default(true),
+  minClipChars: z.number().int().min(0).max(50_000).default(1800),
+  maxClipHits: z.number().int().min(0).max(20).default(3),
+  maxTotalHits: z.number().int().min(1).max(50).default(8),
+  autoDisableZeroCitationDays: z.number().int().min(1).max(365).default(30),
+});
+export type KnowledgeRecallHotConfig = z.infer<typeof KnowledgeRecallHotConfigSchema>;
+
+export const CliAdaptersHotConfigSchema = z.object({
+  enabledProviders: z.array(z.string().trim().min(1).max(64)).max(32).default(["factory"]),
+  primaryWriterMachineId: z.string().trim().min(1).max(128).optional(),
+  adaptersDir: z.string().trim().min(1).max(512).optional(),
+});
+export type CliAdaptersHotConfig = z.infer<typeof CliAdaptersHotConfigSchema>;
+
 export const RuntimeAndAutomationDomainSchema = z.object({
   /** Compatible with Wave 2 `ProjectToolsDeclaration` (`src/shared/protocol/crossProject.ts`) */
   projectTools: z.record(z.string(), ProjectToolsDeclaration).default({}),
@@ -220,6 +278,12 @@ export const RuntimeAndAutomationDomainSchema = z.object({
   claudeThrottle: ClaudeThrottleConfigSchema.optional(),
   lennyAutoResume: LennyResumeSettingsSchema.partial().optional(),
   synHubCodeMode: SynHubCodeModeSettingsSchema.partial().optional(),
+  prompts: PromptsHotConfigSchema.optional(),
+  botMaintenance: BotMaintenanceHotConfigSchema.optional(),
+  notifications: NotificationsHotConfigSchema.optional(),
+  evolution: EvolutionHotConfigSchema.optional(),
+  knowledgeRecall: KnowledgeRecallHotConfigSchema.optional(),
+  cliAdapters: CliAdaptersHotConfigSchema.optional(),
   automation: z
     .object({
       missedRunWindowMinutes: z.number().int().min(1).max(1440).optional(),
@@ -386,6 +450,30 @@ export const UnifiedConfigQuerySchema = z.object({
   machineId: z.string().trim().min(1).max(128).optional(),
 });
 export type UnifiedConfigQuery = z.infer<typeof UnifiedConfigQuerySchema>;
+
+export function resolvePromptsHotConfig(domain?: RuntimeAndAutomationDomain): PromptsHotConfig {
+  return PromptsHotConfigSchema.parse(domain?.prompts ?? {});
+}
+
+export function resolveBotMaintenanceHotConfig(domain?: RuntimeAndAutomationDomain): BotMaintenanceHotConfig {
+  return BotMaintenanceHotConfigSchema.parse(domain?.botMaintenance ?? {});
+}
+
+export function resolveNotificationsHotConfig(domain?: RuntimeAndAutomationDomain): NotificationsHotConfig {
+  return NotificationsHotConfigSchema.parse(domain?.notifications ?? {});
+}
+
+export function resolveEvolutionHotConfig(domain?: RuntimeAndAutomationDomain): EvolutionHotConfig {
+  return EvolutionHotConfigSchema.parse(domain?.evolution ?? {});
+}
+
+export function resolveKnowledgeRecallHotConfig(domain?: RuntimeAndAutomationDomain): KnowledgeRecallHotConfig {
+  return KnowledgeRecallHotConfigSchema.parse(domain?.knowledgeRecall ?? {});
+}
+
+export function resolveCliAdaptersHotConfig(domain?: RuntimeAndAutomationDomain): CliAdaptersHotConfig {
+  return CliAdaptersHotConfigSchema.parse(domain?.cliAdapters ?? {});
+}
 
 export function createDefaultUnifiedConfigDomains(): UnifiedConfigDomains {
   return {

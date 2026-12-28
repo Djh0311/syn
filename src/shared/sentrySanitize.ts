@@ -1,6 +1,5 @@
 import { isSensitiveKey, redactSecrets } from "./redaction";
 import { DEFAULT_SENTRY_ENVIRONMENT, SENTRY_RELEASE_VERSION } from "./appVersion";
-import { UxSensorEventSchema } from "./uxSensorSchema";
 
 import { decodePercentRuns, stripUserPath } from "./pathPrivacy";
 export { stripUserPath } from "./pathPrivacy";
@@ -54,7 +53,6 @@ function object(value: unknown): value is Fields {
 }
 
 function isUxSensorEnvelopeObject(value: Fields): boolean {
-  if (UxSensorEventSchema.safeParse(value).success) return true;
   if (typeof value.ts_iso !== "string" || !UX_SENSOR_TS_ISO_RE.test(value.ts_iso)) return false;
   if (typeof value.kind !== "string") return false;
   if (value.kind === "acp_history_replay") return true;

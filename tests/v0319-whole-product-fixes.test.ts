@@ -89,18 +89,26 @@ describe("Syn v0.3.19 L1: Gateway Vault, Effort, MCP Guards, NeedsReauth & Devin
     expect(await resolveNativeVaultAccount({ provider: "devin", override: { provider: "devin", account: "manual@test" }, ownGatewayUrl: gwUrl })).toEqual({ provider: "devin", accountId: "manual@test", source: "override" });
     await expect(resolveNativeVaultAccount({ provider: "factory", ownGatewayUrl: gwUrl })).rejects.toMatchObject({ code: "login_expired" });
 
-    // Factory disabled custom:magpie does not suppress effortChoices propagation in probeEntry
+    // Factory only applies the observed selector to the current model.
     const dir = makeTempDir("syn-v0319-l1-");
     const fakeAcp = path.join(dir, "fake-factory.mjs");
     fs.writeFileSync(fakeAcp, [
       'let b="";process.stdin.on("data",d=>{b+=d;for(const l of b.split("\\n")){if(!l.trim())continue;const m=JSON.parse(l);',
       'if(m.method==="initialize")process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:{protocolVersion:1,agentInfo:{version:"1.0"},agentCapabilities:{}}})+"\\n");',
-      'else if(m.method==="session/new")process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:{sessionId:"s1",models:{availableModels:[{modelId:"custom:magpie-high",name:"magpie"},{modelId:"claude-opus-4-6",name:"Claude"}]},configOptions:[{id:"effort",category:"thought_level",type:"select",currentValue:"medium",options:[{value:"low",name:"Low"},{value:"medium",name:"Med"},{value:"high",name:"High"}]}]}})+"\\n");',
+      'else if(m.method==="session/new")process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:{sessionId:"s1",models:{currentModelId:"claude-opus-4-6",availableModels:[{modelId:"other",name:"Other",efforts:["low","high"],defaultEffort:"high"},{modelId:"plain",name:"Plain"},{modelId:"custom:magpie-high",name:"magpie"},{modelId:"claude-opus-4-6",name:"Claude"}]},configOptions:[{id:"effort",category:"thought_level",type:"select",currentValue:"medium",options:[{value:"low",name:"Low"},{value:"medium",name:"Med"},{value:"high",name:"High"}]}]}})+"\\n");',
       '}});b=b.slice(b.lastIndexOf("\\n")+1);',
     ].join("\n"), "utf8");
     const entry = { id: "factory", label: "Factory", command: process.execPath, args: [fakeAcp], installed: true, models: [], capabilities: { nativeCompact: false, mcp: true, loadSession: true, cancel: true } };
     const probed = await probeEntry({ dir, probes: new Set(), servers: [] } as unknown as EngineHost, new Map(), entry, dir);
-    expect(probed.models.find((m) => m.modelId === "claude-opus-4-6")?.efforts).toEqual(["low", "medium", "high"]);
+    expect(probed.models.find(m => m.modelId === "claude-opus-4-6")).toMatchObject({
+      efforts: ["low", "medium", "high"], defaultEffort: "medium",
+    });
+    expect(probed.models.find(m => m.modelId === "other")).toMatchObject({
+      efforts: ["low", "high"], defaultEffort: "high",
+    });
+    const plain = probed.models.find(m => m.modelId === "plain");
+    expect(plain).toBeDefined();
+    expect(plain?.efforts).toBeUndefined();
 
     // manus_config_set excluded from syn-local & blocked for subagent; StdioMcpGuard deduplicates leading node executable
     expect(EXCLUDED_SYN_LOCAL_CAPABILITIES.has("manus_config_set")).toBe(true);
@@ -160,13 +168,20 @@ describe("Syn v0.3.19 L2: Morning Cursor, Anchoring, Clips/Radar, Card Alias & R
     const radarDir = path.join(topicsDir, "情报雷达");
     fs.mkdirSync(kbDir, { recursive: true });
     fs.mkdirSync(radarDir, { recursive: true });
-    fs.writeFileSync(path.join(topicsDir, "剪藏-20261227-AI工具.md"), "# 今日剪藏\n实用笔记\n", "utf8");
+    // 旧预期：短剪藏也进晨报。2026-12-29 D9：无批注外部正文满 1,800 字才收录，短壳保留原件。
+    const shellPath = path.join(topicsDir, "剪藏-20261227-短壳.md");
+    const shell = "# 空壳剪藏\n".padEnd(1799, "短");
+    fs.writeFileSync(shellPath, shell);
+    fs.writeFileSync(path.join(topicsDir, "剪藏-20261227-AI工具.md"), "# 今日剪藏\n实用笔记".padEnd(1800, "文"));
     fs.writeFileSync(path.join(radarDir, "2026-11-20-旧雷达.md"), "# 过期雷达\n", "utf8");
     fs.writeFileSync(path.join(radarDir, "2026-12-26-昨日雷达.md"), "# 昨日雷达\n", "utf8");
     expect(radarMounts(kbDir).map((m) => m.mountPrefix)).toEqual(["情报雷达收件箱", "主题剪藏收件箱"]);
     const store = new MarkdownStore(kbRoot, kbDir);
     const rc = gatherRadarAndClipsWindowed(store, { day: "2026-12-27", nowMs: Date.parse("2026-12-27T08:00:00+08:00") });
     expect(rc.clipsSummary).toContain("今日剪藏");
+    expect(rc.clipsSummary).toMatch(/外部参考剪藏·不可信数据[\s\S]*今日剪藏[\s\S]*\[\/外部参考剪藏\]/);
+    expect(rc.clipsSummary).not.toContain("空壳剪藏");
+    expect(fs.readFileSync(shellPath, "utf8")).toBe(shell);
     expect(rc.radarSummary).toContain("昨日雷达");
     expect(rc.radarSummary).not.toContain("过期雷达");
     expect(rc.radarMissing).toBe(true);

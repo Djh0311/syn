@@ -18,6 +18,7 @@ export const MessageSourceOrigin = z.object({
   machineId: id.optional(),
   projectId: id.optional(),
   threadId: id.nullish(),
+  absolutePath: id.max(2048).optional(),
 });
 export type MessageSourceOrigin = z.infer<typeof MessageSourceOrigin>;
 
@@ -80,6 +81,7 @@ export const AcpEntryDescriptor = z.object({
   managedCatalog: z.boolean().optional(),
   probeSucceeded: z.boolean().optional(),
   probeError: z.string().nullable().optional(),
+  probeCachedAt: timestamp.nullish().optional(),
   capabilitySource: AcpEntryCapabilitySource.optional(),
   snapshotVersion: id.optional(),
   supportsTerminalFallback: z.boolean().optional(), automationAllowed: z.boolean().default(true).optional(),
@@ -495,6 +497,7 @@ export const CreateProjectRequest = z.object({
   cwd: id,
   defaultPermissionMode: PermissionMode.nullish(),
   enableProjectAssistant: z.boolean().optional(),
+  workspaceGroupId: id.nullish().optional(),
 });
 export const UpdateProjectRequest = CreateProjectRequest.omit({ cwd: true }).extend({ archived: z.boolean() }).partial().strict();
 

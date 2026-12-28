@@ -27,7 +27,7 @@ import {
   cancelNodeWaits,
   handleGavelRequired,
   registerGavelEventDispatcher,
-  verifyOpenTickets,
+  verifyOpenTickets, verifyRunningGavels,
 } from "./gavelActionStore";
 import {
   client,
@@ -65,6 +65,7 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
     const visibility = () => {
       clearTimeout(hiddenTimer);
       if (document.visibilityState === "hidden") hiddenTimer = setTimeout(releaseFrontendIdleMemory, 600000);
+      else if (document.visibilityState === "visible") verifyRunningGavels();
     };
     document.addEventListener("visibilitychange", visibility);
     visibility();

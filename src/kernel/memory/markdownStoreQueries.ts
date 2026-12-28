@@ -1,3 +1,7 @@
+import {
+  classifyKbDocumentTier, isKbShell, loadKnowledgeRecallConfig, rankAndFilterKbHits,
+  scoreKbMatch, wrapUntrustedReferenceBlock, sanitizeUntrustedReferenceSnippet, type KbSearchOptions,
+} from "./kbRecallPolicy";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -74,8 +78,129 @@ export type DistillDocCache = Map<
 
 export type GitHistoryCache = Map<string, { stamp: string; items: MemoryChange[] }>;
 
+const hanText = (text: string) =>
+  (text.match(/\p{Script=Han}+/gu) ?? []).map((word) => Array.from(word).join(" ")).join("\n");
+
+export type KbDocumentSearchOptions = KbSearchOptions & { skipIfIndexCold?: boolean };
+
+// Apply the same private-directory and file checks to both the reader and the writer.
+function searchIndexFile(host: KbQueryHost, readOnly: boolean) {
+  const dir = path.join(host.snapshotDataDir, "modules", "kb-search");
+  const base = fs.realpathSync(host.snapshotDataDir);
+  let parent = base;
+  for (const segment of ["modules", "kb-search"]) {
+    parent = path.join(parent, segment);
+    if (!readOnly) {
+      try {
+        fs.mkdirSync(parent, { mode: 0o700 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+    }
+    const stat = fs.lstatSync(parent);
+    if (!stat.isDirectory() || (process.getuid && stat.uid !== process.getuid()) || stat.mode & 0o022) {
+      throw Error("Private index directory unavailable");
+    }
+  }
+  const file = path.join(dir, hashContent(JSON.stringify([host.kbDir, host.mounts])) + "-v3.sqlite");
+  const fd = fs.openSync(
+    file,
+    (readOnly ? fs.constants.O_RDONLY : fs.constants.O_CREAT | fs.constants.O_RDWR) | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+    0o600,
+  );
+  try {
+    const stat = fs.fstatSync(fd);
+    if (
+      !stat.isFile() ||
+      stat.nlink !== 1 ||
+      stat.mode & 0o077 ||
+      (process.getuid && stat.uid !== process.getuid())
+    ) {
+      throw Error("Private index unavailable");
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return file;
+}
+
+function readHotIndex(host: KbQueryHost, read: (index: DatabaseSync) => void): boolean {
+  const index = new DatabaseSync(searchIndexFile(host, true), { readOnly: true });
+  try {
+    if (!index.prepare("SELECT 1 FROM stamps LIMIT 1").get()) return false;
+    read(index);
+    return true;
+  } finally {
+    index.close();
+  }
+}
+
+function syncSearchIndex(host: KbQueryHost, cfg: ReturnType<typeof loadKnowledgeRecallConfig>,
+  read?: (index: DatabaseSync) => void, rebuild = false) {
+  let indexedCount = 0, topicClipCount = 0, filteredShellCount = 0;
+  let index: DatabaseSync | undefined;
+  try {
+    const file = searchIndexFile(host, false);
+    index = new DatabaseSync(file);
+    index.exec(
+      "CREATE TABLE IF NOT EXISTS stamps (key TEXT PRIMARY KEY, stamp TEXT); CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(key UNINDEXED,title,content,han,tokenize='trigram'); BEGIN IMMEDIATE",
+    );
+    if (rebuild) index.exec("DELETE FROM docs; DELETE FROM stamps");
+    const stamps = new Map(
+      index
+        .prepare("SELECT key,stamp FROM stamps")
+        .all()
+        .map((row) => [String(row.key), String(row.stamp)]),
+    );
+    const remove = index.prepare("DELETE FROM docs WHERE key=?");
+    const record = index.prepare("INSERT OR REPLACE INTO stamps VALUES (?,?)");
+    const insert = index.prepare("INSERT INTO docs VALUES (?,?,?,?)");
+    host.walkDocs(
+      (key, stat) => {
+        if (key.toLowerCase() === DEPRECATED_LEDGER_DOC.toLowerCase()) return;
+        const stamp = [stat.dev, stat.ino, stat.mtimeMs, stat.size].join("/");
+        const previous = stamps.get(key);
+        const unchanged = previous === stamp;
+        stamps.delete(key);
+        if (unchanged) return;
+        const doc = host.readDoc(key);
+        if (previous) remove.run(key);
+        if (rebuild) {
+          indexedCount++;
+          if (key.startsWith("主题剪藏收件箱/")) {
+            topicClipCount++;
+            if (isKbShell(classifyKbDocumentTier(key, doc.content), cfg)) filteredShellCount++;
+          }
+        }
+        insert.run(key, doc.title, doc.content, hanText(doc.title + "\n" + doc.content));
+        record.run(key, stamp);
+      },
+      () => true,
+    );
+    const forget = index.prepare("DELETE FROM stamps WHERE key=?");
+    for (const key of stamps.keys()) {
+      remove.run(key);
+      forget.run(key);
+    }
+    read?.(index);
+    index.exec("COMMIT");
+    return { indexedCount, topicClipCount, filteredShellCount, indexFile: file };
+  } finally {
+    index?.close();
+  }
+}
+
+export function rebuildKbSearchIndex(host: KbQueryHost) {
+  return syncSearchIndex(host, loadKnowledgeRecallConfig(host.snapshotDataDir), undefined, true);
+}
+
+export function warmKbSearchIndex(host: KbQueryHost) {
+  syncSearchIndex(host, loadKnowledgeRecallConfig(host.snapshotDataDir));
+}
+
 /** Search KB documents via SQLite FTS5 trigram index with safe full-walk fallback and committed-overlay merge. */
-export function searchKbDocuments(host: KbQueryHost, query: string, limit = 30): KbSearchHit[] {
+export function searchKbDocuments(host: KbQueryHost, query: string, limit?: number, opts?: KbDocumentSearchOptions): KbSearchHit[] {
+  const cfg = loadKnowledgeRecallConfig(host.snapshotDataDir);
   const words = query.toLowerCase().match(/\p{Script=Han}+|(?:(?!\p{Script=Han})[\p{L}\p{N}_-])+/gu) ?? [];
   const terms = [
     ...new Set(
@@ -89,12 +214,20 @@ export function searchKbDocuments(host: KbQueryHost, query: string, limit = 30):
   if (!terms.length) return [];
 
   const phrase = query.trim().toLowerCase();
+  const project = opts?.opening?.projectName?.toLowerCase();
   const hits: KbSearchHit[] = [];
   const match = (relPath: string, title: string, content: string) => {
     const heading = title.toLowerCase();
     const body = content.toLowerCase();
     const found = terms.filter((term) => heading.includes(term) || body.includes(term));
     if (!found.length) return;
+    const shelf = host.location(relPath).mount?.shelf ?? shelfOf(relPath);
+    const doc = classifyKbDocumentTier(relPath, content, shelf);
+    if (isKbShell(doc, cfg)) return;
+    const projectBonus = project && (relPath.toLowerCase().includes(project) || heading.includes(project)
+      || body.includes(project)) ? 5 : 0;
+    const score = scoreKbMatch(heading, body, terms, phrase, doc.recallTier) + projectBonus;
+    if (score < (opts?.minScore ?? 0)) return;
     const lines = content.split("\n");
     const exactLineIdx = phrase
       ? lines.findIndex((line) => line.toLowerCase().includes(phrase))
@@ -115,106 +248,47 @@ export function searchKbDocuments(host: KbQueryHost, query: string, limit = 30):
       }
     }
     const i = Math.max(0, bestIdx);
-    const phraseBonus = (phrase && heading.includes(phrase) ? 20 : 0) + (phrase && body.includes(phrase) ? 10 : 0);
-    const score =
-      found.reduce((sum, t) => sum + (heading.includes(t) ? 10 : 1) * t.length, 0) / terms.length + phraseBonus;
+    const snippet = lines[i].slice(0, opts?.opening ? 120 : 320);
+    const reference = opts?.opening ? title.slice(0, 80) + "\n" + snippet : snippet;
     hits.push({
-      relPath,
-      title,
-      shelf: host.location(relPath).mount?.shelf ?? shelfOf(relPath),
-      line: i + 1,
-      snippet: lines[i].slice(0, 320),
-      score: Math.ceil(score * 100),
+      relPath, shelf, score, line: i + 1,
+      title: doc.untrustedReference ? sanitizeUntrustedReferenceSnippet(title).slice(2).replace(/\s+/g, " ") : title,
+      recallTier: doc.recallTier, untrustedReference: doc.untrustedReference, hasOwnerAnnotation: doc.hasOwnerAnnotation,
+      snippet: doc.untrustedReference ? wrapUntrustedReferenceBlock(relPath, reference) : snippet,
     });
   };
-  const hanText = (text: string) =>
-    (text.match(/\p{Script=Han}+/gu) ?? []).map((word) => Array.from(word).join(" ")).join("\n");
-
-  let index: DatabaseSync | undefined;
   try {
-    const dir = path.join(host.snapshotDataDir, "modules", "kb-search");
-    const base = fs.realpathSync(host.snapshotDataDir);
-    let parent = base;
-    for (const segment of ["modules", "kb-search"]) {
-      parent = path.join(parent, segment);
-      try {
-        fs.mkdirSync(parent, { mode: 0o700 });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const read = (index: DatabaseSync) => {
+      const queries = terms.map((term) => {
+        const han = /^\p{Script=Han}+$/u.test(term);
+        const text = han ? hanText(term) : term;
+        return Array.from(text).length < 3
+          ? null
+          : (han ? "han : " : "") + '"' + text.replaceAll('"', '""') + '"';
+      });
+      // Never fall back to scanning every document for short tokens in an opening prompt.
+      const searchable = queries.filter(term => term !== null);
+      if (opts?.skipIfIndexCold && !searchable.length) return;
+      const indexed = opts?.skipIfIndexCold || searchable.length === queries.length;
+      // Bound full-text materialization for broad prompts before applying tier and project scoring.
+      const select = "SELECT key,title,content FROM docs WHERE docs MATCH ?";
+      const expression = searchable.join(" OR ");
+      const rows = opts?.skipIfIndexCold
+        ? index.prepare(select + " ORDER BY rank LIMIT ?").iterate(expression, Math.max(64, cfg.maxTotalHits * 4))
+        : indexed ? index.prepare(select).iterate(expression)
+        : index.prepare("SELECT key,title,content FROM docs").iterate();
+      for (const row of rows) {
+        if (String(row.key).toLowerCase() === DEPRECATED_LEDGER_DOC.toLowerCase()) continue;
+        match(String(row.key), String(row.title), String(row.content));
       }
-      const stat = fs.lstatSync(parent);
-      if (!stat.isDirectory() || (process.getuid && stat.uid !== process.getuid()) || stat.mode & 0o022) {
-        throw Error("Private index directory unavailable");
-      }
+    };
+    if (opts?.skipIfIndexCold) {
+      if (!readHotIndex(host, read)) return [];
+    } else {
+      syncSearchIndex(host, cfg, read);
     }
-    const file = path.join(dir, hashContent(JSON.stringify([host.kbDir, host.mounts])) + "-v2.sqlite");
-    const fd = fs.openSync(
-      file,
-      fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
-      0o600,
-    );
-    try {
-      const stat = fs.fstatSync(fd);
-      if (
-        !stat.isFile() ||
-        stat.nlink !== 1 ||
-        stat.mode & 0o077 ||
-        (process.getuid && stat.uid !== process.getuid())
-      ) {
-        throw Error("Private index unavailable");
-      }
-    } finally {
-      fs.closeSync(fd);
-    }
-    index = new DatabaseSync(file);
-    index.exec(
-      "CREATE TABLE IF NOT EXISTS stamps (key TEXT PRIMARY KEY, stamp TEXT); CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(key UNINDEXED,title,content,han,tokenize='trigram'); BEGIN IMMEDIATE",
-    );
-    const stamps = new Map(
-      index
-        .prepare("SELECT key,stamp FROM stamps")
-        .all()
-        .map((row) => [String(row.key), String(row.stamp)]),
-    );
-    const remove = index.prepare("DELETE FROM docs WHERE key=?");
-    const record = index.prepare("INSERT OR REPLACE INTO stamps VALUES (?,?)");
-    const insert = index.prepare("INSERT INTO docs VALUES (?,?,?,?)");
-    host.walkDocs(
-      (key, stat) => {
-        if (key.toLowerCase() === DEPRECATED_LEDGER_DOC.toLowerCase()) return;
-        const stamp = [stat.dev, stat.ino, stat.mtimeMs, stat.size].join("/");
-        const unchanged = stamps.get(key) === stamp;
-        stamps.delete(key);
-        if (unchanged) return;
-        const doc = host.readDoc(key);
-        remove.run(key);
-        insert.run(key, doc.title, doc.content, hanText(doc.title + "\n" + doc.content));
-        record.run(key, stamp);
-      },
-      () => true,
-    );
-    const forget = index.prepare("DELETE FROM stamps WHERE key=?");
-    for (const key of stamps.keys()) {
-      remove.run(key);
-      forget.run(key);
-    }
-    const queries = terms.map((term) => {
-      const han = /^\p{Script=Han}+$/u.test(term);
-      const text = han ? hanText(term) : term;
-      return Array.from(text).length < 3
-        ? null
-        : (han ? "han : " : "") + '"' + text.replaceAll('"', '""') + '"';
-    });
-    const indexed = queries.every((term) => term !== null);
-    const rows = indexed
-      ? index.prepare("SELECT key,title,content FROM docs WHERE docs MATCH ?").all(queries.join(" OR "))
-      : index.prepare("SELECT key,title,content FROM docs").iterate();
-    for (const row of rows) {
-      if (String(row.key).toLowerCase() === DEPRECATED_LEDGER_DOC.toLowerCase()) continue;
-      match(String(row.key), String(row.title), String(row.content));
-    }
-    index.exec("COMMIT");
   } catch {
+    if (opts?.skipIfIndexCold) return [];
     hits.length = 0;
     host.walkDocs(
       (key) => {
@@ -225,8 +299,6 @@ export function searchKbDocuments(host: KbQueryHost, query: string, limit = 30):
       () => true,
       true,
     );
-  } finally {
-    index?.close();
   }
 
   if (host.committedOverlay.size > 0) {
@@ -249,7 +321,7 @@ export function searchKbDocuments(host: KbQueryHost, query: string, limit = 30):
       match(clean, title, content);
     }
   }
-  return hits.sort((a, b) => b.score - a.score || a.relPath.localeCompare(b.relPath)).slice(0, Math.max(0, limit));
+  return rankAndFilterKbHits(hits, cfg, limit, opts);
 }
 
 const WORKFLOW_DIR_NAVIGATION_HINT = "通用工作流现已拆入 `工作流/` 目录（旧单文件 `工作流.md` 已退场）。";

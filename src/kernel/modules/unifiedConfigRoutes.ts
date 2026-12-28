@@ -1,6 +1,12 @@
+import { z } from "zod";
+import { CliAdapterVersionRefSchema } from "../../shared/contracts/cliAdapter";
+import { assertAdapterWriter, cliAdapterStatus, exportCliAdapterSyncBundle, mirrorCliAdapterSyncBundle, writeCliAdapter } from "../agent/cliAdapterLoader";
+import { verifyCliAdapter } from "../agent/cliAdapterVerify";
+import { assertOwnerPersonalAction } from "../agent/userOriginPolicy";
+import { digestArgs, GavelRequiredError } from "../gavelGate";
 import os from "node:os";
 import {
-  UnifiedConfigError, commitUnifiedConfig, listUnifiedConfigRevisions, mirrorCommittedRevisionFromPrimary,
+  storedDomainsSchema, UnifiedConfigError, commitUnifiedConfig, listUnifiedConfigRevisions, mirrorCommittedRevisionFromPrimary,
   readCommittedUnifiedConfig, readUnifiedConfigLocal, rollbackUnifiedConfig, updateUnifiedConfigLocal,
 } from "../../infra/config/unifiedConfigStore";
 import {
@@ -9,7 +15,7 @@ import {
 } from "../../infra/config/globalRulesDistribute";
 import { parseSynHubIdentityHeaders } from "../../shared/contracts/synHubAuthz";
 import {
-  PRIMARY_WRITER_OFFLINE_MESSAGE, UnifiedConfigCurrentSchema, UnifiedConfigDomainsSchema,
+  PRIMARY_WRITER_OFFLINE_MESSAGE, UnifiedConfigCurrentSchema,
   UnifiedConfigErrorCodeSchema, UnifiedConfigRevisionMetaSchema,
   type UnifiedConfigCallerRole, type UnifiedConfigCommitInput, type UnifiedConfigCommittedView,
   type UnifiedConfigCurrent, type UnifiedConfigDomains, type UnifiedConfigErrorCode, type UnifiedConfigRevisionMeta,
@@ -237,11 +243,19 @@ export async function pullCommittedFromPrimary(
     const raw = (await res.json()) as Record<string, unknown>;
     if (!raw || typeof raw !== "object" || raw.initialized !== true || raw.isPrimaryWriter !== true) return false;
     const parsedCurrent = UnifiedConfigCurrentSchema.safeParse(raw.current);
-    const parsedDomains = UnifiedConfigDomainsSchema.safeParse(raw.domains);
+    const parsedDomains = storedDomainsSchema.safeParse(raw.domains);
     if (!parsedCurrent.success || !parsedDomains.success) return false;
     const localCurrentRev = knownLocalRev ?? readCommittedUnifiedConfig(ctx.dir).current?.currentRev ?? 0;
     const current = parsedCurrent.data;
-    if (current.currentRev <= localCurrentRev || current.currentRev <= 0) return false;
+    const mirrorAdapters = () => {
+      if (raw.cliAdapterBundle == null) return;
+      try { mirrorCliAdapterSyncBundle(ctx.dir, raw.cliAdapterBundle); }
+      catch (error) { console.warn("[Factory] 适配器镜像同步失败，保留本地版本", error); }
+    };
+    if (current.currentRev <= localCurrentRev || current.currentRev <= 0) {
+      mirrorAdapters();
+      return false;
+    }
     const parsedMeta = UnifiedConfigRevisionMetaSchema.safeParse({
       schemaVersion: current.schemaVersion, rev: current.currentRev, parentRev: Math.max(0, current.currentRev - 1),
       updatedAt: current.updatedAt, updatedByMachineId: current.updatedByMachineId, primaryWriterMachineId: current.primaryWriterMachineId,
@@ -256,6 +270,7 @@ export async function pullCommittedFromPrimary(
       globalRulesMd: typeof raw.globalRulesMd === "string" ? raw.globalRulesMd : "",
       ...(globalRulesUnavailable ? { globalRulesUnavailable: true } : {}),
     });
+    mirrorAdapters();
     if (!globalRulesUnavailable) {
       autoDistributeGlobalRulesBestEffort(ctx.dir);
     }
@@ -409,10 +424,55 @@ export async function assertUnifiedConfigSharedWriteReady(ctx: KernelContext, ca
   }
 }
 
+async function cliAdaptersRoute(ctx: KernelContext, req: DomainRequest) {
+  const { sub, data, method } = req;
+  if (method === "GET" && !sub) return { ok: true, ...cliAdapterStatus(ctx.dir) };
+  if (method !== "POST" || !["write", "verify", "switch"].includes(sub)) throw httpError(404, "未知适配器操作");
+  assertOwnerPersonalAction({ caller: req.auth?.caller, headers: req.headers }, "修改或验证 CLI 适配器");
+  const state = await resolveUnifiedConfigWriterState(ctx, readCommittedUnifiedConfig(ctx.dir), false);
+  const writer = { dataDir: ctx.dir, machineId: ctx.machine.machineId, primaryWriterMachineId: state.primaryWriterMachineId };
+  if (!state.isPrimaryWriter || ctx.machine.osKind === "mac") throw httpError(403, "从机仅可读取适配器状态");
+  const adapterState = assertAdapterWriter(writer);
+  const capabilityId = "settings.unified-config.cli-adapters." + sub;
+  const category = "architecture_or_service_switch" as const;
+  const caller = req.auth.tokenId;
+  const args = {
+    machineId: writer.machineId, operation: sub, provider: "factory", inputDigest: digestArgs(data),
+    activeSha: adapterState.manifest.providers.factory?.active?.sha256 ?? "builtin", configRev: adapterState.configRev,
+  };
+  const ticketId = req.current().options.gavelTicketId;
+  if (!ticketId || ctx.gavel.getTicket(ticketId)?.status !== "confirmed") {
+    throw new GavelRequiredError(ctx.gavel.requestTicket({
+      category, capabilityId, caller, args,
+      summary: ({ write: "写入", verify: "实机验证", switch: "验证并切换" }[sub] ?? "") +
+        " Factory CLI 适配器（" + args.inputDigest.slice(0, 12) + "）",
+    }));
+  }
+  const ticket = ctx.gavel.consumeConfirmedTicket(ticketId, { category, caller, capabilityId, argsDigest: digestArgs(args) });
+  ctx.bus.emit({ type: "gavel-resolved", ticket });
+  const provider = z.literal("factory").default("factory");
+  if (sub === "write") {
+    const input = z.strictObject({ provider, source: z.string().min(1).max(512000) }).parse(data);
+    return { ok: true, candidate: writeCliAdapter(writer, input.source) };
+  }
+  const input = z.strictObject({ provider, candidate: CliAdapterVersionRefSchema.optional() }).parse(data);
+  if (sub === "switch" && !input.candidate) throw httpError(400, "请提供待切换的版本指纹");
+  const result = await verifyCliAdapter({
+    dataDir: ctx.dir, provider: "factory", writer, candidate: input.candidate ?? adapterState.manifest.providers.factory?.active,
+    ownGatewayUrl: ctx.control.ownGatewayUrl, switchActive: sub === "switch",
+  });
+  if (result.switched) {
+    await ctx.probing.get("factory")?.catch(() => console.warn("[Factory] 旧目录探测失败"));
+    await ctx.probe("factory").catch(() => console.warn("[Factory] 切换后刷新模型目录失败"));
+  }
+  return result;
+}
+
 /** Handles `/api/settings/unified-config*` routes delegated from `settingsMcp.ts`. */
 export async function handleUnifiedConfigRoute(ctx: KernelContext, req: DomainRequest): Promise<any> {
   const { action, method, data } = req;
   try {
+    if (action === "cli-adapters") return await cliAdaptersRoute(ctx, req);
     if (!action && method === "GET") {
       const sp = req.url.searchParams;
       const parseBoolParam = (key: string, defaultVal: boolean) => {
@@ -437,6 +497,7 @@ export async function handleUnifiedConfigRoute(ctx: KernelContext, req: DomainRe
       return {
         initialized: committed.initialized, current: committed.current, domains: committed.domains,
         ...(includeGlobalRules ? { globalRulesMd: committed.globalRulesMd } : {}),
+        ...(writerState.isPrimaryWriter && includeGlobalRules ? { cliAdapterBundle: exportCliAdapterSyncBundle(ctx.dir) } : {}),
         ...(committed.globalRulesUnavailable ? { globalRulesUnavailable: true } : {}), local,
         ...(includeRevisions ? { revisions: listUnifiedConfigRevisions(ctx.dir) } : {}),
         machineId: targetMachineId, machineLabel, machineLabels, machineHomeDir: os.homedir(),

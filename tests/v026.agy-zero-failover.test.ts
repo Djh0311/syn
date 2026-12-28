@@ -15,7 +15,8 @@ import { AcpEngine } from "../src/kernel/acpEngine";
 import { updateSelector } from "../src/infra/gateway/selector";
 import type { Entry } from "../src/kernel/acpEntries";
 import { setAccountRenewalOwner } from "../src/shared/renewalOwnership";
-import { migrations, type MigrationContext } from "../src/adapters/external-bridges/lennyMigrationBridge";
+import { prepareAgyMigration, finishAgyMigration } from "../scripts/switch-lenny-native-patches.mjs";
+import { prepareSelector, finishSelector } from "../scripts/patch-account-strategy.mjs";
 import { writeAgyLauncherTree } from "./fixtures/v025/agyLauncherFixtures";
 import { fullPreimage7a58 } from "./fixtures/v025/accountStrategyFixtures";
 import { fixture } from "./kernelFixture";
@@ -593,22 +594,12 @@ describe("v0.2.6 AGY zero mid-thread failover (G-1..G-2, K-1..K-6, P-1..P-4)", (
     });
 
     writeAgyLauncherTree(lennyHome, "v024");
-    const mig2 = migrations.get(2)!;
-    const migCtx: MigrationContext = {
-      home: decoyHome,
-      lennyRoot: lennyHome,
-      dataDir,
-      backupRoot: path.join(root, "lenny-backup"),
-      platform: process.platform,
-    };
-    const receipts = await mig2.prepare(migCtx);
-    await mig2.upgrade(migCtx, receipts);
-
+    const backup = path.join(root, "lenny-backup");
+    finishAgyMigration(lennyHome, backup, prepareAgyMigration(lennyHome, backup), false);
     // Install patched account_strategy.py via Migration #1
     fs.writeFileSync(path.join(lennyHome, "scripts/account_strategy.py"), fullPreimage7a58, { mode: 0o644 });
-    const mig1 = migrations.get(1)!;
-    const mig1Receipts = await mig1.prepare(migCtx);
-    await mig1.upgrade(migCtx, mig1Receipts);
+    const script = path.join(lennyHome, "scripts/account_strategy.py");
+    finishSelector(script, backup, prepareSelector(script, backup), false);
     // Add production-contract fail-closed helpers to test-scoped acp_bridge/router wrapper
     fs.writeFileSync(
       path.join(lennyHome, "adapters/agy/v026_contract.py"),

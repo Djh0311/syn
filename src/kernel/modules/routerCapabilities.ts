@@ -106,6 +106,7 @@ export interface RouterCallContext {
   options: InvocationContext;
   headers?: http.IncomingHttpHeaders;
   capabilityId?: string;
+  originInput?: Record<string, unknown>;
   directRoute?: boolean;
   cutoverConfirmed?: boolean;
   morningConfirmed?: boolean;
@@ -146,7 +147,7 @@ export function registerRouterCapabilities(deps: RouterCapabilityRegistrationDep
   for (const [id, tool] of workbench) {
     const fixed = fixedCapabilityGavelCategory(id, {});
     const toolMeta = tool as { moduleId?: string; permission?: "normal" | "gavel" | "redline"; mutating?: boolean };
-    const mixedOpsCapability = ["ops_service_action", "g4_call", "clip_hub_query", "intel_radar_query"].includes(id);
+    const mixedOpsCapability = ["ops_service_action", "g4_call", "intel_radar_query"].includes(id);
     register({
       id,
       moduleId: toolMeta.moduleId ?? resolveCapabilityModuleId(id),
@@ -490,4 +491,18 @@ export function registerRouterCapabilities(deps: RouterCapabilityRegistrationDep
       };
     },
   });
+}
+
+export function registerGavelOrigin(ctx: KernelContext, current: () => RouterCallContext | undefined) {
+  // Both direct routes and CapabilityRegistry mint tickets through this gate.
+  ctx.gavel.resolveOrigin = () => {
+    const call = current();
+    const value = (v: unknown) => typeof v === "string" && v.trim() && v.length <= 160 ? v.trim() : undefined;
+    const originThreadId = value(call?.headers?.["x-syn-origin-thread-id"]) ?? value(call?.headers?.["x-syn-thread-id"]);
+    return {
+      originThreadId, originNodeId: ctx.machine.machineId,
+      originProjectId: value(call?.headers?.["x-syn-origin-project-id"]) ?? value(call?.headers?.["x-syn-project-id"])
+        ?? (originThreadId ? ctx.db.threads().find(t => t.threadId === originThreadId)?.projectId : undefined),
+    };
+  };
 }

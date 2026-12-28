@@ -1,3 +1,6 @@
+import { AiIdeaProposalInputSchema } from "./contracts/evolution";
+import { KbArtifactCitationEventSchema, KbProactiveRecallEventSchema } from "./contracts/kbRecall";
+import { RecordProjectFactInputSchema } from "./contracts/projectFact";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
@@ -104,7 +107,6 @@ defineSpec("g4_call", P.G4CallRequest, { moduleId: "machines", permission: "norm
 defineSpec("cloud_compute_tasks", P.CloudComputeTasksQuery, { moduleId: "machines", permission: "normal", mutating: false });
 defineSpec("cloud_task_dispatch", P.CloudTaskDispatchRequest, { moduleId: "machines", permission: "normal", mutating: true });
 defineSpec("cloud_task_finish", P.CloudTaskFinishRequest, { moduleId: "machines", permission: "normal", mutating: true });
-defineSpec("clip_hub_query", P.ClipHubQueryRequest, { moduleId: "machines", permission: "normal", mutating: true });
 defineSpec("intel_radar_query", P.IntelRadarQueryRequest, { moduleId: "machines", permission: "normal", mutating: true });
 
 defineSpec("doctor", empty);
@@ -116,6 +118,23 @@ defineSpec("get_cross_project_overview", P.CrossProjectOverviewQuery, {
   workbench: true,
 });
 defineSpec("kb_search", z.object({ query: id }));
+defineSpec("kb_recall_status", empty, {
+  moduleId: "memory", mutating: false,
+  description: "查询剪藏主动召回、成品引用指标及连续 30 天零引用停推状态",
+});
+defineSpec("kb_recall_proactive", KbProactiveRecallEventSchema.omit({ at: true })
+  .extend({ relPaths: KbProactiveRecallEventSchema.shape.relPaths.min(1) }), {
+  moduleId: "memory", mutating: true,
+  description: "记录晨报、对话开场或视频选题实际主动选入的剪藏，计入 30 天召回指标，手动搜索不记账",
+});
+defineSpec("kb_recall_cite", KbArtifactCitationEventSchema.omit({ at: true }), {
+  moduleId: "memory", mutating: true,
+  description: "记录成品实际引用的剪藏及成品位置，更新 30 天引用指标并恢复主动召回",
+});
+defineSpec("propose_ai_idea", AiIdeaProposalInputSchema.extend({ dryRun: z.boolean().optional() }), {
+  moduleId: "evolution", mutating: true,
+  description: "向项目想法箱提交 AI 提案，高门槛守门过滤低质或自嗨点子。写入须指定 projectId，dryRun 仅评估",
+});
 defineSpec("kb_read", z.object({ path: id }));
 defineSpec(
   "kb_write",
@@ -129,6 +148,7 @@ defineSpec(
 );
 defineSpec("workflows_list", empty);
 defineSpec("renewals_list", empty);
+defineSpec("record_project_fact", RecordProjectFactInputSchema, { moduleId: "memory", mutating: true });
 defineSpec("get_morning_report", P.MorningQuery);
 defineSpec("list_distill_materials", P.MaterialQuery);
 defineSpec("get_distill_digest", z.object({ date: z.string().optional(), since: z.string().optional() }), {

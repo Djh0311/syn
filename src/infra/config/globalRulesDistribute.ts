@@ -1,3 +1,4 @@
+import { readCommittedUnifiedConfig } from "./unifiedConfigStore";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -412,6 +413,9 @@ function readSafeConfigFile(configRoot: string, realConfigRoot: string, relSegme
 export function readGlobalRulesSource(dataDir: string): string | null {
   if (!dataDir || !dataDir.trim()) return null;
   const configRoot = path.join(path.resolve(dataDir), "modules", "config");
+  if (fs.lstatSync(path.dirname(configRoot), { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw makeCodedError("拒绝软链 modules 目录", "GLOBAL_RULES_SYMLINK_FORBIDDEN");
+  }
   let rootLst: fs.Stats | undefined;
   try {
     rootLst = fs.lstatSync(configRoot, { throwIfNoEntry: false });
@@ -428,25 +432,8 @@ export function readGlobalRulesSource(dataDir: string): string | null {
 
   const currentRaw = readSafeConfigFile(configRoot, realConfigRoot, ["CURRENT.json"]);
   if (currentRaw !== null) {
-    let currentRev: number | null = null;
-    try {
-      const parsed = JSON.parse(currentRaw) as { currentRev?: unknown };
-      if (parsed && typeof parsed === "object" && typeof parsed.currentRev === "number" && Number.isInteger(parsed.currentRev) && parsed.currentRev > 0) {
-        currentRev = parsed.currentRev;
-      }
-    } catch (err) {
-      throw makeCodedError(
-        `Failed to parse committed unified config CURRENT.json: ${err instanceof Error ? err.message : String(err)}`,
-        "GLOBAL_RULES_SNAPSHOT_MISSING",
-        err,
-      );
-    }
-    if (currentRev === null) {
-      throw makeCodedError(
-        `Invalid currentRev in committed unified config CURRENT.json`,
-        "GLOBAL_RULES_SNAPSHOT_MISSING",
-      );
-    }
+    const currentRev = readCommittedUnifiedConfig(dataDir).current?.currentRev;
+    if (!currentRev) throw makeCodedError("缺少已提交规则版本", "GLOBAL_RULES_SNAPSHOT_MISSING");
     const revRaw = readSafeConfigFile(configRoot, realConfigRoot, ["revisions", String(currentRev), "global-rules.md"]);
     if (revRaw === null) {
       throw makeCodedError(
@@ -536,6 +523,9 @@ export function distributeGlobalRules(options: GlobalRulesDistributeOptions): Gl
     let resolved: CanonicalRuleTarget;
     try {
       resolved = resolveCanonicalRuleTarget(spec.path);
+      if (spec.cli === "codex" && (resolved.isSymlink || fs.lstatSync(path.dirname(spec.path), { throwIfNoEntry: false })?.isSymbolicLink())) {
+        throw makeCodedError("拒绝向软链 Codex 路径分发全局规则", "GLOBAL_RULES_SYMLINK_FORBIDDEN");
+      }
     } catch (err) {
       errors.push({ canonicalPath: path.resolve(spec.path), targetIds: [spec.id], code: (err as { code?: string })?.code ?? "RESOLVE_TARGET_FAILED", error: err instanceof Error ? err.message : String(err) });
       continue;

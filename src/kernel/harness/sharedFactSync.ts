@@ -225,7 +225,7 @@ function inspectProjectHarnessDocs(projectCwd: string): Array<{
     if (!checked) continue;
     try {
       const content = fs.readFileSync(checked.absPath, "utf8");
-      const depIds = parseHarnessSharedFactDeps(content);
+      const depIds = parseHarnessSharedFactDeps(stripManagedSharedFactsBlock(content));
       const hasManagedBlock =
         content.includes(SHARED_FACTS_BEGIN_MARKER) && content.includes(SHARED_FACTS_END_MARKER);
       docs.push({ docRelPath: relPath, absPath: checked.absPath, content, depIds, hasManagedBlock });
@@ -234,6 +234,41 @@ function inspectProjectHarnessDocs(projectCwd: string): Array<{
     }
   }
   return docs;
+}
+
+function dependencyIndex(projects: readonly SharedFactProjectInput[], facts: readonly SharedFactRecord[]) {
+  const entries = projects.filter(p => !p.archived && !p.isSystem && p.cwd).map(project => ({
+    project, docs: inspectProjectHarnessDocs(project.cwd).map(doc => ({
+      ...doc, outside: stripManagedSharedFactsBlock(doc.content).toLowerCase(),
+    })),
+  }));
+  for (const fact of facts) {
+    const id = fact.id.toLowerCase();
+    const explicit = new Set((fact as SharedFactRecord & { projectIds?: string[] }).projectIds);
+    const terms = [id, fact.name, ...(fact.staleTerms ?? [])].map(t => t.trim().toLowerCase()).filter(Boolean);
+    const mentions = new Set<string>(explicit);
+    const inferred = [];
+    for (const { project, docs } of entries) {
+      const declared = docs.find(d => d.depIds.includes(id));
+      const match = declared ?? docs.find(d => terms.some(term => {
+        let pos = d.outside.indexOf(term);
+        while (pos >= 0) {
+          const left = d.outside[pos - 1] ?? "";
+          const right = d.outside[pos + term.length] ?? "";
+          if (!(/[a-z0-9_]/.test(left) && /^[a-z0-9_]/.test(term)) &&
+              !(/[a-z0-9_]/.test(right) && /[a-z0-9_]$/.test(term))) return true;
+          pos = d.outside.indexOf(term, pos + 1);
+        }
+        return false;
+      })) ?? (explicit.has(project.projectId) ? docs[0] : undefined);
+      if (!match) continue;
+      mentions.add(project.projectId);
+      if (!declared) inferred.push(match);
+    }
+    // Explicit legacy declarations still work for a single project.
+    if (mentions.size >= 2) for (const doc of inferred) doc.depIds.push(id);
+  }
+  return entries;
 }
 
 export function readSharedFactsFromUnifiedConfig(dataDir: string): SharedFactRecord[] {
@@ -259,7 +294,8 @@ export function syncSharedFactsToProjects(params: {
   dryRun?: boolean;
 }): SharedFactSyncResult {
   const dryRun = Boolean(params.dryRun);
-  const allFacts = readSharedFactsFromUnifiedConfig(params.dataDir);
+  // A failed read must never be interpreted as a request to delete every reminder.
+  const allFacts = readCommittedUnifiedConfig(params.dataDir).domains["runtime-and-automation"].sharedFacts;
   const filterSet = params.factIds?.length
     ? new Set(params.factIds.map((id) => id.trim().toLowerCase()).filter(Boolean))
     : null;
@@ -268,12 +304,12 @@ export function syncSharedFactsToProjects(params: {
     factsById.set(f.id.trim().toLowerCase(), f);
   }
 
-  const activeProjects = params.projects.filter((p) => !p.archived && !p.isSystem && Boolean(p.cwd));
+
   const items: SharedFactSyncProjectItem[] = [];
   let updatedProjects = 0;
 
-  for (const project of activeProjects) {
-    const docs = inspectProjectHarnessDocs(project.cwd);
+  const activeProjects = dependencyIndex(params.projects, allFacts);
+  for (const { project, docs } of activeProjects) {
     if (docs.length === 0) continue;
 
     const allOutside = docs.map((d) => stripManagedSharedFactsBlock(d.content)).join("\n");
@@ -350,9 +386,7 @@ export function auditSharedFactSyncForProjects(params: {
   const factsById = new Map(allFacts.map((f) => [f.id.trim().toLowerCase(), f]));
   const findings: SharedFactAuditFinding[] = [];
 
-  for (const project of params.projects) {
-    if (project.archived || project.isSystem || !project.cwd) continue;
-    const docs = inspectProjectHarnessDocs(project.cwd);
+  for (const { project, docs } of dependencyIndex(params.projects, allFacts)) {
     if (docs.length === 0) continue;
 
     const allOutsideLower = docs.map((d) => stripManagedSharedFactsBlock(d.content)).join("\n").toLowerCase();

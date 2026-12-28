@@ -1,10 +1,11 @@
+import { isReadOnlyMachine } from "../config";
 import * as P from "../../shared/protocol";
 import { formatRenewalCountdown, isQuotaQueryOnlyMessage } from "../../shared/alertRules";
 import { redactSecrets } from "../../shared/redaction";
 import { normalizeTaskExitStatus } from "../../shared/taskExitCode";
 import { opsContext, readOps } from "../modules/machines";
 import type { KernelContext } from "../modules/context";
-import { AlertStateStore, computeAlertFingerprint, type ObservedNodeAlert } from "./alertStateStore";
+import { notificationPolicy, ownerDecision, staleNotification, AlertStateStore, computeAlertFingerprint, type ObservedNodeAlert } from "./alertStateStore";
 
 function sanitizeAlertIdPart(raw: string): string {
   return raw.replace(/[/\\?#\s]+/g, "_");
@@ -492,10 +493,26 @@ export async function evaluateUnifiedAlerts(ctx: KernelContext, now = Date.now()
     recordSourceError("kb_sync", error);
   }
 
+  const policy = notificationPolicy(ctx.dir);
   // 6. Unresolved kernel notifications (deduplicated against renewal:* / evolution:* and filtered for non-fault noise)
   try {
     for (const n of ctx.db.notifications()) {
-      if (n.resolved) continue;
+      if (n.resolved || ownerDecision(n)) continue;
+      const key = n.dedupKey ?? "";
+      const source = key.startsWith("kb_sync:") ? "kb_sync" : /^(ops|missed):/.test(key) ? "ops" : undefined;
+      const scheduleId = key.startsWith("schedule-err:") ? key.slice(13) : undefined;
+      const recoveredSchedule = scheduleId && ctx.db.schedules?.().some(s => s.scheduleId === scheduleId
+        && s.lastOutcome === "ok" && Date.parse(s.lastRunAt ?? "") > Date.parse(n.createdAt));
+      const recovered = policy.autoClearResolvedFaults && (recoveredSchedule || (source && !failedSources.has(source)
+        && !observed.some(a => a.id === key || (source === "kb_sync" && a.source === source)
+          || (key.startsWith("missed:") && a.id === "ops:job:" + key.slice(7)))));
+      if (staleNotification(n, policy, now) || recovered) {
+        if (!isReadOnlyMachine(ctx.dir) && ctx.db.updateNotification) {
+          const notification = ctx.db.updateNotification(n.notificationId, { resolved: true });
+          ctx.bus?.emit({ type: "notification-resolved", notification });
+        }
+        continue;
+      }
       if (isQuotaQueryOnlyFailure(n.title) || isQuotaQueryOnlyFailure(n.message)) continue;
       if (isNonFaultInformationalNotification(n)) continue;
       if (n.dedupKey?.startsWith("renewal:") || n.dedupKey?.startsWith("evolution:alert:")) {
@@ -528,7 +545,8 @@ export async function evaluateUnifiedAlerts(ctx: KernelContext, now = Date.now()
   }
 
   const dedupedObserved = deduplicateObservedDeviceVsScheduleAlerts(observed);
-  const alerts = store.reconcile(dedupedObserved, failedSources, now);
+  const alerts = store.reconcile(dedupedObserved, failedSources, now, policy)
+    .filter(a => a.id !== "missed:sunday_health" && a.id !== "ops:job:sunday_health");
   return {
     alerts,
     sourceErrors,

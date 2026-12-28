@@ -1,3 +1,6 @@
+import { AiIdeaGateDecisionSchema } from "../contracts/evolution";
+import { KbRecallStatusViewSchema, type KbArtifactCitationEvent, type KbProactiveRecallEvent } from "../contracts/kbRecall";
+import { RecordProjectFactInputSchema, RecordProjectFactResultSchema, type RecordProjectFactInput } from "../contracts/projectFact";
 import { z } from "zod";
 import {
   EvolutionAlertDiscussRequestSchema,
@@ -290,6 +293,28 @@ export class RemoteKernelKnowledgeClient extends RemoteKernelSessionClient {
     return this.request(`/api/kb/search?q=${encodeURIComponent(query)}${freshSuffix}`, z.array(M3.KbSearchHit), { signal });
   }
 
+  getKbRecallStatus(signal?: AbortSignal) {
+    return this.request("/api/kb/recall/status", KbRecallStatusViewSchema, { signal });
+  }
+
+  recordKbProactiveRecall(body: Omit<KbProactiveRecallEvent, "at">, signal?: AbortSignal) {
+    return this.request("/api/kb/recall/proactive", KbRecallStatusViewSchema, {
+      method: "POST", body: JSON.stringify(body), signal,
+    });
+  }
+
+  recordKbArtifactCitation(body: Omit<KbArtifactCitationEvent, "at">, signal?: AbortSignal) {
+    return this.request("/api/kb/recall/cite", KbRecallStatusViewSchema, {
+      method: "POST", body: JSON.stringify(body), signal,
+    });
+  }
+
+  proposeAiIdea(body: Record<string, unknown>, signal?: AbortSignal) {
+    return this.request("/api/evolution/ideas/propose", AiIdeaGateDecisionSchema.extend({ written: z.boolean() }), {
+      method: "POST", body: JSON.stringify(body), signal,
+    });
+  }
+
   readDoc(
     path: string,
     signalOrOptions?: AbortSignal | { signal?: AbortSignal; fresh?: boolean },
@@ -343,6 +368,11 @@ export class RemoteKernelKnowledgeClient extends RemoteKernelSessionClient {
       signal,
       method: "POST",
       body: JSON.stringify(M3.ReconcileGatewayRenewalsRequest.parse(body)),
+    });
+  }
+  recordProjectFact(input: RecordProjectFactInput, signal?: AbortSignal) {
+    return this.request("/api/memory/project-facts", RecordProjectFactResultSchema, {
+      method: "POST", body: JSON.stringify(RecordProjectFactInputSchema.parse(input)), signal,
     });
   }
   getMorningReport(query: z.infer<typeof M3.MorningQuery> = {}, signal?: AbortSignal) {

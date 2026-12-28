@@ -1,10 +1,10 @@
 import type { TranscriptItem } from "../../shared/protocol";
-import { RemoteHttpError, type RemoteKernelClient } from "../../shared/remoteClient";
+import { resolveBotMaintenanceHotConfig, type RuntimeAndAutomationDomain } from "../../shared/contracts/unifiedConfig";
+import type { RemoteKernelClient } from "../../shared/remoteClient";
 
 export const PREV_THREAD_CURSOR_PREFIX = "__prev_thread__:";
-export const MAX_PREV_THREAD_DEPTH = 12;
 
-type ChainState = { visited: Set<string>; depth: number };
+type ChainState = { visited: Set<string>; depth: number; cycle?: boolean };
 const chainStates = new Map<string, ChainState>();
 
 export function isPrevThreadCursor(cursor: string | undefined): cursor is string {
@@ -30,16 +30,21 @@ export function parsePrevThreadCursor(
   return prevThreadId ? { prevThreadId, ...(beforeItemId ? { beforeItemId } : {}) } : null;
 }
 
-export type PrevThreadChainSnapshot = { visited: Set<string>; depth: number } | undefined;
+export type PrevThreadChainSnapshot = ChainState | undefined;
+
+export function historyEndLabel(nodeId: string, threadId: string): string {
+  return chainStates.get(JSON.stringify([nodeId, threadId]))?.cycle
+    ? "历史会话出现循环，已停止加载" : "已到最早会话";
+}
 
 export function snapshotPrevThreadChain(tKey: string): PrevThreadChainSnapshot {
   const state = chainStates.get(tKey);
-  return state ? { visited: new Set(state.visited), depth: state.depth } : undefined;
+  return state ? { ...state, visited: new Set(state.visited) } : undefined;
 }
 
 export function restorePrevThreadChain(tKey: string, snapshot: PrevThreadChainSnapshot): void {
   if (snapshot) {
-    chainStates.set(tKey, { visited: new Set(snapshot.visited), depth: snapshot.depth });
+    chainStates.set(tKey, { ...snapshot, visited: new Set(snapshot.visited) });
   } else {
     chainStates.delete(tKey);
   }
@@ -75,10 +80,9 @@ export function getPrevThreadChainState(tKey: string, rootThreadId: string): Cha
 
 function nextCursorFromState(
   visited: Set<string>,
-  depth: number,
   candidatePrevId: string | null | undefined,
 ): string | undefined {
-  if (!candidatePrevId || visited.has(candidatePrevId) || depth >= MAX_PREV_THREAD_DEPTH) {
+  if (!candidatePrevId || visited.has(candidatePrevId)) {
     return undefined;
   }
   return encodePrevThreadCursor(candidatePrevId);
@@ -90,7 +94,8 @@ export function nextPrevThreadCursor(
   candidatePrevId: string | null | undefined,
 ): string | undefined {
   const state = getPrevThreadChainState(tKey, rootThreadId);
-  return nextCursorFromState(state.visited, state.depth, candidatePrevId);
+  if (candidatePrevId && state.visited.has(candidatePrevId)) state.cycle = true;
+  return nextCursorFromState(state.visited, candidatePrevId);
 }
 
 export function nextBotPrevThreadCursor(
@@ -116,26 +121,22 @@ export async function fetchPredecessorThreadPage(
   const stagedVisited = new Set(chain.visited);
   let stagedDepth = chain.depth;
 
-  for (let hop = 0; hop <= MAX_PREV_THREAD_DEPTH && parsed && current(); hop++) {
+  const cursors = new Set<string>();
+  let batchSize: number | undefined;
+  while (parsed && current()) {
+    const key = encodePrevThreadCursor(parsed.prevThreadId, parsed.beforeItemId);
+    if (cursors.has(key)) throw Error("历史游标出现循环，请重试");
+    cursors.add(key);
     const prevThreadId: string = parsed.prevThreadId;
     const beforeItemId: string | undefined = parsed.beforeItemId;
-    if (!beforeItemId && (stagedVisited.has(prevThreadId) || stagedDepth >= MAX_PREV_THREAD_DEPTH)) {
+    if (!beforeItemId && stagedVisited.has(prevThreadId)) {
+      chain.cycle = true;
       return { items: [], nextCursor: undefined };
     }
 
-    let page: Awaited<ReturnType<RemoteKernelClient["getThreadDetail"]>>;
-    try {
-      page = await remote.getThreadDetail(
-        prevThreadId,
-        undefined,
-        beforeItemId ? { tail: 50, beforeItemId } : { tail: 50 },
-      );
-    } catch (err) {
-      if (err instanceof RemoteHttpError && err.status === 404) {
-        return { items: [], nextCursor: undefined };
-      }
-      throw err;
-    }
+    const page = await remote.getThreadDetail(
+      prevThreadId, undefined, beforeItemId ? { tail: 50, beforeItemId } : { tail: 50 },
+    );
     if (!current()) return { items: [], nextCursor: undefined };
 
     if (!beforeItemId) {
@@ -143,6 +144,7 @@ export async function fetchPredecessorThreadPage(
       stagedDepth += 1;
     }
 
+    if (page.hasMoreBefore && !page.oldestItemId) throw Error("历史分页缺少游标，请重试");
     if (page.hasMoreBefore && page.oldestItemId) {
       if (page.oldestItemId === beforeItemId) {
         throw Error("历史游标未前进，请重试");
@@ -161,8 +163,23 @@ export async function fetchPredecessorThreadPage(
       page.thread && (page.thread.botId || page.thread.originKind === "bot")
         ? page.thread.previousThreadId
         : undefined;
-    const nextCursor = nextCursorFromState(stagedVisited, stagedDepth, candidatePrevId);
-    if (page.items.length > 0 || !nextCursor) {
+    const nextCursor = nextCursorFromState(stagedVisited, candidatePrevId);
+    // 普通翻页每次最多取一页。只有连续空窗才需要读取跨窗批量设置。
+    if (!page.items.length && nextCursor && batchSize === undefined) {
+      batchSize = 0;
+      if (remote.getUnifiedConfig) {
+        try {
+          const view = await remote.getUnifiedConfig({ includeRevisions: false, includeGlobalRules: false });
+          const domains = view.domains as Record<string, RuntimeAndAutomationDomain> | undefined;
+          batchSize = resolveBotMaintenanceHotConfig(domains?.["runtime-and-automation"]).maxPrevThreadWindows;
+        } catch (error) {
+          console.warn("读取历史翻页配置失败，继续按需加载", error);
+        }
+        if (!current()) return { items: [], nextCursor: undefined };
+      }
+    }
+    if (page.items.length > 0 || !nextCursor || (batchSize && stagedDepth - chain.depth >= batchSize)) {
+      chain.cycle = Boolean(candidatePrevId && stagedVisited.has(candidatePrevId));
       chain.visited = stagedVisited;
       chain.depth = stagedDepth;
       return { items: page.items, nextCursor };

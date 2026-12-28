@@ -1,3 +1,4 @@
+import { persistQueue } from "../agent/queueJournal";
 import fs from "node:fs";
 import path from "node:path";
 import { FILE_ERROR_CODES } from "../../shared/fileLinkProtocol";
@@ -13,6 +14,97 @@ import type {
 import { httpError, now, type IndexDb } from "../db";
 import { inside, isManagedAttachmentPath, readProjectFile, writeVerifiedAttachmentFile } from "../filePreview";
 import { effectiveThreadCwd } from "../gitWorktree";
+
+/** 只在等待锁时计时。超时后即使锁释放，也不能再投递已退回的正文。 */
+export async function waitForBotDelivery(
+  schedule: (begin: () => void) => Promise<SendBotMessageResponse>,
+): Promise<SendBotMessageResponse> {
+  let expired = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      expired = true;
+      reject(httpError(504, "等待助手换窗超时，消息未发送，请稍后重试"));
+    }, 25_000);
+  });
+  try {
+    return await Promise.race([timeout, schedule(() => {
+      if (expired) throw httpError(504, "换窗等待已超时，已停止投递");
+      clearTimeout(timer);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function deliverAfterMaintenance(opts: {
+  id: string;
+  req: SendBotMessageRequest;
+  trace?: TraceContext;
+  old: string;
+  dir: string;
+  deliveries: Map<string, Promise<void>>;
+  latestBot: () => BotRecord;
+  getThread: (threadId: string) => ThreadRecord;
+  fastWaitMs?: number;
+  onAsyncFailure?: (error: unknown) => void;
+  serialThread: (id: string, action: () => Promise<SendBotMessageResponse>) => Promise<SendBotMessageResponse>;
+  deliver: (id: string, req: SendBotMessageRequest) => Promise<SendBotMessageResponse>;
+}): Promise<SendBotMessageResponse> {
+  const { id, req, trace, old, dir, deliveries, latestBot, serialThread, deliver } = opts;
+  const maintenance = { botId: id, requestId: req.requestId };
+  const runId = trace?.runId ?? req.requestId;
+  persistQueue(dir, old, [{ req, runId }], maintenance);
+  const backgroundDelivery = serialThread(old, async () => {
+    const latest = latestBot();
+    const target = latest.activeThreadId;
+    if (!target || latest.status === "error" || (target !== old && latest.previousThreadId !== old)) {
+      throw httpError(503, "助手换窗失败或目标已变化，请检查会话后重试");
+    }
+    const send = async () => {
+      const response = await deliver(target, {
+        ...req, expectedThreadId: target,
+        delivery: target !== old && req.delivery === "steer" ? "queue" : req.delivery,
+      });
+      if (response.discardedOnFailure) throw httpError(503, "助手未接收本条消息，请重试");
+      return response;
+    };
+    return target === old ? send() : serialThread(target, send);
+  }).finally(() => {
+    try {
+      persistQueue(dir, old, [], maintenance);
+    } catch (error) {
+      console.warn("[BotManager] 维护队列日志清理失败", error);
+    }
+  });
+  const receipt = backgroundDelivery.then(() => undefined);
+  deliveries.set(req.requestId, receipt);
+  let acknowledged = false;
+  // 维护任务稍后才收集回执，先监听拒绝，避免未处理的 Promise。
+  void receipt.catch((error) => {
+    if (!acknowledged) return;
+    console.warn("[BotManager] 维护期间消息投递失败", error);
+    opts.onAsyncFailure?.(error);
+  }).catch((error) => console.warn("[BotManager] 记录后台投递失败时出错", error));
+
+  // 只限制 HTTP 等待时间，队列日志和串行锁一直保留到实际投递结束。
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const response = await Promise.race([
+      backgroundDelivery,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), opts.fastWaitMs ?? 2_000);
+      }),
+    ]);
+    if (response) return response;
+    const bot = latestBot();
+    const thread = opts.getThread(old);
+    acknowledged = true;
+    return { bot, thread, runId, queued: true, deduplicated: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function isNotFoundFileErr(err: unknown): boolean {
   const e = err as { code?: string; status?: number };

@@ -24,8 +24,6 @@ import { createAutomationDomain } from "../src/kernel/domains/automationDomain";
 import { filterOrphanThreads } from "../src/kernel/memory/morningOrchestratorHelpers";
 import { selectActiveBusinessProjects } from "../src/kernel/memory/projectAssistantFleet";
 import { buildDistillDigest } from "../src/kernel/memory/distillApplyReceipts";
-import { DailySummaryService } from "../src/kernel/memory/dailySummary";
-import { DistillationPipeline } from "../src/kernel/memory/distiller";
 import { MarkdownStore } from "../src/kernel/memory/markdownStore";
 import { ModuleHost } from "../src/kernel/moduleHost";
 import { kernelSnapshot } from "../src/kernel/modules/core";
@@ -292,7 +290,7 @@ describe("Wave 1A: Bot subchannel base, per-thread locking, ledger tags & zero-l
       mode: "persistent",
       recipeContent: "固定配方正文",
     });
-    h.memoryStore.writeMemory(bot.botId, "Bot 薄记忆要点");
+    h.memoryStore.writeMemory(bot.botId, "2026-12-10 来源：用户确认 Bot 薄记忆要点");
     enqueuePendingCallback(path.join(h.dir, "bots"), bot.botId, {
       subagentThreadId: "sub-1",
       title: "子代理任务",
@@ -332,7 +330,7 @@ describe("Wave 1A: Bot subchannel base, per-thread locking, ledger tags & zero-l
 
     const bootstrap = h.db.getThreadBootstrapContext(ensured.thread.threadId) ?? "";
     expect(bootstrap).toContain("固定配方正文");
-    expect(bootstrap).toContain("Bot 薄记忆要点");
+    expect(bootstrap).not.toContain("Bot 薄记忆要点");
     expect(bootstrap).toContain("讨论组历史拍板");
     expect(bootstrap).toContain("严格审查边界");
     expect(bootstrap).not.toContain("待主对话消费");
@@ -409,7 +407,7 @@ describe("Wave 1A: Bot subchannel base, per-thread locking, ledger tags & zero-l
     expect(classifyRoomError(new Error("400 unsupported model"))).toBe("invalid_params");
     expect(classifyRoomError(new Error("mcp tool execution failed"))).toBe("tool_error");
 
-    // Idle rollover: room subchannel with 1 token NEVER rolls over, while primary Bot chat DOES roll over after 2h idle
+    // Neither the primary chat nor a room rolls over solely due to idle time.
     const sysProj = h.manager.ensureBotSystemProject(false);
     const primaryOld = h.db.createThread(sysProj.projectId, "codex", "主对话", "gpt-5", {
       originKind: "bot",
@@ -441,18 +439,18 @@ describe("Wave 1A: Bot subchannel base, per-thread locking, ledger tags & zero-l
     // Advance 2h+ and run idle sweep
     nowMs += DEFAULT_IDLE_ROLLOVER_THRESHOLD_MS + 60_000;
     await h.manager.sweepIdleBots(() => true);
-    expect(h.db.thread(primaryOld.threadId).archived).toBe(true);
+    expect(h.db.thread(primaryOld.threadId).archived).toBe(false);
     expect(h.db.thread(ensured.thread.threadId).archived).toBe(false);
     h.db.sql.close();
   });
 
-  it("3. BotMemoryStore.appendApprovedRoomConclusion serializes concurrent writes, enforces 1536B block & 8192B eviction", async () => {
+  it("3. BotMemoryStore.appendApprovedRoomConclusion serializes concurrent writes, enforces 1536B block & 8192B limit without eviction", async () => {
     const dir = makeTmpDir();
     const store = new BotMemoryStore(dir);
     const botId = "bot-mem-1";
 
     // Seed manual notes
-    const manualNotes = "# 人工笔记\n- 严禁自动改动核心路由。\n- 保留此行手工备注。";
+    const manualNotes = "# 人工笔记 2026-12-10 来源：用户确认\n- 严禁自动改动核心路由。\n- 保留此行手工备注。";
     store.writeMemory(botId, manualNotes);
 
     // 5 concurrent appends for the same botId
@@ -501,22 +499,28 @@ describe("Wave 1A: Bot subchannel base, per-thread locking, ledger tags & zero-l
     expect(bigMatch).toBeTruthy();
     expect(Buffer.byteLength(bigMatch![0], "utf8")).toBeLessThanOrEqual(ROOM_BOT_MEMORY_BLOCK_MAX_BYTES);
 
-    // Push past 8,192 bytes and confirm oldest auto:room-conclusion blocks are evicted while manual notes remain
+    // Capacity errors must preserve all previously approved conclusions.
+    let rejected = false;
     for (let k = 1; k <= 8; k++) {
-      await store.appendApprovedRoomConclusion(botId, {
-        roomId: `overflow-${k}`,
-        roundId: `r-${k}`,
-        roomTitle: `扩容-${k}`,
-        approvedAt: "2026-12-15T04:00:00Z",
-        conclusionMarkdown: `第${k}轮:` + "核心结论".repeat(150),
-      });
+      const before = store.readMemory(botId);
+      try {
+        await store.appendApprovedRoomConclusion(botId, {
+          roomId: `overflow-${k}`, roundId: `r-${k}`, roomTitle: `扩容-${k}`,
+          approvedAt: "2026-12-15T04:00:00Z",
+          conclusionMarkdown: `第${k}轮:` + "核心结论".repeat(150),
+        });
+      } catch (error) {
+        expect(error).toMatchObject({ status: 400, message: expect.stringContaining("8KB") });
+        expect(store.readMemory(botId)).toEqual(before);
+        rejected = true;
+        break;
+      }
     }
+    expect(rejected).toBe(true);
     const finalDoc = store.readMemory(botId);
     expect(finalDoc.bytes).toBeLessThanOrEqual(BOT_MEMORY_MAX_BYTES);
-    expect(finalDoc.content).toContain("严禁自动改动核心路由");
-    expect(finalDoc.content).toContain("保留此行手工备注");
-    expect(finalDoc.content).not.toContain("<!-- auto:room-conclusion:room-1:r-1 -->");
-    expect(finalDoc.content).toContain("<!-- auto:room-conclusion:overflow-8:r-8 -->");
+    expect(finalDoc.content).toContain(manualNotes);
+    expect(finalDoc.content).toContain("<!-- auto:room-conclusion:room-1:round-1 -->");
   });
 
   it("4. Ledger tags (roomId, roundId, memberId, account, machineId, retryRelation) persist into TurnUsageRecord", () => {
@@ -927,22 +931,6 @@ describe("Wave 1A: Bot subchannel base, per-thread locking, ledger tags & zero-l
     const mdStore = new MarkdownStore(dir, path.join(dir, "kb"));
     const digest = buildDistillDigest({ store: mdStore, threads: [userThread, roomThread], projects: [proj] });
     expect(digest.backtrackThreads.map((b) => b.threadId)).not.toContain(roomThread.threadId);
-
-    const readTranscriptSpy = vi.fn(async () => []);
-    const dailySvc = new DailySummaryService(
-      new DistillationPipeline(mdStore, {} as never, {
-        resolveEntry: () => ({ entryId: "codex", automationAllowed: true }),
-        runPrompt: async () => ({ ok: true, text: "ok", entryId: "codex" }),
-      }),
-    );
-    await dailySvc.runDailySummary({
-      threads: [roomThread],
-      projects: [proj],
-      readTranscript: readTranscriptSpy,
-      readTouchedFiles: async () => [],
-      day: new Date().toISOString().slice(0, 10),
-    });
-    expect(readTranscriptSpy).not.toHaveBeenCalled();
 
     // InboxReadModel: excludes room approval, room question, and room thread_error
     const inbox = await buildInboxReadModel(mockCtx);

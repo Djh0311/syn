@@ -1,3 +1,5 @@
+import { isUnifiedConfigInitialized, readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
+import { resolveNotificationsHotConfig, type NotificationsHotConfig } from "../../shared/contracts/unifiedConfig";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { z } from "zod";
@@ -17,6 +19,34 @@ import { createModuleStorage, type SyncOnlyResult } from "../../infra/gateway/mo
 import { isReadOnlyMachine } from "../config";
 import { isFeishuQuietHours, readSealedFeishuWebhook } from "../feishuEvents";
 import { cleanFeishuText, sendFeishuText } from "../ops/feishuAlert";
+
+export function notificationPolicy(dir: string): NotificationsHotConfig {
+  try {
+    if (dir && isUnifiedConfigInitialized(dir))
+      return resolveNotificationsHotConfig(readCommittedUnifiedConfig(dir).domains["runtime-and-automation"]);
+  } catch (error) {
+    console.warn("[alerts] 通知配置不可用，使用默认值", error);
+  }
+  return resolveNotificationsHotConfig();
+}
+
+export function ownerDecision(n: Pick<P.NotificationRecord, "dedupKey">): boolean {
+  return /^(?:owner_decision|gavel|approval|morning_decision|overview_decision|overview_acceptance)(?:$|:)/i
+    .test((n.dedupKey ?? "").replaceAll("-", "_"));
+}
+
+export function retiredDigest(n: Pick<P.NotificationRecord, "title" | "dedupKey">) {
+  return /^(?:evolution:brief|evolution[-_]brief|second[-_]brain:daily|sunday[-_]health)(?:$|:)/i.test(n.dedupKey ?? "")
+    || /(?:3|三)\s*日(?:项目)?演进简报|项目演进简报|早间驾驶舱|周日体检/.test(n.title);
+}
+
+export function staleNotification(n: P.NotificationRecord, policy: NotificationsHotConfig, now: number) {
+  // Even a misconfigured TTL must never dismiss a human decision.
+  if (ownerDecision(n)) return false;
+  if (retiredDigest(n)) return true;
+  if (n.level !== "info" || /^(?:fault|status|ops|missed|kb_sync|schedule-err|renewal):/.test(n.dedupKey ?? "")) return false;
+  return now - Date.parse(n.createdAt) > policy.infoTtlDays * 86_400_000;
+}
 
 const SEVERITY_RANK: Record<P.UnifiedAlertSeverity, number> = {
   critical: 0,
@@ -228,6 +258,7 @@ export class AlertStateStore {
     observed: readonly ObservedNodeAlert[],
     failedSources: ReadonlySet<string>,
     now = Date.now(),
+    policy = notificationPolicy(this.dataDir),
   ): P.UnifiedAlertItem[] {
     return this.withReadOrWriteLock((readOnly) => {
       const state = this.readState();
@@ -260,7 +291,7 @@ export class AlertStateStore {
           delete state.records[id];
           continue;
         }
-        if (failedSources.has(prev.source)) {
+        if (failedSources.has(prev.source) || (!policy.autoClearResolvedFaults && prev.source !== "notification" && prev.severity !== "info")) {
           // Source probe failed / disconnected / restarting: NEVER auto-resolve!
           continue;
         }

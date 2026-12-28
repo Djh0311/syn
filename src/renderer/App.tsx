@@ -3,14 +3,13 @@ import { workbenchAttention, nextAttention, ConversationHistory, shortcutBlocked
 import { useUiMeta } from "./store/uiMetaClient";
 import { useP0BlockerSummary, useSiteAttentionSummary } from "./store/useSiteAttentionCount";
 import { createChimeGate, playChime } from "./store/audioChimes";
-import { subscribeSpotlightOpenFile } from "./store/messageFiles";
+import { bindMessageFileView, subscribeSpotlightOpenFile } from "./store/messageFiles";
 import { draftDefaults, updateThreadPermissionMode } from "./store/workbenchStore";
 import { CommandPalette } from "./widgets/AppShell/CommandPalette";
 import { TelemetryErrorBoundary } from "./telemetry/TelemetryErrorBoundary";
 import { configureRendererSentry, installRendererCrashListeners } from "./telemetry/sentryRenderer";
 import { hydrateTelemetryConfig, subscribeTelemetryConfig, getTelemetryConfig } from "./telemetry/telemetryState";
-import { uxSensor } from "./telemetry/uxSensor";
-import { Activity, useEffect, useRef, useState } from "react";
+import { Activity, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MessagesSquare } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import { BotsView, type BotEditor } from "./features/bots/BotsView";
@@ -63,8 +62,6 @@ import {
 
 export function App() {
   useEffect(() => {
-    // Take ownership of the singleton subscription; default click DOM observer stays off (F-094).
-    uxSensor.dispose();
     function apply(config: ReturnType<typeof getTelemetryConfig>) {
       configureRendererSentry({ enabled: config.sentryEnabled, dsn: config.sentryDsn });
     }
@@ -77,7 +74,6 @@ export function App() {
     return () => {
       unsubscribe();
       removeListeners();
-      uxSensor.dispose();
       configureRendererSentry({ enabled: false });
     };
   }, []);
@@ -95,6 +91,7 @@ function Workbench() {
       typeof v === "string" &&
       ["chat", "bots", "schedules", "usage", "archived", "todo", "capabilities", "memory", "ops", "settings", "audit", "workflows", "toolbox", "mcp", "renewals"].includes(v),
   );
+  useLayoutEffect(() => bindMessageFileView(view), [view]);
   const [capabilitiesInitialTab, setCapabilitiesInitialTab] = useState<{ tab: CapabilitiesTab; seq: number } | undefined>(undefined);
   const [selectedSchedule, setSelectedSchedule] = useState<SelectedSchedule | undefined>(undefined);
   const selectedRoom = useSelectedRoom();
@@ -877,7 +874,7 @@ function Workbench() {
     view, nodes, selected, node, thread, draftChat, draftBotChat, selectedRoom, selectedSchedule,
   });
   const { activeThreadInfo, subagentCount, subagentRunning, subagentError } = deriveRightDockThreadMeta({
-    isChatView, draftChat, draftBotChat, selectedSchedule, nodes, node, pageNodeId: page.nodeId, thread, activeItems,
+    isChatView: isChatView && !(view === "bots" && selectedRoom), draftChat, draftBotChat, selectedSchedule, nodes, node, pageNodeId: page.nodeId, thread, activeItems,
   });
   const chatAlertCount = p0Summary.threadErrors + p0Summary.approvals;
 
@@ -1139,7 +1136,7 @@ function Workbench() {
           nodes={nodes}
           node={node}
           thread={thread}
-          showingBot={showingBot}
+          showingBot={rightDockVisible && showingBot}
           draftActive={Boolean(draftChat || draftBotChat || selectedSchedule)}
           onOpenBots={() => handleSetView("bots")}
           onManageWorkflows={(nodeId) => {

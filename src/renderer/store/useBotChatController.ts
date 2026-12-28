@@ -146,6 +146,9 @@ export function useBotDestination(key: string, snap?: KernelSnapshot, bot?: BotR
       ...input,
       ...(input.permissionMode === undefined && value ? { permissionMode: value } : {}),
     });
+    if (response.discardedOnFailure) {
+      throw new WorkbenchInputError("助手未接收这条消息，请确认会话后重发");
+    }
     // A turn can finish while the request is in transit. Starting the next
     // turn and accepting a legacy queue fallback both consume the request ID.
     if (input.delivery === "steer" && response.queued)
@@ -473,7 +476,8 @@ export function useBotChatController(opts: BotChatControllerOptions): BotChatCon
         ...(attArg ? { attachments: attArg } : "attachments" in destInput ? { attachments: destInput.attachments } : {}),
         ...(effectiveEffort !== undefined ? { effort: effectiveEffort } : {}),
         expectedThreadId: isDraftFirstTurn ? undefined : (input.expectedThreadId ?? threadId ?? pre.latestThreadId),
-        delivery: !isDraftFirstTurn && post.latestRunning ? (queued ? "queue" : "steer") : undefined,
+        delivery: post.latestBot.status === "maintaining" ? "queue"
+          : !isDraftFirstTurn && post.latestRunning ? (queued ? "queue" : "steer") : undefined,
         ...(isDraftFirstTurn ? { requireFreshSession: true } : {}),
       };
       const response = await destination.send(nodeId, post.latestBot.botId, payload);

@@ -1,3 +1,4 @@
+import { projectGavelReceipt } from "./projection";
 import { toast } from "sonner";
 import type { GavelConfirmResponse, GavelTicket, KernelSnapshot, WsEventPayload } from "../../shared/protocol";
 import { RemoteHttpError, type RemoteKernelClient } from "../../shared/remoteClient";
@@ -85,7 +86,7 @@ export async function handleGavelRequired(
             if (waiting.get(key) === group && !inflightConfirms.has(key)) settleGavel(key, status);
           };
           void reconcileGavel(id, ticket.id).then(
-            () => finishGroup("expired"),
+            () => { if (getState().gavelReceipts[id + ":" + ticket.id]?.execution?.status !== "running") finishGroup("expired"); },
             () => finishGroup("unverified"),
           );
         }, Math.max(0, ticket.expiresAt - Date.now())),
@@ -121,9 +122,10 @@ export async function handleGavelRequired(
     if (signal?.aborted) return abort();
     const observedKey = id + ":" + ticket.id;
     const observed = getState().gavelOutcomes[observedKey];
-    if (observed) return finish(observed, getState().gavelReceipts[observedKey]);
+    if (observed && getState().gavelReceipts[observedKey]?.execution?.status !== "running") return finish(observed, getState().gavelReceipts[observedKey]);
     signal?.addEventListener("abort", abort, { once: true });
     if (!isClientCurrent()) return finish("interrupted");
+    if (observed) return;
     dispatchEvent?.(id, { type: "gavel-requested", ticket });
     focusGavel(id, ticket.id);
   });
@@ -161,6 +163,17 @@ export async function reconcileGavel(nodeId: string, ticketId: string) {
   return request;
 }
 
+export function verifyRunningGavels() {
+  const { nodes, gavelReceipts } = getState();
+  for (const [key, ticket] of Object.entries(gavelReceipts)) {
+    if (ticket.execution?.status !== "running") continue;
+    const nodeId = key.slice(0, -ticket.id.length - 1);
+    if (nodes[nodeId]?.status === "online") {
+      void reconcileGavel(nodeId, ticket.id).catch(error => toast.error(errorLabel(error)));
+    }
+  }
+}
+
 export function verifyOpenTickets(nodeId: string, snapshot?: KernelSnapshot) {
   const ids = new Set<string>();
   const focus = getState().focusedGavel;
@@ -168,6 +181,9 @@ export function verifyOpenTickets(nodeId: string, snapshot?: KernelSnapshot) {
   for (const key of waiting.keys()) {
     const [owner, id] = JSON.parse(key);
     if (owner === nodeId) ids.add(id);
+  }
+  for (const [key, ticket] of Object.entries(getState().gavelReceipts)) {
+    if (key === nodeId + ":" + ticket.id && ticket.execution?.status === "running") ids.add(ticket.id);
   }
   for (const id of ids) {
     if (!snapshot?.pendingGavels?.some((t) => t.id === id)) {
@@ -204,20 +220,19 @@ async function decideGavel(nodeId: string, id: string, confirm: boolean, opts?: 
       : rawResponse;
   if (connections.get(nodeId)?.client !== remote) return ticket;
   const key = nodeId + ":" + id;
-  setState((s) => ({
-    gavelReceipts: { ...s.gavelReceipts, [key]: ticket },
-    ...(ticket.status === "pending" ? {} : { gavelOutcomes: { ...s.gavelOutcomes, [key]: ticket.status } }),
-  }));
-  if (confirm && ticket.status === "consumed" && ticket.execution) {
+  const observed = projectGavelReceipt(getState().gavelReceipts[key], ticket);
+  if (ticket.execution?.status === "running" && observed !== ticket) {
+    settleGavelFromEvent(nodeId, observed);
+    return observed;
+  }
+  if (confirm && ticket.status === "consumed" && ticket.execution && ticket.execution.status !== "running") {
     settleGavel(wKey, ticket.status, ticket, executionData);
   }
   dispatchEvent?.(nodeId, { type: "gavel-resolved", ticket });
-  if (confirm && ticket.execution) focusGavel(nodeId, ticket.id);
   if (!confirm) toast.success("已拒绝，本次操作已取消");
-  else if (ticket.execution?.status === "succeeded") toast.success("已确认并自动执行完成");
-  else if (ticket.execution?.status === "failed") toast.error("确认后执行失败：" + (ticket.execution.error ?? "请查看执行回执"));
+  else if (ticket.execution?.status === "running") toast("后台执行中，可继续处理其他事项");
   else if (ticket.execution?.status === "skipped_legacy") toast.success(ticket.execution.summary ?? "旧版确认单已确认，请原发起方重试");
-  else if (!local) toast.success("已确认，调用方可继续执行");
+  else if (!ticket.execution && !local) toast.success("已确认，调用方可继续执行");
   return ticket;
 }
 
@@ -233,12 +248,30 @@ export const rejectGavelTicket = async (nodeId: string, id: string): Promise<voi
 export function settleGavelFromEvent(nodeId: string, ticket: GavelTicket): void {
   if (ticket.status === "pending") return;
   const key = nodeId + ":" + ticket.id;
+  const prior = getState().gavelReceipts[key];
+  if (projectGavelReceipt(prior, ticket) !== ticket) return;
+  const previous = prior?.execution;
+  const execution = ticket.execution;
+  if (execution && execution.status !== previous?.status) {
+    if (execution.status === "succeeded") toast.success(ticket.summary + " · 已执行成功");
+    if (execution.status === "failed") toast.error("确认后执行失败：" + (execution.error ?? "请查看执行回执"));
+  }
   const status = getState().gavelOutcomes[key] === "consumed" ? "consumed" : ticket.status;
   setState((s) => ({
     gavelOutcomes: { ...s.gavelOutcomes, [key]: status },
     gavelReceipts: { ...s.gavelReceipts, [key]: ticket },
   }));
   const wKey = gavelKey(nodeId, ticket.id);
-  if (status === "consumed" && inflightConfirms.has(wKey)) return;
+  if (execution?.status === "running" || (status === "consumed" && inflightConfirms.has(wKey))) return;
+  const remote = connections.get(nodeId)?.client;
+  if (waiting.has(wKey) && remote?.getGavelExecution && execution?.status === "succeeded" && execution.startedAt) {
+    inflightConfirms.add(wKey);
+    const complete = (data?: unknown) => {
+      inflightConfirms.delete(wKey);
+      if (connections.get(nodeId)?.client === remote) settleGavel(wKey, status, ticket, data);
+    };
+    remote.getGavelExecution(ticket.id).then(result => complete(result.executionData), () => complete());
+    return;
+  }
   settleGavel(wKey, status, ticket);
 }

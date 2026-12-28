@@ -13,6 +13,7 @@ import {
   type RoomSubchannelBinding,
   type UpdateRoomRequest,
 } from "../../shared/contracts/rooms";
+import { httpError } from "../db";
 import type { EventBus } from "../eventBus";
 import type { TrashStore } from "../trashStore";
 import { RoomStore, toSummary, type RoomMetaFile } from "./roomStore";
@@ -173,8 +174,14 @@ export class RoomService {
   async appendMessages(
     roomId: string,
     msgs: RoomMessage[],
-    opts?: { unrevealedRoundId?: string },
+    opts?: { unrevealedRoundId?: string; requireNotArchived?: boolean },
   ): Promise<{ room: DiscussionRoom; appended: RoomMessage[] }> {
+    if (opts?.requireNotArchived) {
+      return this.store.withRoomWriteLock(roomId, () => {
+        if (this.store.getMeta(roomId).archived) throw httpError(409, "讨论组已归档，请先恢复");
+        return this.store.appendMessages(roomId, msgs, opts);
+      });
+    }
     return this.store.appendMessagesAtomic(roomId, msgs, opts);
   }
 

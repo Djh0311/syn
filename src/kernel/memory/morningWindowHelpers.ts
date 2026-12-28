@@ -1,3 +1,15 @@
+import { readModuleJson } from "../../infra/gateway/moduleStorage";
+import { KbRecallMetricsDocSchema } from "../../shared/contracts/kbRecall";
+import { DEFAULT_RECOMMENDED_SCHEDULE_MODEL } from "../../shared/protocol";
+import { resolvePromptsHotConfig } from "../../shared/contracts/unifiedConfig";
+import { PROJECT_FACT_STATUS_LABELS } from "../../shared/contracts/projectFact";
+import { isUnifiedConfigInitialized, readCommittedUnifiedConfig, readUnifiedPromptFile } from "../../infra/config/unifiedConfigStore";
+import { defaultDataDir } from "../config";
+import { projectToolBrief } from "../harness/projectHarnessTools";
+import { isHumanDirectTranscriptItem } from "../agent/userOriginPolicy";
+import { clearedByFact, listProjectFacts } from "./projectFactStore";
+import { isExplicitReproposal } from "./decisionHelpers";
+import { computeStableLedgerId } from "./overviewDecisions";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -15,6 +27,10 @@ import type { EventBus } from "../eventBus";
 import { resolveProjectHarnessPlan } from "../harness/projectPlanReader";
 import type { TranscriptStore } from "../transcriptStore";
 import type { MarkdownStore } from "./markdownStore";
+import {
+  classifyKbDocumentTier, getKbRecallStatus, isKbShell, loadKnowledgeRecallConfig, rankAndFilterKbHits,
+  recordProactiveClipRecall, wrapUntrustedReferenceBlock,
+} from "./kbRecallPolicy";
 import { isAllowedTopicClipRelPath } from "./markdownStorePaths";
 import { resolveKbProjectCardAliases } from "./overviewDecisions";
 import { isDedicatedProjectAssistantBot, isMasterControlBot, isMorningEditorBot, type FleetClientLike } from "./projectAssistantFleet";
@@ -168,23 +184,45 @@ function shanghaiDayString(ms: number): string {
   return `${pick("year")}-${pick("month")}-${pick("day")}`;
 }
 
+// getKbRecallStatus persists a newly expired window. Rehearsals must also avoid that write.
+function readOnlyRecallPolicy(dataDir: string, nowMs: number) {
+  const cfg = loadKnowledgeRecallConfig(dataDir);
+  const doc = readModuleJson(dataDir, "memory", "kb-recall-metrics.json", KbRecallMetricsDocSchema);
+  const since = doc?.lastCitedInArtifactAt ?? doc?.activeRecallStartedAt;
+  const expired = doc && doc.proactiveRecallCount > 0 && doc.activeRecallStartedAt && since
+    && nowMs - Date.parse(since) >= cfg.autoDisableZeroCitationDays * DAY_MS;
+  return { ...cfg, proactiveEnabled: !doc?.autoDisabledAt && !expired };
+}
+
 /** Gather 48h radar & clips sorted descending by filename date (with mtime fallback), and check target day radar. */
 export function gatherRadarAndClipsWindowed(
-  store: MarkdownStore,
-  opts?: { day?: string; nowMs?: number },
+  store: MarkdownStore & { readonly readOnlyMetrics?: boolean },
+  opts?: { day?: string; nowMs?: number; readOnlyMetrics?: boolean },
 ) {
+  const readOnlyMetrics = store.readOnlyMetrics || opts?.readOnlyMetrics;
   const nowMs = opts?.nowMs ?? Date.now();
   const targetDay = opts?.day ?? shanghaiDayString(nowMs);
   const cutoffMs = nowMs - 48 * 3600_000;
   const targetDayEndMs = Date.parse(`${targetDay}T23:59:59+08:00`);
   const refEndMs = Number.isFinite(targetDayEndMs) ? Math.max(nowMs, targetDayEndMs) : nowMs;
   const radarDocs: Array<{ relPath: string; sortMs: number; excerpt: string; isTargetDay: boolean }> = [];
-  const clipDocs: Array<{ relPath: string; sortMs: number; excerpt: string }> = [];
+  const policy = (() => {
+    try {
+      if (readOnlyMetrics) return readOnlyRecallPolicy(store.snapshotDataDir, nowMs);
+      return getKbRecallStatus(store.snapshotDataDir, nowMs);
+    } catch (error) {
+      console.warn("[morning] 剪藏指标不可读，跳过主动选材", error);
+      return { ...loadKnowledgeRecallConfig(store.snapshotDataDir), proactiveEnabled: false };
+    }
+  })();
+  const clipDocs: Array<{ relPath: string; score: number; excerpt: string;
+    recallTier: ReturnType<typeof classifyKbDocumentTier>["recallTier"] }> = [];
   const seen = new Set<string>();
 
   const isRadarPath = (p: string) =>
-    p.includes("情报雷达") && !/^(?:主题剪藏收件箱|02-Topics)\/情报雷达(?:\/|$)/i.test(p);
-  const isClipPath = (p: string) => isAllowedTopicClipRelPath(p);
+    p.includes("情报雷达") && !/^(?:主题剪藏收件箱|02-Topics)\//i.test(p);
+  const isClipPath = (p: string) => /^(?:主题剪藏收件箱|02-Topics)\//i.test(p)
+    ? isAllowedTopicClipRelPath(p, policy.includeAllTopicClips) : isAllowedTopicClipRelPath(p, false);
 
   try {
     const shelves = store.listShelves(
@@ -224,7 +262,14 @@ export function gatherRadarAndClipsWindowed(
             const isTargetDay = docDay === targetDay || (!docDay && Number.isFinite(mtimeMs) && shanghaiDayString(mtimeMs) === targetDay);
             radarDocs.push({ relPath: doc.relPath, sortMs, excerpt, isTargetDay });
           } else {
-            clipDocs.push({ relPath: doc.relPath, sortMs, excerpt });
+            const tier = classifyKbDocumentTier(doc.relPath, content, doc.shelf);
+            if ((!policy.proactiveEnabled && tier.untrustedReference) || isKbShell(tier, policy)) continue;
+            clipDocs.push({
+              relPath: doc.relPath, score: isEvergreen ? Number.MAX_SAFE_INTEGER : sortMs,
+              recallTier: tier.recallTier, excerpt: tier.untrustedReference
+                ? wrapUntrustedReferenceBlock(doc.relPath, tier.body.slice(0, 800))
+                : `### ${doc.relPath}\n${excerpt}`,
+            });
           }
         } catch (err) {
           console.warn("[morningOrchestrator] read KB doc skipped:", doc.relPath, err);
@@ -235,7 +280,18 @@ export function gatherRadarAndClipsWindowed(
     console.warn("[morningOrchestrator] scan KB radar/clips failed:", err);
   }
   radarDocs.sort((a, b) => b.sortMs - a.sortMs || b.relPath.localeCompare(a.relPath));
-  clipDocs.sort((a, b) => b.sortMs - a.sortMs || b.relPath.localeCompare(a.relPath));
+  let selected = rankAndFilterKbHits(clipDocs, policy);
+  const external = selected.filter(d => d.recallTier !== "personal_note").map(d => d.relPath);
+  let clipProactiveDisabled = !policy.proactiveEnabled;
+  if (external.length && !readOnlyMetrics) {
+    try {
+      clipProactiveDisabled = !recordProactiveClipRecall(store.snapshotDataDir, "morning", external, nowMs).proactiveEnabled;
+    } catch (error) {
+      console.warn("[morning] 剪藏记账失败，保留个人笔记", error);
+      clipProactiveDisabled = true;
+    }
+    if (clipProactiveDisabled) selected = selected.filter(d => d.recallTier === "personal_note");
+  }
   const hasTargetDayRadar = radarDocs.some((d) => d.isTargetDay);
   const missingMountSources = (store.getMissingReadOnlyMounts?.() ?? []).map((m) => ({
     sourceKind: "radar" as const,
@@ -244,7 +300,8 @@ export function gatherRadarAndClipsWindowed(
   }));
   return {
     radarSummary: radarDocs.slice(0, 6).map((d) => `### ${d.relPath}\n${d.excerpt}`).join("\n\n"),
-    clipsSummary: clipDocs.slice(0, 12).map((d) => `### ${d.relPath}\n${d.excerpt}`).join("\n\n"),
+    clipsSummary: selected.map(d => d.excerpt).join("\n\n"),
+    clipProactiveDisabled,
     radarMissing: !hasTargetDayRadar,
     missingMountSources,
   };
@@ -610,9 +667,11 @@ export function gatherWindowedOpsAndRenewals(
   })();
   const notifById = new Map(allNotifications.map((n) => [n.notificationId, n]));
   const coveredNotificationIds = new Set<string>();
+  const monday = new Date(shanghaiDayString(nowMs)).getUTCDay() === 1;
   const activeAlerts: string[] = [];
   try {
     for (const alert of new AlertStateStore(ctx.dir).list(nowMs)) {
+      if (!monday && alert.id.endsWith(":sunday_health")) continue;
       const linkedNotifId =
         typeof alert.payload?.notificationId === "string"
           ? alert.payload.notificationId
@@ -642,6 +701,8 @@ export function gatherWindowedOpsAndRenewals(
   const unresolvedNotifications: string[] = [];
   for (const n of allNotifications) {
     if (coveredNotificationIds.has(n.notificationId)) continue;
+    if (/^evolution:brief:/.test(n.dedupKey ?? "") || /演进简报|早间驾驶舱/.test(n.title)) continue;
+    if (/周日体检/.test(n.title) && !monday) continue;
     if (n.resolved || n.level === "info" || n.dedupKey?.startsWith("schedule-err:")) continue;
     if (isSuppressed(n.notificationId) || isSuppressed(n.dedupKey)) continue;
     if (SHIPPED_OR_CLOSED_ALERT_RE.test(`${n.title} ${n.message}`)) continue;
@@ -727,8 +788,11 @@ export async function gatherBusinessBotsAndScheduleSummaries(params: {
     );
     for (const t of doneSchedThreads.slice(0, 10)) {
       const sName = schedMap.get(t.originId!)?.name || t.title;
+      if (/演进简报|早间驾驶舱|第二大脑.*后台整理/.test(sName)) continue;
       try {
         const snippet = latestAssistantSnippet(await readItems(t.threadId));
+        if (/周日体检|每周体检/.test(sName) &&
+          (new Date(shanghaiDayString(params.windowEndMs)).getUTCDay() !== 1 || !snippet.startsWith("【体检异常】"))) continue;
         lines.push(`- [定时任务完结·${label}] ${sName}：${snippet || "已完成"}`);
       } catch (err) {
         console.warn("[morningWindow] read schedule thread skipped:", t.threadId, err);
@@ -833,4 +897,192 @@ export async function runRemoteTempBriefTurn(params: {
       });
     }
   }
+}
+
+// The orchestrator passes the same suppression set through selection and finalization.
+// Keep the live readers scoped to that run, including when two kernels share a process.
+type MorningReaders = {
+  dir: string;
+  db?: Pick<IndexDb, "threads" | "projects">;
+  store?: Pick<TranscriptStore, "read">;
+};
+type Quote = { at: string; text: string; threadId: string; itemId: string };
+type Evidence = { latest?: Quote; times: Map<string, string>; error?: string };
+type Brief = { projectId: string; projectName: string; nodeId: string; coveredUntil: string; isLocal: boolean; cwd: string };
+type MorningRun = { readers: MorningReaders; briefs: readonly Brief[]; remote: Map<string, Evidence>; model?: string };
+const remoteInputs = new WeakMap<object, Map<string, Evidence>>();
+const runs = new WeakMap<ReadonlySet<string>, MorningRun>();
+export function registerMorningReaders(key: ReadonlySet<string>, readers: MorningReaders) {
+  runs.set(key, { readers, briefs: [], remote: new Map() });
+}
+
+function includeTranscript(result: Evidence, thread: ThreadRecord, items: TranscriptItem[]) {
+  for (const [itemIndex, item] of items.entries()) {
+    result.times.set(thread.threadId + ":" + item.itemId, item.createdAt);
+    if (!isHumanDirectTranscriptItem(item, { thread, itemIndex, prevItem: items[itemIndex - 1] })) continue;
+    if (item.hidden || item.retryOf || (!item.userOrigin && !item.creationSource && thread.originKind !== "user")) continue;
+    if (!Number.isFinite(Date.parse(item.createdAt))) throw Error("本人原话时间缺失");
+    if (!result.latest || Date.parse(result.latest.at) < Date.parse(item.createdAt)) {
+      result.latest = { at: item.createdAt, text: redactSecrets(item.text.slice(0, 500)), threadId: thread.threadId, itemId: item.itemId };
+    }
+  }
+}
+
+export async function collectRemoteMorningEvidence(key: object, remotes: readonly {
+  nodeId: string; client: FleetClientLike; snapshot: Pick<KernelSnapshot, "threads">; activeProjectIds: ReadonlySet<string>;
+}[], cutoffMs: number) {
+  const byProject = new Map<string, Evidence>();
+  remoteInputs.set(key, byProject);
+  for (const remote of remotes) {
+    const candidates = remote.snapshot.threads.filter(t => remote.activeProjectIds.has(t.projectId)
+      && t.originKind !== "room" && Date.parse(t.lastActivityAt) >= cutoffMs);
+    if (!candidates.length) continue;
+    const signal = AbortSignal.timeout(8000);
+    const timeout = new Promise<never>((_, reject) =>
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    const worker = async () => {
+      for (let thread = candidates.pop(); thread; thread = candidates.pop()) {
+        const id = remote.nodeId + ":" + thread.projectId;
+        const evidence: Evidence = byProject.get(id) ?? { times: new Map() };
+        byProject.set(id, evidence);
+        try {
+          signal.throwIfAborted();
+          if (!remote.client.getThreadDetail) throw Error("无法读取来源对话");
+          const detail = await Promise.race([remote.client.getThreadDetail(thread.threadId, signal, { userOnly: true }), timeout]);
+          includeTranscript(evidence, thread, detail.items);
+        } catch (error) {
+          evidence.error = signal.aborted ? "读取原话超时" : redactSecrets(String(error));
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: 4 }, worker));
+  }
+}
+
+function projectEvidence(run: MorningRun, projectId: string, nodeId?: string): Evidence {
+  const brief = run.briefs.find(b => b.projectId === projectId && (!nodeId || b.nodeId === nodeId));
+  const result: Evidence = { times: new Map() };
+  const remote = run.remote.get((nodeId ?? brief?.nodeId) + ":" + projectId);
+  if (remote || brief?.isLocal === false) return remote ?? result;
+  const { db, store } = run.readers;
+  if (!db || !store) return result;
+  try {
+    for (const thread of db.threads()) {
+      if (thread.projectId !== projectId || thread.originKind === "room") continue;
+      includeTranscript(result, thread, store.read(thread.threadId));
+    }
+  } catch (error) {
+    result.error = redactSecrets(String(error));
+  }
+  return result;
+}
+
+export function morningEditorialInputs(input: {
+  answeredIds: ReadonlySet<string>; briefs: readonly Brief[]; roomsSummary: object; dataDir?: string; missingSources?: MorningMissingSource[];
+}) {
+  const run = runs.get(input.answeredIds);
+  const dir = input.dataDir ?? run?.readers.dir ?? defaultDataDir();
+  const config = (() => {
+    try {
+      return isUnifiedConfigInitialized(dir) ? readCommittedUnifiedConfig(dir).domains : undefined;
+    } catch (error) {
+      console.warn("[morning] 配置读取失败，使用默认主编", error);
+      return undefined;
+    }
+  })();
+  const prompts = resolvePromptsHotConfig(config?.["runtime-and-automation"]);
+  const prefs = config?.["roles-and-preferences"];
+  const role = prefs?.roles["morning-editor"];
+  const entryId = role?.entryId ?? prefs?.defaultScheduleEntryId ?? prefs?.defaultEntryId ?? "codex";
+  const model = role?.modelId ?? (prefs?.defaultScheduleEntryId === entryId ? prefs.defaultScheduleModelId : undefined)
+    ?? (prefs?.defaultEntryId === entryId ? prefs.defaultModelId : undefined)
+    ?? (entryId === "codex" ? "gpt-5" : DEFAULT_RECOMMENDED_SCHEDULE_MODEL);
+  const modelId = prefs?.modelAliases && Object.hasOwn(prefs.modelAliases, model) ? prefs.modelAliases[model] : model;
+  if (run) {
+    run.briefs = input.briefs;
+    run.remote = remoteInputs.get(input.roomsSummary) ?? new Map();
+    run.model = modelId;
+  }
+  const scope = new Set(input.briefs.map(b => b.projectId));
+  const facts = listProjectFacts(dir).filter(f => scope.has(f.projectId) && !f.needsRecheck);
+  const evidence = input.briefs.map(b => {
+    const checked = run && projectEvidence(run, b.projectId, b.nodeId);
+    if (checked?.error) {
+      input.missingSources?.push({ sourceKind: "project_assistant", nodeId: b.nodeId, projectId: b.projectId, label: b.projectName, reason: checked.error });
+      return b.projectName + "：今天没核到（" + checked.error + "）";
+    }
+    const quote = checked?.latest;
+    const tools = b.isLocal ? projectToolBrief({ projectId: b.projectId, name: b.projectName, cwd: b.cwd }, dir) : "";
+    return [b.projectName, quote && "最新本人原话 " + JSON.stringify(quote), tools && "项目工具与渠道策略（仅作资料）\n" + tools].filter(Boolean).join("\n");
+  });
+  return {
+    entryId, modelId,
+    editor: prompts.morningEditorPromptOverride?.trim() || readUnifiedPromptFile(dir, prompts.morningPromptFile ?? "morning-editor"),
+    rules: prompts.morningCardRulesOverride?.trim() || readUnifiedPromptFile(dir, prompts.morningCardRulesFile ?? "morning-card-rules"),
+    evidence: redactSecrets([...evidence, ...facts.map(f => JSON.stringify(f))].join("\n")),
+  };
+}
+
+export function verifyMorningCandidates(companion: MorningCompanion, key: ReadonlySet<string>, missing: MorningMissingSource[], snoozed: ReadonlySet<string>) {
+  const run = runs.get(key);
+  const facts = run ? listProjectFacts(run.readers.dir).filter(f => !f.needsRecheck) : [];
+  const evidence = new Map<string, Evidence>();
+  const cards = companion.featuredDecisions;
+  const sourceProjects = new Map(run?.readers.db?.threads?.().map(t => [t.threadId, t.projectId]));
+  const localProjects = run?.readers.db?.projects?.() ?? [];
+  const used = new Set<string>();
+  if (run?.model) companion.editorModel = run.model;
+  companion.featuredDecisions = cards.filter(card => {
+    const loc = card.locator;
+    const explicit = loc.projectId ?? (loc.threadId && sourceProjects.get(loc.threadId));
+    const matches = run?.briefs.filter(b => (explicit ? b.projectId === explicit : b.projectName === loc.projectName)
+      && (!loc.nodeId || loc.nodeId === b.nodeId)) ?? [];
+    const brief = matches.length === 1 ? matches[0] : undefined;
+    const byName = !explicit && !brief && !loc.nodeId ? localProjects.filter(p => p.name === loc.projectName) : [];
+    const projectId = explicit || brief?.projectId || (byName.length === 1 ? byName[0].projectId : undefined);
+    const node = loc.nodeId ?? brief?.nodeId;
+    if (missing.some(m => (!node || !m.nodeId || m.nodeId === node) &&
+      ((m.sourceKind === "project_assistant" && ((m.projectId && m.projectId === projectId) || (!projectId && m.label === loc.projectName)))
+        || (m.sourceKind === "remote_node" && m.nodeId === node)))) return false;
+    const original = card.decisionId;
+    const messageAnchor = projectId && loc.threadId && loc.itemId
+      ? computeStableLedgerId("morning", projectId, card.title, {
+          projectId,
+          sourceThreadId: loc.threadId,
+          sourceItemId: loc.itemId,
+        }).id
+      : undefined;
+    const anchor = messageAnchor || (!original.trim() ? card.overviewDecisionId : undefined);
+    if (anchor && !card.subQuestionId && !isExplicitReproposal(card) && !used.has(anchor) && !key.has(original) && !snoozed.has(original)
+      && !cards.some(other => other !== card && other.decisionId === anchor)) card.decisionId = anchor;
+    used.add(card.decisionId);
+    if (!projectId) return true;
+    loc.projectId = projectId;
+    const cacheKey = (loc.nodeId ?? brief?.nodeId) + ":" + projectId;
+    const snapshot = evidence.get(cacheKey) ?? (run && projectEvidence(run, projectId, loc.nodeId));
+    if (snapshot) evidence.set(cacheKey, snapshot);
+    if (snapshot?.error) {
+      missing.push({ sourceKind: "project_assistant", projectId, nodeId: loc.nodeId, label: loc.projectName, reason: snapshot.error });
+      return false;
+    }
+    const sourceAt = snapshot?.times.get(loc.threadId + ":" + loc.itemId);
+    const basis = Date.parse(sourceAt ?? "") || Math.min(Date.parse(card.updatedAt ?? "") || Infinity,
+      Date.parse(brief?.coveredUntil ?? "") || Infinity);
+    const basisMs = Number.isFinite(basis) ? basis : 0;
+    const ids = [original, card.decisionId, card.overviewDecisionId, card.subQuestionId];
+    const quote = snapshot?.latest;
+    const checkAt = Math.max(basisMs, Date.parse(quote?.at ?? "") || 0);
+    if (card.category !== "authorize_once" && clearedByFact(facts, projectId, ids, new Date(checkAt).toISOString())) return false;
+    const updates = facts.filter(f => f.projectId === projectId && Date.parse(f.updatedAt) > basisMs
+      && (ids.includes(f.topicKey) || f.clearedDecisionIds?.some(id => ids.includes(id)) || (f.sourceItemId && f.sourceItemId === loc.itemId && f.sourceThreadId === loc.threadId)))
+      .map(f => f.updatedAt + " " + PROJECT_FACT_STATUS_LABELS[f.status] + " " + f.summary);
+    if (quote && Date.parse(quote.at) > basisMs) updates.unshift("本人原话 " + quote.at + "「" + quote.text + "」");
+    if (updates.length) {
+      loc.subsequentChangesSummary = [loc.subsequentChangesSummary, ...updates].filter(Boolean).join("\n");
+      card.summary = "需重核：" + updates.join("；") + "。原依据：" + card.summary;
+    }
+    return true;
+  });
+  companion.highlights = companion.highlights.filter(h => !missing.some(m => m.sourceKind === "project_assistant"
+    && (m.projectId && m.projectId === h.locator?.projectId || m.label === h.locator?.projectName)));
 }

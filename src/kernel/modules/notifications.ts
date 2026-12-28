@@ -5,7 +5,7 @@ import { OperationFailure, defineDomain } from "./domain";
 import type { KernelContext, DomainRequest } from "./context";
 import * as P from "../../shared/protocol";
 import { httpError } from "../db";
-import { AlertStateStore, shouldSuppressionOverwrite } from "../alerts/alertStateStore";
+import { notificationPolicy, ownerDecision, retiredDigest, staleNotification, AlertStateStore, shouldSuppressionOverwrite } from "../alerts/alertStateStore";
 import { buildInboxReadModel } from "../alerts/inboxReadModel";
 import { evaluateUnifiedAlerts } from "../alerts/unifiedAlerts";
 import { isReadOnlyMachine } from "../config";
@@ -312,8 +312,12 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       const { consumerId, cursor } = P.ConsumerAck.parse(data);
       return ctx.outbox.ack(consumerId, cursor);
     }
-    if (action === "dispatch" && method === "POST")
-      return ctx.deliver(P.DispatchNotificationRequest.parse(data));
+    if (action === "dispatch" && method === "POST") {
+      const request = P.DispatchNotificationRequest.parse(data);
+      const digest = { title: request.title, dedupKey: request.dedupeKey ?? request.eventType };
+      if (!ownerDecision(digest) && retiredDigest(digest)) throw httpError(410, "该后台汇总已停止前台推送");
+      return ctx.deliver(request);
+    }
   }
   if (section === "inbox") {
     if (!id && !action && method === "GET") {
@@ -462,8 +466,16 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     throw httpError(404, "Not found");
   }
   if (section === "notifications") {
-    if (!id && method === "GET") return db.notifications();
-    if (!id && method === "POST") return notify(P.CreateNotificationRequest.parse(data));
+    if (!id && method === "GET") {
+      const policy = notificationPolicy(ctx.dir);
+      const now = Date.now();
+      return db.notifications().filter(n => !staleNotification(n, policy, now));
+    }
+    if (!id && method === "POST") {
+      const request = P.CreateNotificationRequest.parse(data);
+      if (!ownerDecision(request) && retiredDigest(request)) throw httpError(410, "该后台汇总已停止前台推送");
+      return notify(request);
+    }
     if (action === "resolve" && method === "POST") {
       const notification = db.updateNotification(id, { resolved: true });
       bus.emit({ type: "notification-resolved", notification });
@@ -509,6 +521,13 @@ const peerOnlineUnsubs = new Set<() => void>();
 
 function init(ctx: KernelContext) {
   const id = "notifications";
+  if (!isReadOnlyMachine(ctx.dir) && typeof ctx.db?.notifications === "function") {
+    const policy = notificationPolicy(ctx.dir);
+    const now = Date.now();
+    for (const n of ctx.db.notifications()) {
+      if (!n.resolved && staleNotification(n, policy, now)) ctx.db.updateNotification(n.notificationId, { resolved: true });
+    }
+  }
   const feishu = new FeishuEvents(ctx.dir, ctx.outbox);
   const canSendFeishu = !isReadOnlyMachine(ctx.dir) && ctx.machine?.osKind !== "mac";
   services.set(ctx, feishu); active.add(feishu);
@@ -583,6 +602,7 @@ function init(ctx: KernelContext) {
   });
   ctx.events.on("notification.created", id, (p) => {
     const n = P.NotificationRecord.parse(p);
+    if (!ownerDecision(n) && retiredDigest(n)) return;
     deliver({
       eventType: "notification.created",
       source: "kernel",

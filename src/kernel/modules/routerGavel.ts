@@ -1,4 +1,6 @@
 import path from "node:path";
+import { isOwnerPersonalActionAuthorized } from "../agent/userOriginPolicy";
+import { listReworkEvolution } from "../evolution/reworkEvolution";
 import { hashContent } from "../memory/markdownStore";
 import { fixedCapabilityGavelCategory } from "../../shared/capabilitySummaries";
 import * as P from "../../shared/protocol";
@@ -130,7 +132,6 @@ export function isReadOnlyOpsCapabilityCall(
   if (typeof action !== "string") return false;
   if (includeServiceStatus && capId === "ops_service_action") return action === "status";
   if (capId === "g4_call") return ["health", "status", "queue", "results", "history", "describe", "accounts", "instances", "ledger"].includes(action);
-  if (capId === "clip_hub_query") return ["status", "list_recent", "search", "failed"].includes(action);
   if (capId === "intel_radar_query") {
     return ["status", "digest_status", "claim_status", "candidates", "timers"].includes(action);
   }
@@ -399,6 +400,23 @@ export async function resolveRouterGavelDecision(
       category: "identity_or_rules",
       summary: "新建通用工作流（写入 工作流/*.md），需人工落槌确认",
     };
+  }
+  if (id === "evolution.post" && input.action === "approve" && typeof input.issueKey === "string") {
+    const call = getCallState();
+    if (!isOwnerPersonalActionAuthorized({ caller: call?.auth?.caller, headers: call?.headers })) {
+      throw httpError(403, "仅本人可执行此自进化裁决/纠偏操作");
+    }
+    const issueKey = input.issueKey.trim();
+    const entry = issueKey
+      ? listReworkEvolution(ctx.dir, Date.now(), true).entries.find((item) => item.issueKey === issueKey)
+      : undefined;
+    if (entry && (entry.requiresOwnerGavel || entry.riskLevel === "high" || entry.highRiskDomain)) {
+      return {
+        category: entry.highRiskDomain === "spend_permission" ? "spend_or_billing" : "identity_or_rules",
+        summary: `批准高风险自进化提案（${entry.title}），须本人落槌确认`,
+        bind: { issueKey: entry.issueKey, action: "approve" },
+      };
+    }
   }
   if (id === "undo_morning_change" && typeof input.entryId === "string") {
     const entry = new MorningService(ctx.memory, ctx.ledger)

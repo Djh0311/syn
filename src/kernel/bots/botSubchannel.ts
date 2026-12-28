@@ -27,8 +27,8 @@ import type {
   RoomSubchannelTurnOutcome,
 } from "../rooms/roomSubchannelTypes";
 import type { TranscriptStore } from "../transcriptStore";
-import { buildRoomSubchannelBootstrap, HANDOFF_PROMPT, lastTurns } from "./botContextBuilder";
-import { automationAllowed, DEFAULT_ROLLOVER_RATIO, measureThreadUsage } from "./botMaintenance";
+import { buildRoomSubchannelBootstrap, HANDOFF_PROMPT, collectRecentTurns } from "./botContextBuilder";
+import { automationAllowed, DEFAULT_COMPACT_TRIGGER_RATIO, measureThreadUsage, stillHighAfterCompact } from "./botMaintenance";
 import type { BotMemoryStore } from "./botMemoryStore";
 
 export interface BotSubchannelDeps {
@@ -346,11 +346,14 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
       return { thread: this.hydrate(refreshed), recreated: false };
     }
 
-    if (existing && !existing.archived && existing.originKind === "room") {
+    const prior = existing?.originKind === "room" && existing.originId === expectedOriginId ? existing : undefined;
+    // 同席位改绑仍须退役旧窗。跨项目只留链路，不注入另一项目的正文。
+    const history = prior?.projectId === project.projectId ? prior : undefined;
+    if (prior && !prior.archived) {
       try {
-        await this.deps.archiveThread(existing.threadId);
+        await this.deps.archiveThread(prior.threadId);
       } catch (err) {
-        console.warn(`[BotSubchannel] failed to archive incompatible subchannel ${existing.threadId}:`, err);
+        console.warn(`[BotSubchannel] failed to archive incompatible subchannel ${prior.threadId}:`, err);
       }
     }
 
@@ -361,8 +364,9 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
       member: input.member,
       bot,
       recipeFile: bot ? this.deps.recipePath(bot.botId) : undefined,
-      botMemory: this.deps.memoryStore,
-      previousThreadId: input.existingThreadId ?? null,
+      previousThreadId: prior?.threadId,
+      recentTurns: history ? collectRecentTurns(history, this.deps.store, (id) => this.deps.findThread(id)) : [],
+      handoffSummary: history ? this.latestSeatAnswer(history.threadId) : undefined,
     });
     const modelId = input.member.modelId ?? bot?.modelId ?? null;
     const title = `${input.roomTitle} · ${input.member.label}`;
@@ -371,7 +375,7 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
       originId: expectedOriginId,
       botId: expectedBotId,
       bootstrapContext,
-      ...(input.existingThreadId ? { previousThreadId: input.existingThreadId } : {}),
+      ...(prior ? { previousThreadId: prior.threadId } : {}),
     });
     const effectiveEffort = input.member.effort ?? bot?.effort;
     this.configureSubchannelThread(created.threadId, effectiveEffort);
@@ -390,8 +394,13 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
     return {
       thread: this.hydrate(refreshed),
       recreated: true,
-      ...(input.existingThreadId ? { previousThreadId: input.existingThreadId } : {}),
+      ...(prior ? { previousThreadId: prior.threadId } : {}),
     };
+  }
+
+  private latestSeatAnswer(id: string): string | undefined {
+    const answer = this.deps.store.read(id).findLast((item) => item.type === "assistant" && item.text.trim());
+    return answer?.type === "assistant" ? answer.text : undefined;
   }
 
   async executeTurn(input: RoomSubchannelTurnInput): Promise<RoomSubchannelTurnOutcome> {
@@ -658,31 +667,22 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
       return null;
     }
     const { used, size } = measureThreadUsage(this.deps.store, this.deps.getEntry, thread, bot);
-    if (size <= 0 || used / size < DEFAULT_ROLLOVER_RATIO) return null;
+    if (size <= 0 || used / size < (bot?.compactTriggerRatio ?? DEFAULT_COMPACT_TRIGGER_RATIO)) return null;
 
     const entry = this.deps.getEntry(thread.entryId);
-    const canAutomate = Boolean(entry && automationAllowed(entry));
+    const canAutomate = Boolean(entry && automationAllowed(entry, this.deps.dir));
     const canCompact =
       canAutomate &&
       (entry?.capabilities.nativeCompact === true ||
         this.deps.hasRuntimeCompactCommand?.(thread.threadId) === true);
 
-    if (canCompact) {
-      try {
-        const compacted = await this.deps.runNativeCompact(thread.threadId);
-        const afterSize = compacted.usageSize || thread.usageSize || size;
-        if (
-          compacted.ok &&
-          compacted.beforeUsed != null &&
-          compacted.afterUsed != null &&
-          compacted.afterUsed < compacted.beforeUsed &&
-          compacted.afterUsed / afterSize < DEFAULT_ROLLOVER_RATIO
-        ) {
-          return null;
-        }
-      } catch (err) {
-        console.warn(`[BotSubchannel] native compact failed for thread=${thread.threadId}:`, err);
-      }
+    if (!canCompact) return null;
+    try {
+      const compacted = await this.deps.runNativeCompact(thread.threadId);
+      if (!stillHighAfterCompact(compacted, compacted.usageSize || size, this.deps.dir)) return null;
+    } catch (err) {
+      console.warn("[BotSubchannel] 原生压缩失败，保留当前席位", err);
+      return null;
     }
 
     const meta = this.subchannelMeta.get(thread.threadId);
@@ -696,7 +696,7 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
         console.warn(`[BotSubchannel] summarizeHandoff failed for thread=${thread.threadId}:`, err);
       }
     }
-    const recentTurns = lastTurns(this.deps.store.read(thread.threadId));
+    const recentTurns = collectRecentTurns(thread, this.deps.store, (id) => this.deps.findThread(id));
     await this.deps.archiveThread(thread.threadId);
     const bootstrapContext = buildRoomSubchannelBootstrap({
       roomTitle: meta.roomTitle,
@@ -705,7 +705,6 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
       member: meta.member,
       bot,
       recipeFile: bot ? this.deps.recipePath(bot.botId) : undefined,
-      botMemory: this.deps.memoryStore,
       previousThreadId: thread.threadId,
       handoffSummary,
       recentTurns,

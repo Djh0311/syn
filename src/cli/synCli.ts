@@ -11,7 +11,6 @@ const cliRedactionExit = createRedactionExit("mcp-cli");
 import { GatewaySyncBundle } from "../shared/gatewayVaultProtocol";
 import path from "node:path";
 import os from "node:os";
-import { applyMigrationsOrdered, detectAllMigrations, reconcileInterruptedMigrations, restoreMigrationsReverse, type MigrationId } from "../adapters/external-bridges/lennyMigrationBridge";
 import { assertMachineWritable, assertNotClaudeTeamSource, guardAccount } from "../infra/gateway/redlineGate";
 import { isGatewayReadOnly, defaultDataDir, loadGatewayRuntimeSettings as loadRuntimeSettings } from "../infra/gateway/runtimeSettings";
 import { checkMarkdownDirectory } from "../kernel/memory/renewals";
@@ -125,7 +124,7 @@ async function detectActiveKernelTarget(dataDir: string, explicitUrl?: string) {
 }
 
 const commands: Record<string, Record<string, string>> = {
-  ops:{"devices":"ops_devices","device":"ops_device_detail","scan":"ops_scan_run","kb-summary":"ops_kb_summary_write","certs":"ops_certs_check","certs-sync":"ops_certs_sync","monitors":"ops_monitors","alerts":"ops_alerts","alerts-dispatch":"ops_alerts_dispatch","config":"ops_config_get","config-update":"ops_config_update","schedules":"ops_schedules","backup-card":"ops_backup_card","logs":"ops_service_logs","backup-run":"ops_backup_run","service-action":"ops_service_action","g4-call":"g4_call","clip-hub":"clip_hub_query","intel-radar":"intel_radar_query"},
+  ops:{"devices":"ops_devices","device":"ops_device_detail","scan":"ops_scan_run","kb-summary":"ops_kb_summary_write","certs":"ops_certs_check","certs-sync":"ops_certs_sync","monitors":"ops_monitors","alerts":"ops_alerts","alerts-dispatch":"ops_alerts_dispatch","config":"ops_config_get","config-update":"ops_config_update","schedules":"ops_schedules","backup-card":"ops_backup_card","logs":"ops_service_logs","backup-run":"ops_backup_run","service-action":"ops_service_action","g4-call":"g4_call","intel-radar":"intel_radar_query"},
   capabilities:{list:"list_capabilities",catalog:"list_capability_catalog"}, cap:{invoke:"invoke_capability"},
   gavel:{list:"list_gavel_tickets",reject:"reject_gavel_ticket"},
   audit:{list:"list_audit_log",undo:"undo_action"},trash:{list:"list_trash",restore:"restore_trash_item"},
@@ -174,10 +173,6 @@ const localUsage = [
   "upgrade desktop-rollback [--install-dir DIR] [--backup-id ID] [--url URL] [--gavel-ticket ID] [--idempotency-key KEY]",
   "renewal show", "renewal set --provider P --account-id A --owner O [--label L] [--note N]",
   "renewal set-default --owner magpie|external",
-  "migrate status [--ids 1,2,3] [--lenny-home DIR] [--backup-root DIR]",
-  "migrate apply [--ids 1,2,3] --lenny-home DIR --backup-root DIR --data-dir DIR",
-  "migrate reconcile [--lenny-home DIR] [--backup-root DIR] [--from-backups]",
-  "migrate restore --lenny-home DIR --backup-root DIR --data-dir DIR",
 ];
 const localFlags = {
   dest: {type:"string"}, from: {type:"string"}, version: {type:"string"}, "node-bin": {type:"string"}, "probe-timeout-ms": {type:"string"},
@@ -186,7 +181,6 @@ const localFlags = {
   "site-id": {type:"string"}, name: {type:"string"}, "base-url": {type:"string"}, adapter: {type:"string"}, cron: {type:"string"}, timezone: {type:"string"}, day: {type:"string"}, limit: {type:"string"}, "no-feishu": {type:"boolean"},
   verify: {type:"boolean"}, overwrite: {type:"boolean"},
   "skip-probe": {type:"boolean"}, "apply-service": {type:"boolean"}, "windows-bridge":{type:"boolean"},
-  ids: {type:"string"}, "lenny-home": {type:"string"}, "backup-root": {type:"string"}, "from-backups": {type:"boolean"},
   "kb-dir": {type:"string"}, "backup-dir": {type:"string"}, "dry-run": {type:"boolean"},
   "include-free": {type:"boolean"}, "resync-ignored": {type:"boolean"},
   "user-only": {type:"boolean"},
@@ -309,13 +303,10 @@ async function main() {
       const mark = {ok:"通过",warn:"留意",fail:"失败"};
       const flags = (c: {alive?: boolean | null; ready?: boolean | null}) =>
         [c.alive != null && ("活着：" + (c.alive ? "是" : "否")), c.ready != null && ("能干活：" + (c.ready ? "是" : "否"))].filter(Boolean).join(" / ");
-      const extraLines = report.migrations && !report.checks.some(c => c.id === "c4_migrations")
-        ? ["[通过] C4 迁移注册表 · " + report.migrations.items.map(i => `#${i.id} ${i.name}=${i.state}（${i.reason}）`).join("；")]
-        : [];
       console.log(values.json ? cliRedactionExit.businessJson(report) : cliRedactionExit.diagnosticText([report.summary + " · " + flags(report),
         ...report.checks.map(c => "[" + mark[c.status] + "] " + c.label + " " + flags(c) + " · " + c.summary +
           (c.suggestion ? "。建议：" + c.suggestion : "")),
-        ...extraLines].join("\n")));
+        ].join("\n")));
       process.exitCode = report.ok ? 0 : 1;
     } catch {
       console.error("无法对指定机器自检，请核对节点名称、地址与鉴权。");
@@ -324,11 +315,11 @@ async function main() {
     return;
   }
   const action = commands[group] && Object.hasOwn(commands[group], "") ? "" : positionals.shift() ?? "";
-  if (["backup", "upgrade", "renewal", "migrate"].includes(group)) {
+  if (["backup", "upgrade", "renewal"].includes(group)) {
     const command = group + " " + action;
     const usage = localUsage.find(line => line === command || line.startsWith(command + " "));
     if (!usage || positionals.length) throw Error("Unknown command. See syn --help.");
-    const allowed = new Set(["json", "data-dir", ...(group==="upgrade" && ["apply","rollback","desktop-apply","desktop-rollback"].includes(action)?["url","idempotency-key","gavel-ticket"]:[]), ...(["backup","renewal","migrate"].includes(group)?["url"]:[]), ...Array.from(usage.matchAll(/--([a-z-]+)/g), m => m[1])]);
+    const allowed = new Set(["json", "data-dir", ...(group==="upgrade" && ["apply","rollback","desktop-apply","desktop-rollback"].includes(action)?["url","idempotency-key","gavel-ticket"]:[]), ...(["backup","renewal"].includes(group)?["url"]:[]), ...Array.from(usage.matchAll(/--([a-z-]+)/g), m => m[1])]);
     if (Object.keys(values).some(key => !allowed.has(key))) throw Error("Unexpected option for " + command);
     const dataDir = values["data-dir"] ?? defaultDataDir();
     const required = (value: string | undefined, flag: string) => {
@@ -343,7 +334,7 @@ async function main() {
     let result;
     try {
       const onlineTarget = await detectActiveKernelTarget(dataDir, values.url);
-      if (["backup run","backup restore","upgrade stage","upgrade test","renewal set","renewal set-default","migrate apply","migrate reconcile","migrate restore"].includes(command))
+      if (["backup run","backup restore","upgrade stage","upgrade test","renewal set","renewal set-default"].includes(command))
         assertMachineWritable(isReadOnlyMachine(defaultDataDir()) || isReadOnlyMachine(dataDir));
       if ((switching.updateServiceFiles || switching.updateWindowsBridge) && path.resolve(dataDir) !== path.resolve(defaultDataDir()))
         throw Error("--apply-service 仅允许对默认数据目录执行，避免测试目录改写本机服务");
@@ -351,9 +342,6 @@ async function main() {
         "backup restore",
         "renewal set",
         "renewal set-default",
-        "migrate apply",
-        "migrate reconcile",
-        "migrate restore",
         "upgrade stage",
       ].includes(command)) {
         throw Error("内核正在运行或已指定远程节点，禁止通过本地 CLI 绕过内核治理直接修改本地盘状态");
@@ -423,33 +411,6 @@ async function main() {
             { url: values.url, dataDir, idempotencyKey: values["idempotency-key"], gavelTicketId: values["gavel-ticket"] },
           );
           break;
-        case "migrate status":
-        case "migrate apply":
-        case "migrate reconcile":
-        case "migrate restore": {
-          const home = path.resolve(process.env.HOME ?? os.homedir());
-          const lennyRoot = path.resolve(values["lenny-home"] ?? process.env.LENNY_HOME ?? path.join(home, ".local/share/lenny"));
-          const backupRoot = path.resolve(values["backup-root"] ?? path.join(dataDir, "modules", "migrations", "backups"));
-          const ids = values.ids ? values.ids.split(",").map((x) => Number(x.trim()) as MigrationId) : undefined;
-          const ctx = { home, lennyRoot, dataDir: path.resolve(dataDir), backupRoot, platform: process.platform };
-          if (action === "status") result = { items: await detectAllMigrations(ctx, ids) };
-          else if (action === "apply") {
-            if (!values["lenny-home"]) throw Error("Expected --lenny-home");
-            if (!values["backup-root"]) throw Error("Expected --backup-root");
-            if (!values["data-dir"]) throw Error("Expected --data-dir");
-            result = await applyMigrationsOrdered(ctx, ids);
-          } else if (action === "reconcile") {
-            result = await reconcileInterruptedMigrations(ctx, { fromBackups: values["from-backups"] === true });
-            if (!result.ok) process.exitCode = 1;
-          }
-          else {
-            if (!values["lenny-home"]) throw Error("Expected --lenny-home");
-            if (!values["backup-root"]) throw Error("Expected --backup-root");
-            if (!values["data-dir"]) throw Error("Expected --data-dir");
-            result = { receipts: await restoreMigrationsReverse(ctx) };
-          }
-          break;
-        }
         case "renewal show":
           result = readRenewalOwnershipStatus(dataDir);
           if (!result.valid) process.exitCode = 1;

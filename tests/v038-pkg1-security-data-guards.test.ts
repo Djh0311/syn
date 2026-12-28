@@ -1133,7 +1133,7 @@ describe("v0.3.8 pkg1: data security, origin-bound keys, SSE pre-write redaction
       [erpBotRow.botId]: { enabled: true, projectId: erpProj.projectId },
     });
     const erpBot = { ...erpBotRow, projectId: erpProj.projectId };
-    memoryStore.writeMemory(erpBot.botId, "ERP 财务生产库表结构与对账规则");
+    memoryStore.writeMemory(erpBot.botId, "2026-12-10 来源：用户确认 ERP 财务生产库表结构与对账规则");
 
     const lennyEntry: AcpEntryDescriptor = {
       id: "lenny",

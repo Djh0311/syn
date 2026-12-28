@@ -1,12 +1,11 @@
 import { useSyncExternalStore } from "react";
-import { DEFAULT_TELEMETRY_CONFIG, TelemetryConfigSchema, type TelemetryConfig, type UxSensorEvent } from "../../shared/uxSensorSchema";
+import { DEFAULT_TELEMETRY_CONFIG, TelemetryConfigSchema, type TelemetryConfig } from "../../shared/uxSensorSchema";
 
 type Patch = Partial<TelemetryConfig>;
 type SaveResult = { config: TelemetryConfig; persisted: boolean };
 interface TelemetryBridge {
   getTelemetryConfig?(): Promise<unknown>;
   setTelemetryConfig?(patch: Patch): Promise<SaveResult>;
-  flushUxSensor?(events: UxSensorEvent[]): Promise<unknown>;
 }
 export const telemetryBridge = () => (globalThis.window as { synDesktop?: TelemetryBridge } | undefined)?.synDesktop;
 let config = DEFAULT_TELEMETRY_CONFIG;
@@ -33,25 +32,14 @@ export async function setTelemetryConfig(patch: Patch): Promise<SaveResult> {
   const bridge = telemetryBridge();
   const revoke = Object.fromEntries(Object.entries(patch).filter(([, value]) => value === false || value === ""));
   const withdrawing = Object.keys(revoke).length > 0;
-  // Import on demand: the sensor singleton reads this store when it initializes.
-  const prepare = async () => {
-    let flush: unknown;
-    if (patch.sensorEnabled === false || patch.recordingMode === false) {
-      const { uxSensor } = await import("./uxSensor");
-      try { flush = uxSensor.flushNow({ force: true }); } catch { /* Still revoke. */ }
-    }
-    if (withdrawing) publish({ ...config, ...revoke });
-    try { await flush; } catch { /* A failed final batch must never block withdrawal. */ }
-  };
+  if (withdrawing) publish({ ...config, ...revoke });
   if (!bridge?.setTelemetryConfig) {
-    if (withdrawing) await prepare();
     publish(next);
     return { config: next, persisted: true };
   }
   pending.add(revoke);
-  const ready = prepare();
+
   const save = async () => {
-    await ready;
     try {
       const result = await bridge.setTelemetryConfig!(patch);
       if (!result.persisted && !withdrawing) throw Error("无法保存遥测配置");

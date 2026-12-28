@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { detectSelector } from "../adapters/external-bridges/lennyMigrationBridge";
+import { detectSelector } from "../adapters/external-bridges/selectorDetection";
 import { filterTombstoned, readTombstones } from "../adapters/legacy-magpie/tombstones";
 import { CONFLICT_ERROR_CODES } from "../shared/errorEnvelope";
 import { protectedDirectory, readProtectedFile } from "../infra/secretStore";

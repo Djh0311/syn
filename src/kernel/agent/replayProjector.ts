@@ -30,7 +30,6 @@ import {
 } from "./agyQuestionExtractor";
 import { createBlackboxLogger } from "../../shared/blackbox";
 import { redactImageData } from "../../shared/redaction";
-import { createUxSensorStore } from "../../infra/uxSensorStore";
 import {
   MAX_ASSISTANT_TURN_IMAGE_BYTES,
   MAX_ASSISTANT_TURN_IMAGES,
@@ -1122,8 +1121,6 @@ export function finalizeTurnReplay(host: EngineHost, s: Session, turn: Turn) {
         turn.assistantBlocks = [];
         turn.hasAssistantImage = false;
         createBlackboxLogger({ name: "kernel", dataDir: host.dir }).write("acp/replay", message);
-        try { createUxSensorStore({ dataDir: host.dir }).recordAcpReplay(); }
-        catch { /* Disk diagnostics must never interrupt turn cleanup. */ }
       }
     }
   } finally {

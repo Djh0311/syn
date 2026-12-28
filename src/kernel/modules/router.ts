@@ -37,9 +37,8 @@ import { assertOwnerPersonalAction } from "../agent/userOriginPolicy";
 import { kbVersions } from "../memory/markdownStore";
 import { MarkdownStore } from "../memory";
 import {
-  computeKernelEntryIdentity,
-  parseCatalogQuery,
-  registerRouterCapabilities,
+  computeKernelEntryIdentity, parseCatalogQuery,
+  registerGavelOrigin, registerRouterCapabilities,
   type RouterCallContext,
 } from "./routerCapabilities";
 import { isWslPathNegativelyCached } from "../nodeFileLocator";
@@ -72,6 +71,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
   type MemoryWrite = ReturnType<MarkdownStore["applyBatchChanges"]>;
   const calls = new AsyncLocalStorage<RouterCallContext>();
   const current = () => calls.getStore()!;
+  registerGavelOrigin(ctx, current);
   function receipt(
     capabilityId: string,
     undoSpec?: UndoSpec,
@@ -237,7 +237,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
     // switch, while a plan which stages an installation package is a write.
     const finish = effectiveMutating && id !== "fleet_upgrade_execute" && !current().directRoute
       ? ctx.switchGuard.beginWrite() : undefined;
-    const call = { ...current(), capabilityId: id, consumedGavel: false };
+    const call = { ...current(), originInput: input, capabilityId: id, consumedGavel: false };
     return calls.run(call, async () => {
       if(id==="gateway_account_delete"){
         const {agent,email}=P.GatewayAccountInputs.delete.parse(input);
@@ -406,6 +406,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
       }
     }
     const morningRoute:Record<string,string>={
+      "POST /api/memory/project-facts":"record_project_fact",
       "GET /api/memory/distill/materials":"list_distill_materials",
       "GET /api/memory/distill/digest":"get_distill_digest",
       "GET /api/overview/morning-report":"get_morning_report",
@@ -674,6 +675,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
       ]
         .filter(Boolean)
         .join(".");
+    const confirming = section === "gavel" && action === "confirm";
     const mixedOpsRead = isReadOnlyOpsCapabilityCall(capabilityId ?? opsRouteCap, data, true);
     const write = !readOnlyFileResolve(url, method) && !mixedOpsRead && !verifyMigration && method !== "GET" && section !== "ws-ticket" && !(section === "threads" && id === "wait");
     const storedTool =
@@ -840,6 +842,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
         !verifyRunGavelArgs && "bind" in gated && gated.bind !== undefined
           ? { ...baseArgs, bind: gated.bind }
           : baseArgs;
+      current().originInput = { projectId, ...gavelInput };
       if (!options.gavelTicketId)
         throw new GavelRequiredError(
           gavel.requestTicket({
@@ -963,7 +966,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
       const runTracked = () => ctx.reversions.run(reverted, () => changes.run(written, () =>
         ctx.memoryRequester.run({caller:auth.caller, tokenId:auth.tokenId}, async () => {
           const out = await execute();
-          if (write || written.length) {
+          if ((write && !confirming) || written.length) {
             await ctx.memory?.flushPending?.();
             if (
               ctx.memory?.getStorageMode?.() === "primary" &&
@@ -998,8 +1001,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
               )
               .then((res) => res.result)
           : runTracked();
-      const tracked = () =>
-        write && ctx.memory?.runWriteTransaction
+      const tracked = () => write && !confirming && ctx.memory?.runWriteTransaction
           ? ctx.memory.runWriteTransaction(runViaSpine)
           : runViaSpine();
       result = undo ? await audit.withUndoAudit({

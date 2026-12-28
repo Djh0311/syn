@@ -18,6 +18,7 @@ import {
   useWorkbench,
   type NodeView,
 } from "../../store/workbenchStore";
+import { preserveFileClickSelection } from "../../store/messageFiles";
 import { followTerminalHistory } from "../../store/terminalHistory";
 import {
   releaseTerminal,
@@ -102,6 +103,7 @@ function createSession(
                 projectId,
                 relPath: path,
                 terminalSource: true,
+                preserveMainSelection: preserveFileClickSelection(),
                 threadId: tabThreadId,
                 seq: (s.pendingFilePreview?.seq ?? 0) + 1,
               },

@@ -19,6 +19,7 @@ export const CORE_MCP_TOOL_NAMES = [
   "kb_search",
   "kb_read",
   "kb_write",
+  "record_project_fact",
   "browser_inspect",
   "browser_act",
   "list_projects",
@@ -45,15 +46,21 @@ const STRIPPED_SCHEMA_KEYS = new Set([
   "exclusiveMinimum",
   "exclusiveMaximum",
   "minItems",
+  "maxItems",
+  "default",
+  "format",
+  "title",
+  "description",
+  "propertyNames",
 ]);
 
-function slimSchemaNode(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(slimSchemaNode);
+function slimSchemaNode(value: unknown, parentKey?: string): unknown {
+  if (Array.isArray(value)) return value.map(item => slimSchemaNode(item));
   if (!value || typeof value !== "object") return value;
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (STRIPPED_SCHEMA_KEYS.has(k)) continue;
-    out[k] = slimSchemaNode(v);
+    if (parentKey !== "properties" && STRIPPED_SCHEMA_KEYS.has(k)) continue;
+    out[k] = slimSchemaNode(v, parentKey === "properties" ? undefined : k);
   }
   return out;
 }
@@ -75,8 +82,12 @@ function compactToolDescription(name: string, rawDescription?: string): string {
   return formatCapabilitySummary(rawDescription, name);
 }
 
-const mcpOptionFields = {
+const mcpMutatingOptionFields = {
   idempotencyKey: z.string().optional(),
+  gavelTicketId: z.string().optional(),
+  node: z.string().optional(),
+};
+const mcpReadOnlyOptionFields = {
   gavelTicketId: z.string().optional(),
   node: z.string().optional(),
 };
@@ -90,14 +101,14 @@ function inferFallbackPermission(id: string): {
 }
 
 export function formatOnlineMcpTools(catalog: P.CapabilityDescriptor[]) {
-  const { $schema: _s, ...optionJson } = z.toJSONSchema(z.object(mcpOptionFields));
-  const optionProps = optionJson.properties as Record<string, unknown>;
+  const mutatingProps = (z.toJSONSchema(z.object(mcpMutatingOptionFields)).properties ?? {}) as Record<string, unknown>;
+  const readOnlyProps = (z.toJSONSchema(z.object(mcpReadOnlyOptionFields)).properties ?? {}) as Record<string, unknown>;
   return catalog
     .filter((tool) => tool.id !== "issue_token")
     .map((item) => ({
       name: item.id,
       description: compactToolDescription(item.id, item.description),
-      inputSchema: compactSchema(item.inputSchema, optionProps),
+      inputSchema: compactSchema(item.inputSchema, item.mutating ? mutatingProps : readOnlyProps),
       moduleId: item.moduleId,
       permission: item.permission,
       mutating: item.mutating,
@@ -142,7 +153,9 @@ export function formatFallbackMcpTools() {
     return {
       name,
       description: compactToolDescription(name, t.description),
-      inputSchema: compactSchema(z.toJSONSchema(t.schema.extend(mcpOptionFields), { io: "input" }) as Record<string, unknown>),
+      inputSchema: compactSchema(
+        z.toJSONSchema(t.schema.extend(mutating ? mcpMutatingOptionFields : mcpReadOnlyOptionFields), { io: "input" }) as Record<string, unknown>,
+      ),
       moduleId,
       permission,
       mutating,

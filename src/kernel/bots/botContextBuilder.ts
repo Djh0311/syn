@@ -6,7 +6,7 @@ import {
 } from "../../infra/config/globalRulesDistribute";
 import type { BotMemoryStoreApi } from "../../shared/contracts/botMemory";
 import type { RoomMember } from "../../shared/contracts/rooms";
-import type { BotRecord, ProjectRecord, TranscriptItem } from "../../shared/protocol";
+import type { BotRecord, ProjectRecord, ThreadRecord, TranscriptItem } from "../../shared/protocol";
 import { httpError, now } from "../db";
 import { classifyUserTranscriptItem } from "../agent/userOriginPolicy";
 import type { EventBus } from "../eventBus";
@@ -237,7 +237,7 @@ function packRecentTurnsWithinBudget(turns: readonly string[], budget: number): 
   return packed.join("\n\n");
 }
 
-export function lastTurns(items: TranscriptItem[]): string[] {
+export function lastTurns(items: TranscriptItem[], room = false): string[] {
   const turns: string[][] = [];
   let skipAutomatedTurn = false;
   for (let i = 0; i < items.length; i++) {
@@ -247,7 +247,8 @@ export function lastTurns(items: TranscriptItem[]): string[] {
         prevItem: i > 0 ? items[i - 1] ?? null : null,
         itemIndex: i,
       });
-      if (origin?.kind === "automated") {
+      const roomPrompt = room && item.creationSource === "room";
+      if (!item.text.trim() || item.hidden || (!roomPrompt && origin?.kind === "automated")) {
         skipAutomatedTurn = true;
         continue;
       }
@@ -255,7 +256,7 @@ export function lastTurns(items: TranscriptItem[]): string[] {
       turns.push([]);
       if (turns.length > 4) turns.shift();
       const prefix =
-        origin?.kind === "relayed"
+        roomPrompt ? `讨论组提问 (itemId: ${item.itemId})：` : origin?.kind === "relayed"
           ? origin.relaySource === "room_dispatch"
             ? `[讨论组拍板派发] (itemId: ${item.itemId})：`
             : `代转 (itemId: ${item.itemId})：`
@@ -264,11 +265,36 @@ export function lastTurns(items: TranscriptItem[]): string[] {
       turns[turns.length - 1].push(prefix + excerpt(item.text, 1800, 0.45));
       continue;
     }
-    if (item.type === "assistant" && !skipAutomatedTurn && turns.length) {
+    if (item.type === "assistant" && !item.text.startsWith(SUBAGENT_CALLBACK_PREFIX) && !skipAutomatedTurn && turns.length) {
       turns[turns.length - 1].push("助手：" + excerpt(item.text, 2000, 0.45));
     }
   }
   return turns.map((turn) => turn.join("\n\n"));
+}
+
+export function collectRecentTurns(
+  first: ThreadRecord, store: TranscriptStore, findThread: (id: string) => ThreadRecord | undefined,
+  initial?: string[],
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  let cursor: ThreadRecord | undefined = first;
+  while (cursor && result.length < 4 && !seen.has(cursor.threadId)) {
+    if (cursor.originKind !== first.originKind || cursor.botId !== first.botId ||
+      cursor.projectId !== first.projectId || (first.originKind === "room" && cursor.originId !== first.originId)) break;
+    seen.add(cursor.threadId);
+    const turns = cursor === first && initial ? initial : lastTurns(store.read(cursor.threadId), first.originKind === "room");
+    result.unshift(...turns.slice(result.length - 4));
+    if (result.length === 4 || !cursor.previousThreadId) break;
+    cursor = findThread(cursor.previousThreadId);
+  }
+  return result;
+}
+
+function uniqueSummary(raw: string, existing: string): string {
+  // 降级交接单本身只是原话摘录，不能再与原话叠加。
+  if (raw.includes("# 交接单\n\n近期对话摘录")) return "";
+  return raw.split("\n").filter((line) => !line.trim() || !existing.includes(line.trim())).join("\n").trim();
 }
 
 export function buildFallbackHandoff(turns: string[]): string {
@@ -494,7 +520,8 @@ export function readBoundedBotMemoryBlock(botMemory: BotMemoryStoreApi | undefin
   if (!botMemory) return "";
   try {
     const doc = botMemory.readMemory(botId);
-    const trimmed = doc?.content?.trim();
+    // 仅在读取时剔除完整的旧自动块，不改写原文件或吞掉残缺标记后的手写内容。
+    const trimmed = doc?.content?.replace(/<!-- auto:idle-rollover -->(?:(?!<!-- auto:idle-rollover -->)[\s\S])*?<!-- \/auto:idle-rollover -->/g, "").trim();
     if (!trimmed) return "";
     const capNotice = "\n……（已按 8KB 上限裁剪）";
     const capped =
@@ -553,24 +580,19 @@ export function buildPrimaryBotBootstrap(opts: {
     summaryHeading.length -
     turnsHeading.length -
     pointer.length;
-  const recipeSource = recipe.length > budget ? "完整配方：" + recipeFile + "\n\n" : "";
-  const recipeText = recipeSource + excerpt(recipe, Math.max(0, budget - recipeSource.length));
+  const recipeBudget = Math.max(0, Math.min(8000, budget - (previous ? 4000 : 0)));
+  const recipeSource = recipe.length > recipeBudget ? "完整配方：" + recipeFile + "\n\n" : "";
+  const recipeText = recipeSource + excerpt(recipe, Math.max(0, recipeBudget - recipeSource.length));
   budget = Math.max(0, budget - recipeText.length);
   let context = heading + recipeText + memoryBlock + pendingBlock;
   if (previous) {
     const recent = turns ?? lastTurns(previousItems ?? []);
-    const summary = excerpt(
-      handoffFile && fs.existsSync(handoffFile) ? fs.readFileSync(handoffFile, "utf8") : buildFallbackHandoff(recent),
-      Math.min(12000, budget),
-      0.45,
-    );
-    const historyBudget = Math.max(0, budget - summary.length);
-    context +=
-      summaryHeading +
-      summary +
-      turnsHeading +
-      packRecentTurnsWithinBudget(recent, historyBudget) +
-      pointer;
+    const history = packRecentTurnsWithinBudget(recent, Math.min(8000, Math.max(0, budget)));
+    const raw = handoffFile && fs.existsSync(handoffFile) ? fs.readFileSync(handoffFile, "utf8") : "";
+    const summary = excerpt(uniqueSummary(raw, context + history), Math.min(3000, Math.max(0, budget - history.length)));
+    if (summary) context += summaryHeading + summary;
+    if (history) context += turnsHeading + history;
+    context += pointer;
   }
   return { context, pendingState };
 }
@@ -597,7 +619,6 @@ export function buildRoomSubchannelBootstrap(opts: {
     "- 隔离规则：此会话为讨论组独立子通道，与机器人 1:1 主对话隔离；请专注回答当前讨论组问题，不要主动播报主对话任务。",
   ];
   const seatBlock = seatLines.join("\n");
-  const memoryBlock = opts.member.botId ? readBoundedBotMemoryBlock(opts.botMemory, opts.member.botId) : "";
   const roomMemTrimmed = opts.roomMemory?.trim();
   const roomMemBlock = roomMemTrimmed
     ? "\n\n# 讨论组共享记忆\n\n" + excerpt(roomMemTrimmed, ROOM_MEMORY_EXCERPT_LIMIT)
@@ -615,7 +636,6 @@ export function buildRoomSubchannelBootstrap(opts: {
   let budget =
     BOOTSTRAP_CHAR_BUDGET -
     seatBlock.length -
-    memoryBlock.length -
     roomMemBlock.length -
     recipeHeading.length -
     handoffHeading.length -
@@ -623,8 +643,9 @@ export function buildRoomSubchannelBootstrap(opts: {
 
   let recipeBlock = "";
   if (recipe) {
-    const recipeSource = recipe.length > budget ? "完整配方：" + opts.recipeFile + "\n\n" : "";
-    const recipeText = recipeSource + excerpt(recipe, Math.max(0, budget - recipeSource.length));
+    const recipeBudget = Math.max(0, Math.min(4000, budget - (hasHandoff ? 2000 : 0)));
+    const recipeSource = recipe.length > recipeBudget ? "完整配方：" + opts.recipeFile + "\n\n" : "";
+    const recipeText = recipeSource + excerpt(recipe, Math.max(0, recipeBudget - recipeSource.length));
     budget = Math.max(0, budget - recipeText.length);
     recipeBlock = recipeHeading + recipeText;
   }
@@ -632,17 +653,12 @@ export function buildRoomSubchannelBootstrap(opts: {
   let handoffBlock = "";
   if (hasHandoff) {
     const recent = opts.recentTurns ?? [];
-    const summaryText = excerpt(
-      opts.handoffSummary?.trim() || buildFallbackHandoff(recent),
-      Math.min(12000, Math.max(0, budget)),
-    );
-    handoffBlock = handoffHeading + summaryText;
-    const historyBudget = Math.max(0, budget - summaryText.length);
-    if (recent.length && historyBudget > 0) {
-      handoffBlock += turnsHeading + packRecentTurnsWithinBudget(recent, historyBudget);
-    }
+    const history = packRecentTurnsWithinBudget(recent, Math.min(4000, Math.max(0, budget)));
+    const summary = uniqueSummary(opts.handoffSummary ?? "", seatBlock + recipeBlock + roomMemBlock + history);
+    if (summary) handoffBlock = handoffHeading + excerpt(summary, Math.min(1500, Math.max(0, budget - history.length)));
+    if (history) handoffBlock += turnsHeading + history;
   }
 
   // Room sub-channels intentionally NEVER read or drain pendingCallbacks.
-  return seatBlock + recipeBlock + memoryBlock + roomMemBlock + handoffBlock;
+  return seatBlock + recipeBlock + roomMemBlock + handoffBlock;
 }

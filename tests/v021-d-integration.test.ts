@@ -10,11 +10,9 @@ import { createRequire } from "node:module";
 import { compileFunction } from "node:vm";
 import { TelemetrySettings } from "../src/renderer/features/settings/SettingsView";
 import { App } from "../src/renderer/App";
-import { KernelSnapshot } from "../src/shared/protocol";
 import { DEFAULT_TELEMETRY_CONFIG } from "../src/shared/uxSensorSchema";
 import { getRendererSentryDebugState } from "../src/renderer/telemetry/sentryRenderer";
 import { setTelemetryConfig, hydrateTelemetryConfig, getTelemetryConfig } from "../src/renderer/telemetry/telemetryState";
-import { createUxSensor, uxSensor } from "../src/renderer/telemetry/uxSensor";
 import * as workbench from "../src/renderer/store/workbenchStore";
 import { ensureTestStorage } from "./testStorage";
 
@@ -96,10 +94,9 @@ afterEach(() => {
   ipc.handlers.clear(); ipc.invoke.mockClear(); ipc.on.mockClear();
 });
 
-it("enforces the trusted bridge and stores validated batches, crashes and config privately", async () => {
+it("enforces the trusted bridge and stores crashes and config privately", async () => {
   const api = window.synDesktop!;
-  const sync = { kind: "sync", ts_iso: new Date().toISOString(), viewport: { w: 10, h: 20, dpr: 1 } };
-  for (const channel of ["syn:ux-sensor-flush", "syn:report-renderer-crash", "syn:telemetry-get-config", "syn:telemetry-set-config"]) {
+  for (const channel of ["syn:report-renderer-crash", "syn:telemetry-get-config", "syn:telemetry-set-config"]) {
     expect(() => ipc.handlers.get(channel)!({ sender: ipc.event.sender, senderFrame: {} })).toThrow("无效的窗口");
   }
   expect(api.openFilePath).toBeTypeOf("function");
@@ -108,17 +105,20 @@ it("enforces the trusted bridge and stores validated batches, crashes and config
   expect(await api.getTelemetryConfig()).toEqual(DEFAULT_TELEMETRY_CONFIG);
   await expect(api.setTelemetryConfig({ sentryEnabled: 1 })).rejects.toThrow();
   await expect(api.setTelemetryConfig({ unknown: true })).rejects.toThrow();
-  await expect(api.flushUxSensor(Array(501).fill(sync))).rejects.toThrow();
-  await expect(ipc.invoke("syn:ux-sensor-flush", {})).rejects.toThrow();
+  expect(ipc.handlers.has("syn:ux-sensor-flush")).toBe(false);
+  expect(api).not.toHaveProperty("flushUxSensor");
   await expect(api.reportRendererCrash({ source: "other", message: "ignored" })).rejects.toThrow();
-  expect(await api.flushUxSensor([sync, { ...sync, value: "private" }])).toEqual({ written: 0, rejected: 2 });
   await api.reportRendererCrash({ source: "window.error", message: "offline /home/alice/project sk-test-1234567890abcdefghij" });
   expect(localFile("logs/crashes.log")).toContain("offline /home/<user>/project");
   expect(localFile("logs/crashes.log")).not.toContain("sk-test");
+  if (process.platform !== "win32") {
+    expect(statSync(join(dir, "logs")).mode & 0o777).toBe(0o700);
+    expect(statSync(join(dir, "logs/crashes.log")).mode & 0o777).toBe(0o600);
+  }
   expect(network).not.toHaveBeenCalled();
 });
 
-it("hydrates App and drives the overlay, delegated listener, boundaries and both transports without restart", async () => {
+it("hydrates App and updates privacy settings and both crash transports without restart", async () => {
   ensureTestStorage();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.spyOn(workbench, "bootstrap").mockResolvedValue();
@@ -127,25 +127,19 @@ it("hydrates App and drives the overlay, delegated listener, boundaries and both
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
   const api = window.synDesktop!;
-  const sensor = createUxSensor({ enableDomObserver: true });
   try {
     await act(async () => root.render(createElement(App)));
     expect(ipc.invoke).toHaveBeenCalledWith("syn:telemetry-get-config");
     expect(host.querySelector('[data-testid="chat-shell"]')).toBeTruthy();
     expect(host.querySelector('[data-testid="recording-utc-clock"]')).toBeNull();
-    // F-094: default App boot leaves global uxSensor disabled until explicitly opted in.
-    expect(uxSensor.getStats().listenerAttached).toBe(false);
     expect(getRendererSentryDebugState().enabled).toBe(false);
     expect(network).not.toHaveBeenCalled();
     await act(async () => { await setTelemetryConfig({ sensorEnabled: true }); });
-    expect(sensor.getStats().listenerAttached).toBe(true);
     expect(host.querySelector('[data-testid="recording-utc-clock"]')).toBeNull();
     await act(async () => { await setTelemetryConfig({ sensorEnabled: false, recordingMode: true, sentryEnabled: true, sentryDsn: dsn }); });
     expect(getRendererSentryDebugState().enabled).toBe(true);
     expect(host.querySelector('[data-testid="recording-utc-clock"]')).toBeNull();
-    expect(sensor.recordSync()).toBe(true);
-    await sensor.flushNow({ force: true });
-    expect(localFile("logs/ux-friction.jsonl").trim().split("\n").map(row => JSON.parse(row).kind)).toEqual(["sync"]);
+    expect(existsSync(join(dir, "logs/ux-friction.jsonl"))).toBe(false);
     expect(JSON.parse(localFile("telemetry-config.json"))).toEqual(await api.getTelemetryConfig());
 
     // Delay only the stubbed business response past the real slow-request threshold.
@@ -168,14 +162,12 @@ it("hydrates App and drives the overlay, delegated listener, boundaries and both
 
     await act(async () => { await setTelemetryConfig({ ...DEFAULT_TELEMETRY_CONFIG }); });
     expect(host.querySelector('[data-testid="recording-utc-clock"]')).toBeNull();
-    expect(sensor.getStats().listenerAttached).toBe(false);
     expect(getRendererSentryDebugState().enabled).toBe(false);
     const count = sent().length;
     window.dispatchEvent(new ErrorEvent("error", { message: "local only after disable" }));
     expect(localFile("logs/crashes.log")).toContain("local only after disable");
     expect(sent()).toHaveLength(count);
   } finally {
-    sensor.dispose();
     await act(async () => root.unmount());
     host.remove();
     workbench.useWorkbench.setState(initial, true);
@@ -199,8 +191,6 @@ it("checks the wired production artifacts for recording code", () => {
 });
 
 const api = () => window.synDesktop!;
-const sync = { kind: "sync", ts_iso: new Date().toISOString(), viewport: { w: 300, h: 200, dpr: 1 } };
-const dead = { ...sync, kind: "dead_click", x: 1, y: 2, role: "button", testId: null, ariaLabel: null, componentPath: [], durationMs: 500 };
 const configPath = () => join(dir, "telemetry-config.json");
 async function mounted(check: (host: HTMLElement) => Promise<void> | void, element = createElement(App)) {
   const host = document.body.appendChild(document.createElement("div"));
@@ -223,50 +213,6 @@ it("B2 scrubs all eighteen path vectors through the packaged crash IPC", async (
   const log = localFile("logs/crashes.log");
   expect(log.match(/<user>/g)).toHaveLength(18);
   expect(log).not.toMatch(/ZQ/);
-});
-function injectThread(status: "idle" | "running") {
-  const time = new Date().toISOString();
-  const snapshot = KernelSnapshot.parse({
-    epoch: "e", seq: 1, machine: { machineId: "n", hostname: "test", displayName: "测试", osKind: "linux" },
-    entries: [], projects: [], pendingApprovals: [], touchedFilesByThread: {}, threads: [{ threadId: "t",
-      title: "合成首轮内容ZQ", projectId: "p", entryId: "a", status, archived: false, createdAt: time, updatedAt: time, lastActivityAt: time }],
-  });
-  workbench.useWorkbench.setState({ nodes: { n: { status: "online", config: { nodeId: "n", label: "测试",
-    baseUrl: "http://localhost", isLocal: true, token: "" }, snapshot } } });
-}
-it("C4 synchronously registers private thread titles when opt-in sensor is active", async () => {
-  const sensor = createUxSensor({ enableDomObserver: true });
-  try {
-    await mounted(() => act(() => {
-      injectThread("idle");
-      const titles = Object.values(workbench.useWorkbench.getState().nodes).flatMap(
-        (n) => n.snapshot?.threads.map((t) => t.title) ?? [],
-      );
-      sensor.setPrivateLabels(titles);
-      expect(sensor.getStats().privateLabelCount).toBeGreaterThanOrEqual(1);
-      sensor.setPrivateLabels([]);
-      workbench.useWorkbench.setState(initial, true);
-    }));
-    expect(sensor.getStats().privateLabelCount).toBe(0);
-  } finally {
-    sensor.dispose();
-  }
-});
-it("E4 synchronously follows streaming state when opt-in sensor is active", async () => {
-  const sensor = createUxSensor({ enableDomObserver: true });
-  try {
-    await mounted(() => act(() => {
-      injectThread("running");
-      sensor.setStreaming(true);
-      expect(sensor.getStats().streaming).toBe(true);
-      injectThread("idle");
-      sensor.setStreaming(false);
-      expect(sensor.getStats().streaming).toBe(false);
-      workbench.useWorkbench.setState(initial, true);
-    }));
-  } finally {
-    sensor.dispose();
-  }
 });
 function failSave() {
   return vi.spyOn(fs, "renameSync").mockImplementation(() => { throw Error("fixture write failure"); });
@@ -356,32 +302,6 @@ it("F5 a patch preceding hydrate completion preserves all untouched fields", asy
   expect(ipc.invoke).toHaveBeenCalledWith("syn:telemetry-set-config", { recordingMode: true });
   expect(JSON.parse(localFile("telemetry-config.json"))).toMatchObject({ sensorEnabled: true, recordingMode: true, sentryDsn: "$SYN_SENTRY_DSN" });
   expect(getTelemetryConfig()).toEqual(await api().getTelemetryConfig());
-});
-it("I1 the disabled main process creates no event file", async () => {
-  expect(await api().flushUxSensor([sync])).toEqual({ written: 0, rejected: 1 });
-  expect(existsSync(join(dir, "logs/ux-friction.jsonl"))).toBe(false);
-});
-it("I2 independently gates sensor and recording event kinds", async () => {
-  await api().setTelemetryConfig({ sensorEnabled: true });
-  expect(await api().flushUxSensor([sync, dead])).toEqual({ written: 1, rejected: 1 });
-  await api().setTelemetryConfig({ sensorEnabled: false, recordingMode: true });
-  expect(await api().flushUxSensor([dead, sync])).toEqual({ written: 1, rejected: 1 });
-  expect(localFile("logs/ux-friction.jsonl").trim().split("\n").map(row => JSON.parse(row).kind)).toEqual(["dead_click", "sync"]);
-});
-it("I3 drains the last click anchor before opt-out and rejects subsequent sync", async () => {
-  const sensor = createUxSensor({ enableDomObserver: true });
-  try {
-    await mounted(async host => {
-      await act(async () => { await setTelemetryConfig({ recordingMode: true }); });
-      host.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-      await vi.waitFor(() => expect(sensor.getStats().bufferLength).toBe(1));
-      await act(async () => { await setTelemetryConfig({ recordingMode: false }); });
-      expect(await api().flushUxSensor([sync])).toEqual({ written: 0, rejected: 1 });
-      expect(localFile("logs/ux-friction.jsonl").trim().split("\n").map(row => JSON.parse(row).kind)).toEqual(["click_anchor"]);
-    });
-  } finally {
-    sensor.dispose();
-  }
 });
 it("N2 shows only configured status with an empty password field", async () => {
   await setTelemetryConfig({ sentryDsn: dsn });

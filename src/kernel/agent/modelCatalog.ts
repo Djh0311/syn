@@ -1,3 +1,4 @@
+import { loadCliAdapter } from "./cliAdapterLoader";
 import { ompDefault, ompEnvironment, ompProfileId, resolveOmpProfile } from "./officialAccountCli";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -10,14 +11,14 @@ import { readApiKeyProviderMetadataUnlocked } from "../../infra/gateway/credenti
 import { parseApiKeyModelId, PURE_LABOR_POOL_PROVIDER_ID } from "../../shared/contracts/apiKeyProviders";
 import { createBlackboxLogger } from "../../shared/blackbox";
 import { splitHyphenEffortSuffix, splitLegacyModelEffort, stripModelEffortSuffix } from "../../shared/modelIdentity";
-import { sanitizeErrorText, type AcpModelDescriptor, type ErrorEnvelope, type ThreadRecord } from "../../shared/protocol";
+import { sanitizeErrorText, AcpModelDescriptor, type ErrorEnvelope, type ThreadRecord } from "../../shared/protocol";
 import { isOfficialCursorEntry, isOfficialDevinEntry, isOfficialFactoryEntry, isOfficialOpenCodeEntry, type Entry } from "../acpEntries";
 import {
   assertDevinSessionAuthenticated,
   isDevinAuthError,
   nativeVaultProviderForEntry,
   withCursorAntiHangEnv,
-  withFactorySafeArgs,
+  FactoryAccountRpc, resolveNativeVaultAccount, sha256Hex,
 } from "./nativeAcpAuth";
 import { createNativeAccountRpc, probeDevinAuth, withDevinInProcessArgs } from "./devinAuth";
 import {
@@ -252,22 +253,75 @@ export function managedAcpEnv(dir: string, entry: Entry): NodeJS.ProcessEnv {
   };
 }
 
+type FactoryProbe = Awaited<ReturnType<typeof loadCliAdapter>> & { accountId?: string; error?: unknown };
+
+function cachedProbeTime(dir: string, entry: Entry): string | undefined {
+  if (!entry.models.length) return undefined;
+  if (entry.probeCachedAt) return entry.probeCachedAt;
+  const file = path.join(dir, "modules", "entries", "catalog-cache.json");
+  try {
+    if (!fs.existsSync(file)) return undefined;
+    const row = JSON.parse(fs.readFileSync(file, "utf8"))?.[entry.id];
+    if (row?.updatedAt && (!entry.version || entry.version === row.version) &&
+        row.models?.length === entry.models.length && entry.models.every((m,i) => m.modelId === row.models[i]?.modelId)) {
+      return new Date(row.updatedAt).toISOString();
+    }
+  } catch {
+    console.warn("[modelCatalog] 无法读取模型缓存时间");
+  }
+  return undefined;
+}
+
 export async function probeEntry(
   host: EngineHost,
   probeFlights: Map<string, Promise<Entry | undefined>>,
   entry: Entry,
   cwd: string,
 ): Promise<Entry> {
-  const key = JSON.stringify([entry.id, entry.command, entry.args]);
+  let factory: FactoryProbe | undefined;
+  const parts: unknown[] = [entry.id, entry.command, entry.args];
+  if (isOfficialFactoryEntry(entry)) {
+    factory = await loadCliAdapter(host.dir);
+    try {
+      const account = await resolveNativeVaultAccount({ provider: "factory", dir: host.dir, ownGatewayUrl: host.getOwnGatewayUrl?.() });
+      factory.accountId = account?.accountId;
+    } catch (error) {
+      factory.error = error;
+    }
+    const { adapter, adapterSha, configRev } = factory;
+    let binary: fs.Stats | undefined;
+    try { binary = fs.statSync(entry.command, { throwIfNoEntry: false }); }
+    catch (error) { factory.error ??= error; }
+    const accountScope = sha256Hex(JSON.stringify([host.getOwnGatewayUrl?.(), factory.accountId ?? host.getNativeAccountLabel?.("factory"),
+      entry.env?.HOME ?? process.env.HOME, entry.env?.FACTORY_API_KEY ?? process.env.FACTORY_API_KEY, Boolean(factory.error)]));
+    const ctx = { entryId: entry.id, command: entry.command, args: entry.args, cliVersion: entry.version, adapterSha, configRev, accountScope };
+    parts.push(entry.version, binary?.mtimeMs, adapterSha, configRev, accountScope, ...adapter.probeCacheKeyParts(ctx));
+  }
+  const key = JSON.stringify(parts);
   let flight = probeFlights.get(key);
   if (!flight) {
-    flight = probeOnce(host, entry, cwd).finally(() => probeFlights.delete(key));
+    flight = probeOnce(host, entry, cwd, factory).finally(() => probeFlights.delete(key));
     probeFlights.set(key, flight);
   }
   const result = await flight;
+  if (result) {
+    const timestamp = result.probeSucceeded ? new Date().toISOString() : cachedProbeTime(host.dir, entry);
+    entry.probeCachedAt = timestamp;
+    // The gateway probes a shallow snapshot and copies a fixed subset of fields back.
+    if (factory && host.lookup) {
+      try {
+        const backing = host.lookup(entry.id);
+        if (backing.models === entry.models) backing.probeCachedAt = timestamp;
+      } catch {
+        console.warn("[modelCatalog] 探测期间入口已移除，跳过缓存时间回写");
+      }
+    }
+  }
   if (result && result !== entry) {
-    entry.models = result.models;
-    entry.defaultModelId = result.defaultModelId;
+    if (result.probeSucceeded || !factory) {
+      entry.models = result.models;
+      entry.defaultModelId = result.defaultModelId;
+    }
     entry.authState = result.authState;
     entry.authDetail = result.authDetail;
     entry.version = result.version;
@@ -300,7 +354,7 @@ async function applyOpenCodeAuthStatus(next: Entry, authPromise: Promise<OpenCod
   }
 }
 
-async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<Entry> {
+async function probeOnce(host: EngineHost, entry: Entry, cwd: string, factory?: FactoryProbe): Promise<Entry> {
   if (entry.transport === "claude-cli") {
     const [status, caps] = await Promise.all([
       probeClaudeAuth(entry.command),
@@ -332,6 +386,7 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
   let devinSpawnEnv: NodeJS.ProcessEnv | undefined;
   let resolvedVaultAccount: string | undefined;
   try {
+    if (factory?.error) throw factory.error;
     const probeEnv = { ...buildManagedSelectorEnv(host.dir) };
     if (entry.id === "omp") {
       const profile = resolveOmpProfile(entry, ompProfileId(ompDefault(host.dir)));
@@ -349,9 +404,7 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
     const isCursor = isOfficialCursorEntry(entry);
     const probeEntrySpec: Entry = isDevin
       ? { ...entry, args: withDevinInProcessArgs(entry.args) }
-      : isFactory
-        ? { ...entry, args: withFactorySafeArgs(entry.args) }
-        : entry;
+      : entry;
     const effectiveProbeEnv = withCursorAntiHangEnv(probeEntrySpec, probeEnv);
     const isOpenCode = isOfficialOpenCodeEntry(entry);
     opencodeAuthPromise = isOpenCode
@@ -365,7 +418,11 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
     const receiveProbe = (m: RpcData) => {
       if (m.id != null) rpc?.send({ id: m.id, error: { code: -32601, message: "Unsupported" } });
     };
-    rpc = nativeProvider
+    rpc = factory
+      ? new FactoryAccountRpc(probeEntrySpec, cwd, host.dir, receiveProbe, () => {}, effectiveProbeEnv,
+          host.getOwnGatewayUrl?.(), factory.accountId, { factoryAdapter: factory.adapter, accountResolved: true,
+            onResolvedAccount: acct => { resolvedVaultAccount = acct; } })
+      : nativeProvider
       ? createNativeAccountRpc(nativeProvider, {
           entry: probeEntrySpec,
           cwd,
@@ -399,7 +456,13 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
     const result = await rpc.call("session/new", buildMcpSessionParams(host.servers, entry, cwd), isCursor ? 20_000 : undefined);
     assertDevinSessionAuthenticated(entry, result.configOptions);
     const normalized = result.configOptions !== undefined ? normalizeConfigOptions(result.configOptions) : undefined;
-    const projected = projectModelsFromConfigOptions(normalized, result.models);
+    const parsed = factory?.adapter.parseCatalogAndEfforts(result, result.models);
+    const projected = parsed ? {
+      defaultModelId: parsed.defaultModelId,
+      models: parsed.models.length ? AcpModelDescriptor.array().parse(parsed.models.map(m => ({
+        ...m, name: m.name || m.modelId, capabilitySource: "session_verified",
+      }))) : undefined,
+    } : projectModelsFromConfigOptions(normalized, result.models);
     // Publication is atomic: a partial handshake from a failed probe never leaks
     // into the descriptor, and a successful probe replaces the whole public
     // catalog/capability summary in one object.
@@ -415,7 +478,7 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
         });
       }
       resolvedModels = applyEntryModelVisibility(host.dir, next.id, resolvedModels);
-      if (!isDevin) {
+      if (!isDevin && !isFactory) {
         const effortOpt = findNormalizedEffortOption(normalized);
         const effortChoices = effortOpt ? flattenOptionChoices(effortOpt).map((c) => c.value) : [];
         if (effortChoices.length) {
@@ -541,6 +604,7 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
       ) {
         next.authState = "logged_out";
         next.authDetail = "请前往用量页一键重新登录或运行 droid 完成官方登录";
+        next.probeError = "Factory 认证失败，请在用量页检查登录状态" + (String(errCode) === "-32000" ? "（-32000）" : "");
       }
     } else if (isOfficialCursorEntry(entry)) {
       if (

@@ -15,6 +15,7 @@ export interface OpeningDocsPromptResolution {
 }
 
 export interface ExtendedStartupContextProvider extends StartupContextProvider {
+  recallOpeningKnowledge?(params: { query: string; projectName?: string }): string | null;
   resolveOpeningDocs?(thread: P.ThreadRecord): OpeningDocsPromptResolution | null;
   markOpeningDocsAttempted?(threadId: string, sent: OpeningDocsSentSet): void;
   clearOpeningDocsAttempted?(threadId: string, sent: OpeningDocsSentSet): void;

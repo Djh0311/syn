@@ -1,3 +1,4 @@
+import { applyProjectFacts } from "./projectFactStore";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -327,7 +328,9 @@ function listFinalizedCompanions(
 export function readLatestFinalizedCompanion(
   store: Pick<MarkdownStore, "readOptional" | "listShelves" | "kbDir">,
 ): P.MorningCompanion | null {
-  return listFinalizedCompanions(store)[0]?.companion ?? null;
+  const companion = listFinalizedCompanions(store)[0]?.companion ?? null;
+  return companion && "snapshotDataDir" in store && typeof store.snapshotDataDir === "string"
+    ? applyProjectFacts(store.snapshotDataDir, companion) : companion;
 }
 
 /** Find companion decision metadata for `decisionId` across finalized companion files without calling models. */

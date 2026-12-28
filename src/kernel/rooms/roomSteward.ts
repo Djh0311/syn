@@ -8,7 +8,6 @@ import {
   resolveRoomConclusionCandidates,
   ROOM_BOT_MEMORY_BLOCK_MAX_BYTES,
   ROOM_IDLE_DISTILL_MS,
-  ROOM_MENTION_CONTEXT_BUDGET_CHARS,
   ROOM_STEWARD_DEFAULT_LABEL,
   ROOM_STEWARD_MEMBER_ID,
   StewardStructuredSummarySchema,
@@ -21,7 +20,7 @@ import {
   type StewardStructuredSummary,
 } from "../../shared/contracts/rooms";
 import { buildQuotedDiscussionPrompt } from "./roomQuoteBuilder";
-import { buildLightweightHistoryContext, resolveRoundParticipantBotIds } from "./roomRoundHelpers";
+import { buildSeatHistory, resolveRoundParticipantBotIds } from "./roomRoundHelpers";
 import type { RoomBotMemoryWriter } from "./roomSubchannelTypes";
 import type { RoomService } from "./roomService";
 
@@ -140,7 +139,9 @@ export function buildStewardReferencedContext(params: {
   quotedRoundId?: string;
 }): string | undefined {
   const unrevealedSet = new Set(params.unrevealedRoundIds ?? params.room.unrevealedRoundIds ?? []);
+  const questionSeq = params.room.messages.find(m => m.roundId === params.roundId && m.kind === "user")?.seq;
   const eligibleMsgs = params.room.messages.filter((m) => {
+    if (questionSeq !== undefined && (m.seq ?? 0) > questionSeq) return false;
     if (m.roundId === params.roundId) return false;
     if (unrevealedSet.has(m.roundId)) return false;
     if (params.stagedMessageIds?.has(m.messageId)) return false;
@@ -167,7 +168,7 @@ export function buildStewardReferencedContext(params: {
       m.kind === "conclusion_approved" ||
       ((m.kind === "blind_answer" || m.kind === "mention_reply") && m.status === "ok" && m.content.trim().length > 0),
   );
-  const recentHistory = buildLightweightHistoryContext(historyMsgs, ROOM_MENTION_CONTEXT_BUDGET_CHARS);
+  const recentHistory = buildSeatHistory(historyMsgs);
   if (recentHistory.trim()) {
     sections.push(`近期已落盘公开讨论上下文（可供参考汇总）：\n${recentHistory.trim()}`);
   }

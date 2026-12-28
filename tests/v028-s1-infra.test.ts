@@ -14,11 +14,9 @@ import {
   readRouterMetadataWithStatus,
 } from "../src/adapters/legacy-magpie/routerStateProjection";
 import { FileProjectionCache } from "../src/infra/fileProjectionCache";
-import { createUxSensorStore } from "../src/infra/uxSensorStore";
 import { createBlackboxLogger } from "../src/shared/blackbox";
 import { MemoryState } from "../src/shared/protocol";
 import { sanitizeSentryEvent } from "../src/shared/sentrySanitize";
-import { parseUxSensorEvent } from "../src/shared/uxSensorSchema";
 // @ts-expect-error untyped mjs script
 import { acquireMigrationLockDir, isProcessAlive, patchNativePython } from "../scripts/switch-lenny-native-patches.mjs";
 // @ts-expect-error untyped mjs script
@@ -221,17 +219,7 @@ describe("v0.2.8-S1 Infra, Scripts & Adapters Hardening", () => {
     expect(validRouter.metadata?.session_accounts?.s1).toBe("u@example.test");
   });
 
-  it("F-080: recordAcpReplay aligns with UxSensorEventSchema, sentrySanitize preserves ts_iso crash events, and log rotation tolerates ENOENT races", () => {
-    const dir = makeTempDir();
-
-    // 1) recordAcpReplay produces valid UxSensorEventSchema rows
-    const store = createUxSensorStore({ dataDir: dir });
-    const replayRes = store.recordAcpReplay();
-    expect(replayRes).toEqual({ written: 1, rejected: 0 });
-    const rawLine = fs.readFileSync(path.join(dir, "logs/ux-friction.jsonl"), "utf8").trim();
-    const parsedReplay = parseUxSensorEvent(JSON.parse(rawLine));
-    expect(parsedReplay.kind).toBe("acp_history_replay");
-
+  it("F-080: sentrySanitize preserves ts_iso crash events, and log rotation tolerates ENOENT races", () => {
     // 2) sentrySanitize preserves crash events containing generic `ts_iso` or unrelated `kind: "sync"`
     const crashWithTs = sanitizeSentryEvent({
       message: "worker crashed",
@@ -262,8 +250,6 @@ describe("v0.2.8-S1 Infra, Scripts & Adapters Hardening", () => {
 
     // 3) Concurrent renameSync ENOENT race during rotation does not throw or drop log writes
     const rotDir = makeTempDir("syn-rot-race-");
-    const rotStore = createUxSensorStore({ dataDir: rotDir, maxBytes: 80, maxFiles: 3 });
-    rotStore.recordAcpReplay();
     const bb = createBlackboxLogger({ name: "crashes", dataDir: rotDir, maxBytes: 80, maxFiles: 3 });
     bb.write("error", "initial crash entry padding to exceed 80 bytes threshold easily");
 
@@ -272,7 +258,6 @@ describe("v0.2.8-S1 Infra, Scripts & Adapters Hardening", () => {
       throw Object.assign(new Error("ENOENT: concurrent rotator moved file"), { code: "ENOENT" });
     });
     try {
-      expect(() => rotStore.recordAcpReplay()).not.toThrow();
       expect(() => bb.write("error", "surviving-crash-entry")).not.toThrow();
     } finally {
       renameSpy.mockImplementation(origRename);

@@ -11,7 +11,7 @@ import type { EngineHost } from "./types";
 
 const INTERNAL_SYSTEM_BOT_IDS = new Set(["archive-distiller", "daily-summarizer"]);
 
-function isFirstThreadTurn(host: EngineHost, threadId: string): boolean {
+export function isFirstThreadTurn(host: EngineHost, threadId: string): boolean {
   return !host.store
     .read(threadId)
     .some((i) => i.type === "assistant" && !i.text.startsWith("[子代理完工回传]"));
@@ -143,7 +143,8 @@ function buildHarnessOpeningIndex(host: EngineHost, thread: ThreadRecord): strin
   return `[Syn 项目计划索引（仅首轮只读定位提示，需要时再读，严禁因本提示自动开工或修改任何文件）] ${segments.join(" ｜ ")}`;
 }
 
-export async function openingContext(host: EngineHost, thread: ThreadRecord, entry: Entry, skip: boolean) {
+export async function openingContext(host: EngineHost, thread: ThreadRecord, entry: Entry, skip: boolean, userPromptText?: string,
+  isFirstTurn = !skip && isFirstThreadTurn(host, thread.threadId)) {
   if (skip) {
     return {
       prefixParts: [],
@@ -157,11 +158,19 @@ export async function openingContext(host: EngineHost, thread: ThreadRecord, ent
   const id = thread.threadId;
   const context = host.db.getThreadBootstrapContext(id);
   const switchBootstrap = host.meta.getAccountOverride(id)?.pendingBootstrap;
-  const isFirstTurn = isFirstThreadTurn(host, id);
+  let knowledge: string | null = null;
   const provider = host.getStartupContextProvider() as ExtendedStartupContextProvider | undefined;
   let startupBlocks: string[] = [];
   let openingSent: OpeningDocsSentSet = { whoami: false, agentsMd: false };
   if (isFirstTurn && provider) {
+    if (userPromptText && provider.recallOpeningKnowledge && !INTERNAL_SYSTEM_BOT_IDS.has(thread.botId ?? "")) {
+      try {
+        const project = host.db.project(thread.projectId);
+        if (!project.isSystem) knowledge = provider.recallOpeningKnowledge({ query: userPromptText, projectName: project.name });
+      } catch (error) {
+        console.warn("[openingContext] optional knowledge recall unavailable", error);
+      }
+    }
     if (typeof provider.resolveOpeningDocs === "function") {
       const resolved = provider.resolveOpeningDocs(thread);
       if (resolved) {
@@ -187,6 +196,7 @@ export async function openingContext(host: EngineHost, thread: ThreadRecord, ent
     toolCheatSheet || null,
     projectToolsPointer || null,
     harnessOpening || null,
+    knowledge,
   ].filter((part): part is string => Boolean(part));
   return { prefixParts, context, switchBootstrap, startup, openingSent, harnessOpening };
 }

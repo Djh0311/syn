@@ -658,10 +658,10 @@ describe("Wave 2C — 开场白双开关全矩阵、6类会话、Codex 隔离与
     });
     await f.done(firstTurn.thread.threadId);
 
-    // 写入薄记忆本（真实 update_bot_memory 能力接缝）与待接收子代理完工回传
+    // 写入薄记忆本（真实 update_bot_memory 能力接缝，按 D1 要求带日期与出处）与待接收子代理完工回传
     await f.client.invokeCapability("update_bot_memory", {
       botId: bot.botId,
-      content: "# 薄记忆本\n- 核心记忆锚点：BOT_THIN_MEMORY_882\n",
+      content: "# 薄记忆本\n- [2026-12-16] 核心记忆锚点：BOT_THIN_MEMORY_882（来源：测试初始化）\n",
     });
     const botsRoot = path.join(f.dataDir, "bots");
     writePendingCallbacks(botsRoot, bot.botId, {

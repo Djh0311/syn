@@ -600,7 +600,7 @@ describe("v0.3.13 Package C frozen gavel confirmation kernel seam", () => {
     return { dir, gavel, executeFrozenGavel, bus: { emit: (event: any) => events.push(event) } } as any;
   }
   function confirmRequest(id: string, caller: string) {
-    return { section: "gavel", id, action: "confirm", method: "POST", data: {}, auth: { caller, tokenId: caller + "-token" }, current: () => ({}) } as any;
+    return { section: "gavel", id, action: "confirm", method: "POST", data: { sync: true }, auth: { caller, tokenId: caller + "-token" }, current: () => ({}) } as any;
   }
   function frozen(
     args: { path?: string; data?: Record<string, unknown> } = { path: "/api/test", data: { value: 1 } },
@@ -698,7 +698,7 @@ describe("v0.3.13 Package C frozen gavel confirmation kernel seam", () => {
     const ticketId = err.ticket!.id;
 
     // Confirm with default autoExecute (true): real router executes frozen create_workflow once.
-    const confirmed = await f.client.confirmGavelTicket(ticketId);
+    const confirmed = await f.client.confirmGavelTicket(ticketId, { sync: true });
     expect(confirmed.status).toBe("consumed");
     expect(confirmed.execution?.status).toBe("succeeded");
     expect(confirmed.executionData).toBeTruthy();

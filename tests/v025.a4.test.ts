@@ -15,7 +15,6 @@ import { Scheduler } from "../src/kernel/scheduler";
 import { IndexDb } from "../src/kernel/db";
 import { EventBus } from "../src/kernel/eventBus";
 import { TranscriptStore } from "../src/kernel/transcriptStore";
-import { runFresh } from "../src/kernel/memory/distiller";
 import { startKernel } from "../src/kernel/server";
 import { GatewayService } from "../src/kernel/gateway/gatewayService";
 import { RemoteHttpError, RemoteKernelClient } from "../src/shared/remoteClient";
@@ -541,7 +540,7 @@ describe("v0.2.5 A4 (WP-4 + Contract C5 + N-8 + N-9 + P-15..P-17)", () => {
     expect(catalogCustom.get("devin")?.automationAllowed).toBe(false);
     expect(automationAllowed(catalogCustom.get("devin")!)).toBe(false);
 
-    // 3. Direct unit checks on Scheduler, BotManager, memory/distiller, and full Kernel context
+    // 3. Direct unit checks on Scheduler, BotManager, and full Kernel context
     const dbDir = path.join(root, "unit-db");
     fs.mkdirSync(dbDir, { recursive: true });
     const db = new IndexDb(dbDir);
@@ -590,16 +589,6 @@ describe("v0.2.5 A4 (WP-4 + Contract C5 + N-8 + N-9 + P-15..P-17)", () => {
     // Both oneshot AND persistent bot creation must reject devin
     expect(() => bots.create({ name: "b1", entryId: "devin", mode: "oneshot" })).toThrow(/未开放后台自动化/);
     expect(() => bots.create({ name: "b2", entryId: "devin", mode: "persistent" })).toThrow(/未开放后台自动化/);
-
-    // memory/distiller runFresh rejects devin even if a runner returns entryId="devin"
-    await expect(
-      runFresh(
-        {
-          runPrompt: async () => ({ ok: true, text: "{}", entryId: "devin" }),
-        },
-        "distill prompt",
-      ),
-    ).rejects.toThrow(/未开放后台自动化/);
 
     // Full kernel context assembly: when only devin + legacy-acp are installed, background & default bots NEVER pick devin
     const legacyScript = writeMockLegacyAcpScript(root);

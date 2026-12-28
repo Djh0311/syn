@@ -18,7 +18,6 @@ import { KbMirrorCoordinator } from "../src/kernel/memory/kbMirror";
 import { MarkdownStore } from "../src/kernel/memory/markdownStore";
 import { LedgerStore, localDay } from "../src/kernel/memory/ledger";
 import { MorningService } from "../src/kernel/memory/morningReport";
-import { DailySummaryService, DistillationPipeline } from "../src/kernel/memory";
 import { BotMemoryStore } from "../src/kernel/bots/botMemoryStore";
 import { isReadOnlyMachine, resolveKbWriteMode } from "../src/kernel/config";
 import { migrateLegacyDistillFiles } from "../src/kernel/memory/legacyDistillMigration";
@@ -434,8 +433,6 @@ describe("Phase 1 1A-W1: 11 reproduced backend scan bugs (B1-B11)", () => {
   it("L191: done entry at 00:30 Asia/Shanghai belongs strictly to localDay 2026-12-14 and never 2026-12-13", async () => {
     vi.stubEnv("TZ", "Asia/Shanghai");
     const root = makeTemp("syn-l191-");
-    const kb = path.join(root, "vault", "01-精华层");
-    const store = new MarkdownStore(root, kb);
     const botStore = new BotMemoryStore(root);
     const timestamp = "2026-12-13T16:30:00.000Z";
     expect(localDay(new Date(timestamp))).toBe("2026-12-14");
@@ -452,73 +449,8 @@ describe("Phase 1 1A-W1: 11 reproduced backend scan bugs (B1-B11)", () => {
     const dec14 = botStore.readDoneLog("test-bot", { day: "2026-12-14" }).entries.map((e) => e.threadId);
     expect(dec13).toEqual([]);
     expect(dec14).toEqual(["t1"]);
-
-    const pipeline = new DistillationPipeline(store, new LedgerStore(store), {
-      runPrompt: async () => {
-        throw Error("Model should not be invoked");
-      },
-    });
-    const service = new DailySummaryService(pipeline, { dataDir: root, botMemoryStore: botStore });
-    const s13 = await service.runDailySummary({
-      day: "2026-12-13",
-      threads: [],
-      projects: [],
-      readTranscript: () => [],
-      readTouchedFiles: () => [],
-    });
-    const s14 = await service.runDailySummary({
-      day: "2026-12-14",
-      threads: [],
-      projects: [],
-      readTranscript: () => [],
-      readTouchedFiles: () => [],
-    });
-    expect(store.readDoc(s13.relPath).content).not.toContain(timestamp);
-    expect(store.readDoc(s14.relPath).content).toContain(timestamp);
   });
 
-  it("L187: readTranscript throwing alone records UNKNOWN gap and performs 0 model calls", async () => {
-    const root = makeTemp("syn-l187-");
-    const kb = path.join(root, "vault", "01-精华层");
-    const store = new MarkdownStore(root, kb);
-    const calls: string[] = [];
-    const pipeline = new DistillationPipeline(store, new LedgerStore(store), {
-      runPrompt: async (input) => {
-        calls.push(JSON.stringify(input));
-        throw Error("No actual model runner installed");
-      },
-    });
-    const botMemoryStore = new BotMemoryStore(root);
-    botMemoryStore.appendDoneEntry("test-bot", {
-      timestamp: "2026-12-14T00:30:00.000Z",
-      threadId: "t-control",
-      title: "对照记录",
-      touchedFilesCount: 0,
-      status: "ok",
-      conclusion: "已交付",
-      source: "bot",
-    });
-    const service = new DailySummaryService(pipeline, { dataDir: root, botMemoryStore });
-    const state = await service.runDailySummary({
-      day: "2026-12-14",
-      threads: [
-        {
-          threadId: "t-missing",
-          projectId: "test-project",
-          title: "缺失记录",
-          archived: false,
-          lastActivityAt: "2026-12-14T01:00:00Z",
-        } as never,
-      ],
-      projects: [{ projectId: "test-project", title: "test", name: "test" } as never],
-      readTranscript: () => {
-        throw Error("isolated transcript read error");
-      },
-      readTouchedFiles: () => [],
-    });
-    expect(calls).toHaveLength(0);
-    expect(state.coverageStatus).toBe("UNKNOWN");
-  });
 });
 
 describe("Phase 1 1A-W1: Medium-severity closeout checks (C1-C6)", () => {

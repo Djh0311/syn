@@ -11,7 +11,7 @@ import { fetchForDesktopProxy, formatProxyTransportError, proxyTimeoutMs } from 
 import { readLocalCallerToken } from "../infra/localCallerToken";
 import { createOAuthRelayManager, validateOAuthRelayCompletePath, validateOAuthRelayTarget } from "./oauthRelay";
 import { createBlackboxLogger, mirrorProcessOutput, pipeStreamToBlackbox } from "../shared/blackbox";
-import { createUxSensorStore } from "./uxSensorStore";
+import { createTelemetryStore } from "./uxSensorStore";
 import { createMainSentry, recordRendererCrashLocally } from "./sentryMain";
 import { parseSentryDsn, sanitizeUrlOriginPath } from "../shared/sentrySanitize";
 import { DEFAULT_TELEMETRY_CONFIG, RendererCrashReportSchema, TelemetryConfigSchema, type TelemetryConfig } from "../shared/uxSensorSchema";
@@ -87,7 +87,7 @@ if (port && /^\d+$/.test(port) && +port > 0 && +port <= 65535) app.commandLine.a
 configureBrowserOcclusionSwitches(app);
 const dataDir = process.env.SYN_V2_DATA_DIR || join(homedir(), ".syn-v2");
 const logger = createBlackboxLogger({ name: "desktop-main", dataDir });
-const uxSensorStore = createUxSensorStore({ dataDir });
+const telemetryStore = createTelemetryStore({ dataDir });
 const oauthRelay = createOAuthRelayManager();
 const mainSentry = createMainSentry({ dataDir });
 const stopCrashHandlers = mainSentry.installMainCrashHandlers({ logger, onCrash: () => app.exit(1) });
@@ -95,7 +95,7 @@ const envDsn = process.env.SYN_SENTRY_DSN ?? "";
 const envDsnReference = "$SYN_SENTRY_DSN";
 let storedConfig = DEFAULT_TELEMETRY_CONFIG;
 try {
-  storedConfig = uxSensorStore.loadTelemetryConfig();
+  storedConfig = telemetryStore.loadTelemetryConfig();
   if (storedConfig === DEFAULT_TELEMETRY_CONFIG && parseSentryDsn(envDsn)) {
     storedConfig = { ...storedConfig, sentryDsn: envDsnReference };
   }
@@ -379,20 +379,6 @@ if (isSmokeStubMode) {
     return [...smokeSideEffects];
   });
 }
-ipcMain.handle("syn:ux-sensor-flush", (event, events: unknown) => {
-  trusted(event);
-  if (!Array.isArray(events) || events.length > 500) throw Error("Invalid sensor batch");
-  const allowed = events.filter(item => {
-    switch (item?.kind) {
-      case "click_anchor": case "sync": return telemetryConfig.recordingMode;
-      case "rage_click": case "dead_click": case "truncation": return telemetryConfig.sensorEnabled;
-      case "friction_mark": return true;
-      default: return false;
-    }
-  });
-  const { written, rejected } = uxSensorStore.appendBatch(allowed);
-  return { written, rejected: rejected + events.length - allowed.length };
-});
 ipcMain.handle("syn:report-renderer-crash", (event, payload: unknown) => {
   trusted(event);
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw Error("Invalid crash report");
@@ -422,7 +408,7 @@ ipcMain.handle("syn:telemetry-set-config", (event, patch: unknown) => {
   const withdrawals = Object.entries(update).filter(([, value]) => value === false || value === "");
   if (withdrawals.length) telemetryConfig = applyTelemetryConfig({ ...storedConfig, ...Object.fromEntries(withdrawals) });
   try {
-    uxSensorStore.saveTelemetryConfig(next);
+    telemetryStore.saveTelemetryConfig(next);
   } catch {
     if (withdrawals.length) return { config: telemetryConfig, persisted: false };
     throw Error("无法保存遥测配置");

@@ -1,3 +1,4 @@
+import factoryDefaultAdapter from "./adapters/factoryDefaultAdapter";
 import { PureLaborSession } from "./pureLaborSession";
 import {
   AcpConfigOption,
@@ -394,6 +395,10 @@ export function projectModelsFromConfigOptions(
       }))
     : [];
   const legacyRows: RpcData[] = Array.isArray(legacyModels?.availableModels) ? legacyModels.availableModels : [];
+  if (legacyRows.some(row => row?._meta?.factory)) {
+    const parsed = factoryDefaultAdapter.parseCatalogAndEfforts({ configOptions }, legacyModels);
+    return { models: AcpModelDescriptor.array().parse(parsed.models), defaultModelId: parsed.defaultModelId };
+  }
   // ACP CLI builds can expose the same family both as a legacy pre-baked list
   // and as config choices. Keep one canonical row per family, preferring the
   // legacy row because that is the exact wire identity the backend advertises.

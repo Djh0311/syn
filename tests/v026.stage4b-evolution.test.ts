@@ -4,15 +4,12 @@ import path from "node:path";
 import { describe, expect, onTestFinished, test } from "vitest";
 import { startKernel } from "../src/kernel/server";
 import { RemoteKernelClient } from "../src/shared/remoteClient";
-import { EvolutionBriefService } from "../src/kernel/evolution/briefService";
 import {
   EvolutionAlertDedupeStore,
   formatEvolutionFeishuSummary,
 } from "../src/kernel/alerts/alertStateStore";
 import {
   EVOLUTION_FEISHU_MAX_CHARS,
-  EVOLUTION_PERIODIC_INTERVAL_MS,
-  MAX_EVOLUTION_BRIEF_ITEMS,
   parseInboxDeepLink,
 } from "../src/shared/evolutionProtocol";
 
@@ -23,70 +20,6 @@ function makeTempDir(prefix: string) {
 }
 
 describe("v026 Stage 4b Evolution Engine & Alert Dedupe (4b-1..4b-3)", () => {
-  test("4b-1: EvolutionBriefService hard caps items <= 5, honors 3-day periodic cadence, and reports '证据不足' honestly when evidence is empty", async () => {
-    const dataDir = makeTempDir("v026-4b1-brief-");
-    let nowMs = Date.parse("2026-12-05T08:00:00.000Z");
-    const svc = new EvolutionBriefService(dataDir, undefined, () => new Date(nowMs));
-
-    expect(svc.isPeriodicDue()).toBe(true);
-
-    // Empty evidence -> must honestly report 证据不足 rather than fabricate items
-    const emptyBrief = await svc.generateBrief({
-      trigger: "periodic_3d",
-      triggerReason: "每 3 天定期推演",
-      sendFeishu: false,
-      evidenceItems: [],
-    });
-    expect(emptyBrief.insufficientEvidence).toBe(true);
-    expect(emptyBrief.items).toHaveLength(0);
-    expect(emptyBrief.summary).toContain("证据不足");
-    expect(emptyBrief.evidenceNote).toContain("证据不足");
-    // B3: briefId always contains letter prefix 'b' before hex suffix -> mathematically immune to 16-digit Luhn redaction
-    expect(emptyBrief.briefId).toMatch(/^eb-\d{8}-b[0-9a-f]{7}$/);
-    expect(emptyBrief.inboxLink).toBe(`syn://inbox?brief=${encodeURIComponent(emptyBrief.briefId)}`);
-    const feishuBriefSummary = formatEvolutionFeishuSummary({
-      prefix: emptyBrief.title,
-      body: emptyBrief.summary,
-      inboxLink: emptyBrief.inboxLink,
-    });
-    expect(feishuBriefSummary.endsWith(emptyBrief.inboxLink)).toBe(true);
-    expect(feishuBriefSummary.length).toBeLessThanOrEqual(EVOLUTION_FEISHU_MAX_CHARS);
-
-    // Immediately after periodic brief, 3-day periodic cadence is NOT due yet
-    expect(svc.isPeriodicDue(new Date(nowMs + 24 * 60 * 60 * 1000))).toBe(false);
-    expect(svc.isPeriodicDue(new Date(nowMs + EVOLUTION_PERIODIC_INTERVAL_MS))).toBe(true);
-
-    // Feed 9 evidence items (including duplicate titles & different priorities) -> hard capped at 5, P0 first
-    const manyItems = Array.from({ length: 9 }, (_, i) => ({
-      title: i === 8 ? "优化重试策略 #1" : `优化重试策略 #${i + 1}`,
-      rationale: `证据支撑说明第 ${i + 1} 条，含真实回溯线索`,
-      evidence: [`evidence:log:${i + 1}`],
-      priority: (i === 5 || i === 6 ? "p0" : i % 2 === 0 ? "p1" : "p2") as "p0" | "p1" | "p2",
-      suggestedAction: `执行动作 ${i + 1}`,
-    }));
-    const fullBrief = await svc.generateBrief({
-      trigger: "event",
-      triggerReason: "重大事件触发演进复盘",
-      maxItems: 5,
-      sendFeishu: false,
-      evidenceItems: manyItems,
-    });
-    expect(fullBrief.insufficientEvidence).toBe(false);
-    expect(fullBrief.items).toHaveLength(MAX_EVOLUTION_BRIEF_ITEMS);
-    expect(fullBrief.items[0].priority).toBe("p0");
-    expect(fullBrief.items[1].priority).toBe("p0");
-    for (const item of fullBrief.items) {
-      expect(item.evidence.length).toBeGreaterThan(0);
-    }
-
-    const listed = svc.listBriefs();
-    expect(listed.briefs).toHaveLength(2);
-    expect(listed.periodDays).toBe(3);
-    expect(listed.maxItems).toBe(5);
-    expect(listed.lastPeriodicAt).toBe("2026-12-05T08:00:00.000Z");
-    expect(listed.nextPeriodicDueAt).toBe("2026-12-08T08:00:00.000Z");
-  });
-
   test("4b-2: Same-day billing redline + renewal red alert correlate and push ONLY ONCE; state stays in modules/evolution/alert-dedupe.json", async () => {
     const dataDir = makeTempDir("v026-4b2-dedupe-");
     const sentFeishuPayloads: string[] = [];
@@ -284,31 +217,16 @@ describe("v026 Stage 4b Evolution Engine & Alert Dedupe (4b-1..4b-3)", () => {
     }
   });
 
-  test("4b-1b (MF-5): Corrupted briefs.json / state.json / alert-dedupe.json quarantine & self-heal without throwing", async () => {
+  test("4b-1b: quarantine corrupted alert-dedupe.json", () => {
     const dataDir = makeTempDir("v026-4b-corrupt-");
     const evoDir = path.join(dataDir, "modules", "evolution");
     fs.mkdirSync(evoDir, { recursive: true });
-    fs.writeFileSync(path.join(evoDir, "briefs.json"), "{broken json", "utf8");
-    fs.writeFileSync(path.join(evoDir, "state.json"), JSON.stringify({ version: 1, lastPeriodicAt: "not-a-date" }), "utf8");
     fs.writeFileSync(path.join(evoDir, "alert-dedupe.json"), "{bad", "utf8");
-
-    const briefSvc = new EvolutionBriefService(dataDir);
-    const listed = briefSvc.listBriefs();
-    expect(listed.briefs).toEqual([]);
-    expect(listed.lastPeriodicAt).toBeNull();
-    expect(listed.nextPeriodicDueAt).toBeNull();
-    expect(fs.readdirSync(evoDir).some((f) => f.startsWith("briefs.json.corrupt-"))).toBe(true);
 
     const alertStore = new EvolutionAlertDedupeStore(dataDir);
     expect(alertStore.list()).toEqual([]);
     expect(fs.readdirSync(evoDir).some((f) => f.startsWith("alert-dedupe.json.corrupt-"))).toBe(true);
 
-    // Concurrent generatePeriodicIfDue produces only 1 periodic brief
-    const [b1, b2] = await Promise.all([
-      briefSvc.generatePeriodicIfDue({ now: new Date("2026-12-05T08:00:00.000Z") }),
-      briefSvc.generatePeriodicIfDue({ now: new Date("2026-12-05T08:00:00.000Z") }),
-    ]);
-    expect([b1, b2].filter(Boolean)).toHaveLength(1);
   });
 
   test("4b-3a: formatEvolutionFeishuSummary strictly caps <= 120 chars AFTER redaction while keeping full inbox link intact", () => {
@@ -374,7 +292,7 @@ describe("v026 Stage 4b Evolution Engine & Alert Dedupe (4b-1..4b-3)", () => {
     expect(preloadSrc).toContain("onDeepLink");
   });
 
-  test("4b-3b: Real isolated kernel HTTP E2E — generate brief, list briefs, evaluate correlated alerts, and one-click idempotent discuss creates a real thread", async () => {
+  test("4b-3b: isolated kernel correlates alerts and reuses discussion threads", async () => {
     const dataDir = makeTempDir("v026-4b-kernel-");
     const projectDir = makeTempDir("v026-4b-proj-");
     const prevProbe = process.env.SYN_V2_DISABLE_AUTO_PROBE;
@@ -398,52 +316,7 @@ describe("v026 Stage 4b Evolution Engine & Alert Dedupe (4b-1..4b-3)", () => {
     });
 
     // Create a workspace project so one-click discuss can spawn a real thread
-    const project = await client.createProject({ name: "EvolutionDemo", cwd: projectDir });
-
-    // Generate an event brief with 6 items -> capped at 5
-    const brief = await client.generateEvolutionBrief({
-      trigger: "event",
-      triggerReason: "阶段 4b 端到端实测",
-      projectId: project.projectId,
-      sendFeishu: false,
-      evidenceItems: Array.from({ length: 6 }, (_, i) => ({
-        title: `演进建议 ${i + 1}`,
-        rationale: `基于实测日志 #${i + 1} 的改进依据`,
-        evidence: [`trace:e2e:${i + 1}`],
-        priority: i === 0 ? "p0" : "p1",
-      })),
-    });
-    expect(brief.items).toHaveLength(5);
-    expect(brief.insufficientEvidence).toBe(false);
-    expect(brief.projectId).toBe(project.projectId);
-    expect(brief.inboxLink).toContain(brief.briefId);
-
-    const listed = await client.listEvolutionBriefs();
-    expect(listed.briefs.some((b) => b.briefId === brief.briefId)).toBe(true);
-
-    // Inbox notification created with dedupKey evolution:brief:<id>
-    const notifsBefore = await client.listNotifications();
-    const briefNotif = notifsBefore.find((n) => n.dedupKey === `evolution:brief:${brief.briefId}`);
-    expect(briefNotif).toBeTruthy();
-    expect(briefNotif?.resolved).toBe(false);
-
-    // One-click discuss creates a real discussion thread and resolves the inbox notification
-    const discussed1 = await client.discussEvolutionBrief(brief.briefId, { projectId: project.projectId });
-    expect(discussed1.alreadyExisted).toBe(false);
-    expect(discussed1.thread.projectId).toBe(project.projectId);
-    expect(discussed1.thread.title).toContain("讨论：");
-    expect(discussed1.brief.discussionThreadId).toBe(discussed1.thread.threadId);
-    expect(discussed1.brief.status).toBe("discussed");
-
-    // Second click is idempotent and returns the same thread without duplicating
-    const discussed2 = await client.discussEvolutionBrief(brief.briefId, { projectId: project.projectId });
-    expect(discussed2.alreadyExisted).toBe(true);
-    expect(discussed2.thread.threadId).toBe(discussed1.thread.threadId);
-
-    // Associated inbox notification is now resolved
-    const notifsAfter = await client.listNotifications();
-    const resolvedNotif = notifsAfter.find((n) => n.notificationId === briefNotif!.notificationId);
-    expect(resolvedNotif?.resolved).toBe(true);
+    await client.createProject({ name: "EvolutionDemo", cwd: projectDir });
 
     // Alert evaluate API correlates same-day billing + renewal critical alerts
     const a1 = await client.evaluateEvolutionAlert({
@@ -482,29 +355,5 @@ describe("v026 Stage 4b Evolution Engine & Alert Dedupe (4b-1..4b-3)", () => {
     expect(ad1.thread.threadId).toBe(ad2.thread.threadId);
     expect(ad1.alert.discussionThreadId).toBe(ad1.thread.threadId);
 
-    // MF-4: Archive brief resolves its notification and transitions status to archived
-    const emptyBrief = await client.generateEvolutionBrief({
-      trigger: "manual",
-      sendFeishu: false,
-      evidenceItems: [],
-    });
-    expect(emptyBrief.insufficientEvidence).toBe(true);
-    const archived = await client.archiveEvolutionBrief(emptyBrief.briefId);
-    expect(archived.status).toBe("archived");
-
-    // MF-4: Deleted project fallback when discussing a brief without explicit projectId in body
-    const tempProjDir = makeTempDir("v026-4b-tempproj-");
-    const tempProj = await client.createProject({ name: "TempProj", cwd: tempProjDir });
-    const orphanBrief = await client.generateEvolutionBrief({
-      trigger: "manual",
-      projectId: tempProj.projectId,
-      sendFeishu: false,
-      evidenceItems: [
-        { title: "孤立项目建议", rationale: "验证项目删除后回退", evidence: ["ev:1"], priority: "p1" },
-      ],
-    });
-    await client.deleteProject(tempProj.projectId);
-    const fallbackDiscuss = await client.discussEvolutionBrief(orphanBrief.briefId);
-    expect(fallbackDiscuss.thread.projectId).toBe(project.projectId);
   });
 });

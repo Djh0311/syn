@@ -107,6 +107,7 @@ export function inspectDatabaseSchemaVersion(dir: string) {
 
 const ADDITIVE_TABLE_COLUMNS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   projects: {
+    workspace_group_id: "TEXT",
     is_system: "INTEGER NOT NULL DEFAULT 0",
     archive_state: "TEXT NOT NULL DEFAULT 'active'",
     archive_epoch: "INTEGER NOT NULL DEFAULT 0",
@@ -312,10 +313,10 @@ export class IndexDb {
     if (!row) throw httpError(404, "Thread not found");
     return ThreadRecord.parse(record(row));
   }
-  createProject(machine: string, name: string, cwd: string, isSystem = false) {
+  createProject(machine: string, name: string, cwd: string, isSystem = false, workspaceGroupId?: string | null) {
     const id = randomUUID(),
       at = now();
-    this.sql.prepare("INSERT INTO projects(project_id,machine_id,name,cwd,created_at,updated_at,is_system) VALUES(?,?,?,?,?,?,?)").run(id, machine, name, cwd, at, at, Number(isSystem));
+    this.sql.prepare("INSERT INTO projects(project_id,machine_id,name,cwd,created_at,updated_at,is_system,workspace_group_id) VALUES(?,?,?,?,?,?,?,?)").run(id, machine, name, cwd, at, at, Number(isSystem), workspaceGroupId ?? null);
     return this.project(id);
   }
   createThread(p: string, entry: string, title: string, model?: string | null,

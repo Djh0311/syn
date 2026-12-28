@@ -700,33 +700,6 @@ export const G4CallResponse = z.object({
   durationMs: z.number(),
   summary: z.string(),
 });
-export const ClipHubQueryRequest = z.object({
-  action: z.enum(["status", "list_recent", "search", "failed", "restart"]),
-  query: z.string().max(200).optional(),
-  limit: z.number().int().min(1).max(50).optional(),
-});
-export const ClipHubQueryResponse = z.object({
-  ok: z.boolean(),
-  action: z.string(),
-  machine: z.string(),
-  transport: z.enum(["local", "direct", "tailscale"]),
-  serviceActive: z.boolean().optional(),
-  items: z
-    .array(
-      z.object({
-        id: z.string(),
-        title: z.string(),
-        path: z.string(),
-        updatedAt: z.string().optional(),
-        snippet: z.string().optional(),
-        status: z.string().optional(),
-      }),
-    )
-    .optional(),
-  raw: z.string().optional(),
-  durationMs: z.number(),
-  summary: z.string(),
-});
 export const IntelRadarQueryRequest = z.object({
   action: z.enum(["status", "digest_status", "claim_status", "candidates", "timers", "collect", "restart_timers"]),
   query: z.string().max(200).optional(),
@@ -927,8 +900,6 @@ export type OpsServiceActionRequest = z.infer<typeof OpsServiceActionRequest>;
 export type OpsServiceActionResponse = z.infer<typeof OpsServiceActionResponse>;
 export type G4CallRequest = z.infer<typeof G4CallRequest>;
 export type G4CallResponse = z.infer<typeof G4CallResponse>;
-export type ClipHubQueryRequest = z.infer<typeof ClipHubQueryRequest>;
-export type ClipHubQueryResponse = z.infer<typeof ClipHubQueryResponse>;
 export type IntelRadarQueryRequest = z.infer<typeof IntelRadarQueryRequest>;
 export type IntelRadarQueryResponse = z.infer<typeof IntelRadarQueryResponse>;
 
@@ -959,7 +930,6 @@ export const opsRoutes: Readonly<Record<string, string>> = {
   "GET cloud-tasks": "cloud_compute_tasks",
   "POST cloud-tasks/dispatch": "cloud_task_dispatch",
   "POST cloud-tasks/finish": "cloud_task_finish",
-  "POST clip-hub": "clip_hub_query",
   "POST intel-radar": "intel_radar_query",
 };
 export const opsReads = new Set(

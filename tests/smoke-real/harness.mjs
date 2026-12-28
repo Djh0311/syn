@@ -511,10 +511,6 @@ function smokePreloadScript(customNodes) {
       deepLinkListeners.add(cb);
       return () => deepLinkListeners.delete(cb);
     },
-    flushUxSensor: async (batch) => {
-      window.__smoke.uxSensorBatches.push(...(Array.isArray(batch) ? batch : []));
-      return { written: Array.isArray(batch) ? batch.length : 0, rejected: 0 };
-    },
     getTelemetryConfig: async () => ({ sensorEnabled: true, recordingMode: false, sentryEnabled: false, sentryDsn: "" }),
     setTelemetryConfig: async (patch) => ({ config: { sensorEnabled: true, recordingMode: false, ...patch }, persisted: true }),
     setSleepBlocker: async () => {},
@@ -538,7 +534,6 @@ function smokePreloadScript(customNodes) {
     pageErrors,
     unhandledRejections,
     longTasks,
-    uxSensorBatches: [],
     hideSpotlightCalls: 0,
     resetHideSpotlightCalls() {
       hideSpotlightCalls = 0;

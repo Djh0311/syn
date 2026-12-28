@@ -326,6 +326,8 @@ function createRehearsalMemoryProxy(params: {
 
   return new Proxy(realMemory, {
     get(target, prop, receiver) {
+      // Keep the live thresholds and citation history visible without updating either.
+      if (prop === "readOnlyMetrics") return true;
       if (prop === "readOptional") {
         return (relPath: string) =>
           isTodayBriefingArtifact(relPath)

@@ -15,7 +15,7 @@ import { buildCapabilityCatalog } from "../src/kernel/capabilityCatalog";
 import { readFleetDevices } from "../src/kernel/ops/scanParser";
 import { getResticBackupSummary, clearResticCacheForTest } from "../src/kernel/ops/resticBackup";
 import { checkReleaseFeed } from "../src/kernel/upgrade/releaseFeed";
-import { executeClipHubQuery, executeG4Call, executeIntelRadarQuery } from "../src/kernel/ops/serviceActions";
+import { executeG4Call, executeIntelRadarQuery } from "../src/kernel/ops/serviceActions";
 
 const tempDirs: string[] = [];
 
@@ -68,7 +68,6 @@ describe("v036 Wave 4B-1: Externalized UserEnvConfig & Lossless 0.3.5 Migration"
     expect(await getResticBackupSummary({ dataDir: dir })).toEqual({ configured: false, reachable: false });
     await expect(checkReleaseFeed({ dataDir: dir })).rejects.toThrow("未配置发布源");
     expect(await executeG4Call({ action: "health" }, { dataDir: dir, binPaths: [] })).toMatchObject({ ok: false });
-    expect(await executeClipHubQuery({ action: "status" }, { dataDir: dir, kbDir })).toMatchObject({ ok: false });
     expect(await executeIntelRadarQuery({ action: "status" }, { dataDir: dir })).toMatchObject({ ok: false });
 
     const catalog = await buildCapabilityCatalog({

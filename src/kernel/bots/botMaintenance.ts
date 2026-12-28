@@ -18,6 +18,7 @@ import type {
 } from "../../shared/protocol";
 import { FILE_ERROR_CODES } from "../../shared/fileLinkProtocol";
 import { isUnifiedConfigInitialized, readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
+import { resolveBotMaintenanceHotConfig } from "../../shared/contracts/unifiedConfig";
 import { defaultDataDir } from "../config";
 import { httpError, now, type IndexDb } from "../db";
 import { assertProjectRunnable, isProjectArchived } from "../projectLifecycle";
@@ -27,22 +28,31 @@ import type { TranscriptStore } from "../transcriptStore";
 import type { BotBindingMeta } from "./bindings";
 export { deliverBotMessageTurn } from "./botMessageDelivery";
 import {
-  BOT_MEMORY_MAX_BYTES,
   HANDOFF_PROMPT,
-  IDLE_MEM_END,
-  IDLE_MEM_START,
   buildFallbackHandoff,
   buildPrimaryBotBootstrap,
+  collectRecentTurns,
   consumePersistentBotPendingCallbacks,
   lastTurns,
   safeId,
-  truncateUtf8Bytes,
 } from "./botContextBuilder";
 import { enqueuePendingCallback, writePendingCallbacks } from "./pendingCallbacksStore";
 
-export const DEFAULT_ROLLOVER_RATIO = 0.35;
+export const DEFAULT_COMPACT_TRIGGER_RATIO = 0.35;
+export const DEFAULT_ROLLOVER_RATIO = resolveBotMaintenanceHotConfig().highWaterRolloverRatio;
+
+export function readBotMaintenanceConfig(dir = defaultDataDir()) {
+  try {
+    return resolveBotMaintenanceHotConfig(readCommittedUnifiedConfig(dir).domains["runtime-and-automation"]);
+  } catch (error) {
+    console.warn("[botMaintenance] 读取助手维护配置失败，使用安全默认值", error);
+    return resolveBotMaintenanceHotConfig();
+  }
+}
+
 export const DEFAULT_IDLE_ROLLOVER_THRESHOLD_MS = 2 * 60 * 60 * 1000;
-export const DEFAULT_IDLE_TOKEN_THRESHOLD = 1;
+/** @deprecated 仅供旧调用方兼容。闲置检查只按配置水位判定。 */
+export const DEFAULT_IDLE_TOKEN_THRESHOLD = 0;
 export const ESTIMATED_CONTEXT_WINDOW = 200000;
 
 export function automationAllowed(entry: AcpEntryDescriptor, dataDir?: string): boolean {
@@ -102,13 +112,15 @@ export function measureThreadUsage(
   return { used: Math.ceil(chars / 3), size: resolveContextWindow(getEntry, thread, bot) };
 }
 
+const DELIVERY = /(?:已(?:经)?|成功)(?:完成|交付|提交|生成|修复|实现|创建|发布|部署|导出|写入|更新|落盘|修改|新增|保存|上传|合并|产出|输出|整理)(?![。！!\s]*$)|(?:交付物|产物|成品|下载链接|提交记录)\s*[:：]|(?:测试|验证|验收)(?:全部)?通过|(?:报告|文件|补丁|文档|代码)已(?:就绪|提交|保存)|\b(?:delivered|implemented|fixed|committed|deployed|generated)\s+\S/i;
+
 export function extractThreadConclusion(
   store: TranscriptStore,
   thread: ThreadRecord,
   outcome: "ok" | "error" | "cancelled",
 ): string {
   const items = store.read(thread.threadId);
-  const lastAssistant = [...items]
+  const lastAssistant = items.slice(items.findLastIndex((item) => item.type === "user") + 1)
     .reverse()
     .find(
       (i): i is Extract<TranscriptItem, { type: "assistant" }> =>
@@ -118,10 +130,11 @@ export function extractThreadConclusion(
         !i.text.startsWith("[子代理完工回传]"),
     );
   if (lastAssistant) {
-    const normalized = lastAssistant.text.trim().replace(/\s+/g, " ");
-    const sentence = normalized.match(/^.{1,240}?(?:[。！？]|(?:\.\s)|$)/)?.[0]?.trim();
-    if (sentence) return sentence.length > 240 ? sentence.slice(0, 239) + "…" : sentence;
-    return normalized.length > 240 ? normalized.slice(0, 239) + "…" : normalized;
+    const sentences = lastAssistant.text.split(/\n+|(?<=[。！？])|(?<=\.)\s+/)
+      .map((line) => line.trim().replace(/^(?:好的?|收到|明白了?|没问题|当然可以|你好|谢谢)[，,！!。\s]+/, "").trim())
+      .filter((line) => line && !/^(?:好的?|收到|明白了?|我先|我会|接下来我|让我先|先来|没问题|你好|谢谢)/.test(line));
+    const conclusion = sentences.find((line) => DELIVERY.test(line)) ?? sentences[0];
+    if (conclusion) return conclusion.slice(0, 240);
   }
   if (thread.errorMessage?.trim()) return thread.errorMessage.trim().slice(0, 240);
   return outcome === "ok" ? "已完成" : outcome === "cancelled" ? "已取消" : "执行失败";
@@ -139,32 +152,6 @@ export function extractLatestTask(store: TranscriptStore, threadId: string): str
   return text.length > 200 ? text.slice(0, 199) + "…" : text;
 }
 
-export function refreshIdleMemoryNote(
-  botMemory: BotMemoryStoreApi | undefined,
-  botId: string,
-  summary: string,
-): void {
-  if (!botMemory || !summary.trim()) return;
-  try {
-    const doc = botMemory.readMemory(botId);
-    const maxBytes = doc.maxBytes || BOT_MEMORY_MAX_BYTES;
-    const autoPattern = /\n*<!-- auto:idle-rollover -->[\s\S]*?(?:<!-- \/auto:idle-rollover -->|$)/g;
-    const manualContent = doc.content.replace(autoPattern, "").trimEnd();
-    if (Buffer.byteLength(manualContent, "utf8") >= maxBytes) return;
-    const prefix = manualContent ? manualContent + "\n\n" : "";
-    const header = `${IDLE_MEM_START}\n## 最近换窗交接要点\n`;
-    const footer = `\n${IDLE_MEM_END}`;
-    const overhead = Buffer.byteLength(prefix + header + footer, "utf8");
-    const budget = Math.min(1200, maxBytes - overhead);
-    if (budget < 24) return;
-    const clipped = truncateUtf8Bytes(summary.replace(/\s+/g, " ").trim(), budget);
-    if (!clipped) return;
-    botMemory.writeMemory(botId, prefix + header + clipped + footer);
-  } catch (error) {
-    console.warn(`[BotManager] refreshIdleMemoryNote failed for bot=${botId}:`, error);
-  }
-}
-
 export function isIdleRolloverEligible(opts: {
   bot: BotRecord;
   thread: ThreadRecord | undefined;
@@ -173,7 +160,7 @@ export function isIdleRolloverEligible(opts: {
   isThreadBusy: (threadId: string) => boolean;
   nowMs: number;
   idleThresholdMs: number;
-  idleTokenThreshold: number;
+  highWaterRatio: number;
 }): opts is {
   bot: BotRecord;
   thread: ThreadRecord;
@@ -182,9 +169,9 @@ export function isIdleRolloverEligible(opts: {
   isThreadBusy: (threadId: string) => boolean;
   nowMs: number;
   idleThresholdMs: number;
-  idleTokenThreshold: number;
+  highWaterRatio: number;
 } {
-  const { bot, thread, store, getEntry, isThreadBusy, nowMs, idleThresholdMs, idleTokenThreshold } = opts;
+  const { bot, thread, store, getEntry, isThreadBusy, nowMs, idleThresholdMs, highWaterRatio } = opts;
   if (bot.archived || bot.enabled === false || bot.mode !== "persistent" || bot.status !== "idle" || !bot.activeThreadId) return false;
   if (
     !thread ||
@@ -204,11 +191,8 @@ export function isIdleRolloverEligible(opts: {
   ) {
     return false;
   }
-  if (measureThreadUsage(store, getEntry, thread, bot).used < idleTokenThreshold) return false;
-  if (thread.usageUsed != null) return true;
-  return store
-    .read(thread.threadId)
-    .some((i) => i.type === "user" || (i.type === "assistant" && !i.text.startsWith("[子代理完工回传]")));
+  const { used, size } = measureThreadUsage(store, getEntry, thread, bot);
+  return size > 0 && used / size >= highWaterRatio && lastTurns(store.read(thread.threadId)).length > 0;
 }
 
 export function healSupersededErrorThreads(opts: {
@@ -242,18 +226,34 @@ export function healSupersededErrorThreads(opts: {
   }
 }
 
+export interface BotCompactResult {
+  ok: boolean;
+  turnCompleted?: boolean;
+  beforeUsed?: number | null;
+  afterUsed?: number | null;
+  usageSize?: number | null;
+  errorCode?: string | number;
+}
+
+export function stillHighAfterCompact(
+  result: BotCompactResult, size: number, dir?: string,
+): boolean {
+  return (result.ok || result.turnCompleted === true) && result.afterUsed != null && Number.isFinite(result.afterUsed) &&
+    size > 0 && result.afterUsed / size >= readBotMaintenanceConfig(dir).highWaterRolloverRatio;
+}
+
+/** 返回 true 仅表示压缩正常结束且水位仍需换窗。 */
 export async function performBotCompact(opts: {
+  dir?: string;
   bot: BotRecord;
   thread: ThreadRecord;
   getEntry: (entryId: string) => AcpEntryDescriptor | undefined;
   runNativeCompact: (
     threadId: string,
-  ) => Promise<{ ok: boolean; beforeUsed?: number | null; afterUsed?: number | null; usageSize?: number | null; errorCode?: string | number }>;
+  ) => Promise<BotCompactResult>;
   patchBot: (id: string, values: Partial<BotRecord>) => void;
 }): Promise<boolean> {
   const { bot, thread, getEntry, runNativeCompact, patchBot } = opts;
-  const count = bot.nativeCompactCount + 1;
-  patchBot(bot.botId, { nativeCompactCount: count });
   let result;
   try {
     result = await runNativeCompact(thread.threadId);
@@ -263,48 +263,39 @@ export async function performBotCompact(opts: {
     patchBot(bot.botId, { lastError: `原生压缩失败: ${detail}` });
     return false;
   }
-  if (!result.ok) {
+  if (result.errorCode != null || (!result.ok && result.turnCompleted !== true)) {
     const detail = result.errorCode != null ? `errorCode=${result.errorCode}` : "ok=false";
     console.warn(`[BotManager] native compact rejected for bot=${bot.botId} thread=${thread.threadId}: ${detail}`);
     patchBot(bot.botId, { lastError: `原生压缩未完成: ${detail}` });
+    return false;
   }
-  const { beforeUsed, afterUsed } = result;
+  // 正常结束但未确认压缩生效时，缺少回报则沿用当前会话的水位。
+  const afterUsed = result.afterUsed ?? (!result.ok ? thread.usageUsed : undefined);
   const size = result.usageSize || thread.usageSize || resolveContextWindow(getEntry, thread, bot);
-  if (
-    result.ok &&
-    beforeUsed != null &&
-    afterUsed != null &&
-    afterUsed < beforeUsed &&
-    afterUsed / size < bot.postCompactRolloverRatio
-  ) {
-    patchBot(bot.botId, {
-      status: "idle",
-      lastError: null,
-      lastUsed: afterUsed,
-      lastSize: size,
-      lastRatio: afterUsed / size,
-    });
-    return true;
-  }
-  return false;
+  const measured = afterUsed != null && Number.isFinite(afterUsed) && afterUsed >= 0 && size > 0;
+  patchBot(bot.botId, {
+    nativeCompactCount: bot.nativeCompactCount + 1,
+    lastError: measured ? null : "压缩后未取得有效水位，已保留当前会话",
+    ...(measured ? { lastUsed: afterUsed, lastSize: size, lastRatio: Math.min(2, afterUsed / size) } : {}),
+  });
+  return measured && stillHighAfterCompact({ ...result, afterUsed }, size, opts.dir);
 }
 
-export async function performBotRollover(opts: {
+export async function performBotRollover<T extends {
   bot: BotRecord;
   thread: ThreadRecord;
   store: TranscriptStore;
   handoffFile: string;
   getEntry: (entryId: string) => AcpEntryDescriptor | undefined;
   summarizeHandoff?: (threadId: string, prompt: string) => Promise<string | null>;
-  botMemory?: BotMemoryStoreApi;
+  dir?: string;
   retireThread?: (threadId: string) => Promise<void>;
   archiveThread?: (threadId: string) => Promise<void>;
   patchBot: (id: string, values: Partial<BotRecord>) => void;
-  ensureIdleDoneEntry: (botId: string, thread: ThreadRecord) => void;
   createNextThread: (oldThreadId: string, turns: string[]) => Promise<void>;
   isIdle?: boolean;
   canWrite: () => boolean;
-}): Promise<void> {
+}>(opts: T): Promise<void> {
   const {
     bot,
     thread,
@@ -312,11 +303,9 @@ export async function performBotRollover(opts: {
     handoffFile,
     getEntry,
     summarizeHandoff,
-    botMemory,
     retireThread,
     archiveThread,
     patchBot,
-    ensureIdleDoneEntry,
     createNextThread,
     isIdle,
     canWrite,
@@ -326,7 +315,7 @@ export async function performBotRollover(opts: {
   let summary: string | undefined;
   let handoffWarning = "";
   const entry = getEntry(bot.entryId);
-  if (entry && automationAllowed(entry)) {
+  if (entry && automationAllowed(entry, opts.dir)) {
     try {
       summary = (await summarizeHandoff?.(old, HANDOFF_PROMPT))?.trim();
     } catch (error) {
@@ -348,52 +337,10 @@ export async function performBotRollover(opts: {
   } finally {
     fs.rmSync(temporary, { force: true });
   }
-  if (isIdle && botMemory) {
-    ensureIdleDoneEntry(bot.botId, thread);
-    if (summary) refreshIdleMemoryNote(botMemory, bot.botId, summary);
-  }
   if (!canWrite()) return;
   await (retireThread ?? archiveThread)?.(old);
   if (!canWrite()) return;
   await createNextThread(old, turns);
-}
-
-export function upgradeLegacyBotDefaults(
-  db: IndexDb,
-  bus: EventBus,
-  hydrate: (bot: BotRecord) => BotRecord,
-  publish: boolean,
-): void {
-  const upgraded: BotRecord[] = [];
-  db.transaction(() => {
-    for (const existing of db.bots()) {
-      const isLegacyDefault =
-        (existing.compactTriggerRatio === 0.5 &&
-          existing.postCompactRolloverRatio === 0.5 &&
-          existing.fallbackRolloverRatio === 0.55) ||
-        (existing.compactTriggerRatio === 0.6 &&
-          existing.postCompactRolloverRatio === 0.58 &&
-          existing.fallbackRolloverRatio === 0.65) ||
-        (existing.compactTriggerRatio === 0.6 &&
-          existing.postCompactRolloverRatio === 0.6 &&
-          existing.fallbackRolloverRatio === 0.65) ||
-        (existing.compactTriggerRatio === 0.85 &&
-          (existing.postCompactRolloverRatio === 0.8 || existing.postCompactRolloverRatio === 0.85) &&
-          existing.fallbackRolloverRatio === 0.85);
-      if (isLegacyDefault) {
-        upgraded.push(
-          db.updateBot(existing.botId, {
-            compactTriggerRatio: DEFAULT_ROLLOVER_RATIO,
-            postCompactRolloverRatio: DEFAULT_ROLLOVER_RATIO,
-            fallbackRolloverRatio: DEFAULT_ROLLOVER_RATIO,
-          }),
-        );
-      }
-    }
-  });
-  if (publish) {
-    for (const bot of upgraded) bus.emit({ type: "bot-updated", bot: hydrate(bot) });
-  }
 }
 
 export function cleanupDeletedBotFiles(root: string, id: string, recipeFile: string): void {
@@ -433,9 +380,22 @@ export function recordBotDoneEntry(opts: {
 }): string {
   const { db, store, botMemory, getTouchedFilesCount, botId, thread, outcome, source, parentThreadId } = opts;
   const conclusion = extractThreadConclusion(store, thread, outcome);
-  if (!botMemory) return conclusion;
+  if (!botMemory || outcome === "cancelled") return conclusion;
+  const items = store.read(thread.threadId);
+  const userIndex = items.findLastIndex((item) => item.type === "user");
+  const latestUser = items[userIndex];
+  const files = db.touched(thread.threadId);
+  // touched_files 是整窗快照，上一轮的文件不能作为本轮交付凭据。
+  const touchedFilesCount = files.length && latestUser
+    ? files.filter((file) => Date.parse(file.updatedAt) >= Date.parse(latestUser.createdAt)).length
+    : getTouchedFilesCount?.(thread.threadId) ?? files.length;
+  if (source === "bot" && !touchedFilesCount) {
+    if (outcome !== "ok" || !DELIVERY.test(conclusion)) return conclusion;
+    if (latestUser && classifyUserTranscriptItem(latestUser, {
+      prevItem: items[userIndex - 1] ?? null, itemIndex: userIndex,
+    })?.kind === "automated") return conclusion;
+  }
   const task = extractLatestTask(store, thread.threadId);
-  const touchedFilesCount = getTouchedFilesCount?.(thread.threadId) ?? db.touched(thread.threadId).length;
   try {
     botMemory.appendDoneEntry(botId, {
       timestamp: now(),
@@ -576,7 +536,7 @@ export async function runIdleSweepCycle(opts: {
   isThreadBusy: (id: string) => boolean;
   nowFn: () => number;
   idleThresholdMs: number;
-  idleTokenThreshold: number;
+  highWaterRatio: number;
   serialThread: <T>(threadId: string, action: () => Promise<T>) => Promise<T>;
   rollover: (bot: BotRecord, thread: ThreadRecord, opts: { isIdle: boolean; canWrite: () => boolean }) => Promise<void>;
   patchBot: (id: string, values: Partial<BotRecord>) => void;
@@ -595,7 +555,7 @@ export async function runIdleSweepCycle(opts: {
     isThreadBusy,
     nowFn,
     idleThresholdMs,
-    idleTokenThreshold,
+    highWaterRatio,
     serialThread,
     rollover,
     patchBot,
@@ -616,7 +576,7 @@ export async function runIdleSweepCycle(opts: {
         isThreadBusy,
         nowMs: nowFn(),
         idleThresholdMs,
-        idleTokenThreshold,
+        highWaterRatio,
       })
     ) {
       continue;
@@ -646,7 +606,7 @@ export async function runIdleSweepCycle(opts: {
           isThreadBusy,
           nowMs: nowFn(),
           idleThresholdMs,
-          idleTokenThreshold,
+          highWaterRatio,
         })
       ) {
         return;
@@ -682,6 +642,7 @@ export async function runIdleSweepCycle(opts: {
 }
 
 export async function settleBotPrimaryThread(opts: {
+  dir?: string;
   thread: ThreadRecord;
   outcome: "ok" | "error" | "cancelled";
   getBot: (id: string) => BotRecord;
@@ -697,7 +658,7 @@ export async function settleBotPrimaryThread(opts: {
   hasRuntimeCompactCommand?: (threadId: string) => boolean;
   runNativeCompact: (
     threadId: string,
-  ) => Promise<{ ok: boolean; beforeUsed?: number | null; afterUsed?: number | null; usageSize?: number | null; errorCode?: string | number }>;
+  ) => Promise<BotCompactResult>;
   rollover: (bot: BotRecord, thread: ThreadRecord, opts: { canWrite: () => boolean }) => Promise<void>;
   queues: Map<string, { thread: ThreadRecord; deliveries: Map<string, Promise<void>> }>;
   serialThread: <T>(threadId: string, action: () => Promise<T>) => Promise<T>;
@@ -734,7 +695,7 @@ export async function settleBotPrimaryThread(opts: {
       }
       return;
     }
-    recordDone(id, thread, outcome);
+    if (outcome !== "cancelled") recordDone(id, thread, outcome);
     if (bot.mode === "oneshot" && outcome === "ok") await (retireThread ?? archiveThread)?.(thread.threadId);
     if (bot.activeThreadId !== thread.threadId || isThreadBusy(thread.threadId)) return;
     const currentUserCount = () => store.read(thread.threadId).filter((i) => i.type === "user").length;
@@ -747,16 +708,15 @@ export async function settleBotPrimaryThread(opts: {
     const ratio = used / size;
     const usage = { lastUsed: used, lastSize: size, lastRatio: Math.min(2, ratio) };
     const botEntry = getEntry(bot.entryId);
-    const maintenanceAutomationAllowed = !!botEntry && automationAllowed(botEntry);
+    const maintenanceAutomationAllowed = !!botEntry && automationAllowed(botEntry, opts.dir);
     const canCompact =
       maintenanceAutomationAllowed &&
       (botEntry?.capabilities.nativeCompact === true || hasRuntimeCompactCommand?.(thread.threadId) === true) &&
       bot.nativeCompactCount < bot.maxNativeCompacts;
     const compact = canCompact && ratio >= bot.compactTriggerRatio;
-    const fallback =
-      !canCompact &&
-      (ratio >= bot.fallbackRolloverRatio || (bot.nativeCompactCount > 0 && ratio >= bot.postCompactRolloverRatio));
-    if (!compact && !fallback) {
+    const directRollover = !canCompact && maintenanceAutomationAllowed &&
+      ratio >= readBotMaintenanceConfig(opts.dir).highWaterRolloverRatio;
+    if (!compact && !directRollover) {
       patchBot(id, { ...usage, status: "idle" });
       return;
     }
@@ -765,16 +725,8 @@ export async function settleBotPrimaryThread(opts: {
     queues.set(id, { thread, deliveries });
     try {
       patchBot(id, { ...usage, status: "maintaining" });
-      const compacted =
-        compact &&
-        (await performBotCompact({
-          bot,
-          thread,
-          getEntry,
-          runNativeCompact,
-          patchBot,
-        }));
-      if (!compacted && !hasNewUserActivity()) {
+      const shouldRollover = directRollover || await performBotCompact({ bot, thread, getEntry, runNativeCompact, patchBot, dir: opts.dir });
+      if (shouldRollover && !hasNewUserActivity()) {
         await rollover(bot, thread, { canWrite: () => !hasNewUserActivity() });
       }
     } catch (error) {
@@ -852,13 +804,16 @@ export async function createPrimaryBotThread(opts: {
     setupThreadWorktree,
     cleanupBoundThread,
   } = opts;
+  const prior = previous ? findThread(previous) : undefined;
+  const recent = prior && prior.originKind === "bot" && prior.botId === bot.botId
+    ? collectRecentTurns(prior, store, findThread, turns) : turns;
   const { context, pendingState } = buildPrimaryBotBootstrap({
     bot,
     root,
     recipeFile,
     handoffFile,
     previous,
-    turns,
+    turns: recent,
     store,
     botMemory,
   });
@@ -944,7 +899,7 @@ export function createBotRecordInStore(opts: {
     bot = db.createBot({
       allowedCommands: [],
       maxNativeCompacts: 2,
-      compactTriggerRatio: DEFAULT_ROLLOVER_RATIO,
+      compactTriggerRatio: DEFAULT_COMPACT_TRIGGER_RATIO,
       postCompactRolloverRatio: DEFAULT_ROLLOVER_RATIO,
       fallbackRolloverRatio: DEFAULT_ROLLOVER_RATIO,
       ...req,

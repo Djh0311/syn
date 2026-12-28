@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { expect, onTestFinished, test, vi } from "vitest";
 import { resolveMainBundleFile } from "../src/kernel/nodeRuntime";
-import { DistillationPipeline, LedgerStore, MarkdownStore, type DistillModelRunner } from "../src/kernel/memory";
+import { type DistillModelRunner } from "../src/kernel/memory";
 import { fixture } from "./kernelFixture";
 
 const empty = {
@@ -60,7 +60,7 @@ test("only the compact profile and verification hint enter the first successful 
   await expect(f.client.getThreadContextState(randomUUID())).rejects.toMatchObject({ status: 404 });
 });
 
-test("legacy /api/overview/items/* methods are removed while morning decide updates KB directly and archive writes local distill", async () => {
+test("legacy /api/overview/items/* methods are removed while morning decide updates KB directly and archive leaves no new material", async () => {
   const run = vi.fn(async () => reply({ linkedItemOutcome: { summary: "等待人工检查", artifacts: [] } }));
   const f = await setup(run);
   const { itemId } = (await f.client.getOverview()).decisions[0];
@@ -84,23 +84,20 @@ test("legacy /api/overview/items/* methods are removed while morning decide upda
   await f.message(threadId, "请执行");
   await f.done(threadId);
   await f.client.updateThread(threadId, { archived: true });
-  // v0.2.7 F-012 / v0.2.7.1: archiving does not auto-distill; explicit distill is read-only and does not write local-distill or KB.
   expect(await f.client.listDistillMaterials()).toHaveLength(0);
-  expect(await f.client.distillThread(threadId)).toMatchObject({ threadId, coverageStatus: "full" });
+  await expect(f.client.distillThread(threadId)).rejects.toMatchObject({ status: 410 });
   expect(await f.client.listDistillMaterials()).toHaveLength(0);
   expect(fs.existsSync(path.join(f.kbDir, "沉淀"))).toBe(false);
   expect(fs.existsSync(path.join(f.kbDir, "想法台账.md"))).toBe(false);
 });
 
-test("retires blind extraction queue while preserving profile direct write gates and daily diff reversal", async () => {
+test("retires blind extraction queue while preserving profile direct write gates and history reversal", async () => {
   const runMock = vi.fn<DistillModelRunner["runPrompt"]>(async () => ({
     ok: true,
     entryId: "fresh",
     text: "今日总结",
   }));
   const f = await setup(runMock);
-  const store = new MarkdownStore(f.dataDir, f.kbDir);
-  const pipeline = new DistillationPipeline(store, new LedgerStore(store, f.dataDir), { runPrompt: runMock });
   for (const [text, creationSource] of [
     ["征求建议", "user"],
     ["用户已确认未落实", "user"],
@@ -110,18 +107,7 @@ test("retires blind extraction queue while preserving profile direct write gates
     await f.client.sendMessage(threadId, { text, creationSource, requestId: randomUUID() });
     await f.done(threadId);
     await f.client.updateThread(threadId, { archived: true });
-    expect(await f.client.distillThread(threadId)).toMatchObject({ coverageStatus: "full", items: [] });
-    const detail = await f.client.getThreadDetail(threadId);
-    const snap = await f.client.snapshot();
-    await pipeline.distillThread(
-      {
-        thread: detail.thread,
-        project: snap.projects.find((p) => p.projectId === detail.thread.projectId)!,
-        items: detail.items,
-        touchedFiles: detail.touchedFiles,
-      },
-      "archive",
-    );
+    await expect(f.client.distillThread(threadId)).rejects.toMatchObject({ status: 410 });
   }
   expect(runMock).not.toHaveBeenCalled();
   expect(await f.client.listDistillMaterials()).toHaveLength(0);
@@ -148,13 +134,10 @@ test("retires blind extraction queue while preserving profile direct write gates
   expect((await f.client.readDoc("我是谁.md")).content).toBe("# 更新画像");
   await f.client.refreshOverview();
   const state = await f.client.getMemoryState();
-  expect(state.dailyState?.coverageStatus).toBe("full");
-  expect(state.history.some((h) => h.paths.includes(state.dailyState!.relPath))).toBe(false);
-  expect((await f.client.readDoc(state.dailyState!.relPath)).content).toContain("## 今日提醒");
+  expect(state.dailyState).toBeNull();
   const detail = await f.client.getHistoryDetail(state.history[0].changeId);
   expect(detail.files.map((f) => f.relPath)).toEqual(["我是谁.md"]);
   expect((await confirmed(f.client, (c) => c.revertChange(detail.changeId))).revertedAt).toBeTruthy();
-  expect((await f.client.getMemoryState()).dailyState).toMatchObject({ coverageStatus: "full" });
 });
 
 test("eight SQLite tables and public CLI and stdio MCP tools round-trip against the running kernel", async () => {
@@ -206,79 +189,13 @@ test("distillThread no longer spawns background ACP sessions and official Claude
   await f.done(threadId);
 
   const before = f.calls().length;
-  expect(await f.client.distillThread(threadId)).toMatchObject({ threadId, coverageStatus: "full", items: [] });
+  await expect(f.client.distillThread(threadId)).rejects.toMatchObject({ status: 410 });
   expect(f.calls().slice(before)).toEqual([]);
   for (const mode of ["persistent", "oneshot"] as const) {
     const created = await f.client.createBot({ name: `后台-${mode}`, entryId: "claude", mode });
     await expect(f.client.updateBot(created.botId, { entryId: "claude", mode: "persistent" })).resolves.toBeDefined();
   }
   await expect(f.client.createBot({ name: "后台", entryId: "claude", mode: "oneshot" })).resolves.toBeDefined();
-});
-
-test("daily refresh acknowledges immediately and completes deterministic v2 summary without blind LLM slicing", async () => {
-  const run = vi.fn<DistillModelRunner["runPrompt"]>(async () => ({
-    ok: true,
-    entryId: "fresh",
-    text: "日报完成",
-  }));
-  const f = await setup(run);
-  const assistant = await f.client.createBot({ name: "总控助理", mode: "persistent", entryId: "mock" });
-  const { thread } = await f.client.sendBotMessage(assistant.botId, {
-    requestId: randomUUID(),
-    text: "定了，周六核对",
-    creationSource: "user",
-  });
-  expect((await f.done(thread.threadId)).items[0]).toMatchObject({ type: "user", creationSource: "user" });
-  const yesterdayIso = new Date(Date.now() - 86_400_000).toISOString();
-  const threadDb = new DatabaseSync(path.join(f.dataDir, "kernel.sqlite"));
-  try {
-    threadDb
-      .prepare("UPDATE threads SET last_activity_at=?, updated_at=? WHERE thread_id=?")
-      .run(yesterdayIso, yesterdayIso, thread.threadId);
-  } finally {
-    threadDb.close();
-  }
-  const first = await fetch(f.url + "/api/overview/refresh?async=true", {
-    method: "POST",
-    headers: { authorization: "Bearer " + f.token },
-  });
-  expect(first.status).toBe(200);
-  expect(await first.json()).toEqual({ started: true, running: true });
-  const jobId = first.headers.get("X-Syn-Job-Id");
-  expect(jobId).toMatch(/^[0-9a-f-]{36}$/);
-  await expect.poll(async () => (await f.client.getMemoryState()).dailyState?.coverageStatus).toBe("full");
-  await expect.poll(async () => (await f.client.listAudit()).find((a) => a.auditId === jobId)?.paramsPreview).toEqual({
-    jobId,
-    jobStatus: "completed",
-  });
-  const dailyRel = (await f.client.getMemoryState()).dailyState!.relPath;
-  expect((await f.client.readDoc(dailyRel)).content).toContain("今日共整理");
-  expect(run).not.toHaveBeenCalled();
-});
-
-test("manual distill reports partial coverage for corrupt lines and a streaming final answer", async () => {
-  const f = await setup();
-  const { threadId } = await f.thread();
-  await f.message(threadId, "开始");
-  await f.done(threadId);
-  const file = path.join(f.dataDir, "threads", threadId + ".jsonl");
-  const original = fs.readFileSync(file, "utf8");
-  fs.appendFileSync(file, "broken\n");
-  expect(await f.client.distillThread(threadId)).toMatchObject({ coverageStatus: "UNKNOWN" });
-  fs.writeFileSync(
-    file,
-    original +
-      JSON.stringify({
-        threadId,
-        itemId: "streaming",
-        createdAt: new Date().toISOString(),
-        type: "assistant",
-        status: "streaming",
-        text: "还在生成",
-      }) +
-      "\n",
-  );
-  expect(await f.client.distillThread(threadId)).toMatchObject({ coverageStatus: "UNKNOWN" });
 });
 
 async function confirmed<T>(

@@ -2,10 +2,9 @@ import { execFile, spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { GatewayService } from "../src/kernel/gateway/gatewayService";
 import { OwnGatewayBackend } from "../src/kernel/gateway/ownGatewayBackend";
-import { z } from "zod";
 import * as claude from "../src/kernel/claudeAdapter";
 import { MarkdownStore } from "../src/kernel/memory/markdownStore";
-import { DistillationPipeline, localDay } from "../src/kernel/memory";
+import { localDay } from "../src/kernel/memory";
 import { Scheduler } from "../src/kernel/scheduler";
 import { VERSION_BUNDLE_FILES } from "../src/shared/selfUpgrade";
 import { createHash, randomUUID } from "node:crypto";
@@ -359,13 +358,14 @@ test("KB input errors stay local, modules recover, and damaged tickets leave the
   expect(await ws.json()).toMatchObject({ ticket: expect.any(String) });
 });
 
-test("failed memory distill job exhausts retries without degrading memory or the overview", async () => {
+test("failed overview job exhausts retries without degrading memory or the overview", async () => {
   const runPrompt = vi.fn(async () => ({
     ok: false,
     text: "",
     entryId: "fixture",
     error: "model unavailable",
   }));
+  const start = vi.spyOn(JobQueue.prototype, "start");
   const f = await fixture({ distillModelRunner: { runPrompt } });
   const { threadId } = await f.thread();
   await f.message(threadId, "review");
@@ -378,27 +378,26 @@ test("failed memory distill job exhausts retries without degrading memory or the
     { threadId, archived: true },
     { gavelTicketId: error.ticket.id },
   );
-  const distillSpy = vi
-    .spyOn(DistillationPipeline.prototype, "distillThread")
-    .mockRejectedValue(Object.assign(Error("model unavailable"), { code: "model_call_failed" }));
+  const queue = start.mock.contexts.at(-1) as JobQueue;
+  const fail = vi.fn(async () => { throw Error("model unavailable"); });
+  queue.registerHandler("overview.refresh", fail);
   try {
-    const distillReq = f.client
-      .request("/api/memory/distill/thread/" + threadId, z.any(), { method: "POST" })
-      .catch((e) => e);
-    const status = async () => (await f.client.listJobs()).find((j) => j.kind === "memory.distill")?.status;
+    const request = f.client.refreshOverview().catch(e => e);
+    const status = async () => (await f.client.listJobs()).find(j => j.kind === "overview.refresh")?.status;
     await expect.poll(status).toBe("failed");
     await expect.poll(status, { timeout: 17000 }).toBe("dead");
-    expect(await distillReq).toMatchObject({ status: 409 });
-    expect(distillSpy).toHaveBeenCalledTimes(3);
+    expect(await request).toMatchObject({ status: 409 });
+    expect(fail).toHaveBeenCalledTimes(3);
     expect(runPrompt).not.toHaveBeenCalled();
     expect((await f.client.listModules()).find((m) => m.id === "memory")?.status).toBe("healthy");
     expect(await f.client.getOverview()).toBeDefined();
   } finally {
-    distillSpy.mockRestore();
+    start.mockRestore();
   }
 }, 25000);
 
 test("manual overview refresh returns HTTP 202, shares a revision, and aborts before writing while distillThread stays prompt-free", async () => {
+  const start = vi.spyOn(JobQueue.prototype, "start");
   const token = randomUUID();
   let observed: AbortSignal | undefined;
   let unblock!: () => void;
@@ -413,10 +412,12 @@ test("manual overview refresh returns HTTP 202, shares a revision, and aborts be
   const kbDir = fs.mkdtempSync(path.join(os.tmpdir(), "syn-m52b-kb-"));
   const f = await fixture({ authToken: token, kbDir, distillModelRunner: { runPrompt }, memoryJobWaitMs: 40 });
   try {
+    const queue = start.mock.contexts.at(-1) as JobQueue;
+    queue.registerHandler("overview.refresh", (_, { signal }) => runPrompt({ signal }));
     const { threadId } = await f.thread();
     await f.message(threadId, "test cancellation");
     await f.done(threadId);
-    expect(await f.client.distillThread(threadId)).toMatchObject({ coverageStatus: "full", items: [] });
+    await expect(f.client.distillThread(threadId)).rejects.toMatchObject({ status: 410 });
     expect(runPrompt).not.toHaveBeenCalled();
 
     const now = new Date();
@@ -446,6 +447,7 @@ test("manual overview refresh returns HTTP 202, shares a revision, and aborts be
     const store = new MarkdownStore(f.dataDir, kbDir);
     expect(store.listHistory()).toEqual(before);
   } finally {
+    start.mockRestore();
     unblock();
     fs.rmSync(kbDir, { recursive: true, force: true });
   }
@@ -458,11 +460,7 @@ test("a delayed scan recovers the missed minute once while a different job kind 
   const gate = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const origDistill = DistillationPipeline.prototype.distillThread;
-  const distillSpy = vi.spyOn(DistillationPipeline.prototype, "distillThread").mockImplementation(async function (this: DistillationPipeline, ...args) {
-    await gate;
-    return origDistill.apply(this, args);
-  });
+  let slowTick: Promise<void> | undefined;
   try {
     const f = await fixture({ memoryJobWaitMs: 20 });
     await f.client.updateSettings({ autoArchiveOnSuccess: false, claudeThrottle: { maxPerMinute: 10 } });
@@ -482,8 +480,10 @@ test("a delayed scan recovers the missed minute once while a different job kind 
     await scheduler.tick(before);
     await f.message(threadId, "slow");
     await f.done(threadId);
-    await f.client.distillThread(threadId);
-    expect(distillSpy).toHaveBeenCalledTimes(1);
+    queue.registerHandler("fixture.slow", () => gate);
+    queue.enqueue({ kind: "fixture.slow", dedupeKey: "slow" });
+    slowTick = queue.tick();
+    await expect.poll(() => queue.list().find(j => j.kind === "fixture.slow")?.status).toBe("running");
     await scheduler.tick(after);
     await scheduler.tick(after);
     await queue.tick();
@@ -497,11 +497,11 @@ test("a delayed scan recovers the missed minute once while a different job kind 
         ),
       },
     ]);
-    expect(jobs.find((j) => j.kind === "memory.distill")?.status).toBe("running");
+    expect(jobs.find((j) => j.kind === "fixture.slow")?.status).toBe("running");
     expect(fs.existsSync(path.join(f.dataDir, "modules/automation/last-scan.json"))).toBe(true);
   } finally {
     release();
-    distillSpy.mockRestore();
+    await slowTick;
     create.mockRestore();
     start.mockRestore();
   }
@@ -705,12 +705,6 @@ test("model retryAfter releases the worker and startup throttle settings cannot 
     firstPrompts.add(prompt);
     return { ok: true, text: "{}", entryId: "fixture" };
   });
-  const origDistill = DistillationPipeline.prototype.distillThread;
-  const distillSpy = vi.spyOn(DistillationPipeline.prototype, "distillThread").mockImplementation(async function (this: DistillationPipeline, input, mode, options) {
-    await this.runner.runPrompt({ prompt: "segment-1", botId: "archive-distiller" });
-    await this.runner.runPrompt({ prompt: "segment-2", botId: "archive-distiller" });
-    return origDistill.call(this, input, mode, options);
-  });
   try {
     const f = await fixture({ distillModelRunner: { runPrompt }, memoryJobWaitMs: 40 });
     await f.client.updateSettings({ claudeThrottle: { maxPerMinute: 10, minIntervalMs: 17000 } });
@@ -727,8 +721,13 @@ test("model retryAfter releases the worker and startup throttle settings cannot 
     const { threadId } = await f.thread();
     await f.message(threadId, "review");
     await f.done(threadId);
-    await f.client.distillThread(threadId);
-    const job = (await f.client.listJobs()).find((j) => j.kind === "memory.distill")!;
+    queue.registerHandler("fixture.retry", async () => {
+      if (!firstPrompts.has("segment-1")) await runPrompt({ prompt: "segment-1" });
+      await runPrompt({ prompt: "segment-2" });
+    });
+    const submitted = queue.enqueue({ kind: "fixture.retry", dedupeKey: "retry" });
+    await queue.tick();
+    const job = queue.get(submitted.job.id)!;
     expect(job).toMatchObject({ status: "queued", attempts: 0 });
     expect(job.nextRunAt - job.updatedAt).toBe(60000);
     const { job: other } = queue.enqueue({ kind: "renewals.sync", dedupeKey: "fixture-other" });
@@ -739,7 +738,6 @@ test("model retryAfter releases the worker and startup throttle settings cannot 
     expect(queue.get(job.id)?.status).toBe("completed");
     expect(firstPrompts.size).toBeGreaterThan(1);
   } finally {
-    distillSpy.mockRestore();
     start.mockRestore();
     clock.mockRestore();
   }

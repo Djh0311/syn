@@ -1,3 +1,5 @@
+import type { KbArtifactCitationEvent, KbProactiveRecallEvent } from "../shared/contracts/kbRecall";
+import type { RecordProjectFactInput } from "../shared/contracts/projectFact";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import * as P from "../shared/protocol";
@@ -194,27 +196,6 @@ function firstBatchRemoteServices(
       available: true,
       source: "remote-service",
       tags: ["cloud-box", "simular-box", "instabox", "compute"],
-    });
-  }
-  const clipMachine = remoteServices?.clipHub?.machine?.trim();
-  if (clipMachine) {
-    const clipAvail = availFor(clipMachine);
-    entries.push({
-      id: "service:clip-hub",
-      invokeCapabilityId: "clip_hub_query",
-      presetArgs: { action: "list_recent" },
-      node: localNodeId,
-      machine: clipMachine,
-      kind: "remote_service",
-      moduleId: "machines",
-      title: "剪藏查询与运维（clip-hub）",
-      description:
-        `位于 ${clipMachine} 的剪藏查询与运维服务，支持 status/list_recent/search/failed 查询与 restart 重启服务。`,
-      mutating: true,
-      permission: "normal",
-      ...clipAvail,
-      source: "remote-service",
-      tags: ["clip-hub", clipMachine, "clips"],
     });
   }
   const radarMachine = remoteServices?.intelRadar?.machine?.trim();
@@ -799,6 +780,7 @@ function bindHandler<TArgs = Record<string, unknown>>(
       (spec &&
         (spec.moduleId !== resolveCapabilityModuleId(name) ||
           spec.permission !== "normal" ||
+          spec.id.startsWith("kb_recall_") ||
           spec.id === "kb_write" ||
           spec.id === "ops_backup_run" ||
           spec.id === "ops_service_action" ||
@@ -806,7 +788,6 @@ function bindHandler<TArgs = Record<string, unknown>>(
           spec.id === "cloud_compute_tasks" ||
           spec.id === "cloud_task_dispatch" ||
           spec.id === "cloud_task_finish" ||
-          spec.id === "clip_hub_query" ||
           spec.id === "intel_radar_query" ||
           spec.id === "get_distill_digest" ||
           spec.id === "resolve_distill_item" ||
@@ -862,10 +843,15 @@ bindHandler<P.G4CallRequest>("g4_call", ({ client }, args) => client.g4Call(args
 bindHandler<P.CloudComputeTasksQuery>("cloud_compute_tasks", ({ client }, args) => client.cloudComputeTasks(args));
 bindHandler<P.CloudTaskDispatchRequest>("cloud_task_dispatch", ({ client }, args) => client.cloudTaskDispatch(args));
 bindHandler<P.CloudTaskFinishRequest>("cloud_task_finish", ({ client }, args) => client.cloudTaskFinish(args));
-bindHandler<P.ClipHubQueryRequest>("clip_hub_query", ({ client }, args) => client.clipHubQuery(args));
 bindHandler<P.IntelRadarQueryRequest>("intel_radar_query", ({ client }, args) => client.intelRadarQuery(args));
 bindHandler("doctor", ({ client }) => client.doctor());
 bindHandler("get_startup_context", async ({ client }) => (await client.getMemoryState()).startupContext);
+bindHandler("kb_recall_status", ({ client }) => client.getKbRecallStatus());
+bindHandler<Omit<KbProactiveRecallEvent, "at">>("kb_recall_proactive", ({ client }, input) =>
+  client.recordKbProactiveRecall(input));
+bindHandler<Omit<KbArtifactCitationEvent, "at">>("kb_recall_cite", ({ client }, input) =>
+  client.recordKbArtifactCitation(input));
+bindHandler("propose_ai_idea", ({ client }, input) => client.proposeAiIdea(input));
 bindHandler<{ query: string }>("kb_search", ({ client }, { query }) => client.searchKb(query));
 bindHandler<{ path: string }>("kb_read", ({ client }, { path }) => client.readDoc(path));
 bindHandler<{ relPath: string; content: string; summary?: string; expectedFileHash?: string }>(
@@ -890,6 +876,7 @@ bindHandler<P.ResolveDistillItemRequest & { itemId: string }>(
 );
 bindHandler<z.infer<typeof P.MorningUndoRequest>>("undo_morning_change", ({ client }, q) => client.undoMorningChange(q));
 bindHandler<z.infer<typeof P.MorningDecideRequest>>("decide_morning_item", ({ client }, q) => client.decideMorningItem(q));
+bindHandler<RecordProjectFactInput>("record_project_fact", ({ client }, input) => client.recordProjectFact(input));
 bindHandler("list_overview_items", ({ client }) => client.getOverview());
 bindHandler("refresh_overview", ({ client }) => client.refreshOverview());
 bindHandler<{ threadId: string }>("distill_thread", ({ client }, { threadId }) => client.distillThread(threadId));

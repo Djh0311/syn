@@ -1,43 +1,24 @@
+import { applyProjectFacts, clearedByFact, listProjectFacts } from "./projectFactStore";
 import { z } from "zod";
 import * as P from "../../shared/protocol";
 import { defaultDataDir } from "../config";
 import { httpError } from "../db";
 import { resolveUserEnvConfig } from "../userEnvConfig";
 import {
-  DEFAULT_DEFER_SNOOZE_MS,
-  MORNING_DECISIONS_LEDGER_REL,
-  type ProjectWorkspaceResolver,
-  buildDeferredLedgerEdit,
-  buildDeferredLedgerRemovalEdit,
-  buildLedgerEdit,
-  buildOverviewClauseEdit,
-  canonicalDecisionText,
-  cleanDecisionClause,
-  deferredNoteToRuntimeReceipt,
-  detectArtifactMutation,
-  executeRevokeDecision,
-  findCompanionDecisionContext,
-  findDecisionBulletIndex,
-  guardDecisionFiles,
-  localDay,
-  locateOverviewMatch,
-  oneLineDecisionText,
-  readMorningDecisionsLedgerDoc,
-  removeBulletFromLines,
-  resolveDecisionMeta,
-  resolveReportDecisionReceipts,
-  splitAwaiting,
+  DEFAULT_DEFER_SNOOZE_MS, MORNING_DECISIONS_LEDGER_REL, type ProjectWorkspaceResolver,
+  buildDeferredLedgerEdit, buildDeferredLedgerRemovalEdit, buildLedgerEdit, buildOverviewClauseEdit,
+  canonicalDecisionText, cleanDecisionClause, deferredNoteToRuntimeReceipt, detectArtifactMutation,
+  executeRevokeDecision, findCompanionDecisionContext, findDecisionBulletIndex, guardDecisionFiles,
+  localDay, locateOverviewMatch, oneLineDecisionText, readMorningDecisionsLedgerDoc,
+  removeBulletFromLines, resolveDecisionMeta, resolveReportDecisionReceipts, splitAwaiting,
 } from "./decisionCoordinator";
-import { materialReceipt } from "./distiller";
+import { applyMorningDecisionToEvolution, isEvoRetireStageOverride } from "../evolution/reworkEvolution";
+import { materialReceipt } from "./distillReceiptParser";
 import { LedgerStore } from "./ledger";
 import { DEPRECATED_LEDGER_MESSAGE, MarkdownStore, diff, hashContent } from "./markdownStore";
 import { isProtectedRuleDocPath } from "./markdownStorePaths";
 import { matchProjectCardPath } from "./morningWindowHelpers";
-import {
-  PROJECT_CARD_DECISIONS_HEADING_RE,
-  findReceiptForOverviewItem,
-  parseOverviewAwaitingSlots,
-} from "./overviewDecisions";
+import { PROJECT_CARD_DECISIONS_HEADING_RE, findReceiptForOverviewItem, parseOverviewAwaitingSlots } from "./overviewDecisions";
 
 /** Soft length target for five-section project cards (advisory only; never blocks or falls back writes). */
 export const PROJECT_CARD_SOFT_TARGET_CHARS = 1500;
@@ -605,7 +586,8 @@ export class MorningService {
         try {
           const parsed = P.MorningCompanion.safeParse(JSON.parse(rawCompanion));
           if (parsed.success) {
-            companion = parsed.data;
+            companion = this.store.snapshotDataDir && (!requestDate || requestDate === today)
+              ? applyProjectFacts(this.store.snapshotDataDir, parsed.data) : parsed.data;
           } else {
             console.warn("晨报伴生 JSON 校验失败，已忽略:", companionRelPath, parsed.error.message);
           }
@@ -694,7 +676,9 @@ export class MorningService {
             const cardPaths = docs(this.store, (p) => category(p) === "key_decision").map((d) => d.relPath);
             const cardCache = new Map<string, string | null>();
             const out: P.MorningDecisionItem[] = [];
+            const facts = this.store.snapshotDataDir ? listProjectFacts(this.store.snapshotDataDir) : [];
             for (const entry of resolved.entries) {
+              if (clearedByFact(facts, entry.ledgerItem.projectId, [entry.decisionId, entry.ledgerItem.itemId], entry.ledgerItem.updatedAt)) continue;
               if (entry.acceptance) continue;
               const matched = rowById.get(entry.decisionId);
               if (matched) {
@@ -846,7 +830,16 @@ export class MorningService {
         throw httpError(409, "回执或版本已变化，请刷新后查看原决定");
       }
     }
-    if (meta.idempotentHit) return meta.idempotentHit;
+    const isEvoRetireStage =
+      Boolean(meta.idempotentHit) &&
+      isEvoRetireStageOverride(
+        meta.decisionId,
+        oneLineDecisionText(input.decision),
+        meta.idempotentHit?.decisionReceipt?.decisionText,
+        meta.effectiveResolution ?? input.resolution,
+        input.intent === "rework",
+      );
+    if (meta.idempotentHit && !isEvoRetireStage) return meta.idempotentHit;
     if (meta.effectiveKind === "revoke") return executeRevokeDecision(this.store, meta, input);
 
     const { decisionId, targetDecisionId, nowIso, day, allReceipts, matchedCompanion, effectiveKind, isAuthorizeOnce } = meta;
@@ -873,11 +866,8 @@ export class MorningService {
     const resolvedProjectName =
       meta.projectName ?? overviewMatch?.item.projectName ?? meta.existingDirect?.projectName ?? "未归类项目";
     const itemTitle = oneLineDecisionText(
-      meta.subQuestionClause ??
-        overviewMatch?.item.text ??
-        matchedCompanion?.title ??
-        meta.existingDirect?.subQuestionClause ??
-        resolvedProjectName,
+      meta.subQuestionClause ?? overviewMatch?.item.text ?? matchedCompanion?.title ??
+        meta.existingDirect?.subQuestionClause ?? resolvedProjectName,
     );
     const verbatim = oneLineDecisionText(input.userVerbatim?.trim() || input.decision);
     const reasonPart = input.reason?.trim() ? `（理由：${oneLineDecisionText(input.reason)}）` : "";
@@ -1106,10 +1096,7 @@ export class MorningService {
     const effectiveCoveredIds =
       meta.coveredSubQuestionIds?.length ? meta.coveredSubQuestionIds : prevReceipt?.coveredSubQuestionIds;
 
-    const persistedResolution =
-      meta.effectiveResolution === "confirmed" || meta.effectiveResolution === "rejected"
-        ? meta.effectiveResolution
-        : undefined;
+    const persistedResolution = meta.effectiveResolution === "deferred" ? undefined : meta.effectiveResolution;
     const sourceTextSnapshot = oneLineDecisionText(
       meta.subQuestionClause ?? overviewMatch?.item.text ?? matchedCompanion?.title ?? prevReceipt?.sourceText ?? "",
     );
@@ -1168,16 +1155,23 @@ export class MorningService {
 
     const removeDeferredIds = [decisionId, targetDecisionId, ...(meta.overviewDecisionId && !meta.subQuestionClause ? [meta.overviewDecisionId] : [])];
     const ledgerWrite = buildLedgerEdit(this.store, allReceipts, receiptDecisionId, nextReceipt, nowIso, removeDeferredIds, {
-      isAmend: effectiveKind === "amend",
-      isNewInstance: Boolean(meta.isNewInstance),
+      isAmend: effectiveKind === "amend" || isEvoRetireStage, isNewInstance: Boolean(meta.isNewInstance),
     });
     files.push(ledgerWrite.edit);
     const deferredRemoval = buildDeferredLedgerRemovalEdit(this.store, removeDeferredIds, nowIso);
     if (deferredRemoval) files.push(deferredRemoval);
     guardDecisionFiles(files);
-    const change = this.store.applyBatchChanges(files, {
-      by: "user",
-      summary: `晨间拍板 ${itemTitle} → ${oneLineDecisionText(input.decision)}`,
+    const persist = () => this.store.applyBatchChanges(files, {
+      by: "user", summary: `晨间拍板 ${itemTitle} → ${nextReceipt.decisionText}`,
+    });
+    const change = applyMorningDecisionToEvolution({
+      dir: this.store.snapshotDataDir, decisionId, receiptDecisionId, decisionText: nextReceipt.decisionText,
+      itemTitle, verbatim, nowIso, resolution: meta.effectiveResolution ?? input.resolution,
+      isRework: initIntent === "rework" || effectiveKind === "reject_artifact" || meta.effectiveResolution === "rejected" || input.resolution === "rejected",
+      isCleanAccept: effectiveKind === "accept_artifact" || initIntent === "record",
+      isAuthorizeOnce, effectiveResolution: meta.effectiveResolution, callerCanAuthorize: opts?.callerCanAuthorize,
+      sourceThreadId: meta.sourceThreadId, sourceItemId: meta.sourceItemId, artifactVersion: meta.artifactVersion,
+      projectId: matchedCompanion?.locator.projectId, projectName: resolvedProjectName, persist,
     });
     return {
       decisionId: receiptDecisionId,

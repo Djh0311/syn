@@ -28,7 +28,6 @@ import {
   resolveKbWriteMode,
 } from "./config";
 import { refreshKbSyncStatus } from "./memory/kbGitSync";
-import { inspectMigrationDiagnostics } from "../adapters/external-bridges/lennyMigrationBridge";
 import { SYN_WSL_BRIDGE_TASK_NAME } from "../adapters/external-bridges/winWslPaths";
 import { SingleflightSwrCache } from "../infra/singleflight";
 import { resolveMainBundleFile } from "./nodeRuntime";
@@ -57,16 +56,6 @@ const bridgeInspectCache = new SingleflightSwrCache<
   swr: true,
   maxEntries: 8,
   onError: logDoctorCacheError("bridgeInspectCache"),
-});
-const migrationDiagCache = new SingleflightSwrCache<
-  string,
-  Awaited<ReturnType<typeof inspectMigrationDiagnostics>>
->({
-  ttlMs: 30_000,
-  staleTtlMs: DOCTOR_CACHE_STALE_TTL_MS,
-  swr: true,
-  maxEntries: 16,
-  onError: logDoctorCacheError("migrationDiagCache"),
 });
 const installedEntriesCache = new SingleflightSwrCache<
   string,
@@ -132,7 +121,6 @@ async function inspectWindowsBridgeAsync(): Promise<Pick<ReturnType<typeof inspe
 export function clearDoctorCaches(): void {
   remoteProbeCache.clear();
   bridgeInspectCache.clear();
-  migrationDiagCache.clear();
   installedEntriesCache.clear();
   pureLaborSandboxCache.clear();
   dbSchemaOkCache.clear();
@@ -376,7 +364,6 @@ export async function runDoctorChecks(d: DoctorDeps): Promise<P.DoctorReport> {
       statSignature(path.join(dataRoot, "renewal-ownership.json")),
       statSignature(path.join(dataRoot, "agy-native-refresh.json")),
       statSignature(path.join(dataRoot, "gateway", "active-versions.json")),
-      statSignature(path.join(dataRoot, "modules", "migrations", "v025-receipts.json")),
       statSignature(path.join(dataRoot, "logs", "crashes.log")),
       statSignature(path.join(dataRoot, "versions", "state.json")),
       d.entriesFile ? statSignature(d.entriesFile) : "noentries",
@@ -946,79 +933,10 @@ async function runDoctorChecksUncached(d: DoctorDeps): Promise<P.DoctorReport> {
       !fatalKbSettingsIssue,
     );
   }
-  const resolvedHome = path.resolve(d.home ?? process.env.HOME ?? os.homedir());
-  const resolvedLennyRoot = path.resolve(
-    d.lennyDir ?? process.env.LENNY_HOME ?? path.join(resolvedHome, ".local/share/lenny"),
-  );
-  const resolvedBackupRoot = path.resolve(
-    d.backupRoot ?? path.join(d.dataDir, "modules", "migrations", "backups"),
-  );
-  await yieldDoctorLoop();
-  const migKey = [
-    resolvedHome,
-    resolvedLennyRoot,
-    path.resolve(d.dataDir),
-    resolvedBackupRoot,
-    statSignature(path.join(d.dataDir, "modules", "migrations", "v025-receipts.json")),
-    statSignature(path.join(resolvedLennyRoot, "scripts", "account_strategy.py")),
-    statSignature(path.join(resolvedLennyRoot, "scripts", "start_agy.py")),
-    statSignature(path.join(resolvedLennyRoot, "adapters", "agy", "magpie_accounts.py")),
-    statSignature(path.join(resolvedLennyRoot, "adapters", "agy", "agy_account_router.py")),
-    statSignature(path.join(resolvedLennyRoot, "adapters", "agy", "acp_bridge.py")),
-    statSignature(path.join(resolvedLennyRoot, "bin", "lenny-pi-acp")),
-    statSignature(path.join(resolvedLennyRoot, "adapters", "pi", "lenny-magpie.mjs")),
-    statSignature(resolvedLennyRoot),
-  ].join("\0");
-  const migrationsDiag = isFast && !isForce
-    ? await migrationDiagCache.getOrLoad(migKey, () =>
-        inspectMigrationDiagnostics({
-          home: resolvedHome,
-          lennyRoot: resolvedLennyRoot,
-          dataDir: path.resolve(d.dataDir),
-          backupRoot: resolvedBackupRoot,
-          platform: process.platform,
-        }),
-      )
-    : await inspectMigrationDiagnostics({
-        home: resolvedHome,
-        lennyRoot: resolvedLennyRoot,
-        dataDir: path.resolve(d.dataDir),
-        backupRoot: resolvedBackupRoot,
-        platform: process.platform,
-      });
-  if (
-    migrationsDiag.interrupted ||
-    migrationsDiag.items.some((item) => item.state !== "not-applicable") ||
-    Boolean(d.lennyDir || process.env.LENNY_HOME || fs.existsSync(resolvedLennyRoot))
-  ) {
-    const hasHardIssue = migrationsDiag.interrupted;
-    const hasAttention =
-      migrationsDiag.interrupted ||
-      migrationsDiag.items.some((item) => item.state === "drifted" || item.state === "blocked");
-    const hasPending = migrationsDiag.items.some((item) => item.state === "pending");
-    const migStatus: P.DoctorCheckStatus = hasHardIssue ? "fail" : hasAttention || hasPending ? "warn" : "ok";
-    const migParts = [
-      ...(migrationsDiag.interrupted && migrationsDiag.interruptedReason
-        ? [`中断未收口：${migrationsDiag.interruptedReason}`]
-        : []),
-      ...migrationsDiag.items.map((item) => `#${item.id} ${item.name}=${item.state}（${item.reason}）`),
-    ];
-    const shellQuote = (value: string) => JSON.stringify(value);
-    const migSuggestion = migrationsDiag.receiptCorrupt
-      ? `迁移回执已损坏。请执行：syn migrate reconcile --from-backups --lenny-home ${shellQuote(resolvedLennyRoot)} --backup-root ${shellQuote(resolvedBackupRoot)} --data-dir ${shellQuote(path.resolve(d.dataDir))}（原回执将隔离为 .corrupt-<ts>，再从备份重建）`
-      : migrationsDiag.interrupted
-      ? `请执行：syn migrate reconcile --lenny-home ${shellQuote(resolvedLennyRoot)} --backup-root ${shellQuote(resolvedBackupRoot)} --data-dir ${shellQuote(path.resolve(d.dataDir))}（核对摘要并逆序回退）`
-      : hasAttention
-        ? "请暂停发布窗口迁移，并核查漂移或受阻的 Lenny 启动器/策略文件；确认真实状态后再决定是否 reconcile 或重新 apply，切勿强行覆盖"
-        : hasPending
-          ? "待在 v0.2.5 发布窗口按 #1→#2→#3 顺序执行迁移"
-          : undefined;
-    add("c4_migrations", "C4 迁移注册表", "integrity", migStatus, migParts.join("；"), migSuggestion);
-  }
   const degraded=d.modules?.filter(m=>m.status==="degraded") ?? [];
   if(degraded.length) add("module_health","内核模块","readiness","warn",degraded.map(m=>m.name+" · "+m.degradedReason).join("、"));
   const overall = checks.some(c => c.status === "fail") ? "fail" : checks.some(c => c.status === "warn") ? "warn" : "ok";
-  const report = { modules:d.modules, kbSyncStatus, migrations: migrationsDiag, overall, ok: overall !== "fail", alive: kernel.alive, ready: overall !== "fail" && !checks.some(c => c.ready === false), checkedAt: new Date().toISOString(),
+  const report = { modules:d.modules, kbSyncStatus, overall, ok: overall !== "fail", alive: kernel.alive, ready: overall !== "fail" && !checks.some(c => c.ready === false), checkedAt: new Date().toISOString(),
     machine, version, summary: { ok:"自检通过",warn:"有项目需要留意",fail:"有项目无法正常工作" }[overall], checks };
   await yieldDoctorLoop();
   return P.DoctorReport.parse(JSON.parse(JSON.stringify(report, (_,v) => typeof v === "string" ? redactSecrets(v) : v)));

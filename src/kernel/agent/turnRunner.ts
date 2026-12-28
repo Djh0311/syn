@@ -69,7 +69,7 @@ import {
 } from "./sessionLifecycle";
 import { createInitialTurnState, transitionTurnState } from "./turnStateMachine";
 import { processQuestionToolUpdate, reconcileQuestionOnTurnFinalize } from "./agyQuestionExtractor";
-import { buildIsolatedProjectToolsOpeningPrefix, openingContext } from "./openingContext";
+import { buildIsolatedProjectToolsOpeningPrefix, isFirstThreadTurn, openingContext } from "./openingContext";
 import { createOpeningDocsTurnTracker, notifyOpeningDocsTurnActivity, registerOpeningDocsActivityHook } from "./openingDocsState";
 import { assertOfficialSelectionStable, captureOfficialAccounts } from "./officialAccounts";
 import { isDuplicateDevinSubagentUsageUpdate } from "./nativeAcpAuth";
@@ -447,23 +447,15 @@ export async function runInternalCompact(
   const beforeUsed = rawBeforeUsed ?? estimateTranscriptUsed(host, id);
   const measured = (r: InternalResult) => rawBeforeUsed != null && r.used != null && r.used < rawBeforeUsed;
   invalidateContextUsage(host, id, "compacted");
-  let result = await runInternalTurn(host, id, "/compact", timeoutMs);
-  const compactConfirmed = Boolean(result.compacted);
-  if (!result.error && result.stopReason === "end_turn" && !measured(result)) {
-    const confirm = await runInternalTurn(host, id, "Reply only OK. No tools.", Math.min(timeoutMs, 60_000));
-    result = {
-      ...confirm,
-      compacted: compactConfirmed || Boolean(confirm.compacted),
-      used: confirm.used ?? result.used,
-      size: confirm.size ?? result.size,
-    };
-  }
+  const result = await runInternalTurn(host, id, "/compact", timeoutMs);
   const afterUsed = result.used ?? undefined;
   const usageSize = result.size ?? host.db.thread(id).usageSize ?? undefined;
   if (afterUsed != null) recordMeasuredContextUsage(host, id, { used: afterUsed, size: result.size ?? null, modelId: host.sessions?.get?.(id)?.model });
-  const ok = !result.error && result.stopReason === "end_turn" && (result.compacted === true || measured(result));
+  const turnCompleted = !result.error && result.stopReason === "end_turn";
+  const ok = turnCompleted && (result.compacted === true || measured(result));
   return {
     ok,
+    turnCompleted,
     supported: true,
     ...(!ok ? { suggestion: "handoff" as const } : {}),
     beforeUsed,
@@ -897,9 +889,14 @@ async function runTurnPrompt(
     if (!internal && command === "compact") invalidateContextUsage(host, id, "compacted");
   }
   const isolated = s.rpc instanceof PureLaborSession;
+  const isFirstTurn = !isolated && !internal && !agentCommand && isFirstThreadTurn(host, id);
+  const userPrompt = opts.rawText ?? text;
+  const automated = opts.creationSource === "schedule" || opts.creationSource === "bot" || opts.creationSource === "room";
+  const recallPrompt = isFirstTurn && !automated && !opts.resume && !/^\s*\//.test(userPrompt) && !isHarnessRestrictedCreatedBy(opts.createdBy)
+    ? userPrompt : undefined;
   const { context, switchBootstrap, startup, openingSent, harnessOpening, prefixParts } = isolated
     ? { openingSent: { whoami: false, agentsMd: false }, prefixParts: buildIsolatedProjectToolsOpeningPrefix(host, thread, s.rpc, Boolean(agentCommand || internal)) }
-    : await openingContext(host, thread, entry, Boolean(agentCommand || internal));
+    : await openingContext(host, thread, entry, Boolean(agentCommand || internal), recallPrompt, isFirstTurn);
   const openingTracker = createOpeningDocsTurnTracker(host, id, openingSent);
   const hasObservedTurnActivity = () =>
     Boolean(s.turn && (s.turn.hasActivity || s.turn.tools.size > 0 || assistantHasContent(s.turn.assistant)));

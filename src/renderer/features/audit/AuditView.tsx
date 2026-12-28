@@ -157,7 +157,6 @@ const actionNames: Record<string, string> = {
   cloud_compute_tasks: "查询云任务账本",
   cloud_task_dispatch: "派发云任务",
   cloud_task_finish: "收尾云任务",
-  clip_hub_query: "查询剪藏服务",
   intel_radar_query: "查询情报雷达",
   gateway_quota_refresh: "刷新订阅额度",
   gateway_account_preferred: "设置首选账号",

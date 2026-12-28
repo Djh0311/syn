@@ -43,6 +43,24 @@ function buildOmittedHistoryDigest(
   return `${prefix}${parts.join(" | ")}${suffix}`;
 }
 
+// A new seat has no session history. Keep the original questions verbatim,
+// even when long answers would push them out of the compact history.
+export function buildSeatHistory(messages: readonly RoomMessage[]): string {
+  const questions = messages.filter(m => m.kind === "user");
+  if (!questions.length) return buildLightweightHistoryContext(messages);
+  const lines: string[] = [];
+  let remaining = ROOM_MENTION_CONTEXT_BUDGET_CHARS;
+  for (let i = questions.length - 1; i >= 0; i--) {
+    const line = `[用户原话] ${questions[i].content}`;
+    // The newest question can itself reach the 32k input limit.
+    if (lines.length && line.length + 1 > remaining) break;
+    lines.push(line);
+    remaining -= line.length + 1;
+  }
+  const other = buildLightweightHistoryContext(messages.filter(m => m.kind !== "user"), remaining);
+  return [...lines.reverse(), other].filter(Boolean).join("\n");
+}
+
 export function buildLightweightHistoryContext(
   messages: readonly RoomMessage[],
   charBudget = ROOM_MENTION_CONTEXT_BUDGET_CHARS,
@@ -525,4 +543,13 @@ export function resolveRoundRetryTargets(params: {
   }
   if (!targets.length) throw httpError(409, "没有可重试的失败成员");
   return { question, kind, targets };
+}
+
+// A failed operation rejects its own caller, but must not poison later writes.
+export function serializeRoomTask<T>(queues: Map<string, Promise<void>>, key: string, run: () => T | Promise<T>) {
+  const next = (queues.get(key) ?? Promise.resolve()).then(run);
+  const release = () => { if (queues.get(key) === tail) queues.delete(key); };
+  const tail = next.then(release, release);
+  queues.set(key, tail);
+  return next;
 }

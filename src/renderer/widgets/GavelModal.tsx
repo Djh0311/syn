@@ -67,8 +67,7 @@ export function GavelCard({nodeId, label, ticket, now}: {
     setBusy(confirm ? "confirm" : "reject");
     try {
       if (confirm) {
-        const confirmed = await confirmGavelTicketWithReceipt(nodeId, ticket.id);
-        if (confirmed?.execution) focusGavel(nodeId, confirmed.id);
+        await confirmGavelTicketWithReceipt(nodeId, ticket.id);
       } else {
         await rejectGavelTicket(nodeId, ticket.id);
       }
@@ -106,7 +105,7 @@ export function GavelCard({nodeId, label, ticket, now}: {
 function GavelReceiptCard({ ticket, onClose }: { ticket: GavelTicket; onClose: () => void }) {
   const execution = ticket.execution;
   if (!execution) return null;
-  const title = execution.status === "succeeded" ? "已自动执行成功"
+  const title = execution.status === "running" ? "后台执行中，可继续处理其他事项" : execution.status === "succeeded" ? "已自动执行成功"
     : execution.status === "failed" ? "自动执行失败" : "旧版确认单已确认";
   return <Card data-testid="gavel-execution-receipt" className="space-y-3 p-4 text-sm">
     <h3 className={execution.status === "failed" ? "font-medium text-destructive" : "font-medium"}>{title}</h3>
@@ -153,6 +152,10 @@ export function GavelModal() {
     const next = queue.find(({node, ticket}) => awaitingGavel(node.config.nodeId, ticket.id)) ?? queue.at(0);
     return next ? <div className="fixed bottom-4 right-4 z-[60]"><Btn variant="solid" title="有操作在等你点头，点开查看并决定" onClick={() => focusGavel(next.node.config.nodeId,next.ticket.id)}>{queue.length} 项待你确认</Btn></div> : null;
   }
+  if (receipt?.execution?.startedAt || receipt?.execution?.status === "running") return <aside role="status" className="fixed bottom-4 right-4 z-[60] max-w-sm">
+    <GavelReceiptCard ticket={receipt} onClose={close} />
+    {queue[0] && <Btn variant="solid" onClick={() => focusGavel(queue[0]!.node.config.nodeId, queue[0]!.ticket.id)}>处理下一项</Btn>}
+  </aside>;
   if (receipt?.execution) return <Modal open title="操作执行回执" onClose={close}>
     <GavelReceiptCard ticket={receipt} onClose={close} />
   </Modal>;

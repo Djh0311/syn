@@ -104,7 +104,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       }
     }
   }
-  if (section === "settings" && id === "unified-config" && !sub) {
+  if (section === "settings" && id === "unified-config" && (!sub || action === "cli-adapters")) {
     return handleUnifiedConfigRoute(ctx, req);
   }
   if (section === "mcp" && id === "gateway") {

@@ -1,4 +1,4 @@
-import { persistQueue } from "./agent/queueJournal";
+import { waitForBotDelivery, deliverAfterMaintenance } from "./bots/botMessageDelivery";
 import fs from "node:fs";
 import path from "node:path";
 import { BotBindings, type BotBindingMeta } from "./bots/bindings";
@@ -41,7 +41,9 @@ import {
   runIdleSweepCycle,
   settleBotPrimaryThread,
   updateBotRecordInStore,
-  upgradeLegacyBotDefaults,
+  readBotMaintenanceConfig,
+  performBotCompact,
+  type BotCompactResult,
 } from "./bots/botMaintenance";
 import { BotMemoryStore } from "./bots/botMemoryStore";
 import { BotSubchannelService } from "./bots/botSubchannel";
@@ -109,7 +111,7 @@ export interface BotManagerDeps {
   initializeThreadOpeningDocs?(threadId: string, openingDocs?: OpeningDocsSelection): void;
   runNativeCompact(
     threadId: string,
-  ): Promise<{ ok: boolean; beforeUsed?: number | null; afterUsed?: number | null; usageSize?: number | null; errorCode?: string | number }>;
+  ): Promise<BotCompactResult>;
   summarizeHandoff?(threadId: string, prompt: string): Promise<string | null>;
   hasRuntimeCompactCommand?(threadId: string): boolean;
   botMemory?: BotMemoryStoreApi;
@@ -156,13 +158,13 @@ export class BotManager {
   private bindings: BotBindings;
   private threadLocks = new Map<string, Promise<void>>();
   private botStateLocks = new Map<string, Promise<void>>();
+  private resets = new Map<string, { old?: string | null; task: Promise<BotRecord> }>();
   private queues = new Map<string, MaintenanceQueue>();
   private idleTimer: ReturnType<typeof setInterval> | null = null;
   private idleSweepInFlight: Promise<void> | null = null;
   private idleCanWrite: () => boolean = () => true;
   private readonly idleCheckIntervalMs: number;
   private readonly idleThresholdMs: number;
-  private readonly idleTokenThreshold: number;
   private readonly nowFn: () => number;
   private readonly subchannelService: BotSubchannelService;
   private readonly inFlightSends = new Map<string, Promise<SendBotMessageResponse>>();
@@ -181,7 +183,6 @@ export class BotManager {
     this.bindings = new BotBindings(this.root);
     this.idleCheckIntervalMs = options.idleCheckIntervalMs ?? 60_000;
     this.idleThresholdMs = options.idleThresholdMs ?? DEFAULT_IDLE_ROLLOVER_THRESHOLD_MS;
-    this.idleTokenThreshold = options.idleTokenThreshold ?? DEFAULT_IDLE_TOKEN_THRESHOLD;
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.memoryStore =
       options.botMemoryStore ??
@@ -283,8 +284,6 @@ export class BotManager {
       publish,
     });
     reconcileLegacyBotThreads(this.db, this, this.bus, { isThreadBusy: (tid) => this.deps.isThreadBusy(tid), publish, hydrateThread: this.deps.hydrateThread });
-    const bindings = this.bindings.read();
-    upgradeLegacyBotDefaults(this.db, this.bus, (bot) => this.hydrate(bot, bindings), publish);
   }
 
   list() {
@@ -519,6 +518,11 @@ export class BotManager {
     const checkWrite = canWrite ?? this.idleCanWrite;
     if (!checkWrite()) return;
     if (this.idleSweepInFlight) return this.idleSweepInFlight;
+    const dir = path.dirname(this.root);
+    const config = readBotMaintenanceConfig(dir);
+    // 即便旧配置存在也不允许摘要覆盖人工事实。
+    if (config.autoSummaryOverwriteMemory) console.warn("[BotManager] 已忽略过时的自动摘要写入设置");
+    if (!config.idleRolloverEnabled) return;
     const task = runIdleSweepCycle({
       canWrite: checkWrite,
       listBots: () => this.list(),
@@ -533,9 +537,20 @@ export class BotManager {
       isThreadBusy: (id) => this.deps.isThreadBusy(id),
       nowFn: this.nowFn,
       idleThresholdMs: this.idleThresholdMs,
-      idleTokenThreshold: this.idleTokenThreshold,
+      highWaterRatio: config.highWaterRolloverRatio,
       serialThread: (tid, fn) => this.serialThread(tid, fn),
-      rollover: (bot, thread, opts) => this.rollover(bot, thread, opts),
+      rollover: async (bot, thread, opts) => {
+        const entry = this.deps.getEntry(bot.entryId);
+        if (!entry || !automationAllowed(entry, dir) || bot.nativeCompactCount >= bot.maxNativeCompacts ||
+          !(entry.capabilities.nativeCompact || this.deps.hasRuntimeCompactCommand?.(thread.threadId))) return;
+        this.patch(bot.botId, { status: "maintaining" });
+        const high = await performBotCompact({
+          dir, bot, thread, getEntry: (id) => this.deps.getEntry(id),
+          runNativeCompact: (id) => this.deps.runNativeCompact(id),
+          patchBot: (id, patch) => { if (opts.canWrite()) this.patch(id, patch); },
+        });
+        if (high && opts.canWrite()) await this.rollover(bot, thread, opts);
+      },
       patchBot: (id, values) => this.patch(id, values),
     }).finally(() => {
       if (this.idleSweepInFlight === task) this.idleSweepInFlight = null;
@@ -557,9 +572,9 @@ export class BotManager {
       throw httpError(409, "请等本轮结束后再新开对话");
     }
     const clearPrevious = opts?.clearPrevious !== false;
-    return this.serialBotState(botId, async () => {
+    const task = this.serialBotState(botId, async () => {
       const bot = this.get(botId);
-      if (bot.archived) throw httpError(409, `助手「${bot.name}」所属项目已归档，无法重置会话`);
+      if (bot.archived) throw httpError(409, "助手「" + bot.name + "」所属项目已归档，无法重置会话");
       if (bot.projectId) assertProjectRunnable(this.db, bot.projectId, undefined, "重置助手会话");
       if (isBusy(bot)) throw httpError(409, "请等本轮结束后再新开对话");
       const activeThread = bot.activeThreadId ? this.findThread(bot.activeThreadId) : undefined;
@@ -575,6 +590,12 @@ export class BotManager {
         lastError: null,
       });
     });
+    this.resets.set(botId, { old: precheck.activeThreadId, task });
+    try {
+      return await task;
+    } finally {
+      this.resets.delete(botId);
+    }
   }
 
   hasActiveWork() {
@@ -671,7 +692,7 @@ export class BotManager {
       turns,
       permission,
       openingDocs,
-      botMemory: this.deps.botMemory,
+      botMemory: this.deps.botMemory ?? this.memoryStore,
       findThread: (tid) => this.findThread(tid),
       resolveTargetProject: (b) => this.resolveTargetProject(b),
       getHydratedBot: (id) => this.get(id),
@@ -899,8 +920,14 @@ export class BotManager {
       const res = await existing;
       return { ...res, deduplicated: true };
     }
-    const task = this.sendMessageInner(id, req, trace).finally(() => {
+    const release = () => {
       if (this.inFlightSends.get(inFlightKey) === task) this.inFlightSends.delete(inFlightKey);
+    };
+    const task = this.sendMessageInner(id, req, trace).finally(() => {
+      // 排队回执返回后，重试同一个 requestId 仍复用原投递。
+      const receipt = this.queues.get(id)?.deliveries.get(req.requestId);
+      if (receipt) void receipt.then(release, release);
+      else release();
     });
     this.inFlightSends.set(inFlightKey, task);
     return task;
@@ -914,29 +941,36 @@ export class BotManager {
     this.assertEnabled(id);
     if (req.permissionMode && !this.deps.setThreadPermission)
       throw httpError(409, "当前后台不支持在发送时设置助手权限");
-    if (this.isMaintaining(id)) {
-      if (req.permissionMode) throw httpError(409, "维护期间不能修改助手权限，请等本轮结束后再发送");
-      const queue = this.queues.get(id);
-      if (queue && req.delivery !== "steer") {
-        this.checkExpectedThread(configured, req);
-        const deduplicated = queue.deliveries.has(req.requestId);
-        if (!deduplicated) {
-          const maintenance = { botId: id, requestId: req.requestId };
-          const dir = path.dirname(this.root);
-          persistQueue(dir, queue.thread.threadId, [{ req, runId: trace?.runId ?? req.requestId }], maintenance);
-          const delivery = this.serialThread(queue.thread.threadId, async () => {
-            await this.deliverOnThread(id, queue.thread.threadId, req, false, undefined, trace);
-            persistQueue(dir, queue.thread.threadId, [], maintenance);
-          });
-          queue.deliveries.set(req.requestId, delivery);
-        }
-        return { bot: configured, thread: queue.thread, runId: trace?.runId ?? req.requestId, queued: true, steered: false, deduplicated, activeThreadId: configured.activeThreadId ?? queue.thread.threadId };
-      }
-      await this.waitMaintenance(id);
-      if (this.isMaintaining(id)) throw httpError(409, "助手仍在维护，请稍后重试");
+    const reset = this.resets.get(id);
+    if (reset && (req.expectedThreadId === undefined || req.expectedThreadId === reset.old)) {
+      return waitForBotDelivery(async (begin) => {
+        await reset.task.catch((error) => {
+          throw httpError(503, "助手新开会话失败，消息未发送：" + String(error));
+        });
+        begin();
+        return this.sendMessageInner(id, { ...req, expectedThreadId: undefined }, trace);
+      });
     }
+    const queue = this.queues.get(id);
+    if (queue) {
+      const old = queue.thread.threadId;
+      if (req.expectedThreadId !== old) this.checkExpectedThread(configured, req);
+      return deliverAfterMaintenance({
+        id, req, trace, old, dir: path.dirname(this.root), deliveries: queue.deliveries,
+        latestBot: () => this.get(id),
+        getThread: (tid) => this.findThread(tid) ?? queue.thread,
+        onAsyncFailure: (error) => {
+          this.patch(id, { lastError: "助手维护期间消息投递失败：" + (error instanceof Error ? error.message : String(error)) });
+        },
+        serialThread: (tid, fn) => this.serialThread(tid, fn),
+        deliver: (tid, request) => this.deliverOnThread(id, tid, request, false, undefined, trace),
+      });
+    }
+    if (configured.status === "maintaining") throw httpError(503, "助手维护尚未结束，消息未发送，请稍后重试");
     const target = await this.resolveOrCreatePrimaryThread(id, req);
     if ("early" in target) return target.early;
+    // 同一个事件循环内，结算可能在解析目标会话期间才获得维护锁。
+    if (this.queues.has(id) && !target.appliedPermission) return this.sendMessageInner(id, req, trace);
     const createdWorktree = (target.thread as ThreadRecord & { worktree?: WorktreeMeta }).worktree;
     return this.serialThread(target.thread.threadId, () =>
       this.deliverOnThread(id, target.thread.threadId, req, target.appliedPermission, createdWorktree, trace),
@@ -1086,7 +1120,7 @@ export class BotManager {
           db: this.db,
           store: this.store,
           bus: this.bus,
-          botMemory: this.deps.botMemory,
+          botMemory: this.deps.botMemory ?? this.memoryStore,
           getTouchedFilesCount: this.deps.getTouchedFilesCount,
           findBot: (bid) => this.findBot(bid),
           findThread: (tid) => this.findThread(tid),
@@ -1100,6 +1134,7 @@ export class BotManager {
       return;
     }
     await settleBotPrimaryThread({
+      dir: path.dirname(this.root),
       thread,
       outcome,
       getBot: (bid) => this.get(bid),
@@ -1109,7 +1144,7 @@ export class BotManager {
         recordBotDoneEntry({
           db: this.db,
           store: this.store,
-          botMemory: this.deps.botMemory,
+          botMemory: this.deps.botMemory ?? this.memoryStore,
           getTouchedFilesCount: this.deps.getTouchedFilesCount,
           botId: bid,
           thread: th,
@@ -1145,30 +1180,9 @@ export class BotManager {
       handoffFile: this.handoff(bot.botId, thread.threadId),
       getEntry: (eid) => this.deps.getEntry(eid),
       summarizeHandoff: this.deps.summarizeHandoff,
-      botMemory: this.deps.botMemory,
+      dir: path.dirname(this.root),
       retireThread: (tid) => this.retireBotThread(tid),
       patchBot: (bid, vals) => this.patch(bid, vals),
-      ensureIdleDoneEntry: (bid, th) => {
-        try {
-          const recorded = this.deps.botMemory
-            ?.readDoneLog(bid, { limit: 20 })
-            .entries.some((e) => e.threadId === th.threadId);
-          if (!recorded) {
-            recordBotDoneEntry({
-              db: this.db,
-              store: this.store,
-              botMemory: this.deps.botMemory,
-              getTouchedFilesCount: this.deps.getTouchedFilesCount,
-              botId: bid,
-              thread: th,
-              outcome: "ok",
-              source: "bot",
-            });
-          }
-        } catch (error) {
-          console.warn(`[BotManager] idle done.md check failed for bot=${bid}:`, error);
-        }
-      },
       createNextThread: async (oldThreadId, turns) => {
         await this.serialBotState(bot.botId, async () => {
           await this.newThread(this.get(bot.botId), oldThreadId, turns);

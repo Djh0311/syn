@@ -351,6 +351,30 @@ export function mergeTranscriptByIdentityAndOrder(
     };
   }
 
+  // Predecessor pages have their own identities and cursor. Only the active
+  // thread participates in the server's totalItems and prefix digest.
+  const activeId = incoming.items[0]?.threadId;
+  if (cached && sameEpoch && activeId && cachedItems.length && cachedItems[0].threadId !== activeId) {
+    const start = cachedItems.findIndex(item => item.threadId === activeId);
+    if (start > 0 || (start < 0 && cached.totalItems === 0)) {
+      const boundary = start < 0 ? cachedItems.length : start;
+      const history = cachedItems.slice(0, boundary);
+      const active = mergeTranscriptByIdentityAndOrder({
+        ...cached, items: cachedItems.slice(boundary), oldestPageCursor: undefined, olderPrefixDigest: undefined,
+      }, incoming, mode);
+      if (!active.hasGap || active.preservedDetachedView) {
+        return {
+          ...active,
+          items: prepend(history, active.items),
+          oldestPageCursor: cached.oldestPageCursor,
+          olderPrefixDigest: undefined,
+          usedCachedPrefix: true,
+        };
+      }
+      return active;
+    }
+  }
+
   // If the server returned the full thread (hasMoreBefore === false), the incoming snapshot is authoritative
   // (live WS frames arriving during the request with seq > incoming.seq are replayed right after).
   if (!incoming.hasMoreBefore) {

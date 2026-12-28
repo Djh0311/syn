@@ -53,7 +53,7 @@ export const EMPTY_CATCH_FILE_CEILINGS = new Map([
   ["kernel/toolbox.ts", 1],
 ]);
 
-export const EMPTY_TRY_CATCH_BASELINE_TOTAL = 233;
+export const EMPTY_TRY_CATCH_BASELINE_TOTAL = 219;
 export const EMPTY_TRY_CATCH_FILE_CEILINGS = new Map([
   ["account-gateway/accountLogin.ts", 4],
   ["account-gateway/accountVault.ts", 3],
@@ -107,10 +107,8 @@ export const EMPTY_TRY_CATCH_FILE_CEILINGS = new Map([
   ["kernel/domains/gatewayDomain.ts", 1],
   ["kernel/domains/sessionsDomain.ts", 1],
   ["kernel/eventLoopYield.ts", 1],
-  ["kernel/evolution/briefService.ts", 4],
   ["kernel/fileLinkCrossResolve.ts", 2],
   ["kernel/filePreview.ts", 11],
-  ["kernel/friction/analyzer.ts", 2],
   ["kernel/gateway/ownGatewayBackend.ts", 3],
   ["kernel/gateway/selectorDiagnostic.ts", 5],
   ["kernel/htmlPreview.ts", 3],
@@ -123,8 +121,7 @@ export const EMPTY_TRY_CATCH_FILE_CEILINGS = new Map([
   ["kernel/memory/markdownStoreSync.ts", 2],
   ["kernel/moduleHost.ts", 1],
   ["kernel/modules/conversations.ts", 6],
-  ["kernel/modules/evolution.ts", 7],
-  ["kernel/modules/friction.ts", 3],
+  ["kernel/modules/evolution.ts", 3],
   ["kernel/modules/gavelSummaries.ts", 2],
   ["kernel/modules/governance.ts", 1],
   ["kernel/modules/machinesNodes.ts", 2],
@@ -141,7 +138,6 @@ export const EMPTY_TRY_CATCH_FILE_CEILINGS = new Map([
   ["kernel/ops/resticProbeParser.ts", 1],
   ["kernel/ops/scanParser.ts", 1],
   ["kernel/ops/schedulesTable.ts", 2],
-  ["kernel/ops/serviceActions.ts", 1],
   ["kernel/projectFileOps.ts", 2],
   ["kernel/projectFileSearch.ts", 1],
   ["kernel/server.ts", 3],
@@ -156,7 +152,7 @@ export const EMPTY_TRY_CATCH_FILE_CEILINGS = new Map([
 ]);
 
 // L4 (src/main/**, src/renderer/**, src/cli/**, src/mcp/**, src/bridge/**) exact measured baselines:
-export const L4_EMPTY_CATCH_BASELINE_TOTAL = 54;
+export const L4_EMPTY_CATCH_BASELINE_TOTAL = 50;
 export const L4_EMPTY_CATCH_FILE_CEILINGS = new Map([
   ["bridge/winWslBridge.ts", 1],
   ["main/browser/browserManager.ts", 5],
@@ -178,7 +174,6 @@ export const L4_EMPTY_CATCH_FILE_CEILINGS = new Map([
   ["renderer/store/roomsStore.ts", 1],
   ["renderer/store/uiMetaClient.ts", 2],
   ["renderer/telemetry/sentryRenderer.ts", 2],
-  ["renderer/telemetry/uxSensor.ts", 4],
   ["renderer/ui/MacTrafficLights.tsx", 1],
   ["renderer/widgets/AccountCard/oauthRelay.ts", 2],
   ["renderer/widgets/AgentAutoUpgradeCard.tsx", 1],
@@ -187,7 +182,7 @@ export const L4_EMPTY_CATCH_FILE_CEILINGS = new Map([
   ["renderer/widgets/ChatCore/TurnScrubber.tsx", 1],
 ]);
 
-export const L4_EMPTY_TRY_CATCH_BASELINE_TOTAL = 102;
+export const L4_EMPTY_TRY_CATCH_BASELINE_TOTAL = 100;
 export const L4_EMPTY_TRY_CATCH_FILE_CEILINGS = new Map([
   ["cli/synCli.ts", 1],
   ["main/bootShim.ts", 2],
@@ -231,7 +226,6 @@ export const L4_EMPTY_TRY_CATCH_FILE_CEILINGS = new Map([
   ["renderer/store/upgradeResume.ts", 4],
   ["renderer/store/viewThreadMemory.ts", 1],
   ["renderer/telemetry/sentryRenderer.ts", 1],
-  ["renderer/telemetry/telemetryState.ts", 2],
   ["renderer/ui/SplitPane.tsx", 2],
   ["renderer/ui/modals.tsx", 1],
   ["renderer/ui/usePersistedState.ts", 1],

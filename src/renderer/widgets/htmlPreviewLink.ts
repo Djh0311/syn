@@ -1,3 +1,4 @@
+import { preserveFileClickSelection } from "../store/messageFiles";
 import { toast } from "sonner";
 import { extOfPath, parseFileReference, type ResolvedCandidateResult } from "../../shared/fileLinkProtocol";
 import { RemoteHttpError } from "../../shared/remoteClient";
@@ -255,7 +256,7 @@ export function tryOpenResolvedHtmlMatch(opts: {
       kbRelPath: kbRel,
       fallbackOpenSource: () => {
         if (onOpenKbDoc) onOpenKbDoc(kbRel);
-        else if (projectId) openFilePreview({ nodeId: targetNodeId, projectId, threadId, relPath: kbRel, kbRelPath: kbRel });
+        else if (projectId) openFilePreview({ preserveMainSelection: preserveFileClickSelection(), nodeId: targetNodeId, projectId, threadId, relPath: kbRel, kbRelPath: kbRel });
       },
     });
     return true;
@@ -283,7 +284,7 @@ export function tryOpenResolvedHtmlMatch(opts: {
     projectId: targetProject,
     threadId: targetThread,
     relPath: match.relPath,
-    fallbackOpenSource: () => openFilePreview({ nodeId: targetNodeId, projectId: targetProject, threadId: targetThread ?? null, relPath: match.relPath }),
+    fallbackOpenSource: () => openFilePreview({ preserveMainSelection: preserveFileClickSelection(), nodeId: targetNodeId, projectId: targetProject, threadId: targetThread ?? null, relPath: match.relPath }),
   });
   return true;
 }
@@ -345,7 +346,7 @@ export async function openHtmlHrefCandidate(opts: {
           projectId: targetProject,
           threadId: targetThread,
           relPath: m.relPath,
-          fallbackOpenSource: () => openFilePreview({ nodeId: targetNodeId, projectId: targetProject, threadId: targetThread ?? null, relPath: m.relPath }),
+          fallbackOpenSource: () => openFilePreview({ preserveMainSelection: preserveFileClickSelection(), nodeId: targetNodeId, projectId: targetProject, threadId: targetThread ?? null, relPath: m.relPath }),
         });
       }
       if (first?.status === "outside") {
@@ -363,7 +364,7 @@ export async function openHtmlHrefCandidate(opts: {
         projectId,
         threadId,
         relPath: cleanRel,
-        fallbackOpenSource: () => openFilePreview({ nodeId, projectId, threadId: threadId ?? null, relPath: cleanRel }),
+        fallbackOpenSource: () => openFilePreview({ preserveMainSelection: preserveFileClickSelection(), nodeId, projectId, threadId: threadId ?? null, relPath: cleanRel }),
       });
     }
   }

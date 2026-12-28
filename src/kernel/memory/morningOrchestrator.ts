@@ -20,7 +20,9 @@ import type { EventBus } from "../eventBus";
 import { readSealedFeishuWebhook } from "../feishuEvents";
 import { openProjectFile } from "../filePreview";
 import { resolveArtifactWorkspaceRoots } from "./decisionHelpers";
+import { collectMondayEvolutionPromptLines, markMondayEvolutionProposalsDelivered } from "../evolution/reworkEvolution";
 import { auditSharedFactSyncForProjects } from "../harness/sharedFactSync";
+import { wrapUntrustedReferenceBlock } from "./kbRecallPolicy";
 import { sendFeishuText } from "../ops/feishuAlert";
 import { getPeerBridge } from "../peerBridge";
 import type { TranscriptStore } from "../transcriptStore";
@@ -1034,10 +1036,10 @@ export class MorningBriefingOrchestrator {
       missingSources.push({ sourceKind: "radar", label: "07:30 情报雷达", reason: "未检测到当日情报雷达文档" });
     }
     let clipsSummary = kbRadarClips.clipsSummary;
-    if (deps.readPersonalClipsDigest) {
+    if (deps.readPersonalClipsDigest && !kbRadarClips.clipProactiveDisabled) {
       try {
         const ext = await deps.readPersonalClipsDigest(day);
-        if (ext.ok && ext.summary.trim()) clipsSummary = ext.summary.trim();
+        if (ext.ok && ext.summary.trim()) clipsSummary = wrapUntrustedReferenceBlock("external-clips-digest", ext.summary.trim());
         else if (!ext.ok) missingSources.push({ sourceKind: "clips", label: "个人典藏与剪藏", reason: ext.reason || "个人剪藏暂不可用" });
       } catch (err) {
         missingSources.push({ sourceKind: "clips", label: "个人典藏与剪藏", reason: err instanceof Error ? err.message : String(err) });
@@ -1056,6 +1058,15 @@ export class MorningBriefingOrchestrator {
       if (!offlineNodeIds.has(nodeId)) risks.push(...collectMorningScheduleRisks(snapshot, nodeId, machineLabels.get(nodeId) ?? nodeId, day, nowMs));
     }
     const recurringIssues = extractRecurringIssuesFromKb(this.ctx.memory);
+    const readOnly = Boolean(deps.runMorningEditor && this.ctx.configDataDir && this.ctx.configDataDir !== this.ctx.dir);
+    let evolutionPrompt: ReturnType<typeof collectMondayEvolutionPromptLines> | undefined;
+    try {
+      evolutionPrompt = collectMondayEvolutionPromptLines(this.ctx.configDataDir ?? this.ctx.dir, { day, nowMs, readOnly });
+      for (const key of evolutionPrompt.deliveredIssueKeys) answeredIds.delete(`evo:${key}`);
+      recurringIssues.push(...evolutionPrompt.candidateLines, ...evolutionPrompt.pendingRetireLines);
+    } catch {
+      missingSources.push({ sourceKind: "ops", label: "自进化台账", reason: "返工候选与待重核条目读取失败" });
+    }
     const sharedFactAlerts = auditSharedFactSyncForProjects({
       dataDir: this.ctx.configDataDir ?? this.ctx.dir,
       projects: this.ctx.db.projects(),
@@ -1064,8 +1075,11 @@ export class MorningBriefingOrchestrator {
     const previousCompanions = readRecentFinalizedCompanions(this.ctx.memory, day, 10);
     const pendingDecisionStreaks = collectRecentPendingDecisionStreaks(previousCompanions, answeredIds, snoozedIds);
     const editorPrompt = buildMorningEditorPrompt({
+      dataDir: this.ctx.configDataDir ?? this.ctx.dir,
       day, briefs: allBriefs, silentProjectTodos, missingSources, roomsSummary, orphanThreads, botAndScheduleSummaries,
-      radarSummary, clipsSummary, opsAnomalies, recurringIssues, sharedFactAlerts, recentActivityText, answeredIds,
+      radarSummary, clipsSummary, opsAnomalies, recurringIssues,
+      recheckAlerts: evolutionPrompt?.recheckLines,
+      sharedFactAlerts, recentActivityText, answeredIds,
       snoozedIds, answeredArtifactVersions, overviewPendingText: this.ctx.memory.readOptional("总览.md") ?? "",
       pendingDecisionStreaks,
     });
@@ -1130,6 +1144,21 @@ export class MorningBriefingOrchestrator {
           [{ relPath: mdRelPath, content: verified.markdown }, { relPath: compRelPath, content: verified.companionJson }],
           { by: "morning-editor", summary: `每日晨报定稿 ${day}`, kind: "morning_briefing" },
         );
+        if (!readOnly && evolutionPrompt?.deliveredIssueKeys.length) {
+          const deliveredInReport = evolutionPrompt.deliveredIssueKeys.filter(
+            (key) =>
+              verified.companion.featuredDecisions.some((d) => d.decisionId === `evo:${key}`) ||
+              verified.markdown.includes(`evo:${key}`) ||
+              verified.markdown.includes(`[${key}]`),
+          );
+          if (deliveredInReport.length) {
+            try {
+              markMondayEvolutionProposalsDelivered(this.ctx.dir, deliveredInReport, day, nowMs);
+            } catch {
+              console.warn("[morning] 自进化台账投递时间写入失败，本次未开启过期计时");
+            }
+          }
+        }
         await this.ctx.memory.flushPending?.();
         return null;
       });

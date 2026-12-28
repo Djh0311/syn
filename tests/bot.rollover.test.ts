@@ -53,15 +53,16 @@ it("retains the session after effective compaction and drains held messages", as
   });
   const settled = manager.onThreadSettled(db.update(thread.threadId, { usageUsed: 88, usageSize: 100 }), "ok");
   await entered.wait;
-  expect((await send("接着做")).queued).toBe(true);
+  const delivery = send("接着做");
   finish.release();
   await settled;
+  expect(await delivery).toMatchObject({ queued: false, thread: { threadId: thread.threadId } });
   expect(db.bot(persistent)).toMatchObject({ activeThreadId: thread.threadId, nativeCompactCount: 1, lastRatio: 0.3 });
   expect(deps.startThreadTurn.mock.lastCall?.[0].thread.threadId).toBe(thread.threadId);
   expect(deps.archiveThread).not.toHaveBeenCalled();
 });
 
-it.each(["heavy", "unchanged", "throw", "exhausted"])("rolls over with four bootstrap sections after %s", async kind => {
+it.each(["heavy", "unchanged", "throw", "exhausted"])("gates rollover on measured post-compact usage (%s)", async kind => {
   const { manager, deps, db, dir, persistent, send, append } = fixture();
   const { thread } = await send("开始");
   const id = thread.threadId;
@@ -75,6 +76,12 @@ it.each(["heavy", "unchanged", "throw", "exhausted"])("rolls over with four boot
   else deps.runNativeCompact.mockResolvedValueOnce({ ok: true, beforeUsed: 88, afterUsed: kind === "heavy" ? 80 : 88 });
   await manager.onThreadSettled(db.update(id, { usageUsed: 88, usageSize: 100 }), "ok");
   expect(deps.runNativeCompact).toHaveBeenCalledTimes(kind === "exhausted" ? 0 : 1);
+  if (kind === "throw") {
+    expect(db.bot(persistent).activeThreadId).toBe(id);
+    expect(db.thread(id).archived).toBe(false);
+    expect(deps.summarizeHandoff).not.toHaveBeenCalled();
+    return;
+  }
   expect(db.thread(id).archived).toBe(true);
   const bot = db.bot(persistent);
   expect(bot).toMatchObject({ previousThreadId: id, nativeCompactCount: 0, status: "idle", lastUsed: 0, lastRatio: 0 });
@@ -88,34 +95,40 @@ it.each(["heavy", "unchanged", "throw", "exhausted"])("rolls over with four boot
 });
 
 it("estimates missing usage and writes a transcript fallback", async () => {
-  const { deps, manager, db, persistent, send, append } = fixture(false);
+  const { deps, manager, db, persistent, send, append } = fixture();
+  deps.runNativeCompact.mockResolvedValueOnce({ ok: true, afterUsed: 70, usageSize: 100 });
   const { thread } = await send("开始");
   append(thread.threadId, "user", "首" + "中".repeat(510000) + "尾");
   deps.summarizeHandoff.mockRejectedValueOnce(Error("不可用"));
   await manager.onThreadSettled(thread, "ok");
   const context = db.getThreadBootstrapContext(db.bot(persistent).activeThreadId!)!;
-  expect(context).toContain("近期对话摘录");
+  expect(manager.getRecipe(persistent).handoffContent).toContain("近期对话摘录");
+  expect(context).toContain("# 最近四轮原话");
+  expect(context).not.toContain("# 极简交接单");
   expect(context).toContain("首"); expect(context).toContain("尾");
   expect(context.length).toBeLessThan(4000);
   expect(deps.archiveThread).toHaveBeenCalledWith(thread.threadId);
 });
 
 it("dispatches queued requests to the replacement in order and deduplicates retries", async () => {
-  const { manager, deps, db, persistent, send } = fixture(false);
+  const { manager, deps, db, persistent, send } = fixture();
+  deps.runNativeCompact.mockResolvedValueOnce({ ok: true, afterUsed: 70, usageSize: 100 });
   const { thread } = await send("开始");
   const entered = gate(), finish = gate();
   deps.summarizeHandoff.mockImplementationOnce(async () => { entered.release(); await finish.wait; return null; });
   const settled = manager.onThreadSettled(db.update(thread.threadId, { usageUsed: 88, usageSize: 100 }), "ok");
   await entered.wait;
   const req = request("第一条");
-  const held = await manager.sendMessage(persistent, req);
-  expect(held).toMatchObject({ bot: { status: "maintaining" }, queued: true, deduplicated: false,
-    thread: expect.objectContaining({ threadId: thread.threadId }) });
-  expect((await manager.sendMessage(persistent, req)).deduplicated).toBe(true);
-  await send("第二条");
+  const held = manager.sendMessage(persistent, req);
+  const retry = manager.sendMessage(persistent, req);
+  const second = send("第二条");
   deps.isThreadBusy.mockReturnValueOnce(false).mockReturnValueOnce(true);
   finish.release(); await settled;
   const next = db.bot(persistent).activeThreadId;
+  expect(next).not.toBe(thread.threadId);
+  expect(await held).toMatchObject({ queued: false, deduplicated: false, thread: { threadId: next } });
+  expect(await retry).toMatchObject({ deduplicated: true, thread: { threadId: next } });
+  expect(await second).toMatchObject({ queued: true, thread: { threadId: next } });
   expect(deps.startThreadTurn.mock.lastCall?.[0]).toMatchObject({ thread: { threadId: next }, text: "第一条" });
   expect(deps.enqueueThreadTurn.mock.lastCall?.[0]).toMatchObject({ threadId: next, text: "第二条" });
   expect(await manager.sendMessage(persistent, req)).toMatchObject({ deduplicated: true, thread: { threadId: next } });
@@ -140,7 +153,8 @@ it("creates separate recipe-only oneshots and archives each successful turn", as
   expect(db.bots()).toHaveLength(2);
 });
 
-it("uses the second native compact before falling back on the exhausted budget", async () => {
+// v0.3.20 D1 + Opus 5.6 Max R1 B1：旧测压满两次一律留窗，改为 <70% 留窗、>=70% 直接换窗。
+it("uses the high water mark after exhausting both native compacts", async () => {
   const { db, deps, manager, persistent, send } = fixture();
   manager.update(persistent, { compactTriggerRatio: 0.85, postCompactRolloverRatio: 0.8, fallbackRolloverRatio: 0.85 });
   const { thread } = await send("开始");
@@ -151,13 +165,27 @@ it("uses the second native compact before falling back on the exhausted budget",
   expect(db.bot(persistent)).toMatchObject({ activeThreadId: thread.threadId, nativeCompactCount: 1 });
   await settleAt(88);
   expect(db.bot(persistent)).toMatchObject({ activeThreadId: thread.threadId, nativeCompactCount: 2 });
-  await settleAt(82);
+  await settleAt(65);
+  expect(db.bot(persistent).activeThreadId).toBe(thread.threadId);
+  expect(db.thread(thread.threadId).archived).toBe(false);
+  await settleAt(70);
   expect(deps.runNativeCompact).toHaveBeenCalledTimes(2);
+  expect(db.thread(thread.threadId).archived).toBe(true);
   expect(db.bot(persistent).previousThreadId).toBe(thread.threadId);
 });
 
+it("rolls directly at 70% when native compaction is unsupported", async () => {
+  const { db, deps, manager, persistent, send } = fixture(false);
+  const { thread } = await send("开始");
+  await manager.onThreadSettled(db.update(thread.threadId, { usageUsed: 70, usageSize: 100 }), "ok");
+  expect(deps.runNativeCompact).not.toHaveBeenCalled();
+  expect(db.thread(thread.threadId).archived).toBe(true);
+  expect(db.thread(db.bot(persistent).activeThreadId!).previousThreadId).toBe(thread.threadId);
+});
+
 it("bounds rollover context, retains the current thread model and skips an undelivered predecessor", async () => {
-  const { manager, db, deps, persistent, send, append } = fixture(false);
+  const { manager, db, deps, persistent, send, append } = fixture();
+  deps.runNativeCompact.mockResolvedValueOnce({ ok: true, afterUsed: 70, usageSize: 100 });
   manager.update(persistent, { allowedCommands: ["read_thread"] });
   const {thread} = await send("start");
   deps.isThreadBusy.mockReturnValue(true);
@@ -175,9 +203,10 @@ it("bounds rollover context, retains the current thread model and skips an undel
   expect(next.modelId).toBe("thread-model");
   const context = db.getThreadBootstrapContext(next.threadId)!;
   expect(context.length).toBeLessThanOrEqual(40000);
-  expect(context).toContain("recipe".repeat(2000));
+  expect(context).toContain("完整配方：" + manager.get(persistent).recipeFile);
+  expect(manager.getRecipe(persistent).content).toBe("recipe".repeat(2000));
   expect(context).not.toContain("# 命令白名单约束");
-  expect(context.split("# 极简交接单\n\n")[1].split("\n\n# 最近四轮原话")[0].length).toBe(12000);
+  expect(context.split("# 极简交接单\n\n")[1].split("\n\n# 最近四轮原话")[0].length).toBe(3000);
   expect(context).toContain("u3");
   expect(context).not.toContain("u0");
   expect(context).toContain("# 上一条会话");
@@ -247,7 +276,8 @@ it("第 18 项 助手压缩被新消息打断，维护结束后恢复正确状�
 });
 
 it("第 18 项 交接摘要期间发现用户追加的内容，保留原会话，空闲后仍能发送", async () => {
-  const { manager, deps, db, send, persistent, append } = fixture(false);
+  const { manager, deps, db, send, persistent, append } = fixture();
+  deps.runNativeCompact.mockResolvedValueOnce({ ok: true, afterUsed: 70, usageSize: 100 });
   const { thread } = await send("准备交接");
   const id = thread.threadId;
   deps.summarizeHandoff.mockImplementationOnce(async () => {
@@ -259,4 +289,39 @@ it("第 18 项 交接摘要期间发现用户追加的内容，保留原会话�
   expect(deps.archiveThread).not.toHaveBeenCalled();
   expect(manager.get(persistent)).toMatchObject({ status: "idle", activeThreadId: id });
   expect((await send("继续原对话")).thread.threadId).toBe(id);
+});
+
+it("acknowledges three queued messages before a 30s rollover and delivers them FIFO", async () => {
+  const { db, deps, manager, persistent, send, dir } = fixture(false);
+  const { thread } = await send("开始");
+  const entered = gate(), finish = gate();
+  deps.summarizeHandoff.mockImplementationOnce(async () => { entered.release(); await finish.wait; return "交接"; });
+  const settled = manager.onThreadSettled(db.update(thread.threadId, { usageUsed: 88, usageSize: 100 }), "ok");
+  await entered.wait;
+  const messages = ["第一条", "第二条", "第三条"].map(request);
+  const journal = path.join(dir, "modules/conversations/queues");
+  vi.useFakeTimers();
+  try {
+    const receipts = vi.fn();
+    const pending = Promise.all(messages.map(req => manager.sendMessage(persistent, req))).then(receipts);
+    await vi.advanceTimersByTimeAsync(2100);
+    expect(receipts).toHaveBeenCalledWith(messages.map(() => expect.objectContaining({ queued: true })));
+    await pending;
+    await vi.advanceTimersByTimeAsync(27900);
+    const stored = fs.readdirSync(journal).flatMap(file =>
+      JSON.parse(fs.readFileSync(path.join(journal, file), "utf8")).entries.map((e: { req: { requestId: string } }) => e.req.requestId));
+    expect(stored.sort()).toEqual(messages.map(m => m.requestId).sort());
+    expect(deps.startThreadTurn).toHaveBeenCalledTimes(1);
+    expect(deps.enqueueThreadTurn).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    deps.isThreadBusy.mockReturnValueOnce(false).mockReturnValue(true);
+    finish.release();
+    await settled;
+  }
+  const next = db.bot(persistent).activeThreadId!;
+  expect(db.thread(next).previousThreadId).toBe(thread.threadId);
+  expect(deps.startThreadTurn.mock.calls.slice(1).map(([a]) => [a.thread.threadId, a.text])).toEqual([[next, "第一条"]]);
+  expect(deps.enqueueThreadTurn.mock.calls.map(([a]) => [a.threadId, a.text])).toEqual([[next, "第二条"], [next, "第三条"]]);
+  expect(fs.readdirSync(journal)).toEqual([]);
 });

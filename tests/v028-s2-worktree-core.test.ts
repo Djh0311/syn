@@ -383,7 +383,7 @@ describe("v0.2.8-S2 U4 worktree guard & core fixes", () => {
     const clip = catalog.items.find((i) => i.invokeCapabilityId === "clip_hub_query");
     expect(g4?.available).toBe(false);
     expect(g4?.unavailableReason).toContain("SSH unreachable");
-    expect(clip?.available).toBe(true);
+    expect(clip).toBeUndefined();
   });
 
   it("F-035: Scheduler locks last-scan.json and applies explicit timezone; BotManager uses model contextWindow", async () => {

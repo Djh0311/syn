@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { sealGcm, unsealGcm } from "../../infra/secretBox";
+import { randomBytes, createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -36,6 +37,7 @@ export const GatewayFactoryPrepareHomeResponse = z.strictObject({
   provider: z.literal("factory"),
   accountId: z.string().min(1),
   homeDir: z.string().min(1),
+  authFingerprintPath: z.string().optional(),
   authMode: z.enum(["oauth", "api-key"]),
 });
 
@@ -496,28 +498,46 @@ export function prepareManagedFactoryHome(opts: {
     protectedDirectory(d);
   }
   const authMode: "oauth" | "api-key" = apiKey && !access ? "api-key" : "oauth";
+  const legacy = path.join(dotFactory, "auth.json");
+  const keyPath = path.join(dotFactory, "auth.v2.key");
+  const authFingerprintPath = path.join(dotFactory, "auth.v2.file");
+  for (const file of [legacy, keyPath, authFingerprintPath]) {
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (st && (!st.isFile() || st.nlink !== 1)) fail("Refusing unsafe Factory auth file", 403);
+    if (st && (file === legacy || authMode === "api-key")) fs.unlinkSync(file);
+  }
   if (authMode === "oauth" && access) {
-    const authJsonPath = path.join(dotFactory, "auth.json");
-    const st = fs.lstatSync(authJsonPath, { throwIfNoEntry: false });
-    if (st && (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1)) {
-      fail("Refusing unsafe Factory auth file", 403);
+    const org = authString(auth.activeOrganizationId, auth.active_organization_id, auth.orgId, auth.organization_id);
+    const payload = JSON.stringify({ access_token: access, ...(org ? { active_organization_id: org, organization_id: org } : {}) });
+    // Reuse identical ciphertext so rotation checks don't mistake a fresh IV for a new credential.
+    let key = fs.existsSync(keyPath) ? Buffer.from(fs.readFileSync(keyPath, "utf8"), "base64") : Buffer.alloc(0);
+    if (key.length !== 32) {
+      key = randomBytes(32);
+      atomicWriteSync(keyPath, key.toString("base64"));
     }
-    // Single-renewer guard (P0): never copy WorkOS rotating refresh_token into managed CLI HOME;
-    // Syn gateway remains the sole renewer and injects only short-lived access_token (+ orgId).
-    const orgId = authString(auth.activeOrganizationId, auth.orgId);
-    atomicWriteSync(
-      authJsonPath,
-      JSON.stringify({
-        access_token: access,
-        ...(orgId ? { organization_id: orgId } : {}),
-      }),
-    );
+    fs.chmodSync(keyPath, 0o600);
+    let unchanged = false;
+    if (fs.existsSync(authFingerprintPath)) {
+      fs.chmodSync(authFingerprintPath, 0o600);
+      const [nonce, tag, data, extra] = fs.readFileSync(authFingerprintPath, "utf8").trim().split(":");
+      try {
+        unchanged = extra === undefined && Boolean(nonce && tag && data) && Buffer.from(nonce, "base64").length === 16 &&
+          unsealGcm(key, { nonce, tag, data }, undefined, 16).toString("utf8") === payload;
+      } catch {
+        console.warn("[factory-home] 隔离凭据损坏，已从网关重新生成");
+      }
+    }
+    if (!unchanged) {
+      const box = sealGcm(key, payload, undefined, 16);
+      atomicWriteSync(authFingerprintPath, [box.nonceB64, box.tagB64, box.dataB64].join(":"));
+    }
   }
   return GatewayFactoryPrepareHomeResponse.parse({
     ok: true,
     provider: "factory",
     accountId: item.accountId,
     homeDir,
+    ...(authMode === "oauth" ? { authFingerprintPath } : {}),
     authMode,
   });
 }

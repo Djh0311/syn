@@ -1358,8 +1358,8 @@ out({type:"result",is_error:fs.existsSync(path.join(__dirname,"fail")),result:"f
   await f.message(threadId, "warm");
   await f.done(threadId);
   await f.client.compactThread(threadId);
-  // [旧预期：ledgerRows(f.dataDir) → 新预期：readRequestLedger(f.dataDir).rows → 依据：波次 2 包 2B 物理删旧]
-  expect(readRequestLedger(f.dataDir).rows).toHaveLength(3);
+  // [旧预期：3 条（含 /compact 后额外 "Reply only OK" 探针）→ 新预期：2 条（v0.3.20 D1 删除压缩后空跑探测轮）]
+  expect(readRequestLedger(f.dataDir).rows).toHaveLength(2);
   fs.writeFileSync(join(root, "fail"), "1");
   await f.message(threadId, "fail");
   await expect

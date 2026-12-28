@@ -7,7 +7,7 @@ import {
   PRIMARY_WRITER_OFFLINE_MESSAGE,
   PermissionsDomainSchema,
   RolesAndPreferencesDomainSchema,
-  RuntimeAndAutomationDomainSchema,
+  RuntimeAndAutomationDomainSchema, SharedFactRecordSchema,
   UNIFIED_CONFIG_DOMAIN_NAMES,
   UNIFIED_CONFIG_LOCAL_SETTINGS_KEYS,
   UNIFIED_CONFIG_SCHEMA_VERSION,
@@ -60,14 +60,23 @@ export class UnifiedConfigError extends Error {
   }
 }
 
+// Preserve optional explicit project bindings through revision writes and peer snapshots.
+const runtimeSchema = RuntimeAndAutomationDomainSchema.extend({
+  sharedFacts: z.array(SharedFactRecordSchema.extend({
+    projectIds: z.array(z.string().trim().min(1).max(128)).max(512).optional(),
+  })).max(128).default([]),
+});
+export const storedDomainsSchema = UnifiedConfigDomainsSchema.extend({ "runtime-and-automation": runtimeSchema });
+const storedCommitSchema = UnifiedConfigCommitInputSchema.extend({ domains: storedDomainsSchema.partial().optional() });
+
 const DOMAIN_SCHEMAS: { [K in UnifiedConfigDomainName]: z.ZodType<UnifiedConfigDomains[K]> } = {
   "entries-and-connections": EntriesAndConnectionsDomainSchema,
   "roles-and-preferences": RolesAndPreferencesDomainSchema,
   permissions: PermissionsDomainSchema,
-  "runtime-and-automation": RuntimeAndAutomationDomainSchema,
+  "runtime-and-automation": runtimeSchema,
 };
 
-const configRootDir = (dataDir: string) => path.join(path.resolve(dataDir), "modules", "config");
+export const configRootDir = (dataDir: string) => path.join(path.resolve(dataDir), "modules", "config");
 const currentJsonPath = (dataDir: string) => path.join(configRootDir(dataDir), "CURRENT.json");
 const globalRulesPath = (dataDir: string) => path.join(configRootDir(dataDir), "global-rules.md");
 const revisionsDir = (dataDir: string) => path.join(configRootDir(dataDir), "revisions");
@@ -296,13 +305,54 @@ export function getUnifiedConfigCacheStamp(dataDir: string, machineId?: string):
   return `${currentStamp}|${localStamp}`;
 }
 
+/** Read on each use. Reject links at every component below the trusted data directory. */
+export function readUnifiedPromptFile(dataDir: string, name: string): string | undefined {
+  if (!/^[a-zA-Z0-9_-]{1,96}(?:\.md)?$/.test(name)) return undefined;
+  const root = configRootDir(dataDir);
+  const dir = path.join(root, "prompts");
+  const file = path.join(dir, name.endsWith(".md") ? name : name + ".md");
+  try {
+    for (const item of [path.resolve(dataDir), path.dirname(root), root, dir]) assertNotSymlink(item);
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!st?.isFile() || st.nlink !== 1 || st.size > 512_000) return undefined;
+    return readTextIfExists(file)?.trim() || undefined;
+  } catch {
+    console.warn("[unifiedConfigStore] 提示词文件不可安全读取，采用默认提示词", name);
+    return undefined;
+  }
+}
+
+function revisionNumbers(dataDir: string) {
+  const root = revisionsDir(dataDir);
+  assertNotSymlink(root);
+  return fs.existsSync(root) ? fs.readdirSync(root).filter(v => /^[1-9]\d*$/.test(v))
+    .map(Number).filter(Number.isSafeInteger).sort((a,b) => b - a) : [];
+}
+
+function readCurrentPointer(dataDir: string): UnifiedConfigCurrent | null {
+  try {
+    return readJsonIfExists(currentJsonPath(dataDir), UnifiedConfigCurrentSchema);
+  } catch (err) {
+    if (!(err instanceof SyntaxError || err instanceof z.ZodError)) throw err;
+    console.warn("[unifiedConfigStore] CURRENT.json 损坏，尝试恢复最近完整版本");
+    return recoverRevision(dataDir, Infinity).current;
+  }
+}
+
+function nextRevision(dataDir: string, base: number) {
+  const head = readCurrentPointer(dataDir);
+  return Math.max(base, head?.currentRev ?? 0) + 1;
+}
+
 /**
  * Read-only view of committed unified config. Never creates files, directories, or locks.
  * Once `CURRENT.json` exists, `revisions/<currentRev>/global-rules.md` is the sole canonical
  * rules source; top-level `modules/config/global-rules.md` is only read when uninitialized.
  */
 export function readCommittedUnifiedConfig(dataDir: string): UnifiedConfigCommittedView {
-  const current = readJsonIfExists(currentJsonPath(dataDir), UnifiedConfigCurrentSchema);
+  const root = configRootDir(dataDir);
+  for (const dir of [path.dirname(root), root, revisionsDir(dataDir)]) assertNotSymlink(dir);
+  const current = readCurrentPointer(dataDir);
   if (!current) {
     const legacyTopGlobalRules = readTextIfExists(globalRulesPath(dataDir));
     return {
@@ -313,7 +363,16 @@ export function readCommittedUnifiedConfig(dataDir: string): UnifiedConfigCommit
     };
   }
   const revDir = revisionDir(dataDir, current.currentRev);
-  const domains = readDomainsFromRevisionDirStrict(revDir);
+  let domains: UnifiedConfigDomains;
+  try {
+    assertNotSymlink(revDir);
+    const meta = readJsonIfExists(path.join(revDir, "meta.json"), UnifiedConfigRevisionMetaSchema);
+    if (meta?.rev !== current.currentRev) throw Error("版本元数据不一致");
+    domains = readDomainsFromRevisionDirStrict(revDir);
+  } catch {
+    console.warn("[unifiedConfigStore] 当前配置版本损坏，尝试回退", current.currentRev);
+    return recoverRevision(dataDir, current.currentRev);
+  }
   const revGlobalRulesPath = path.join(revDir, "global-rules.md");
   let revGlobalRules: string | null = null;
   let globalRulesUnavailable = false;
@@ -345,6 +404,27 @@ export function readCommittedUnifiedConfig(dataDir: string): UnifiedConfigCommit
   };
 }
 
+function recoverRevision(dataDir: string, before: number): UnifiedConfigCommittedView {
+  for (const rev of revisionNumbers(dataDir)) {
+    if (rev >= before) continue;
+    const dir = revisionDir(dataDir, rev);
+    try {
+      assertNotSymlink(dir);
+      const meta = readJsonIfExists(path.join(dir, "meta.json"), UnifiedConfigRevisionMetaSchema);
+      if (meta?.rev !== rev) continue;
+      const domains = readDomainsFromRevisionDirStrict(dir);
+      const globalRulesMd = readTextIfExists(path.join(dir, "global-rules.md"));
+      if (globalRulesMd === null) continue;
+      const current = UnifiedConfigCurrentSchema.parse({ ...meta, currentRev: rev });
+      console.warn("[unifiedConfigStore] 已回退到完整配置版本", rev);
+      return { initialized: true, current, domains, globalRulesMd };
+    } catch {
+      console.warn("[unifiedConfigStore] 跳过损坏的历史版本", rev);
+    }
+  }
+  throw new UnifiedConfigError("INVALID_CONFIG_INPUT", "配置损坏且无可恢复的合法版本", 500);
+}
+
 /** Read-only machine-local config (`local/<machineId>.json`). Never creates files or locks. */
 export function readUnifiedConfigLocal(dataDir: string, machineId: string): UnifiedConfigLocal | null {
   let safeId: string;
@@ -359,7 +439,7 @@ export function readUnifiedConfigLocal(dataDir: string, machineId: string): Unif
 
 /** Read-only revision metadata list sorted newest revision first. Never creates files or locks. */
 export function listUnifiedConfigRevisions(dataDir: string): UnifiedConfigRevisionMeta[] {
-  const current = readJsonIfExists(currentJsonPath(dataDir), UnifiedConfigCurrentSchema);
+  const current = readCurrentPointer(dataDir);
   if (!current || current.currentRev <= 0) return [];
   const revRoot = revisionsDir(dataDir);
   let entries: fs.Dirent[];
@@ -395,13 +475,15 @@ export function readUnifiedConfigRevision(
   rev: number,
 ): { meta: UnifiedConfigRevisionMeta; domains: UnifiedConfigDomains; globalRulesMd: string } | null {
   if (!Number.isInteger(rev) || rev <= 0) return null;
-  const current = readJsonIfExists(currentJsonPath(dataDir), UnifiedConfigCurrentSchema);
+  const current = readCurrentPointer(dataDir);
   if (!current || rev > current.currentRev) return null;
   const targetDir = revisionDir(dataDir, rev);
-  const meta = readJsonIfExists(path.join(targetDir, "meta.json"), UnifiedConfigRevisionMetaSchema);
-  if (!meta || meta.rev !== rev) return null;
+  let meta: UnifiedConfigRevisionMeta | null;
   let domains: UnifiedConfigDomains;
   try {
+    assertNotSymlink(targetDir);
+    meta = readJsonIfExists(path.join(targetDir, "meta.json"), UnifiedConfigRevisionMetaSchema);
+    if (!meta || meta.rev !== rev) return null;
     domains = readDomainsFromRevisionDirStrict(targetDir);
   } catch {
     return null;
@@ -436,7 +518,7 @@ export function mirrorCommittedRevisionFromPrimary(
 ): void {
   const current = UnifiedConfigCurrentSchema.parse(payload.current);
   const meta = UnifiedConfigRevisionMetaSchema.parse(payload.meta);
-  const domains = UnifiedConfigDomainsSchema.parse(payload.domains);
+  const domains = storedDomainsSchema.parse(payload.domains);
   const globalRulesUnavailable = payload.globalRulesUnavailable === true;
   const globalRulesMd = globalRulesUnavailable
     ? undefined
@@ -456,7 +538,7 @@ export function mirrorCommittedRevisionFromPrimary(
   }
   assertCredentialRefsValid(domains);
   withBoundedFileLock(sharedLockPath(dataDir), () => {
-    const existingCurrent = readJsonIfExists(currentJsonPath(dataDir), UnifiedConfigCurrentSchema);
+    const existingCurrent = readCurrentPointer(dataDir);
     if (existingCurrent && existingCurrent.currentRev > current.currentRev) {
       return;
     }
@@ -500,7 +582,7 @@ export function commitUnifiedConfig(
       { path: rawSecretHit },
     );
   }
-  const parsedInput = UnifiedConfigCommitInputSchema.safeParse(opts.input);
+  const parsedInput = storedCommitSchema.safeParse(opts.input);
   if (!parsedInput.success) throw mapZodError(parsedInput.error, "commit");
 
   return withBoundedFileLock(sharedLockPath(dataDir), () => {
@@ -542,7 +624,7 @@ export function commitUnifiedConfig(
       }
     }
 
-    const validatedDomains = UnifiedConfigDomainsSchema.parse(nextDomains);
+    const validatedDomains = storedDomainsSchema.parse(nextDomains);
     const mergedSecretHit = findPlaintextSecretViolation(validatedDomains, "domains");
     if (mergedSecretHit) {
       throw new UnifiedConfigError("PLAINTEXT_SECRET_FORBIDDEN", `禁止在统一配置中写入明文密钥（字段：${mergedSecretHit}）`, 400, {
@@ -551,7 +633,7 @@ export function commitUnifiedConfig(
     }
     assertCredentialRefsValid(validatedDomains);
 
-    const nextRev = currentRev + 1;
+    const nextRev = nextRevision(dataDir, currentRev);
     const updatedAt = new Date().toISOString();
     const globalRulesUpdated = parsedInput.data.globalRulesMd !== undefined;
     const omitGlobalRules = !globalRulesUpdated && committed.globalRulesUnavailable === true;
@@ -658,7 +740,7 @@ export function rollbackUnifiedConfig(
       (name) => JSON.stringify(committed.domains[name]) !== JSON.stringify(target.domains[name]),
     );
     const globalRulesUpdated = target.globalRulesMd !== committed.globalRulesMd;
-    const nextRev = currentRev + 1;
+    const nextRev = nextRevision(dataDir, currentRev);
     const updatedAt = new Date().toISOString();
     const resolvedPrimaryWriter = target.domains["roles-and-preferences"].primaryWriterMachineId ?? effectivePrimaryWriterId;
     const summary = parsedInput.data.summary ?? `回滚至 rev=${parsedInput.data.targetRev}`;

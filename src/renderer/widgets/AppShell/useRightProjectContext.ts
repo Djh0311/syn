@@ -6,7 +6,7 @@ import type { DraftBotChat, DraftChat, NodeView } from "../../store/nodeConnecti
 import type { SelectedRoom } from "../../store/roomsClient";
 import { useNodeRoomSummaries, useRoomDetail } from "../../store/roomsStore";
 import type { FloatingThreadInfo } from "./FloatingActionCard";
-import { collectSubagentChildren, resolveSubagentRootThread } from "./SubagentPanel";
+import { subagentScope } from "./SubagentPanel";
 
 export interface ResolvedRightProject {
   nodeId: string;
@@ -261,6 +261,7 @@ export function deriveRightDockThreadMeta(params: {
           totalNodeCount: allNodesList.length,
           nodeId: node.config.nodeId,
           threadId: thread.threadId,
+          isBotThread: Boolean(thread.botId || thread.originKind === "bot"),
           entryId: thread.entryId,
           threadStatus: thread.status,
           currentAccount: thread.lastRouteAttribution?.alias ?? thread.lastRouteAttribution?.account ?? null,
@@ -289,15 +290,7 @@ export function deriveRightDockThreadMeta(params: {
           isDraft: true,
         };
 
-  const activeSubagentRoot =
-    hasConcreteThread && node && thread
-      ? resolveSubagentRootThread(thread, node.snapshot?.threads, node.snapshot?.projects)
-      : undefined;
-  const activeSubagentChildren = collectSubagentChildren(
-    activeSubagentRoot,
-    node?.snapshot?.threads,
-    node?.snapshot?.projects,
-  );
+  const { children: activeSubagentChildren } = subagentScope(hasConcreteThread ? thread : undefined, node?.snapshot);
 
   return {
     activeThreadInfo,

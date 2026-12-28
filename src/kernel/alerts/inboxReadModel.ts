@@ -1,3 +1,4 @@
+import { clearedByFact, listProjectFacts } from "../memory/projectFactStore";
 import { setImmediate as yieldToLoop } from "node:timers/promises";
 import { projectInboxAttention } from "../../shared/inboxAttention";
 import { createHash } from "node:crypto";
@@ -8,7 +9,6 @@ import {
   formatRenewalCountdown,
   isQuotaQueryOnlyMessage,
 } from "../../shared/alertRules";
-import { EvolutionBriefService } from "../evolution/briefService";
 import {
   cleanDecisionClause,
   expandOverviewItemWithCompanionSubQuestions,
@@ -20,6 +20,7 @@ import { withFinalizedAcceptanceTodos } from "../memory/ledgerAcceptanceProjecti
 import { resolveEffectiveOverviewTodos } from "../memory/overviewDecisions";
 import type { KernelContext } from "../modules/context";
 import { AlertStateStore } from "./alertStateStore";
+import { notificationPolicy, ownerDecision, staleNotification } from "./alertStateStore";
 import { evaluateUnifiedAlerts } from "./unifiedAlerts";
 
 const SHARED_INBOX_SOURCE_KINDS = new Set<P.InboxSourceKind>([
@@ -160,7 +161,7 @@ function resolveInboxOverview(ctx: KernelContext, suppressed: ReadonlySet<string
  * Backend unified read model for `GET /api/inbox` (F-087).
  * Aggregates unified alerts (honoring AlertStateStore ack/snooze suppression),
  * pending approvals, active gavel tickets, thread errors, renewals (L0 thresholds),
- * evolution briefs, memory proposals/distill candidates, overview decisions,
+ * memory proposals/distill candidates, overview decisions,
  * and gateway quota anomalies (§1.3 silent on quota-query-only failures).
  */
 export async function buildInboxReadModel(
@@ -313,7 +314,8 @@ export async function buildInboxReadModel(
   try {
     const tickets = ctx.gavel?.listTickets?.() ?? [];
     for (const gavel of tickets) {
-      if (gavel.status !== "pending" || gavel.expiresAt <= now) continue;
+      const running = gavel.execution?.status === "running";
+      if (!running && (gavel.status !== "pending" || gavel.expiresAt <= now)) continue;
       const itemId = `gavel:${nodeId}:${gavel.id}`;
       if (isSuppressed(itemId, `gavel:${sanitizePart(gavel.id)}`)) continue;
       const severity: P.InboxSeverity =
@@ -325,7 +327,7 @@ export async function buildInboxReadModel(
         sourceLabel: "落槌",
         severity,
         title: gavel.summary,
-        summary: `${gavel.caller}发起 · ${Math.max(0, Math.ceil((gavel.expiresAt - now) / 1000))} 秒后失效`,
+        summary: running ? "后台执行中…" : `${gavel.caller}发起 · ${Math.max(0, Math.ceil((gavel.expiresAt - now) / 1000))} 秒后失效`,
         nodeId,
         timestamp: gavel.createdAt,
         alertId: itemId,
@@ -382,41 +384,11 @@ export async function buildInboxReadModel(
     }
   }
 
-  // 5. Unread evolution briefs
-  const seenBriefIds = new Set<string>();
+  // 6. Unresolved notifications not already represented via unified_alert
   try {
-    const briefsResp = new EvolutionBriefService(ctx.dir).listBriefs();
-    for (const brief of briefsResp.briefs) {
-      if (brief.status !== "unread") {
-        seenBriefIds.add(brief.briefId);
-        continue;
-      }
-      const itemId = `evolution-brief:${brief.briefId}`;
-      const severity: P.InboxSeverity = brief.insufficientEvidence ? "info" : "warn";
-      if (isSuppressedAtSeverity(severity, itemId)) continue;
-      seenBriefIds.add(brief.briefId);
-      addItem({
-        id: itemId,
-        group: "decisions",
-        sourceKind: "evolution_brief",
-        sourceLabel: "演进简报",
-        severity,
-        title: brief.title,
-        summary: shortText(brief.summary),
-        nodeId,
-        timestamp: brief.createdAt,
-        payload: { kind: "evolution_brief", brief },
-      });
-    }
-  } catch (error) {
-    pushError("evolution", error);
-  }
-
-  await yieldToLoop();
-  // 6. Unresolved notifications not already represented via unified_alert or evolution_brief
-  try {
+    const policy = notificationPolicy(ctx.dir);
     for (const n of ctx.db.notifications?.() ?? []) {
-      if (n.resolved) continue;
+      if (n.resolved || staleNotification(n, policy, now)) continue;
       if (isQuotaQueryOnlyMessage(n.title) || isQuotaQueryOnlyMessage(n.message)) continue;
       const unifiedId = `notification:${sanitizePart(n.notificationId)}`;
       if (unifiedNotificationIds.has(unifiedId)) continue;
@@ -433,12 +405,9 @@ export async function buildInboxReadModel(
           continue;
         }
       }
-      if (n.dedupKey?.startsWith("evolution:brief:") && seenBriefIds.has(n.dedupKey.slice("evolution:brief:".length))) {
-        continue;
-      }
       addItem({
         id: `notification:${nodeId}:${n.notificationId}`,
-        group: "reminders",
+        group: ownerDecision(n) ? "decisions" : "reminders",
         sourceKind: "notification",
         sourceLabel: "通知",
         severity,
@@ -486,8 +455,10 @@ export async function buildInboxReadModel(
     if (ctx.healthy?.("memory") !== false) {
       await yieldToLoop();
       const { entries } = resolveInboxOverview(ctx, suppressed, now);
+      const facts = listProjectFacts(ctx.dir);
       for (const entry of entries) {
         const { ledgerItem, acceptance, inboxItemId, subQuestionClause, morningAcceptance } = entry;
+        if (clearedByFact(facts, ledgerItem.projectId, [entry.decisionId, ledgerItem.itemId, morningAcceptance?.decisionId], ledgerItem.updatedAt)) continue;
         const kind: P.InboxSourceKind = acceptance ? "overview_acceptance" : "overview_decision";
         addItem({
           id: inboxItemId,

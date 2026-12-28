@@ -185,13 +185,16 @@ test("CLI and PATH shim, PTY control plane, notifications, file preview validati
   } finally { ws.close(); }
 }, 20000);
 
-test.each([false, true])("persistent bot silent compact, delayed usage and rollover (failure=%s)", async fail => {
+test.each(["high", "unchanged", "error"])("persistent bot compacts without a follow-up prompt (%s)", async outcome => {
+  const fail = outcome === "error";
+  // v0.3.20 D1 + Opus 5.6 Max R1 B1：88% → 88% 从留窗改为换窗，RPC 失败仍留窗。
+  const shouldRoll = outcome === "high" || outcome === "unchanged";
   const f = await fixture();
   const script = path.join(f.root, "mock.mjs");
   const calls = vi.spyOn(Rpc.prototype, "call");
   onTestFinished(() => calls.mockRestore());
   const mock = fs.readFileSync(script, "utf8").replace('if(text==="segments"', `if (text==="/compact" && ${fail}) return send({id,error:{code:-32000}});
-    const used = text === "/compact" ? 95 : text === "Reply only OK. No tools." ? 20 : 88;
+    const used = text === "/compact" ? ${outcome === "high" ? 80 : 88} : 88;
     if(text==="segments"`).replace("used:10,size:100", "used,size:100");
   fs.writeFileSync(script, mock);
   fs.writeFileSync(path.join(f.root, "entries.json"), JSON.stringify([{ id: "compact", command: process.execPath, args: [script],
@@ -202,21 +205,28 @@ test.each([false, true])("persistent bot silent compact, delayed usage and rollo
   const { thread } = await f.client.sendBotMessage(botId, { requestId: randomUUID(), text: "clean user bubble" });
   const id = thread.threadId;
   const get = async () => (await f.client.listBots()).find(b => b.botId === botId)!;
-  await expect.poll(async () => fail ? (await get()).activeThreadId !== id : (await get()).lastUsed === 20, { timeout: 5000 }).toBe(true);
+  await expect.poll(async () => {
+    const current = await get();
+    return shouldRoll ? current.activeThreadId !== id : current.lastError?.includes("压缩");
+  }, { timeout: 5000 }).toBe(true);
   const detail = await f.client.getThreadDetail(id);
   expect(detail.items.filter(i => i.type === "user")).toMatchObject([{ text: "clean user bubble" }]);
   expect(detail.items.filter(i => i.type === "assistant")).toHaveLength(1);
   const prompts = f.calls().filter(c => c.method === "session/prompt").map(c => c.params.prompt[0].text);
   expect(prompts[0]).toContain("recipe v2");
   expect(prompts[1]).toBe("/compact");
-  expect(prompts).toHaveLength(3);
+  expect(prompts).not.toContain("Reply only OK. No tools.");
   const rpcPrompts = calls.mock.calls.filter(([method]) => method === "session/prompt");
-  expect(rpcPrompts.map(call => call[2])).toEqual([21600000, 90000, 60000]);
-  if (fail) {
+  expect(rpcPrompts.map(call => call[2])).toEqual(shouldRoll ? [21600000, 90000, 60000] : [21600000, 90000]);
+  if (!shouldRoll) {
+    expect((await get()).lastError).toContain("压缩");
     expect(calls.mock.calls).toContainEqual(["session/cancel", { sessionId: detail.thread.acpSessionId }, 2000]);
+    expect((await get()).activeThreadId).toBe(id);
+    expect(detail.thread.archived).toBe(false);
+  } else {
     expect(detail.thread.archived).toBe(true);
     expect((await f.client.getBotRecipe(botId)).handoffContent).toContain("answer ");
-  } else expect(prompts[2]).toBe("Reply only OK. No tools.");
+  }
   expect(await f.client.updateBot(botId, { entryId: "mock" })).toMatchObject({ activeThreadId: null });
   expect(f.calls().find(c => c.method === "session/new").params.mcpServers[0]).toMatchObject({
     name: "syn", env: expect.arrayContaining([{ name: "SYN_V2_URL", value: f.url }]) });

@@ -1,3 +1,4 @@
+import { historyEndLabel } from "../../store/prevThreadPagination";
 import { resolveUnifiedThreadStatus } from "../../../shared/threadDisplayStatus";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Zap } from "lucide-react";
@@ -411,20 +412,16 @@ export function ActiveThreadView({
           activeThreadId = result.threadId;
         } catch (err) {
           if (clear) {
+            const state = useWorkbench.getState();
+            const latest = state.nodes[node.config.nodeId]?.snapshot?.bots.find((b) => b.botId === bot.botId);
+            const active = latest?.previousThreadId === threadId && latest.activeThreadId;
             restoreFailedThreadDraft({
-              draftKey,
-              failedText,
-              workflows: submittedWorkflowIds,
-              refs: submittedRefIds,
-              attachments: entries,
-              uploaded: entries.length ? uploaded : undefined,
-              quotes: sentQuotes,
-              docRef: submittedDocRef,
-              error: err,
+              draftKey: active && state.selected?.threadId === active ? node.config.nodeId + ":" + active : draftKey,
+              failedText, workflows: submittedWorkflowIds, refs: submittedRefIds,
+              attachments: entries, uploaded: entries.length ? uploaded : undefined,
+              quotes: sentQuotes, docRef: submittedDocRef, error: err,
             });
-          } else {
-            throw err;
-          }
+          } else throw err;
           return;
         }
         if (generation === getNavigationGeneration() && activeThreadId && activeThreadId !== threadId) {
@@ -548,6 +545,9 @@ export function ActiveThreadView({
         <div ref={scroll} data-chat-scroll data-thread-id={threadId} tabIndex={0} style={{ overflowAnchor: "none" }} {...scrollProps} className={cn("min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden", floatingBodyReserve(floatingState))}>
           <div ref={content} data-testid="chat-transcript-content" className={cn("mx-auto min-w-0 max-w-full space-y-6 px-6 py-8 @[640px]:px-10 text-[14px] leading-relaxed", chatTranscriptWidthClass(winWide))}>
             <div ref={sentinel} data-history-sentinel className="h-px" aria-hidden="true" />
+            {bot && !loading && !detailError && !oldestPageCursor && historyState === "idle" && items.length > 0 && (
+              <div role="status" className="text-center text-xs text-muted-foreground">{historyEndLabel(node.config.nodeId, threadId)}</div>
+            )}
             {(meta || parentId) && (
               <section className="rounded-lg border bg-card p-3 text-sm">
                 <strong>{meta ? <>从 {meta.fromAgentLabel ?? label(meta?.fromEntryId ?? snap.threads.find((t) => t.threadId === parentId)?.entryId)} 交给 {meta?.toAgentLabel ?? label(meta.toEntryId ?? thread.entryId)}</> : "分叉自原对话"}</strong>

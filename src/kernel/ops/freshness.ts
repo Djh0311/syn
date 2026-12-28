@@ -74,7 +74,7 @@ export function assessMissedJobs(opts: {
           const stamp =
             day(mtime) <= date
               ? mtime
-              : new Date(date + "T" + (job === "intel_radar" ? "09" : "08") + ":00:00");
+              : new Date(date + "T" + (job === "intel_radar" ? "09:00" : "07:35") + ":00");
           return Number.isFinite(stamp.valueOf()) ? [{ date, stamp }] : [];
         }),
       )
@@ -92,6 +92,7 @@ export function assessMissedJobs(opts: {
         lastRunAt: last,
       });
   }
+  // Legacy job ID. Only the 07:35 background receipt is evidence of this job.
   daily(
     "daily_refresh_0800",
     [{ dir: opts.dailyDir ?? path.join(opts.kbDir, "工具/每日任务记录"), pattern: /^(\d{4})(\d\d)(\d\d)\.md$/ }],

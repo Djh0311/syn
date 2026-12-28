@@ -159,11 +159,6 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         setTimeout(() => reply(id, { stopReason: "end_turn" }), ${opts.compactDelayMs ?? 0});
         return;
       }
-      update(p.sessionId, { sessionUpdate: "usage_update", used: 82625, size: 100000 });
-      return reply(id, { stopReason: "end_turn" });
-    }
-    if (text === "Reply only OK. No tools.") {
-      update(p.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } });
       update(p.sessionId, { sessionUpdate: "usage_update", used: ${opts.compactAfterUsed ?? 37645}, size: 100000 });
       return reply(id, { stopReason: "end_turn" });
     }
@@ -177,7 +172,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 }
 
 describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupling", () => {
-  it("1. defaults new bots to (0.5, 0.5, 0.55) and migrates (0.6/0.58/0.65) and (0.85/0.8/0.85) while keeping custom ratios", () => {
+  it("1. defaults new bots to 35% compact and 70% rollover, preserving saved ratios", async () => {
     const { db, manager } = createUnitFixture();
     const legacyV1 = db.createBot({
       name: "旧版默认1",
@@ -222,14 +217,14 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
     manager.initDefaults();
 
     expect(manager.get(legacyV1.botId)).toMatchObject({
-      compactTriggerRatio: 0.35,
-      postCompactRolloverRatio: 0.35,
-      fallbackRolloverRatio: 0.35,
+      compactTriggerRatio: 0.6,
+      postCompactRolloverRatio: 0.58,
+      fallbackRolloverRatio: 0.65,
     });
     expect(manager.get(legacyV2.botId)).toMatchObject({
-      compactTriggerRatio: 0.35,
-      postCompactRolloverRatio: 0.35,
-      fallbackRolloverRatio: 0.35,
+      compactTriggerRatio: 0.85,
+      postCompactRolloverRatio: 0.8,
+      fallbackRolloverRatio: 0.85,
     });
     expect(manager.get(custom.botId)).toMatchObject({
       compactTriggerRatio: 0.72,
@@ -245,12 +240,12 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
     });
     expect(created).toMatchObject({
       compactTriggerRatio: 0.35,
-      postCompactRolloverRatio: 0.35,
-      fallbackRolloverRatio: 0.35,
+      postCompactRolloverRatio: 0.7,
+      fallbackRolloverRatio: 0.7,
     });
   });
 
-  it("2. enables AGY nativeCompact, detects runtime availableCommands /compact, and falls back to rollover if still >= 0.5", async () => {
+  it("2. enables AGY nativeCompact, detects runtime availableCommands /compact, and falls back to rollover if still >= 0.7", async () => {
     const catalog = loadAcpEntries(os.tmpdir(), []);
     expect(catalog.get("agy")?.capabilities.nativeCompact).toBe(true);
     expect(catalog.get("codex")?.capabilities.nativeCompact).toBe(true);
@@ -272,20 +267,20 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
       lastUsed: 30_000,
     });
 
-    // If compact leaves usage >= 0.50 (postCompactRolloverRatio), immediately rolls over cleanly
+    // If compact leaves usage >= 0.70 (postCompactRolloverRatio), immediately rolls over cleanly
     vi.mocked(deps.runNativeCompact).mockResolvedValueOnce({
       ok: true,
-      beforeUsed: 60_000,
-      afterUsed: 52_000,
+      beforeUsed: 82_000,
+      afterUsed: 70_000,
       usageSize: 100_000,
     });
-    await manager.onThreadSettled(db.update(thread.threadId, { usageUsed: 60_000, usageSize: 100_000 }), "ok");
+    await manager.onThreadSettled(db.update(thread.threadId, { usageUsed: 82_000, usageSize: 100_000 }), "ok");
     expect(db.thread(thread.threadId).archived).toBe(true);
     expect(db.bot(bot.botId).activeThreadId).not.toBe(thread.threadId);
     expect(db.bot(bot.botId).previousThreadId).toBe(thread.threadId);
   });
 
-  it("3. idle sweep rolls over >=30m and >=60k persistent idle bots without disturbing busy or approval-waiting bots", async () => {
+  it("3. legacy idle thresholds alone cannot enable automatic idle maintenance", async () => {
     let fakeNow = Date.parse("2026-12-09T12:00:00.000Z");
     const { dir, db, deps, manager } = createUnitFixture({
       options: {
@@ -312,7 +307,7 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
     const staleAt = new Date(fakeNow - 31 * 60 * 1000).toISOString();
     const freshAt = new Date(fakeNow - 5 * 60 * 1000).toISOString();
 
-    db.update(tEligible.threadId, { status: "idle", lastActivityAt: staleAt, usageUsed: 62_000, usageSize: 100_000 });
+    db.update(tEligible.threadId, { status: "idle", lastActivityAt: staleAt, usageUsed: 82_000, usageSize: 100_000 });
     db.updateBot(eligibleBot.botId, { status: "idle" });
 
     db.update(tRecent.threadId, { status: "idle", lastActivityAt: freshAt, usageUsed: 75_000, usageSize: 100_000 });
@@ -335,9 +330,9 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
 
     await manager.sweepIdleBots();
 
-    expect(db.thread(tEligible.threadId).archived).toBe(true);
-    expect(db.bot(eligibleBot.botId).activeThreadId).not.toBe(tEligible.threadId);
-    expect(db.bot(eligibleBot.botId).previousThreadId).toBe(tEligible.threadId);
+    expect(db.thread(tEligible.threadId).archived).toBe(false);
+    expect(db.bot(eligibleBot.botId).activeThreadId).toBe(tEligible.threadId);
+    expect(deps.runNativeCompact).not.toHaveBeenCalled();
 
     expect(db.thread(tRecent.threadId).archived).toBe(false);
     expect(db.thread(tLow.threadId).archived).toBe(false);
@@ -428,7 +423,7 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
       recipeContent: "你是总控，具体执行交给子代理。",
     });
 
-    // Bot starts in system project and receives runtime availableCommands -> compact runs confirmation turn and updates usageUsed to 24000
+    // Bot starts in system project and receives runtime availableCommands -> compact directly updates usageUsed to 24000
     const t1Res = await c.sendBotMessage(bot.botId, { requestId: randomUUID(), text: "调研方案" });
     const t1 = t1Res.thread.threadId;
     await f.done(t1);
@@ -507,7 +502,8 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
 
   it("6. subagent settlement writes 0-token done.md (source=subagent) and appends callback to rolled-over bot activeThread", async () => {
     const botMemory = createBotMemorySpy();
-    const { db, store, manager } = createUnitFixture({ botMemory, nativeCompact: false });
+    const { db, store, manager, deps } = createUnitFixture({ botMemory, nativeCompact: true });
+    vi.mocked(deps.runNativeCompact).mockResolvedValueOnce({ ok: true, afterUsed: 72_000, usageSize: 100_000 });
     manager.initDefaults();
     const userProject = db.createProject("machine-example", "工作仓", path.join(os.tmpdir(), "work-repo-example"), false);
     const bot = manager.create({ name: "调度员", mode: "persistent", entryId: "agy", recipeContent: "调度" });
@@ -517,7 +513,7 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
       ...db.createThread(userProject.projectId, "agy", "重构子代理", "gemini-4-hydrogen-high"),
       parentThreadId: t1.threadId,
     };
-    // Bot settles its own turn -> writes source="bot" done.md and rolls over to t2 (>= 0.55)
+    // Dispatch alone is not a deliverable. The completed child must still reach the next window.
     store.append({
       itemId: randomUUID(),
       threadId: t1.threadId,
@@ -526,7 +522,7 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
       status: "completed",
       text: "已派出子代理执行重构。稍后汇总。",
     });
-    await manager.onThreadSettled(db.update(t1.threadId, { usageUsed: 60_000, usageSize: 100_000 }), "ok");
+    await manager.onThreadSettled(db.update(t1.threadId, { usageUsed: 82_000, usageSize: 100_000 }), "ok");
     const t2Id = db.bot(bot.botId).activeThreadId!;
     expect(t2Id).not.toBe(t1.threadId);
 
@@ -550,9 +546,8 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
     await manager.onThreadSettled(child, "ok");
 
     const entries = botMemory.readDoneLog(bot.botId).entries;
-    expect(entries).toHaveLength(2);
-    expect(entries[0]).toMatchObject({ source: "bot", threadId: t1.threadId, status: "ok" });
-    expect(entries[1]).toMatchObject({
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
       source: "subagent",
       threadId: child.threadId,
       parentThreadId: t1.threadId,
@@ -614,12 +609,12 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
     });
   });
 
-  it("8. P1-3: idle sweep re-checks runtime canWrite() and refreshes bounded auto:idle-rollover section in memory.md without clobbering manual notes", async () => {
+  it("8. opt-in idle compact rechecks canWrite and never overwrites manual memory", async () => {
     let fakeNow = Date.parse("2026-12-09T12:00:00.000Z");
     let writable = false;
     const botMemory = createBotMemorySpy();
-    const { dir, db, deps, manager } = createUnitFixture({
-      botMemory,
+    const { dir, db, store, deps, manager } = createUnitFixture({
+      botMemory, nativeCompact: true,
       options: {
         idleCheckIntervalMs: 50,
         idleThresholdMs: 30 * 60 * 1000,
@@ -627,13 +622,24 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
         nowFn: () => fakeNow,
       },
     });
+    const { createDefaultUnifiedConfigDomains } = await import("../src/shared/contracts/unifiedConfig");
+    const { commitUnifiedConfig } = await import("../src/infra/config/unifiedConfigStore");
+    const key = "runtime-and-automation";
+    commitUnifiedConfig(dir, {
+      machineId: "local", primaryWriterMachineId: "local", primaryWriterOnline: true,
+      input: { baseRev: 0, domains: { [key]: { ...createDefaultUnifiedConfigDomains()[key],
+        botMaintenance: { idleRolloverEnabled: true, highWaterRolloverRatio: 0.7 },
+      } } },
+    });
+    vi.mocked(deps.runNativeCompact).mockResolvedValue({ ok: true, afterUsed: 72_000, usageSize: 100_000 });
     manager.initDefaults();
     const bot = manager.create({ name: "值守助手", mode: "persistent", entryId: "agy", recipeContent: "R" });
     const manualPrefix = "# 手写长期记忆\n- 核心规范\n\n";
     botMemory.writeMemory(bot.botId, manualPrefix + "A".repeat(7900));
     const t1 = (await manager.sendMessage(bot.botId, { requestId: randomUUID(), text: "task" })).thread;
     const staleAt = new Date(fakeNow - 31 * 60 * 1000).toISOString();
-    db.update(t1.threadId, { status: "idle", lastActivityAt: staleAt, usageUsed: 65_000, usageSize: 100_000 });
+    store.append({ threadId: t1.threadId, type: "user", itemId: randomUUID(), createdAt: now(), text: "task" });
+    db.update(t1.threadId, { status: "idle", lastActivityAt: staleAt, usageUsed: 85_000, usageSize: 100_000 });
     db.updateBot(bot.botId, { status: "idle" });
 
     // Read-only runtime blocks idle sweep immediately
@@ -660,17 +666,16 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
     expect(botMemory.readDoneLog(bot.botId).entries.some((e) => e.threadId === t1.threadId)).toBe(false);
     expect(fs.existsSync(path.join(dir, "bots", "handoffs", `${bot.botId}-${t1.threadId}.md`))).toBe(false);
 
-    // When writable stays true, idle rollover completes and updates bounded auto section in memory.md
+    // An explicitly enabled sweep may roll over only after a successful high-water compact.
     writable = true;
     vi.mocked(deps.summarizeHandoff!).mockResolvedValueOnce("需要继续跟进接口契约与测试。");
     await manager.sweepIdleBots();
     expect(db.thread(t1.threadId).archived).toBe(true);
     const updatedMem = botMemory.readMemory(bot.botId).content;
-    expect(updatedMem).toContain(manualPrefix + "手写内容");
-    expect(updatedMem).toContain("<!-- auto:idle-rollover -->");
-    expect(updatedMem).toContain("需要继续跟进接口契约与测试");
+    expect(updatedMem).toBe(manualPrefix + "手写内容");
+    expect(manager.getRecipe(bot.botId).handoffContent).toContain("需要继续跟进接口契约与测试");
     expect(Buffer.byteLength(updatedMem, "utf8")).toBeLessThanOrEqual(8192);
-    expect(botMemory.readDoneLog(bot.botId).entries.some((e) => e.threadId === t1.threadId)).toBe(true);
+    expect(botMemory.readDoneLog(bot.botId).entries).toEqual([]);
   });
 
   it("9. P1-4: persists subagent callbacks while bot is reset (activeThreadId === null), delivers idempotently on next newThread, and caps >8KB memory.md", async () => {
