@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, ChevronDown, ChevronRight, Pencil, Plus, Sparkles, UserPlus, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Pencil, Plus, Sparkles, Trash2, UserPlus, X } from "lucide-react";
 import { toast } from "sonner";
-import { ROOM_MAX_MEMBERS, type RoomMember } from "../../../../shared/contracts/rooms";
+import { ROOM_MAX_MEMBERS, ROOM_MIN_MEMBERS, type RoomMember } from "../../../../shared/contracts/rooms";
 import { OfficialAccountList } from "../../../../shared/contracts/officialAccounts";
 import { isClaudeTeamProvider } from "../../../../shared/gatewayProviderPolicy";
 import { LENNY_SOURCES } from "../../../../shared/gatewayVaultProtocol";
@@ -17,7 +17,7 @@ import { DEFAULT_EFFORT_OPTIONS, roomModelEffort, formatEffortLabel, shortModelL
 import { RoomInlineModelPicker } from "./RoomInlineModelPicker";
 
 const LENNY_SOURCE_SET = new Set<string>(LENNY_SOURCES);
-const PER_SEAT_POOL_ENTRIES = new Set(["agy", "antigravity", "codex", "devin", "devin-cli", "lenny", "omp"]);
+const PER_SEAT_POOL_ENTRIES = new Set(["agy", "antigravity", "codex", "cursor", "devin", "devin-cli", "factory", "lenny", "omp"]);
 
 function maskSeatAccount(raw?: string | null): string {
   const clean = raw?.trim();
@@ -47,7 +47,9 @@ function sourceMatchesEntry(source: QuotaSource, entryId: string): boolean {
   const brand = (source.canonicalBrandId ?? "").toLowerCase();
   if (norm === "agy" || norm === "antigravity") return id === "agy" || id === "antigravity" || brand === "agy";
   if (norm === "codex") return id === "codex" || brand === "codex";
+  if (norm === "cursor") return id === "cursor" || brand === "cursor";
   if (norm === "devin" || norm === "devin-cli") return id === "devin" || brand === "devin";
+  if (norm === "factory") return id === "factory" || brand === "factory";
   if (norm === "lenny") return source.kind === "lenny" || LENNY_SOURCE_SET.has(id);
   return id === norm || brand === norm;
 }
@@ -94,7 +96,7 @@ interface RoomMemberDockProps {
   archived: boolean;
   onClose: () => void;
   onToggleExpand: (memberId: string) => void;
-  onUpdateMembers: (nextMembers: RoomMember[]) => void;
+  onUpdateMembers: (nextMembers: RoomMember[]) => void | boolean | Promise<unknown>;
   onSwitchMemberAccount?: (memberId: string, account: string | null) => void;
   onToggleEvalMode?: (evalMode: boolean) => void;
   onToggleStewardEnabled?: (enabled: boolean) => void;
@@ -137,6 +139,7 @@ export function RoomMemberDock({
   const [newEffort, setNewEffort] = useState<string | undefined>(undefined);
   const [newLabel, setNewLabel] = useState("");
   const [newRoleHint, setNewRoleHint] = useState("");
+  const [removingMemberId, setRemovingMemberId] = useState<string | null>(null);
   const [ompAccounts, setOmpAccounts] = useState<Array<{ id: string; label: string; detail: string; selectable: boolean }>>([]);
 
   const nodeQuota = useQuotaStore((s) => s.byNode[nodeId]?.quota);
@@ -443,26 +446,6 @@ export function RoomMemberDock({
           点击成员调整模型、思考程度与独立账号，右侧开关控制本轮是否发言。
         </p>
 
-        <div
-          data-testid="dock-steward-row"
-          className="flex items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2"
-        >
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-foreground">
-              <Sparkles size={12} className={cn("shrink-0", stewardEnabled ? "text-ok" : "text-muted-foreground")} />
-              <span>AI 大管家</span>
-            </div>
-            <div className="text-[10px] text-muted-foreground">开启后作为群成员待命，仅手动 @ 才上场</div>
-          </div>
-          <Switch
-            checked={stewardEnabled}
-            disabled={archived || !onToggleStewardEnabled}
-            label="AI 大管家开关"
-            data-testid="dock-steward-toggle"
-            onCheckedChange={(next) => onToggleStewardEnabled?.(next)}
-          />
-        </div>
-
         <div className="flex items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2">
           <div className="min-w-0">
             <div className="text-[11.5px] font-medium text-foreground">考场模式 · 不写记忆</div>
@@ -501,7 +484,7 @@ export function RoomMemberDock({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
                       <span className="truncate">AI 大管家</span>
-                      <Tag className="shrink-0 bg-ok/12 text-[10px] text-ok">大管家</Tag>
+                      <Tag className="shrink-0 bg-ok/12 text-[10px] text-ok">待命</Tag>
                     </div>
                     <div className="mt-0.5 truncate text-[10.5px] text-muted-foreground">
                       手动 @ 才上场
@@ -845,6 +828,50 @@ export function RoomMemberDock({
                     </div>
 
                     {renderAccountControl(m)}
+
+                    {!archived && (
+                      <div className="flex items-center justify-end border-t border-dashed border-border/70 pt-2">
+                        <Btn
+                          size="xs"
+                          variant="ghost"
+                          data-testid={`remove-member-btn-${m.memberId}`}
+                          disabled={members.length <= ROOM_MIN_MEMBERS || removingMemberId === m.memberId}
+                          title={
+                            members.length <= ROOM_MIN_MEMBERS
+                              ? `讨论组至少保留 ${ROOM_MIN_MEMBERS} 名成员`
+                              : `将「${m.label}」移出讨论组`
+                          }
+                          onClick={async () => {
+                            if (members.length <= ROOM_MIN_MEMBERS) {
+                              toast.warning(`讨论组至少需要 ${ROOM_MIN_MEMBERS} 名成员`);
+                              return;
+                            }
+                            const nextMembers = members.filter((x) => x.memberId !== m.memberId);
+                            if (hasActiveStreams) {
+                              onUpdateMembers(nextMembers);
+                              if (expandedMemberId === m.memberId) onToggleExpand(m.memberId);
+                              return;
+                            }
+                            setRemovingMemberId(m.memberId);
+                            try {
+                              const result = await onUpdateMembers(nextMembers);
+                              if (result === false) return;
+                              if (expandedMemberId === m.memberId) onToggleExpand(m.memberId);
+                              toast.success(`已将「${m.label}」移出讨论组`);
+                            } catch (err) {
+                              // Caller handles error toast when wired to store; log for diagnostics without faking success.
+                              console.warn("[RoomMemberDock] remove member failed:", err);
+                            } finally {
+                              setRemovingMemberId((cur) => (cur === m.memberId ? null : cur));
+                            }
+                          }}
+                          className="text-destructive hover:bg-destructive/10 hover:text-destructive disabled:text-muted-foreground"
+                        >
+                          <Trash2 size={11} />
+                          移出讨论组
+                        </Btn>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

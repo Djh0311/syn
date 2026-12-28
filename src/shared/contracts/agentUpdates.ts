@@ -76,7 +76,7 @@ export const MANAGED_AGENT_METADATA: readonly ManagedAgentMetadata[] = [
     familyLabel: "Devin",
     name: "Devin CLI (自带 ACP)",
     kind: "agent-cli",
-    wrapperSafeNote: "仅版本检测与显式 devin update（N-8 合规）",
+    wrapperSafeNote: "仅版本检测与手动执行 devin update",
   },
   {
     id: "opencode",

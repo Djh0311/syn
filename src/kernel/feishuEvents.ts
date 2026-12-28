@@ -9,11 +9,14 @@ import { NotificationOutbox, type NotificationEntry } from "./notificationOutbox
 import {
   cleanFeishuText,
   hasUnifiedFeishuSecret,
+  isFeishuQuietHours,
   readUnifiedFeishuSecret,
   sendFeishuText,
   validateFeishuUrl,
   writeUnifiedFeishuSecret,
 } from "./ops/feishuAlert";
+
+export { isFeishuQuietHours };
 
 export const defaultFeishuEvents = { complete: true, error: true, scheduleComplete: false, scheduleError: true, approval: true, gavel: true, jobDead: true };
 const time = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/);
@@ -63,25 +66,6 @@ export function syncFeishuEnabledConfig(dataDir: string, enabled: boolean): void
   });
 }
 
-export function isFeishuQuietHours(dataDir: string, now: Date = new Date()): boolean {
-  try {
-    const storage = createModuleStorage(dataDir, "notifications");
-    if (!fs.existsSync(storage.resolve(FEISHU_CONFIG_FILE))) return false;
-    const cfg = withModuleFileLock(storage, FEISHU_CONFIG_FILE, () =>
-      storage.readJson(FEISHU_CONFIG_FILE, policy.partial()),
-    );
-    const qh = cfg?.quietHours;
-    if (!qh?.enabled) return false;
-    const minutes = (s: string) => Number(s.slice(0, 2)) * 60 + Number(s.slice(3));
-    const minute = now.getHours() * 60 + now.getMinutes();
-    const start = minutes(qh.start);
-    const end = minutes(qh.end);
-    return start === end || (start < end ? minute >= start && minute < end : minute >= start || minute < end);
-  } catch {
-    return false;
-  }
-}
-
 export function readSealedFeishuWebhook(dataDir: string): { webhookUrl: string; signingSecret?: string } | undefined {
   if (!isFeishuGloballyEnabled(dataDir)) return undefined;
   return readUnifiedFeishuSecret(dataDir);
@@ -121,34 +105,51 @@ export class FeishuEvents {
     return hasUnifiedFeishuSecret(this.dataDir) || fs.existsSync(this.storage.resolve(FEISHU_CONFIG_FILE));
   }
   get() {
-    const hasSecret = !!this.secret();
+    const secret = this.secret();
+    const hasSecret = !!secret;
     return {
       ...this.config(),
       configured: hasSecret,
+      hasSigningSecret: Boolean(secret?.signingSecret),
       ...(hasSecret ? { maskedUrl: "https://open.…/[REDACTED]" } : {}),
     };
   }
   update(input: unknown) {
-    const patch = policy.partial().extend({ webhookUrl: z.string().optional(), signingSecret: z.string().optional() }).parse(input);
+    const patch = policy.partial().extend({
+      webhookUrl: z.string().optional(),
+      signingSecret: z.string().nullable().optional(),
+    }).parse(input);
     const { webhookUrl, signingSecret, ...settings } = patch;
     if (webhookUrl !== undefined || signingSecret !== undefined) {
       const old = this.secret();
-      const url = webhookUrl ?? old?.webhookUrl ?? "";
-      validateFeishuUrl(url);
-      writeUnifiedFeishuSecret(this.dataDir, {
-        webhookUrl: url,
-        signingSecret: signingSecret ?? old?.signingSecret,
-      });
+      const clearingSigningSecret =
+        signingSecret === null || (typeof signingSecret === "string" && signingSecret.trim() === "");
+      if (webhookUrl !== undefined || old?.webhookUrl || !clearingSigningSecret) {
+        const url = webhookUrl ?? old?.webhookUrl ?? "";
+        validateFeishuUrl(url);
+        const nextSigningSecret =
+          signingSecret === undefined
+            ? old?.signingSecret
+            : clearingSigningSecret
+              ? undefined
+              : signingSecret;
+        writeUnifiedFeishuSecret(this.dataDir, {
+          webhookUrl: url,
+          ...(nextSigningSecret ? { signingSecret: nextSigningSecret } : {}),
+        });
+      }
     }
     return withModuleFileLock(this.storage, FEISHU_CONFIG_FILE, () => {
       const current = this.readConfigUnlocked();
       const merged = policy.parse({ ...current, ...settings });
-      const hasSecret = !!this.secret();
+      const latestSecret = this.secret();
+      const hasSecret = !!latestSecret;
       if (merged.enabled && !hasSecret) throw httpError(400, "请先填写飞书 Webhook");
       this.storage.writeJson(FEISHU_CONFIG_FILE, merged);
       return {
         ...merged,
         configured: hasSecret,
+        hasSigningSecret: Boolean(latestSecret?.signingSecret),
         ...(hasSecret ? { maskedUrl: "https://open.…/[REDACTED]" } : {}),
       };
     });
@@ -181,13 +182,13 @@ export class FeishuEvents {
       return recent;
     });
   }
-  private writeCooldown(threadHash: string, ms: number, cooldownSec: number): Record<string, number> {
+  private writeCooldown(cooldownKey: string, ms: number, cooldownSec: number): Record<string, number> {
     return withModuleFileLock(this.storage, FEISHU_COOLDOWNS_FILE, () => {
       const recent = this.storage.readJson(FEISHU_COOLDOWNS_FILE, z.record(z.string(), z.number())) ?? {};
       for (const k of Object.keys(recent)) {
         if (ms - recent[k] >= cooldownSec * 1000) delete recent[k];
       }
-      recent[threadHash] = ms;
+      recent[cooldownKey] = ms;
       this.storage.writeJson(FEISHU_COOLDOWNS_FILE, recent);
       return recent;
     });
@@ -236,8 +237,16 @@ export class FeishuEvents {
         if (wantsDelivery) {
           // Quiet hours: preserve outbox cursor so overnight alerts are delivered once quiet hours end.
           if (quiet) return;
+          const cooldownKey = thread ? `${thread}:${kind}` : undefined;
+          const isHighPriorityError = kind === "error" || kind === "scheduleError";
+          const cooldownWindowMs = config.cooldownSec * 1000;
+          const isRecent = (k: string) => recent[k] !== undefined && ms - recent[k] < cooldownWindowMs;
+          // High-priority error notifications must never be swallowed by earlier complete/approval cooldowns.
           const inCooldown = Boolean(
-            thread && recent[thread] !== undefined && ms - recent[thread] < config.cooldownSec * 1000,
+            thread &&
+              cooldownKey &&
+              (isRecent(cooldownKey) ||
+                (!isHighPriorityError && (isRecent(`${thread}:error`) || isRecent(`${thread}:scheduleError`)))),
           );
           if (!inCooldown) {
             const secret = this.secret();
@@ -255,7 +264,7 @@ export class FeishuEvents {
               continue;
             }
             this.clearFailureAttempt(entry.cursor);
-            if (thread) recent = this.writeCooldown(thread, ms, config.cooldownSec);
+            if (cooldownKey) recent = this.writeCooldown(cooldownKey, ms, config.cooldownSec);
           }
         }
         this.outbox.ack("feishu", entry.cursor);

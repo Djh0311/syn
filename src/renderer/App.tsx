@@ -1014,6 +1014,7 @@ function Workbench() {
                 openBots={chatView === "bots" ? undefined : () => handleSetView("bots")}
                 terminalOpen={termOpen}
                 toggleTerminal={toggleTerminalDrawer}
+                onOpenGatewaySettings={openGatewaySettings}
                 onManageWorkflows={(nodeId) => {
                   page.choose(nodeId);
                   handleSetView("workflows");
@@ -1090,17 +1091,10 @@ function Workbench() {
               kbJumpTarget={kbJumpTarget}
               morningJumpSeq={morningJumpSeq}
               handleSetView={handleSetView}
-              openGatewaySettings={openGatewaySettings}
               openMachineDialog={() => setDialog("machine")}
               openTrash={() => {
                 handleSetView("audit");
                 setTrashFirst(true);
-              }}
-              openBrowserPanel={() => {
-                handleSetView("chat");
-                setRightMode("browser");
-                setEffectiveRightOpen(true);
-                setVisitedModes((prev) => (prev.has("browser") ? prev : new Set(prev).add("browser")));
               }}
               openThread={openThread}
               handleNewChat={handleNewChat}

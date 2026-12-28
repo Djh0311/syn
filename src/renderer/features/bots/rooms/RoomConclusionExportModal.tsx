@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { CheckCheck, FolderOutput, Rocket, Save } from "lucide-react";
-import type {
-  ExportRoomConclusionRequest,
-  RoomApprovalRecord,
-  RoomConclusionExportMode,
-  RoomConclusionExportReceipt,
-  RoomConclusionSections,
-  RoomHarnessSyncReceipt,
-  StewardStructuredSummary,
+import {
+  resolveRoomConclusionCandidates,
+  type ExportRoomConclusionRequest,
+  type RoomApprovalRecord,
+  type RoomConclusionExportMode,
+  type RoomConclusionExportReceipt,
+  type RoomConclusionSections,
+  type RoomHarnessSyncReceipt,
+  type StewardStructuredSummary,
 } from "../../../../shared/contracts/rooms";
 import type { ProjectRecord } from "../../../../shared/protocol";
 import { Btn, Modal, SelectMenu, Tag } from "../../../ui";
@@ -83,7 +84,7 @@ function toMultilineText(items: readonly string[]): string {
 function parseLines(text: string): string[] {
   return text
     .split(/\r?\n/)
-    .map((line) => line.replace(/^\s*(?:[-*•]|\d+[.)、])\s*/, "").trim())
+    .map((line) => line.replace(/^\s*(?:[-*+•]|\d+[.)、])\s*/, "").trim())
     .filter(Boolean);
 }
 
@@ -92,13 +93,8 @@ function initialSections(
   fallbackText?: string,
   approvalRecord?: RoomApprovalRecord | null,
 ): RoomConclusionSections {
-  const clean = fallbackText?.trim();
-  const allCandidates = steward
-    ? Array.from(new Set([...steward.consensus, ...steward.pendingDecisions]))
-    : clean
-      ? [clean.slice(0, 600)]
-      : [];
   const suggestions = steward ? [...steward.suggestions, ...steward.divergences] : [];
+  const allCandidates = resolveRoomConclusionCandidates(steward, fallbackText);
   if (approvalRecord && approvalRecord.approvedItems.length > 0) {
     const approved = [...approvalRecord.approvedItems];
     const approvedSet = new Set(approved);
@@ -154,6 +150,7 @@ export function RoomConclusionExportModal({
   const [suggestionsText, setSuggestionsText] = useState("");
   const [bossNote, setBossNote] = useState("");
   const [approvedAllCue, setApprovedAllCue] = useState(false);
+  const [hasLocalApproval, setHasLocalApproval] = useState(false);
   const [approving, setApproving] = useState(false);
   const [submittingMode, setSubmittingMode] = useState<RoomConclusionExportMode | null>(null);
   const [activeDispatchId, setActiveDispatchId] = useState<string | null>(null);
@@ -178,6 +175,7 @@ export function RoomConclusionExportModal({
     setSuggestionsText(toMultilineText(seed.suggestions));
     setBossNote(approvalRecord?.bossNote ?? "");
     setApprovedAllCue(Boolean(approvalRecord && approvalRecord.approvedItems.length > 0 && seed.pending.length === 0));
+    setHasLocalApproval(Boolean(approvalRecord && approvalRecord.approvedItems.length > 0));
     setApproving(false);
     setSubmittingMode(null);
     setActiveDispatchId(lastExportReceipt?.dispatchId ?? null);
@@ -230,17 +228,20 @@ export function RoomConclusionExportModal({
             result.remainingPending ?? initialCandidates.filter((item) => !approvedSet.has(item));
           setApprovedText(toMultilineText(result.approvedItems));
           setPendingText(toMultilineText(nextPending));
+          setHasLocalApproval(result.approvedItems.length > 0);
           setApprovedAllCue(nextPending.length === 0);
         } else if (approvePayload.approvedItems?.length) {
           const approvedSet = new Set(approvePayload.approvedItems);
           const nextPending = initialCandidates.filter((item) => !approvedSet.has(item));
           setApprovedText(toMultilineText(approvePayload.approvedItems));
           setPendingText(toMultilineText(nextPending));
+          setHasLocalApproval(true);
           setApprovedAllCue(nextPending.length === 0);
         } else {
           const merged = Array.from(new Set([...curApproved, ...curPending]));
           setApprovedText(toMultilineText(merged));
           setPendingText("");
+          setHasLocalApproval(merged.length > 0);
           setApprovedAllCue(true);
         }
       } catch (e) {
@@ -253,8 +254,16 @@ export function RoomConclusionExportModal({
     const merged = Array.from(new Set([...curApproved, ...curPending]));
     setApprovedText(toMultilineText(merged));
     setPendingText("");
+    setHasLocalApproval(merged.length > 0);
     setApprovedAllCue(true);
   }
+
+  const hasSummaryContent = Boolean(steward || fallbackText?.trim() || approvalRecord || summaryMessageId);
+  const hasServerApproval = Boolean(approvalRecord && approvalRecord.approvedItems.length > 0);
+  const isApprovedReady =
+    hasSummaryContent &&
+    parseLines(approvedText).length > 0 &&
+    (!onApproveAll || hasServerApproval || hasLocalApproval || approvedAllCue);
 
   async function handleExport(
     mode: RoomConclusionExportMode,
@@ -271,9 +280,15 @@ export function RoomConclusionExportModal({
       pending: parseLines(pendingText),
       suggestions: parseLines(suggestionsText),
     };
-    if (effectiveMode === "dispatch_supervisor" && !syncHarnessOnly && sections.approved.length === 0) {
-      setError("请至少确认一条「已拍板」执行项，或先点击「方案没问题」");
-      return;
+    if (effectiveMode === "dispatch_supervisor" && !syncHarnessOnly) {
+      if (!hasSummaryContent) {
+        setError("请先在讨论组「喊大管家总结」后再拍板派发");
+        return;
+      }
+      if (!isApprovedReady || sections.approved.length === 0) {
+        setError("请先点击上方「方案没问题」完成拍板，再交给项目主管开干");
+        return;
+      }
     }
     const resolvedDispatchId =
       opts?.retryReceipt?.dispatchId ??
@@ -350,7 +365,8 @@ export function RoomConclusionExportModal({
             size="sm"
             variant="outline"
             loading={approving}
-            disabled={busy}
+            disabled={busy || !hasSummaryContent}
+            title={!hasSummaryContent ? "请先在讨论组「喊大管家总结」后再拍板" : undefined}
             data-testid="export-approve-all-btn"
             onClick={() => void handleApproveAll()}
           >
@@ -514,7 +530,7 @@ export function RoomConclusionExportModal({
               variant="solid"
               size="sm"
               loading={submittingMode === "dispatch_supervisor"}
-              disabled={busy || !targetProjectId}
+              disabled={busy || !targetProjectId || !isApprovedReady}
               data-testid="export-dispatch-btn"
               onClick={() => void handleExport("dispatch_supervisor")}
               className="w-full justify-center"
@@ -523,7 +539,11 @@ export function RoomConclusionExportModal({
               交给项目主管开干
             </Btn>
             <p className="text-center text-[10.5px] text-muted-foreground">
-              落盘结论文件并同步至项目面板，仅授权执行「已拍板」项
+              {!hasSummaryContent
+                ? "请先在讨论组「喊大管家总结」并拍板（当前可先存进项目后续）"
+                : !isApprovedReady
+                  ? "请先点上方「方案没问题」拍板，再交给项目主管开干"
+                  : "落盘结论文件并同步至项目面板，仅授权执行「已拍板」项"}
             </p>
           </div>
 

@@ -85,29 +85,14 @@ function hasValidRasterImageMagic(fd: number, ext: string): boolean {
   // Short signatures scoped strictly to their declared extension with structural bounds
   const lower = ext.toLowerCase();
   if (lower === ".bmp" && read >= 26 && header[0] === 0x42 && header[1] === 0x4d) {
-    const declaredSize = header.readUInt32LE(2);
-    const dataOffset = header.readUInt32LE(10);
-    const dibSize = header.readUInt32LE(14);
-    if (
-      declaredSize >= 26 &&
-      declaredSize <= fileSize &&
-      header.readUInt16LE(6) === 0 &&
-      header.readUInt16LE(8) === 0 &&
-      dataOffset >= 26 &&
-      dataOffset < fileSize &&
-      BMP_DIB_HEADER_SIZES.has(dibSize)
-    ) {
-      return true;
-    }
+    const declaredSize = header.readUInt32LE(2), dataOffset = header.readUInt32LE(10), dibSize = header.readUInt32LE(14);
+    return declaredSize >= 26 && declaredSize <= fileSize && header.readUInt16LE(6) === 0 &&
+      header.readUInt16LE(8) === 0 && dataOffset >= 26 && dataOffset < fileSize && BMP_DIB_HEADER_SIZES.has(dibSize);
   }
   if (lower === ".ico" && read >= 22 && header[0] === 0x00 && header[1] === 0x00 && header[2] === 0x01 && header[3] === 0x00) {
-    const count = header.readUInt16LE(4);
-    const dirEnd = 6 + count * 16;
-    const bytesInRes = header.readUInt32LE(14);
-    const imageOffset = header.readUInt32LE(18);
-    if (count >= 1 && fileSize >= dirEnd && bytesInRes > 0 && imageOffset >= dirEnd && imageOffset + bytesInRes <= fileSize) {
-      return true;
-    }
+    const count = header.readUInt16LE(4), dirEnd = 6 + count * 16;
+    const bytesInRes = header.readUInt32LE(14), imageOffset = header.readUInt32LE(18);
+    return count >= 1 && fileSize >= dirEnd && bytesInRes > 0 && imageOffset >= dirEnd && imageOffset + bytesInRes <= fileSize;
   }
   return false;
 }
@@ -165,38 +150,25 @@ function resolveLocalRasterImageEntry(
   ctx: KernelContext,
   candidatePath: string,
 ): { entry: RootEntry; candidate: string } | "sensitive" | undefined {
-  if (!(path.isAbsolute(candidatePath) || path.win32.isAbsolute(candidatePath))) return undefined;
-  if (!isLocalRasterImagePath(candidatePath)) return undefined;
+  if (!(path.isAbsolute(candidatePath) || path.win32.isAbsolute(candidatePath)) || !isLocalRasterImagePath(candidatePath)) return undefined;
   const lexical = path.resolve(candidatePath);
   if (isSensitivePath(ctx, lexical, undefined, { projectScoped: false })) return "sensitive";
+  if (isWslPathNegativelyCached(lexical)) return undefined;
   let lst: fs.Stats | undefined;
-  try {
-    lst = fs.lstatSync(lexical, { throwIfNoEntry: false });
-  } catch (error) {
-    if (unavailableFs(error)) return "sensitive";
-    throw error;
-  }
+  try { lst = fs.lstatSync(lexical, { throwIfNoEntry: false }); }
+  catch (error) { if (unavailableFs(error)) return "sensitive"; throw error; }
   if (!lst) return undefined;
-  if (lst.isSymbolicLink()) return "sensitive";
+  if (lst.isSymbolicLink() || lst.nlink !== 1) return "sensitive";
   if (!lst.isFile()) return undefined;
-  if (lst.nlink !== 1) return "sensitive";
   if (hasUserSymlinkInChain(path.dirname(lexical))) return "sensitive";
   const realParent = realDirectory(path.dirname(lexical));
   if (!realParent) return undefined;
   let targetInRealParent: string;
-  try {
-    targetInRealParent = fs.realpathSync(lexical);
-  } catch (error) {
-    if (unavailableFs(error)) return "sensitive";
-    throw error;
-  }
+  try { targetInRealParent = fs.realpathSync(lexical); }
+  catch (error) { if (unavailableFs(error)) return "sensitive"; throw error; }
   if (!inside(realParent, targetInRealParent) || !isLocalRasterImagePath(targetInRealParent)) return "sensitive";
-  if (
-    isSensitivePath(ctx, realParent, undefined, { projectScoped: false }) ||
-    isSensitivePath(ctx, targetInRealParent, undefined, { projectScoped: false })
-  ) {
-    return "sensitive";
-  }
+  if (isSensitivePath(ctx, realParent, undefined, { projectScoped: false }) ||
+      isSensitivePath(ctx, targetInRealParent, undefined, { projectScoped: false })) return "sensitive";
   return { entry: { root: realParent, scope: "user_root" }, candidate: targetInRealParent };
 }
 const inside = (root: string, target: string) => {
@@ -213,18 +185,8 @@ export function isWslRuntime(): boolean {
 }
 
 function localPath(value: string): string | undefined {
-  const platform = process.platform === "win32"
-    ? "win32"
-    : process.platform === "darwin"
-      ? "darwin"
-      : isWslRuntime()
-        ? "wsl"
-        : "linux";
-  return normalizeFilePath(value, {
-    platform,
-    home: os.homedir(),
-    wslDistroName: process.env.WSL_DISTRO_NAME,
-  });
+  const platform = process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : isWslRuntime() ? "wsl" : "linux";
+  return normalizeFilePath(value, { platform, home: os.homedir(), wslDistroName: process.env.WSL_DISTRO_NAME });
 }
 
 function withRealpathVariants(candidates: readonly string[]): string[] {
@@ -233,6 +195,7 @@ function withRealpathVariants(candidates: readonly string[]): string[] {
     if (!raw) continue;
     const resolved = path.resolve(raw);
     out.add(resolved);
+    if (isWslPathNegativelyCached(resolved)) continue;
     try { out.add(fs.realpathSync(resolved)); }
     catch (error) { if (!unavailableFs(error)) throw error; }
   }
@@ -268,8 +231,10 @@ export function createSensitivePathChecker(
     if (!file || /[\x00-\x1f]/.test(file)) return true;
     const lexical = path.resolve(file);
     if (isSensitiveLexicalPath(lexical, checkOpts)) return true;
+    if (isWslPathNegativelyCached(lexical)) return false;
     let ancestor = lexical;
     for (;;) {
+      if (isWslPathNegativelyCached(ancestor)) break;
       try {
         const realCandidate = path.join(fs.realpathSync(ancestor), path.relative(ancestor, lexical));
         if (realCandidate !== lexical && isSensitiveLexicalPath(realCandidate, checkOpts)) return true;
@@ -296,6 +261,7 @@ export function isSensitivePath(
 }
 
 function realDirectory(candidate: string, rejectLink = false): string | undefined {
+  if (isWslPathNegativelyCached(candidate)) return undefined;
   try {
     if (rejectLink && fs.lstatSync(candidate).isSymbolicLink()) return undefined;
     return fs.statSync(candidate).isDirectory() ? fs.realpathSync(candidate) : undefined;
@@ -308,7 +274,158 @@ export function resolveNodeKbRoot(ctx: KernelContext): string | undefined {
 }
 
 let userRootsCache: { key: string; expiresAt: number; roots: string[] } | undefined;
-let wslDriveRootsCache: { expiresAt: number; roots: string[] } | undefined;
+
+const WSL_DRIVE_PROBE_TIMEOUT_MS = 800;
+const WSL_DRIVE_POSITIVE_TTL_MS = 60_000;
+const WSL_DRIVE_NEGATIVE_TTL_MS = 5 * 60_000;
+const WSL_USER_SUBDIRS = ["Desktop", "Downloads", "Documents"] as const;
+
+type WslDriveCacheEntry = { expiresAt: number; negative: boolean; roots: string[] };
+const wslDriveCache = new Map<string, WslDriveCacheEntry>();
+const wslDriveInFlight = new Map<string, Promise<string[]>>();
+
+function extractWslDrive(filePath?: string): string | undefined {
+  if (!filePath) return undefined;
+  const normalized = localPath(parseFileReference(filePath)?.file ?? filePath) ?? filePath;
+  const match = /^\/mnt\/([a-z])(?:\/|$)/i.exec(normalized.trim());
+  return match?.[1]?.toLowerCase();
+}
+
+function collectWslDrives(paths: readonly string[]): Set<string> {
+  const drives = new Set<string>();
+  for (const raw of paths) {
+    const drive = extractWslDrive(raw);
+    if (drive) drives.add(drive);
+  }
+  return drives;
+}
+
+/** Return true when `candidatePath` targets a WSL `/mnt/<drive>` entry currently holding an active negative cache record. */
+export function isWslPathNegativelyCached(candidatePath?: string): boolean {
+  const drive = extractWslDrive(candidatePath);
+  if (!drive) return false;
+  const cached = wslDriveCache.get(drive);
+  return Boolean(cached && cached.negative && cached.expiresAt > Date.now());
+}
+
+function isWslDrivePositivelyCached(drive: string): boolean {
+  const cached = wslDriveCache.get(drive);
+  return Boolean(cached && !cached.negative && cached.expiresAt > Date.now());
+}
+
+async function realDirectoryAsync(candidate: string, rejectLink = false): Promise<string | undefined> {
+  try {
+    if (rejectLink && (await fs.promises.lstat(candidate)).isSymbolicLink()) return undefined;
+    return (await fs.promises.stat(candidate)).isDirectory() ? await fs.promises.realpath(candidate) : undefined;
+  } catch (error) {
+    if (!unavailableFs(error)) throw error;
+    return undefined;
+  }
+}
+
+async function probeWslDriveUncached(
+  drive: string,
+  mntRoot: string,
+  isCancelled: () => boolean,
+): Promise<{ roots: string[]; driveAvailable: boolean }> {
+  const driveDir = path.join(mntRoot, drive);
+  try {
+    if (!(await fs.promises.stat(driveDir)).isDirectory()) return { roots: [], driveAvailable: false };
+  } catch (error) {
+    if (!unavailableFs(error)) throw error;
+    return { roots: [], driveAvailable: false };
+  }
+  if (isCancelled()) return { roots: [], driveAvailable: false };
+  const usersDir = path.join(driveDir, "Users");
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(usersDir, { withFileTypes: true });
+  } catch (error) {
+    if (!unavailableFs(error)) throw error;
+    return { roots: [], driveAvailable: true };
+  }
+  if (isCancelled()) return { roots: [], driveAvailable: false };
+  const candidates: string[] = [];
+  for (const user of entries) {
+    if (!user.isDirectory()) continue;
+    for (const name of WSL_USER_SUBDIRS) candidates.push(path.join(usersDir, user.name, name));
+  }
+  if (!candidates.length || isCancelled()) return { roots: [], driveAvailable: true };
+  const resolved = await Promise.all(candidates.map((candidate) => realDirectoryAsync(candidate, true)));
+  if (isCancelled()) return { roots: [], driveAvailable: false };
+  return {
+    roots: [...new Set(resolved.filter((root): root is string => Boolean(root)))].sort((a, b) => b.length - a.length),
+    driveAvailable: true,
+  };
+}
+
+/**
+ * Probe a single WSL `/mnt/<drive>/Users` root asynchronously with a short timeout and negative cache.
+ * Never scans all drives under `/mnt` to avoid 9P kernel-thread deadlocks (`Dsl / p9_client_rpc`).
+ */
+export async function probeWslDriveRoots(
+  driveLetter: string,
+  opts?: { timeoutMs?: number; mntRoot?: string; forceRuntimeCheck?: boolean },
+): Promise<string[]> {
+  if (!opts?.forceRuntimeCheck && !isWslRuntime()) return [];
+  const drive = driveLetter.trim().toLowerCase();
+  if (!/^[a-z]$/.test(drive)) return [];
+  const mntRoot = opts?.mntRoot ?? "/mnt";
+  const cacheKey = mntRoot === "/mnt" ? drive : `${mntRoot}\0${drive}`;
+  const nowMs = Date.now();
+  const cached = wslDriveCache.get(cacheKey);
+  if (cached && cached.expiresAt > nowMs) return cached.roots;
+  const existingFlight = wslDriveInFlight.get(cacheKey);
+  if (existingFlight) return existingFlight;
+
+  const timeoutMs = Math.max(1, Math.min(WSL_DRIVE_PROBE_TIMEOUT_MS, opts?.timeoutMs ?? WSL_DRIVE_PROBE_TIMEOUT_MS));
+  let cancelled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cacheNegative = () =>
+    wslDriveCache.set(cacheKey, { expiresAt: Date.now() + WSL_DRIVE_NEGATIVE_TTL_MS, negative: true, roots: [] });
+
+  const probePromise = (async () => {
+    try {
+      const { roots, driveAvailable } = await probeWslDriveUncached(drive, mntRoot, () => cancelled);
+      if (cancelled) return [];
+      const ttl = driveAvailable ? WSL_DRIVE_POSITIVE_TTL_MS : WSL_DRIVE_NEGATIVE_TTL_MS;
+      wslDriveCache.set(cacheKey, { expiresAt: Date.now() + ttl, negative: !driveAvailable, roots });
+      return roots;
+    } catch (error) {
+      if (!cancelled) console.warn(`[nodeFileLocator] WSL drive /mnt/${drive} probe failed:`, error instanceof Error ? error.message : String(error));
+      cacheNegative();
+      return [];
+    }
+  })();
+
+  const timeoutPromise = new Promise<string[]>((resolve) => {
+    timer = setTimeout(() => {
+      cancelled = true;
+      console.warn(`[nodeFileLocator] WSL drive /mnt/${drive} probe timed out after ${timeoutMs}ms; negatively caching for ${WSL_DRIVE_NEGATIVE_TTL_MS / 1000}s`);
+      cacheNegative();
+      resolve([]);
+    }, timeoutMs);
+    timer.unref?.();
+  });
+
+  const flight = Promise.race([probePromise, timeoutPromise]).finally(() => {
+    clearTimeout(timer);
+    if (wslDriveInFlight.get(cacheKey) === flight) wslDriveInFlight.delete(cacheKey);
+  });
+  wslDriveInFlight.set(cacheKey, flight);
+  return flight;
+}
+
+export async function warmWslRootsForPaths(paths: readonly string[]): Promise<void> {
+  if (!isWslRuntime()) return;
+  const drives = collectWslDrives(paths);
+  if (drives.size > 0) await Promise.all([...drives].map((drive) => probeWslDriveRoots(drive)));
+}
+
+export function clearWslDriveCacheForTest(): void {
+  wslDriveCache.clear();
+  wslDriveInFlight.clear();
+}
 
 export function localUserRoots(includeTmp = true): string[] {
   const home = os.homedir();
@@ -326,70 +443,96 @@ export function localUserRoots(includeTmp = true): string[] {
   return list;
 }
 
-function wslUserRoots(): string[] {
+function wslUserRoots(driveHint?: string): string[] {
   if (!isWslRuntime()) {
     return [];
   }
   const nowMs = Date.now();
-  if (wslDriveRootsCache && wslDriveRootsCache.expiresAt > nowMs) {
-    return wslDriveRootsCache.roots;
+  if (driveHint) {
+    const drive = driveHint.toLowerCase();
+    const cached = wslDriveCache.get(drive);
+    if (cached && cached.expiresAt > nowMs) {
+      return cached.roots;
+    }
+    void probeWslDriveRoots(drive);
+    return [];
   }
   const roots: string[] = [];
-  let drives: string[] = [];
-  try { drives = fs.readdirSync("/mnt").filter((drive) => /^[a-z]$/i.test(drive)); }
-  catch (error) { if (!unavailableFs(error)) throw error; }
-  for (const drive of drives) {
-    const users = path.join("/mnt", drive, "Users");
-    try {
-      for (const user of fs.readdirSync(users, { withFileTypes: true })) {
-        if (!user.isDirectory()) continue;
-        for (const name of ["Desktop", "Downloads", "Documents"]) roots.push(path.join(users, user.name, name));
-      }
-    } catch (error) { if (!unavailableFs(error)) throw error; }
+  for (const [key, entry] of wslDriveCache.entries()) {
+    if (key.includes("\0")) continue;
+    if (!entry.negative && entry.expiresAt > nowMs) {
+      roots.push(...entry.roots);
+    }
   }
-  const existing = roots.map((root) => realDirectory(root, true));
-  const list = [...new Set(existing.filter((root): root is string => Boolean(root)))].sort((a, b) => b.length - a.length);
-  wslDriveRootsCache = { expiresAt: nowMs + 60_000, roots: list };
-  return list;
+  const cEntry = wslDriveCache.get("c");
+  if (!cEntry || cEntry.expiresAt <= nowMs) {
+    void probeWslDriveRoots("c");
+  }
+  return [...new Set(roots)].sort((a, b) => b.length - a.length);
 }
 
-export function userRoots(includeWsl = true, includeTmp = true): string[] {
+export function userRoots(includeWsl = true, includeTmp = true, wslDriveHint?: string): string[] {
   const local = localUserRoots(includeTmp);
   if (!includeWsl) return local;
-  const wsl = wslUserRoots();
+  const wsl = wslUserRoots(wslDriveHint);
   return wsl.length ? [...new Set([...local, ...wsl])].sort((a, b) => b.length - a.length) : local;
 }
 
-export function collectNodeAllowedRoots(ctx: KernelContext, includeUserRoots = true, includeTmp = true): string[] {
-  const roots: string[] = projectRoots(ctx).map((entry) => entry.root);
+export function collectNodeAllowedRoots(
+  ctx: KernelContext,
+  includeUserRoots = true,
+  includeTmp = true,
+  wslHintPaths?: readonly string[],
+): string[] {
+  const activeWslDrives = wslHintPaths ? collectWslDrives(wslHintPaths) : undefined;
+  const roots: string[] = projectRoots(ctx, activeWslDrives ? { activeWslDrives } : undefined).map((entry) => entry.root);
   const kb = resolveNodeKbRoot(ctx);
   if (kb) roots.push(kb);
   if (includeUserRoots) roots.push(...userRoots(true, includeTmp));
   return [...new Set(roots)];
 }
 
-function projectRoots(ctx: KernelContext): RootEntry[] {
+function projectRoots(
+  ctx: KernelContext,
+  opts?: { projectId?: string; threadId?: string; activeWslDrives?: ReadonlySet<string> },
+): RootEntry[] {
+  const shouldSkipWslPath = (p: string): boolean => {
+    if (isWslPathNegativelyCached(p)) return true;
+    if (!opts?.activeWslDrives || !isWslRuntime()) return false;
+    const drive = extractWslDrive(p);
+    return Boolean(drive && !opts.activeWslDrives.has(drive) && !isWslDrivePositivelyCached(drive));
+  };
   const roots: RootEntry[] = [];
-  const projects = ctx.db.projects().filter((project) => !project.isSystem && project.machineId === ctx.machine.machineId);
+  const projects = ctx.db.projects().filter(
+    (project) => !project.isSystem && project.machineId === ctx.machine.machineId && (!opts?.projectId || project.projectId === opts.projectId),
+  );
   const byId = new Map(projects.map((project) => [project.projectId, project]));
   const threads = ctx.engine.meta.read().threads;
   for (const thread of ctx.db.threads()) {
+    if (opts?.threadId && thread.threadId !== opts.threadId) continue;
     const project = byId.get(thread.projectId), worktree = threads[thread.threadId]?.worktree;
     if (!project || worktree?.status !== "active") continue;
     const lexical = path.resolve(worktree.path, worktree.subdir ?? "");
-    if (!inside(path.resolve(worktree.path), lexical)) continue;
+    if (!inside(path.resolve(worktree.path), lexical) || shouldSkipWslPath(worktree.path) || shouldSkipWslPath(lexical)) continue;
     const base = realDirectory(worktree.path), root = realDirectory(lexical);
     if (base && root && inside(base, root)) roots.push({ root, scope: "worktree", projectId: project.projectId, threadId: thread.threadId });
   }
   for (const project of projects) {
+    if (shouldSkipWslPath(project.cwd)) continue;
     const root = realDirectory(project.cwd);
     if (root) roots.push({ root, scope: "project", projectId: project.projectId });
   }
   return roots.sort((a, b) => b.root.length - a.root.length || (a.scope === b.scope ? 0 : a.scope === "worktree" ? -1 : 1));
 }
 
-function orderedRoots(ctx: KernelContext, cwd: string, owner?: Owner, preferNested = false): RootEntry[][] {
-  const current = cwd ? realDirectory(cwd) : undefined, projects = projectRoots(ctx);
+function orderedRoots(
+  ctx: KernelContext,
+  cwd: string,
+  owner?: Owner,
+  preferNested = false,
+  activeWslDrives?: ReadonlySet<string>,
+): RootEntry[][] {
+  const current = cwd ? realDirectory(cwd) : undefined, projects = projectRoots(ctx, activeWslDrives ? { activeWslDrives } : undefined);
   const registered = projects.find((entry) => entry.root === current && (!owner?.threadId || entry.threadId === owner.threadId));
   const currentEntry: RootEntry | undefined = current ? {
     ...registered, root: current, scope: registered?.scope ?? "project",
@@ -462,6 +605,11 @@ export function openScopedFile(
   targetPath: string,
   opts: OpenScopedFileOptions = {},
 ): OpenedScopedFile | undefined {
+  const outsideMsg = opts.projectErrorMessages ? "Outside project" : "文件不在指定只读范围内";
+  const notFoundMsg = opts.projectErrorMessages ? "File not found" : "允许范围内未找到原文件";
+  if (isWslPathNegativelyCached(rootInput)) {
+    throw fileError(404, opts.projectErrorMessages ? "Project directory missing" : notFoundMsg, FILE_ERROR_CODES.NOT_FOUND);
+  }
   let root: string;
   try {
     root = fs.realpathSync(rootInput);
@@ -471,8 +619,6 @@ export function openScopedFile(
     }
     throw error;
   }
-  const outsideMsg = opts.projectErrorMessages ? "Outside project" : "文件不在指定只读范围内";
-  const notFoundMsg = opts.projectErrorMessages ? "File not found" : "允许范围内未找到原文件";
   const projectScoped = opts.projectScoped ?? (opts.scope === "project" || opts.scope === "worktree");
   const enforceIgnored = opts.enforceIgnored !== false;
   const checkSensitive = createSensitivePathChecker(ctx, root, { projectScoped });
@@ -496,6 +642,10 @@ export function openScopedFile(
   if (checkSensitive(lexical)) throw sensitiveError();
   if (!inside(root, lexical)) throw fileError(403, outsideMsg, FILE_ERROR_CODES.OUTSIDE_SCOPE);
   if (enforceIgnored && isIgnoredNodeFilePath(path.relative(root, lexical))) throw sensitiveError();
+  if (isWslPathNegativelyCached(lexical)) {
+    if (opts.returnUndefinedOnMissing) return undefined;
+    throw fileError(404, notFoundMsg, FILE_ERROR_CODES.NOT_FOUND);
+  }
 
   // Symlink policy:
   // - project/worktree: allow symlinks whose real target stays inside the same root and is non-sensitive/non-ignored.
@@ -613,8 +763,10 @@ function matchInRoot(
   file: string,
   extra?: Pick<OpenScopedFileOptions, "requireSingleHardlink" | "requireRasterMagic">,
 ): ResolvedFileMatch | undefined {
+  if (isWslPathNegativelyCached(file)) return undefined;
   const absolute = path.isAbsolute(file) || path.win32.isAbsolute(file);
   let candidate = absolute ? path.resolve(file) : path.resolve(entry.root, file);
+  if (isWslPathNegativelyCached(candidate)) return undefined;
   if (!inside(entry.root, candidate)) {
     if (!absolute) return undefined;
     if ((entry.scope === "user_root" || entry.scope === "kb") && hasUserSymlinkInChain(candidate)) {
@@ -707,14 +859,18 @@ function scanBareName(ctx: KernelContext, entry: RootEntry, basename: string, bu
 function localResult(ctx: KernelContext, relativeRoots: RootEntry[][], absoluteRoots: RootEntry[][], candidate: string, budget: ScanBudget): ResolvedCandidateResult {
   const ref = parseFileReference(candidate), clean = ref && localPath(ref.file);
   const result: ResolvedCandidateResult = { candidate, status: "missing", matches: [], line: ref?.line, column: ref?.column };
-  if (isSensitivePath(ctx, ref?.file ?? candidate, undefined, { projectScoped: true })) return { ...result, status: "outside", errorKind: "preview_forbidden",
-    errorCode: FILE_ERROR_CODES.SENSITIVE_PATH, errorDetail: "出于安全考虑，不能访问密钥、凭据或内核数据目录" };
-  if (!clean || !ref) return { ...result, status: "outside", errorKind: "preview_forbidden",
-    errorCode: FILE_ERROR_CODES.OUTSIDE_SCOPE, errorDetail: "文件路径格式无效或超出允许范围" };
+  const outside = (errorCode: string, errorDetail: string): ResolvedCandidateResult =>
+    ({ ...result, status: "outside", errorKind: "preview_forbidden", errorCode, errorDetail });
+  if (isSensitivePath(ctx, ref?.file ?? candidate, undefined, { projectScoped: true })) {
+    return outside(FILE_ERROR_CODES.SENSITIVE_PATH, "出于安全考虑，不能访问密钥、凭据或内核数据目录");
+  }
+  if (!clean || !ref) return outside(FILE_ERROR_CODES.OUTSIDE_SCOPE, "文件路径格式无效或超出允许范围");
+  if (isWslPathNegativelyCached(clean)) return outside(FILE_ERROR_CODES.OUTSIDE_SCOPE, "文件不在已登记项目、知识库或用户只读目录中");
   const absolute = path.isAbsolute(clean) || path.win32.isAbsolute(clean), bare = !absolute && !clean.includes("/") && !clean.includes("\\");
   let inTree = !absolute;
+  const wslDrive = extractWslDrive(clean);
   const candidateGroups = absolute
-    ? [...absoluteRoots, userRoots(/^\/mnt\/[a-z]\//i.test(clean)).map((root): RootEntry => ({ root, scope: "user_root" }))]
+    ? [...absoluteRoots, userRoots(Boolean(wslDrive), true, wslDrive).map((root): RootEntry => ({ root, scope: "user_root" }))]
     : relativeRoots;
   if (absolute && isLocalRasterImagePath(clean)) {
     // Compare against canonical roots without following user links into a project.
@@ -723,8 +879,7 @@ function localResult(ctx: KernelContext, relativeRoots: RootEntry[][], absoluteR
     const comparable = alias ? path.join("/private", lexical) : lexical;
     const inAuthorizedRoot = candidateGroups.some(group => group.some(entry => inside(entry.root, comparable)));
     if (!inAuthorizedRoot && hasUserSymlinkInChain(lexical)) {
-      return { ...result, status: "outside", errorKind: "preview_forbidden",
-        errorCode: FILE_ERROR_CODES.SENSITIVE_PATH, errorDetail: "路径包含受保护内容或符号链接逃逸" };
+      return outside(FILE_ERROR_CODES.SENSITIVE_PATH, "路径包含受保护内容或符号链接逃逸");
     }
   }
   let candidateIncomplete = false;
@@ -742,8 +897,9 @@ function localResult(ctx: KernelContext, relativeRoots: RootEntry[][], absoluteR
         if (absolute && hits.length) break;
       } catch (error) {
         const rec = error as { code?: string; status?: number };
-        if (rec.code === FILE_ERROR_CODES.SENSITIVE_PATH || rec.code === "ELOOP") return { ...result, status: "outside", errorKind: "preview_forbidden",
-          errorCode: FILE_ERROR_CODES.SENSITIVE_PATH, errorDetail: "路径包含受保护内容或符号链接逃逸" };
+        if (rec.code === FILE_ERROR_CODES.SENSITIVE_PATH || rec.code === "ELOOP") {
+          return outside(FILE_ERROR_CODES.SENSITIVE_PATH, "路径包含受保护内容或符号链接逃逸");
+        }
         if (!unavailableFs(error)) throw error;
       }
     }
@@ -755,32 +911,15 @@ function localResult(ctx: KernelContext, relativeRoots: RootEntry[][], absoluteR
   }
   if (absolute && isLocalRasterImagePath(clean)) {
     const raster = resolveLocalRasterImageEntry(ctx, clean);
-    if (raster === "sensitive") {
-      return {
-        ...result,
-        status: "outside",
-        errorKind: "preview_forbidden",
-        errorCode: FILE_ERROR_CODES.SENSITIVE_PATH,
-        errorDetail: "路径包含受保护内容或符号链接逃逸",
-      };
-    }
+    if (raster === "sensitive") return outside(FILE_ERROR_CODES.SENSITIVE_PATH, "路径包含受保护内容或符号链接逃逸");
     if (raster) {
       try {
-        const hit = matchInRoot(ctx, raster.entry, raster.candidate, {
-          requireSingleHardlink: true,
-          requireRasterMagic: true,
-        });
+        const hit = matchInRoot(ctx, raster.entry, raster.candidate, { requireSingleHardlink: true, requireRasterMagic: true });
         if (hit) return { ...result, status: "resolved", matches: [hit] };
       } catch (error) {
         const rec = error as { code?: string };
         if (rec.code === FILE_ERROR_CODES.SENSITIVE_PATH || rec.code === "ELOOP") {
-          return {
-            ...result,
-            status: "outside",
-            errorKind: "preview_forbidden",
-            errorCode: FILE_ERROR_CODES.SENSITIVE_PATH,
-            errorDetail: "路径包含受保护内容或符号链接逃逸",
-          };
+          return outside(FILE_ERROR_CODES.SENSITIVE_PATH, "路径包含受保护内容或符号链接逃逸");
         }
         if (!unavailableFs(error)) throw error;
       }
@@ -809,8 +948,9 @@ export function resolveLocalNodeFileCandidates(ctx: KernelContext, cwd: string, 
     wantedBareNames,
     bareCache: new Map(),
   };
-  const relativeRoots = orderedRoots(ctx, cwd, owner, false);
-  const absoluteRoots = orderedRoots(ctx, cwd, owner, true);
+  const activeWslDrives = collectWslDrives(cwd ? [cwd, ...candidates] : candidates);
+  const relativeRoots = orderedRoots(ctx, cwd, owner, false, activeWslDrives);
+  const absoluteRoots = orderedRoots(ctx, cwd, owner, true, activeWslDrives);
   const results = candidates.map((candidate) => localResult(ctx, relativeRoots, absoluteRoots, candidate, budget));
   stats.visited = budget.visited;
   return { results };
@@ -833,21 +973,36 @@ function foreignPath(ctx: KernelContext, candidate: string): string | undefined 
 type RemoteResult = { response?: ResolveResponse; offline?: boolean; detail?: string };
 async function resolveRemote(ctx: KernelContext, node: ReturnType<KernelContext["nodeConfigs"]>[number], candidates: string[]): Promise<RemoteResult> {
   if (ctx.lastNodeStatus.find((entry) => entry.nodeId === node.nodeId)?.online === false) return { offline: true };
+  const startedAt = Date.now();
+  let stage = "fetch";
   try {
     const response = await getPeerBridge(ctx.dir).fetch(node, "/api/fs/files/resolve", {
       method: "POST", timeoutMs: 8000, skipIfBackedOff: true, body: JSON.stringify({ candidates, allowCrossNode: false }),
     });
-    if (!response.ok) return { offline: [502, 503, 504].includes(response.status), detail: "目标节点无法解析文件（HTTP " + response.status + "）" };
+    if (!response.ok) {
+      console.warn(`[nodeFileLocator] cross-node resolve failed targetNode=${node.nodeId} stage=http_status status=${response.status} durationMs=${Date.now() - startedAt}`);
+      return { offline: [502, 503, 504].includes(response.status), detail: "目标节点无法解析文件（HTTP " + response.status + "）" };
+    }
+    stage = "parse_response";
     const parsed = ResolveFilesResponse.safeParse(await response.json());
-    return parsed.success ? { response: parsed.data } : { detail: "目标节点返回的文件协议不兼容，请更新后重试" };
+    if (!parsed.success) {
+      console.warn(`[nodeFileLocator] cross-node resolve failed targetNode=${node.nodeId} stage=${stage} durationMs=${Date.now() - startedAt} detail=schema_mismatch`);
+      return { detail: "目标节点返回的文件协议不兼容，请更新后重试" };
+    }
+    return { response: parsed.data };
   } catch (error) {
+    console.warn(
+      `[nodeFileLocator] cross-node resolve failed targetNode=${node.nodeId} stage=${stage} durationMs=${Date.now() - startedAt} error=${error instanceof Error ? error.message : String(error)}`,
+    );
     return { offline: isPeerTransportFailure(error) || (error as { code?: string }).code === "PEER_BACKOFF",
       detail: "目标节点暂时无法完成文件解析，请检查节点连接与版本" };
   }
 }
 
 export async function resolveNodeFileCandidates(ctx: KernelContext, cwd: string, input: ResolveRequest, owner?: Owner): Promise<ResolveResponse> {
-  const req = ResolveFilesRequest.parse(input), local = resolveLocalNodeFileCandidates(ctx, cwd, req.candidates, owner);
+  const req = ResolveFilesRequest.parse(input);
+  await warmWslRootsForPaths(cwd ? [cwd, ...req.candidates] : req.candidates);
+  const local = resolveLocalNodeFileCandidates(ctx, cwd, req.candidates, owner);
   if (!req.allowCrossNode) return local;
   const localConfig = ctx.nodeConfigs().find((entry) => entry.isLocal);
   const sourceId = req.sourceMachineId && !isLocalNodeRef(req.sourceMachineId, { machineId: ctx.machine.machineId, nodeId: localConfig?.nodeId })
@@ -906,10 +1061,15 @@ export async function resolveNodeFileCandidates(ctx: KernelContext, cwd: string,
   return local;
 }
 
-function scopeRoots(ctx: KernelContext, scope: FileAccessScope, owner: Owner): RootEntry[] {
+function scopeRoots(ctx: KernelContext, scope: FileAccessScope, owner: Owner, targetPath?: string): RootEntry[] {
   if (scope === "kb") { const root = resolveNodeKbRoot(ctx); return root ? [{ root, scope }] : []; }
-  if (scope === "user_root") return userRoots().map((root) => ({ root, scope }));
-  return projectRoots(ctx).filter((entry) => entry.scope === scope && (!owner.projectId || entry.projectId === owner.projectId) && (!owner.threadId || entry.threadId === owner.threadId));
+  if (scope === "user_root") {
+    const wslDrive = extractWslDrive(targetPath);
+    return userRoots(true, true, wslDrive).map((root) => ({ root, scope }));
+  }
+  const activeWslDrives = targetPath ? collectWslDrives([targetPath]) : undefined;
+  return projectRoots(ctx, { projectId: owner.projectId, threadId: owner.threadId, ...(activeWslDrives ? { activeWslDrives } : {}) })
+    .filter((entry) => entry.scope === scope);
 }
 
 export function openNodeFile(ctx: KernelContext, req: NodeFileOpenRequest) {
@@ -917,24 +1077,23 @@ export function openNodeFile(ctx: KernelContext, req: NodeFileOpenRequest) {
   if (isSensitivePath(ctx, req.path, undefined, { projectScoped })) throw sensitiveError();
   const parsed = parseFileReference(req.path), ref = parsed && localPath(parsed.file);
   if (!ref) throw fileError(403, "文件路径格式无效或越界", FILE_ERROR_CODES.OUTSIDE_SCOPE);
-  const roots = scopeRoots(ctx, req.scope, req), absolute = path.isAbsolute(ref) || path.win32.isAbsolute(ref);
+  const roots = scopeRoots(ctx, req.scope, req, req.path), absolute = path.isAbsolute(ref) || path.win32.isAbsolute(ref);
   let inTree = !absolute;
-  for (const entry of roots) {
-    const candidate = absolute ? path.resolve(ref) : path.resolve(entry.root, ref);
-    if (!inside(entry.root, candidate)) continue;
-    inTree = true;
-    const opened = safeOpen(ctx, entry.root, candidate, entry.scope);
-    if (opened) return { ...opened, root: entry.root, scope: entry.scope };
-  }
-  if (req.scope === "user_root" && absolute && isLocalRasterImagePath(ref)) {
-    const raster = resolveLocalRasterImageEntry(ctx, ref);
-    if (raster === "sensitive") throw sensitiveError();
-    if (raster) {
-      const opened = safeOpen(ctx, raster.entry.root, raster.candidate, "user_root", {
-        requireSingleHardlink: true,
-        requireRasterMagic: true,
-      });
-      if (opened) return { ...opened, root: raster.entry.root, scope: "user_root" as const };
+  if (!isWslPathNegativelyCached(ref)) {
+    for (const entry of roots) {
+      const candidate = absolute ? path.resolve(ref) : path.resolve(entry.root, ref);
+      if (!inside(entry.root, candidate)) continue;
+      inTree = true;
+      const opened = safeOpen(ctx, entry.root, candidate, entry.scope);
+      if (opened) return { ...opened, root: entry.root, scope: entry.scope };
+    }
+    if (req.scope === "user_root" && absolute && isLocalRasterImagePath(ref)) {
+      const raster = resolveLocalRasterImageEntry(ctx, ref);
+      if (raster === "sensitive") throw sensitiveError();
+      if (raster) {
+        const opened = safeOpen(ctx, raster.entry.root, raster.candidate, "user_root", { requireSingleHardlink: true, requireRasterMagic: true });
+        if (opened) return { ...opened, root: raster.entry.root, scope: "user_root" as const };
+      }
     }
   }
   throw fileError(inTree || !roots.length ? 404 : 403, inTree || !roots.length ? "允许范围内未找到原文件" : "文件不在指定只读范围内",

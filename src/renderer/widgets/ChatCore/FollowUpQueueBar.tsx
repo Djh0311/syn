@@ -12,10 +12,12 @@ export function FollowUpQueueBar({
   queuedMessages,
   change,
   disabled = false,
+  onStopAndClear,
 }: {
   queuedMessages: QueuedMessage[];
   change: (mutation: QueueMutation) => Promise<unknown>;
   disabled?: boolean;
+  onStopAndClear?: () => Promise<unknown>;
 }) {
   const [editing, setEditing] = useState<string>(),
     [text, setText] = useState(""),
@@ -44,7 +46,33 @@ export function FollowUpQueueBar({
       aria-label="追问队列"
       className="mb-2 flex max-h-[min(11rem,28dvh)] flex-col overflow-hidden rounded-lg border bg-card/70 p-2 text-xs"
     >
-      <div className="shrink-0 pb-1 text-muted-foreground">等待追问 · {queuedMessages.length}</div>
+      <div className="flex shrink-0 items-center justify-between gap-2 pb-1 text-muted-foreground">
+        <span>等待追问 · {queuedMessages.length}</span>
+        {onStopAndClear && (
+          <Btn
+            size="xs"
+            variant="outline"
+            data-testid="queue-stop-and-clear-btn"
+            disabled={busy || disabled}
+            onClick={() =>
+              void (async () => {
+                setBusy(true);
+                setError("");
+                try {
+                  await onStopAndClear();
+                  setEditing(undefined);
+                } catch {
+                  setError("操作失败，请刷新后重试");
+                } finally {
+                  setBusy(false);
+                }
+              })()
+            }
+          >
+            停止并清空
+          </Btn>
+        )}
+      </div>
       <div className="min-h-0 flex-1 overflow-y-auto pr-1">
         {queuedMessages.map((q, i) => {
           const hasAttachments = Boolean(q.attachments?.length);

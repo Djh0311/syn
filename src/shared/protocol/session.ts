@@ -290,6 +290,7 @@ const botSettings = z.object({
 const botPatchSettings = z.object({
   ...botSettings.shape,
   allowedCommands: z.array(z.string()).optional(),
+  archived: z.boolean().optional(),
 });
 const botRecordSettings = z.object({
   ...botSettings.shape,

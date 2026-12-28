@@ -297,7 +297,7 @@ function LogReader({ id, initialPreset }: Panel & { initialPreset?: OpsLogPreset
   };
 
   return (
-    <Section title="快速查看服务日志" hint="日志仅临时只读展示，绝不落盘；随主容器自然展开，无双滚轮嵌套">
+    <Section title="快速查看服务日志" hint="日志仅临时只读查看，不会保存到磁盘">
       {quickPresets.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5" data-testid="log-quick-presets">
           <span className="text-[11px] text-muted-foreground">快捷预设：</span>

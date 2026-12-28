@@ -24,10 +24,8 @@ export interface AppSecondaryViewsProps {
   kbJumpTarget?: KbJumpTarget;
   morningJumpSeq: number;
   handleSetView: (next: ViewId) => void;
-  openGatewaySettings: () => void;
   openMachineDialog: () => void;
   openTrash: () => void;
-  openBrowserPanel: () => void;
   openThread: (nodeId: string, threadId: string) => void;
   handleNewChat: (target?: { fresh?: boolean; workflowIds?: string[]; nodeId?: string; projectId?: string }) => void;
   choosePageNode: (nodeId: string) => void;
@@ -48,10 +46,8 @@ export function AppSecondaryViews({
   kbJumpTarget,
   morningJumpSeq,
   handleSetView,
-  openGatewaySettings,
   openMachineDialog,
   openTrash,
-  openBrowserPanel,
   openThread,
   handleNewChat,
   choosePageNode,
@@ -61,14 +57,7 @@ export function AppSecondaryViews({
   askWithDoc,
 }: AppSecondaryViewsProps) {
   if (view === "settings") {
-    return (
-      <SettingsView
-        gateway={openGatewaySettings}
-        machines={openMachineDialog}
-        trash={openTrash}
-        openMcp={() => handleSetView("mcp")}
-      />
-    );
+    return <SettingsView machines={openMachineDialog} />;
   }
   if (view === "capabilities" || view === "workflows" || view === "toolbox" || view === "mcp" || view === "renewals") {
     return (
@@ -79,7 +68,6 @@ export function AppSecondaryViews({
         openMachines={openMachineDialog}
         openOps={() => handleSetView("ops")}
         openTrash={openTrash}
-        openBrowser={openBrowserPanel}
       />
     );
   }

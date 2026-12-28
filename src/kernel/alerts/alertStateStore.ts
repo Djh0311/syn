@@ -981,8 +981,8 @@ export class EvolutionAlertDedupeStore {
     let feishuDispatched = false;
     let feishuSummary: string | undefined;
     const blockedByRuntimePolicy =
-      opts.feishuWebhook === undefined &&
-      (isReadOnlyMachine(this.dataDir) || isFeishuQuietHours(this.dataDir, nowDt));
+      (opts.feishuWebhook === undefined && isReadOnlyMachine(this.dataDir)) ||
+      isFeishuQuietHours(this.dataDir, nowDt);
     if (decision.shouldSendFeishu && !blockedByRuntimePolicy) {
       const secret = opts.feishuWebhook !== undefined ? opts.feishuWebhook : readSealedFeishuWebhook(this.dataDir);
       if (secret?.webhookUrl) {

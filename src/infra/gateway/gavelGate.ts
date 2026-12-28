@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { redactSecrets } from "../../shared/blackbox";
+import { redactSecrets, redactValue } from "../../shared/blackbox";
 import { NATIVE_RENEWABLE_PROVIDERS } from "../../shared/gatewayVaultProtocol";
 import { createModuleStorage, withBoundedFileLock, type SyncOnlyResult } from "./moduleStorage";
 
@@ -27,6 +27,7 @@ const frozenInvocationSchema = z.object({
   rawInput: z.unknown().optional(),
   argsDigest: z.string(),
   frozenIntegrityDigest: z.string().optional(),
+  secretsRedacted: z.literal(true).optional(),
   originalCaller: z.string(),
   originalTokenId: z.string(),
   targetNode: z.string().optional(),
@@ -55,7 +56,45 @@ export function digestFrozenInvocation(frozen: Omit<FrozenGavelInvocation, "froz
     method: frozen.method ?? null,
     urlPath: frozen.urlPath ?? null,
     body: normalizeFrozenJson(frozen.body),
+    ...(frozen.secretsRedacted ? { secretsRedacted: true } : {}),
   });
+}
+
+const GAVEL_SECRET_KEY_RE =
+  /(?:^|[_-])(?:api[_-]?key|apikey|signing[_-]?secret|client[_-]?secret|webhook[_-]?secret|encrypt[_-]?key|private[_-]?key|secret|password|passwd|authorization|cookie)$|^(?:access|refresh|id|auth|session|bearer|oauth|api|client|bot|verification|sentry)[_-]?token$|^token$|[a-z](?:Secret|ApiKey|Password|Passwd|PrivateKey|SigningSecret|AuthToken|AccessToken|RefreshToken|IdToken|BotToken)$/;
+
+/** Recursively sanitize sensitive secret fields before persisting gavel tickets to `gavel.json`. */
+export function sanitizeGavelPayload<T>(value: T): T {
+  const redactionPass = redactValue(value);
+  const seen = new WeakSet<object>();
+  const walk = (item: unknown): unknown => {
+    if (typeof item === "string") return redactSecrets(item);
+    if (item === null || typeof item !== "object") return item;
+    if (seen.has(item)) return "[Circular]";
+    seen.add(item);
+    try {
+      if (Array.isArray(item)) return item.map(walk);
+      const out: Record<string, unknown> = {};
+      for (const [key, val] of Object.entries(item as Record<string, unknown>)) {
+        if (GAVEL_SECRET_KEY_RE.test(key) && val !== undefined && val !== null) {
+          out[key] = typeof val === "string" ? (val ? "[REDACTED]" : "") : "[REDACTED]";
+        } else if ((key === "headers" || key === "env") && val && typeof val === "object" && !Array.isArray(val)) {
+          out[key] = Object.fromEntries(
+            Object.entries(val as Record<string, unknown>).map(([hk, hv]) => [
+              hk,
+              typeof hv === "string" ? (hv ? "[REDACTED]" : "") : walk(hv),
+            ]),
+          );
+        } else {
+          out[key] = walk(val);
+        }
+      }
+      return out;
+    } finally {
+      seen.delete(item);
+    }
+  };
+  return walk(redactionPass) as T;
 }
 
 const storedTicketSchema = z.object({
@@ -175,19 +214,33 @@ export async function redeemConsumedAccountDeleteViaKernel(opts: {
   return GavelAccountDeleteRedeemResponse.parse(parsedBody);
 }
 
+const DEFAULT_EXPIRED_TICKET_RETENTION_MS = 24 * 60 * 60_000;
+
 export class GavelGate {
   private storage;
   private readOnly: boolean;
-  constructor(dataDir = defaultGovernanceDataDir(), private ttlMs = 600_000, opts?: { readOnly?: boolean }) {
+  private expiredRetentionMs: number;
+  constructor(
+    dataDir = defaultGovernanceDataDir(),
+    private ttlMs = 600_000,
+    opts?: { readOnly?: boolean; expiredRetentionMs?: number },
+  ) {
     if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) throw Error("Invalid ticket TTL");
+    const retention = opts?.expiredRetentionMs ?? DEFAULT_EXPIRED_TICKET_RETENTION_MS;
+    if (!Number.isSafeInteger(retention) || retention < 0) throw Error("Invalid expired ticket retention");
     this.storage = createModuleStorage(dataDir, "governance");
     this.readOnly = opts?.readOnly === true;
+    this.expiredRetentionMs = retention;
   }
   private transaction<T>(fn: (rows: StoredGavelTicket[]) => SyncOnlyResult<T>): T {
     return withGovernanceLock(this.storage, "gavel.json", () => {
-      const rows = this.storage.readJson("gavel.json", storedTicketSchema.array()) ?? [];
-      const before = JSON.stringify(rows);
-      for (const t of rows) if ((t.status === "pending" || t.status === "confirmed") && t.expiresAt <= Date.now()) t.status = "expired";
+      const now = Date.now();
+      const rawRows = this.storage.readJson("gavel.json", storedTicketSchema.array()) ?? [];
+      const before = JSON.stringify(rawRows);
+      for (const t of rawRows) {
+        if ((t.status === "pending" || t.status === "confirmed") && t.expiresAt <= now) t.status = "expired";
+      }
+      const rows = rawRows.filter((t) => !(t.status === "expired" && now - t.expiresAt > this.expiredRetentionMs));
       try { return fn(rows); } finally { if (before !== JSON.stringify(rows)) this.storage.writeJson("gavel.json", rows); }
     });
   }
@@ -195,15 +248,34 @@ export class GavelGate {
     const parsedFrozen = input.frozenInvocation ? frozenInvocationSchema.parse(structuredClone(input.frozenInvocation)) : undefined;
     const createdAt = Date.now();
     const argsDigest = digestArgs(input.args);
-    if (parsedFrozen && (parsedFrozen.argsDigest !== argsDigest || digestArgs(parsedFrozen.args) !== argsDigest))
-      throw Error("冻结确认命令摘要不匹配");
-    const frozenInvocation = parsedFrozen
-      ? { ...parsedFrozen, frozenIntegrityDigest: digestFrozenInvocation(parsedFrozen) }
-      : undefined;
+    const sanitizedArgs = sanitizeGavelPayload(input.args);
+    const inputHadSecrets = digestArgs(sanitizedArgs) !== argsDigest;
+    let frozenInvocation: FrozenGavelInvocation | undefined;
+    if (parsedFrozen) {
+      const sanitizedFrozenArgs = sanitizeGavelPayload(parsedFrozen.args);
+      const sanitizedRawInput = parsedFrozen.rawInput !== undefined ? sanitizeGavelPayload(parsedFrozen.rawInput) : undefined;
+      const sanitizedBody = parsedFrozen.body !== undefined ? sanitizeGavelPayload(parsedFrozen.body) : undefined;
+      const hasSecretRedaction =
+        inputHadSecrets ||
+        digestArgs(sanitizedFrozenArgs) !== digestArgs(parsedFrozen.args) ||
+        (parsedFrozen.rawInput !== undefined && digestArgs(sanitizedRawInput) !== digestArgs(parsedFrozen.rawInput)) ||
+        (parsedFrozen.body !== undefined && digestArgs(sanitizedBody) !== digestArgs(parsedFrozen.body));
+      if (parsedFrozen.argsDigest !== argsDigest || (!hasSecretRedaction && digestArgs(parsedFrozen.args) !== argsDigest)) {
+        throw Error("冻结确认命令摘要不匹配");
+      }
+      const sanitizedFrozen: Omit<FrozenGavelInvocation, "frozenIntegrityDigest"> = {
+        ...parsedFrozen,
+        args: sanitizedFrozenArgs,
+        ...(sanitizedRawInput !== undefined ? { rawInput: sanitizedRawInput } : {}),
+        ...(sanitizedBody !== undefined ? { body: sanitizedBody } : {}),
+        ...(hasSecretRedaction ? { secretsRedacted: true as const } : {}),
+      };
+      frozenInvocation = { ...sanitizedFrozen, frozenIntegrityDigest: digestFrozenInvocation(sanitizedFrozen) };
+    }
     const ticket = storedTicketSchema.parse({
       capabilityId: input.capabilityId, category: input.category, caller: input.caller,
       frozenInvocation, id: randomUUID(), argsDigest,
-      argsPreview: redactSecrets(JSON.stringify(input.args)).slice(0, 2048),
+      argsPreview: redactSecrets(JSON.stringify(sanitizedArgs)).slice(0, 2048),
       summary: redactSecrets(input.summary), createdAt, expiresAt: createdAt + this.ttlMs, status: "pending",
     });
     return this.transaction((rows) => {
@@ -214,16 +286,26 @@ export class GavelGate {
     });
   }
   listTickets({ status }: { status?: GavelTicket["status"] } = {}) {
-    if (this.readOnly) {
-      const now = Date.now();
-      const rows = (this.storage.readJson("gavel.json", storedTicketSchema.array()) ?? []).map((t) =>
+    const now = Date.now();
+    const raw = this.storage.readJson("gavel.json", storedTicketSchema.array()) ?? [];
+    const needsMutation =
+      !this.readOnly &&
+      raw.some(
+        (t) =>
+          ((t.status === "pending" || t.status === "confirmed") && t.expiresAt <= now) ||
+          (t.status === "expired" && now - t.expiresAt > this.expiredRetentionMs),
+      );
+    if (needsMutation) {
+      return this.transaction((rows) => rows.filter((t) => !status || t.status === status).map(toPublicGavelTicket));
+    }
+    const rows = raw
+      .map((t) =>
         (t.status === "pending" || t.status === "confirmed") && t.expiresAt <= now
           ? { ...t, status: "expired" as const }
           : t,
-      );
-      return rows.filter((t) => !status || t.status === status).map(toPublicGavelTicket);
-    }
-    return this.transaction((rows) => rows.filter((t) => !status || t.status === status).map(toPublicGavelTicket));
+      )
+      .filter((t) => !(t.status === "expired" && now - t.expiresAt > this.expiredRetentionMs));
+    return rows.filter((t) => !status || t.status === status).map(toPublicGavelTicket);
   }
   redeemConsumedAccountDelete(id: string, input: unknown, target: string, opts?: { verifyOnly?: boolean }) {
     const digest = digestArgs({ input, bind: { poolRemoved: true, target } });
@@ -306,8 +388,8 @@ export class GavelGate {
           }
         }
         payloadMatches =
-          digest === ticket.argsDigest &&
-          digest === frozen.argsDigest &&
+          (frozen.secretsRedacted === true || digest === ticket.argsDigest) &&
+          (frozen.secretsRedacted === true || digest === frozen.argsDigest) &&
           frozen.capabilityId === ticket.capabilityId &&
           frozen.originalTokenId === ticket.caller &&
           integrityMatches &&
@@ -317,6 +399,16 @@ export class GavelGate {
       }
       if (!payloadMatches) {
         throw Object.assign(Error("确认单冻结命令校验失败"), { status: 409, statusCode: 409, code: "GAVEL_PAYLOAD_TAMPERED" });
+      }
+      if (frozen.secretsRedacted) {
+        ticket.status = "confirmed";
+        ticket.actor = actor;
+        ticket.execution = {
+          status: "skipped_legacy",
+          summary: "确认单包含敏感凭据已脱敏，已标记确认，请由原发起方重新执行",
+          executedAt: new Date().toISOString(),
+        };
+        return { mode: "legacy", ticket: toPublicGavelTicket(ticket) };
       }
       ticket.status = "consumed";
       ticket.actor = actor;

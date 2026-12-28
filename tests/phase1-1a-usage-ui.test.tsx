@@ -204,9 +204,8 @@ describe("Phase 1 1A Usage & Style Fixes (#3, #4, #7, #8)", () => {
     });
 
     const mainGrid = view.el.querySelector('[data-testid="usage-slim-main"]');
-    expect(mainGrid?.className).toContain("grid-cols-1");
-    expect(mainGrid?.className).toContain("xl:grid-cols-[minmax(0,1fr)_minmax(236px,260px)]");
-    expect(mainGrid?.className).not.toContain("7fr");
+    expect(mainGrid?.className).toBe("space-y-3.5");
+    expect(view.el.querySelector('[data-testid="unified-account-quick-board"]')).toBeNull();
 
     const panel = view.el.querySelector('[data-testid="usage-overview-panel"]');
     const innerGrid = [...(panel?.querySelectorAll("div") ?? [])].find((d) =>
@@ -595,16 +594,8 @@ describe("Phase 1 1A Usage & Style Fixes (#3, #4, #7, #8)", () => {
     expect(ribbonDevin?.textContent).toContain("剩 64%");
     expect(ribbonDevin?.querySelector<HTMLElement>("div.bg-ok")?.style.width).toBe("64%");
 
-    // 3. UnifiedAccountQuickBoard is mounted, uses "剩 XX%", and has zero "已用 "
-    const quickBoard = view.el.querySelector('[data-testid="unified-account-quick-board"]');
-    expect(quickBoard).toBeTruthy();
-    expect(quickBoard?.textContent ?? "").not.toContain("已用 ");
-    expect(quickBoard?.textContent ?? "").toMatch(/剩 \d+%/);
-    const quickBoardBars = [...(quickBoard?.querySelectorAll<HTMLElement>("div.bg-ok, div.bg-warn, div.bg-destructive") ?? [])];
-    expect(quickBoardBars.length).toBeGreaterThan(0);
-    for (const bar of quickBoardBars) {
-      expect(bar.style.width).toMatch(/^\d+%$/);
-    }
+    // 3. UnifiedAccountQuickBoard is removed from UsageView overview (L3-07 deduplication)
+    expect(view.el.querySelector('[data-testid="unified-account-quick-board"]')).toBeNull();
 
     // 4. Pool top summary QuotaMeters & expanded account card QuotaMeters (ok / warn / destructive)
     const codexGroup = view.el.querySelector('[data-testid="account-group"][data-source="codex"]')!;

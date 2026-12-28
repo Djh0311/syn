@@ -27,11 +27,11 @@ import {
 import { isPureLaborThreadModel, PURE_LABOR_IDLE_TTL_MS, PureLaborSession } from "./pureLaborSession";
 import { isThreadSensitive } from "./sensitiveReferenceGuard";
 import { isOfficialCursorEntry, isOfficialDevinEntry, isOfficialFactoryEntry, type Entry } from "../acpEntries";
-import { DevinAccountRpc } from "./devinAuth";
+import { createNativeAccountRpc } from "./devinAuth";
 import {
   assertDevinSessionAuthenticated,
-  CursorAccountRpc,
-  FactoryAccountRpc,
+  canonicalNativeVaultProvider,
+  nativeVaultProviderForEntry,
   withCursorAntiHangEnv,
 } from "./nativeAcpAuth";
 import { Rpc, type RpcData } from "../acpRpc";
@@ -600,14 +600,27 @@ export function createSessionRpc(
     };
     return new LennyRpc(entry, cwd, host.dir, receive, exit, childEnv, proxySpec);
   }
-  if (isOfficialDevinEntry(entry) && override?.provider === "devin" && override.account) {
-    return new DevinAccountRpc(entry, cwd, host.dir, receive, exit, childEnv, host.getOwnGatewayUrl(), override.account);
-  }
-  if (isOfficialFactoryEntry(entry) && override?.provider === "factory" && override.account) {
-    return new FactoryAccountRpc(entry, cwd, host.dir, receive, exit, childEnv, host.getOwnGatewayUrl(), override.account);
-  }
-  if (isOfficialCursorEntry(entry) && override?.provider === "cursor" && override.account) {
-    return new CursorAccountRpc(entry, cwd, host.dir, receive, exit, childEnv, host.getOwnGatewayUrl(), override.account);
+  const nativeProvider = nativeVaultProviderForEntry(entry);
+  if (nativeProvider) {
+    const explicitAccount =
+      override?.account?.trim() && canonicalNativeVaultProvider(override.provider) === nativeProvider
+        ? override.account.trim()
+        : undefined;
+    return createNativeAccountRpc(nativeProvider, {
+      entry,
+      cwd,
+      dir: host.dir,
+      receive,
+      exit,
+      env: childEnv,
+      ownGatewayUrl: host.getOwnGatewayUrl?.(),
+      accountId: explicitAccount,
+      onResolvedAccount: (accountId) => {
+        const session = getSession();
+        session.resolvedAccount = accountId;
+        host.setNativeAccountLabel?.(nativeProvider, accountId);
+      },
+    });
   }
   return new Rpc(entry, cwd, host.dir, receive, exit, withCursorAntiHangEnv(entry, childEnv));
 }
@@ -702,13 +715,25 @@ export async function ensureSessionConnected(
   // provider switch. A resident adapter can keep its old account in memory.
   let rebuiltLiveSession = false;
   const reloadAccount = entry.id === "opencode" && s.reloadOfficialAccount;
-  if (s.sid && (reloadAccount || (!isolated && entry.capabilities.mcp && s.mcpConfig !== mcpConfig))) {
+  const rotatedCredentials =
+    s.sid && "hasRotatedCredentials" in s.rpc && typeof s.rpc.hasRotatedCredentials === "function"
+      ? await s.rpc.hasRotatedCredentials().catch((err: unknown) => {
+          console.warn("[sessionLifecycle] 检查驻留会话凭据轮换失败:", err);
+          throw err;
+        })
+      : false;
+  if (s.sid && (reloadAccount || rotatedCredentials || (!isolated && entry.capabilities.mcp && s.mcpConfig !== mcpConfig))) {
+    const prevResolvedAccount = s.resolvedAccount;
     await s.rpc.close();
     if (s.closing) return { loading, newAcpSession, combinedTask, text, aborted: true };
     s.rpc = createSessionRpc(host, id, thread, entry, s.cwd, () => s);
     s.sid = undefined;
     s.mountedManagedHubUrl = null;
     s.reloadOfficialAccount = false;
+    if (rotatedCredentials) {
+      delete s.resolvedAccount;
+      if (prevResolvedAccount) s.rebuiltForRotationFrom = prevResolvedAccount;
+    }
     rebuiltLiveSession = true;
     loading = !!thread.acpSessionId && !allowFresh;
   }
@@ -716,6 +741,10 @@ export async function ensureSessionConnected(
   if (s.sid) {
     return { loading, newAcpSession, combinedTask, text, aborted: false };
   }
+
+  const rebuiltForRotationFrom = s.rebuiltForRotationFrom;
+  delete s.rebuiltForRotationFrom;
+  const rebuiltForRotation = Boolean(rebuiltForRotationFrom || (rebuiltLiveSession && rotatedCredentials));
 
   s.mcpConfig = mcpConfig;
   const disabled = new Set<string>(JSON.parse(mcpConfig));
@@ -791,6 +820,23 @@ export async function ensureSessionConnected(
       if (s.loadingHistory) {
         cleanupStagedSet(s.cwd, s.loadingHistory.stagedImages);
         delete s.loadingHistory;
+      }
+      if (rebuiltForRotation && thread.acpSessionId) {
+        const switched =
+          rebuiltForRotationFrom && s.resolvedAccount && rebuiltForRotationFrom !== s.resolvedAccount
+            ? `（账号已由 ${rebuiltForRotationFrom} 切换至 ${s.resolvedAccount}）`
+            : "";
+        const detail = error instanceof Error ? error.message : String(error ?? "");
+        throw Object.assign(
+          Error(
+            `凭据轮换后无法恢复原会话上下文${switched}，为避免丢失历史记录已中止本次续聊，请新建对话或使用交接功能继续${detail ? `（${detail}）` : ""}`,
+          ),
+          {
+            code: (error as { code?: unknown })?.code ?? "session_load_failed_after_rotation",
+            source: (error as { source?: unknown })?.source ?? "local",
+            stage: "handshake",
+          },
+        );
       }
       if ((isStickyAgyEntry(entry.id) && thread.acpSessionId) || !opts.interruptedTask || s.closing || entry.transport === "claude-cli") {
         throw error;
@@ -923,6 +969,67 @@ export async function ensureSessionConnected(
   });
 
   return { loading, newAcpSession, combinedTask, text, aborted: false };
+}
+
+export async function rebuildSessionForCredentialRotation(
+  host: EngineHost,
+  id: string,
+  thread: ThreadRecord,
+  entry: Entry,
+  s: Session,
+  error: unknown,
+): Promise<boolean> {
+  if (s.closing || s.steering || s.stopping) return false;
+  if (s.turn && (s.turn.hasActivity || s.turn.tools.size > 0 || s.turn.hadToolSideEffect)) return false;
+  if (!("hasRotatedCredentials" in s.rpc) || typeof s.rpc.hasRotatedCredentials !== "function") return false;
+  const env = resolveFailureEnvelope(id, error, { turn: s.turn });
+  if (env.category !== "login_expired") return false;
+  const rotated = await s.rpc.hasRotatedCredentials({ requireValid: true }).catch((err: unknown) => {
+    console.warn("[sessionLifecycle] 校验新凭据失败:", err);
+    return false;
+  });
+  if (!rotated || s.closing) return false;
+  const prevResolvedAccount = s.resolvedAccount;
+  s.turn = undefined;
+  s.earlyUpdates = undefined;
+  clearApprovals(host, id);
+  try {
+    await s.rpc.close();
+  } catch (closeErr) {
+    console.warn("[sessionLifecycle] 关闭失效驻留会话失败:", closeErr);
+  }
+  if (s.closing) return false;
+  s.rpc = createSessionRpc(host, id, thread, entry, s.cwd, () => s);
+  s.sid = undefined;
+  s.mountedManagedHubUrl = null;
+  delete s.resolvedAccount;
+  if (prevResolvedAccount) s.rebuiltForRotationFrom = prevResolvedAccount;
+  return true;
+}
+
+export async function runWithCredentialRotationRetry(
+  host: EngineHost,
+  id: string,
+  thread: ThreadRecord,
+  entry: Entry,
+  s: Session,
+  allowFresh: boolean,
+  runAttempt: (loading: boolean) => Promise<void>,
+): Promise<void> {
+  const wasResident = Boolean(s.sid);
+  let loading = !s.sid && !!thread.acpSessionId && !allowFresh;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await runAttempt(loading);
+      return;
+    } catch (err) {
+      if (attempt === 0 && wasResident && (await rebuildSessionForCredentialRotation(host, id, thread, entry, s, err))) {
+        loading = !!thread.acpSessionId && !allowFresh;
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 export function captureEarlyLoadingUpdate(id: string, s: Session, p: RpcData, u: RpcData, m: RpcData) {

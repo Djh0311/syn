@@ -157,15 +157,53 @@ export function mergeManagedSharedFactsBlock(
   return { nextContent, changed: nextContent !== existingContent };
 }
 
-function writeFileAtomic(targetAbs: string, content: string): void {
+function writeFileAtomic(
+  targetAbs: string,
+  content: string,
+  onConcurrentChange?: (latestOnDisk: string) => { nextContent: string; changed: boolean },
+  expectedInitial?: string,
+): boolean {
   fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
-  const tmp = `${targetAbs}.${randomUUID()}.tmp`;
-  try {
-    fs.writeFileSync(tmp, content, "utf8");
-    fs.renameSync(tmp, targetAbs);
-  } finally {
-    fs.rmSync(tmp, { force: true });
+  let base = expectedInitial;
+  let nextContent = content;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (onConcurrentChange && base !== undefined) {
+      try {
+        const latest = fs.readFileSync(targetAbs, "utf8");
+        if (latest !== base) {
+          const remerged = onConcurrentChange(latest);
+          if (!remerged.changed) return false;
+          base = latest;
+          nextContent = remerged.nextContent;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+    }
+    const tmp = `${targetAbs}.${randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(tmp, nextContent, "utf8");
+      if (onConcurrentChange && base !== undefined) {
+        try {
+          const latestBeforeRename = fs.readFileSync(targetAbs, "utf8");
+          if (latestBeforeRename !== base) {
+            const remerged = onConcurrentChange(latestBeforeRename);
+            if (!remerged.changed) return false;
+            base = latestBeforeRename;
+            nextContent = remerged.nextContent;
+            continue;
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+      }
+      fs.renameSync(tmp, targetAbs);
+      return true;
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
   }
+  return false;
 }
 
 function inspectProjectHarnessDocs(projectCwd: string): Array<{
@@ -266,9 +304,13 @@ export function syncSharedFactsToProjects(params: {
       const merged = mergeManagedSharedFactsBlock(doc.content, targetFacts);
       let updated = false;
       if (merged.changed && !dryRun) {
-        writeFileAtomic(doc.absPath, merged.nextContent);
-        updated = true;
-        projectUpdated = true;
+        updated = writeFileAtomic(
+          doc.absPath,
+          merged.nextContent,
+          (latestOnDisk) => mergeManagedSharedFactsBlock(latestOnDisk, targetFacts),
+          doc.content,
+        );
+        if (updated) projectUpdated = true;
       }
       const residualStaleTerms = isPrimaryTarget ? findResidualStaleTerms(allOutside, matchedAllFacts) : [];
       if (isPrimaryTarget || merged.changed) {

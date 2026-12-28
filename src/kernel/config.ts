@@ -120,9 +120,9 @@ export function isRenewalSyncOwner(
 }
 
 /**
- * Determine whether this kernel node owns the automatic 07:50 (Asia/Shanghai) Morning Briefing
+ * Determine whether this kernel node owns the automatic 08:00 (Asia/Shanghai) Morning Briefing
  * schedule. Per Phase 1 confirmation spec, Mac (`osKind === "darwin"`) is the default
- * single owner in dual-machine production so Mac and WSL never double-trigger at 07:50.
+ * single owner in dual-machine production so Mac and WSL never double-trigger at 08:00.
  */
 export function isMorningOrchestratorOwner(
   dir: string,

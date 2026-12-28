@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Archive, ArchiveRestore, ChevronDown, ChevronRight, Clock, Folder, Settings, Trash2, Users } from "lucide-react";
+import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, Clock, Folder, Settings, Trash2, Users } from "lucide-react";
 import { toast } from "sonner";
 import { normalizeBrandId } from "../../../shared/brandCatalog";
 import { isBotOwnedThread, isRolloverRetiredThread } from "../../../shared/contracts/botLifecycle";
 import type { DiscussionRoomSummary } from "../../../shared/contracts/rooms";
 import { formatRelativeTime } from "../../../shared/format";
-import type { ProjectRecord } from "../../../shared/protocol";
+import type { BotRecord, ProjectRecord } from "../../../shared/protocol";
 import { listRooms, updateRoom, useRoomsRevision } from "../../store/roomsClient";
-import { deleteThread, errorLabel, updateProject, updateThread, useWorkbench } from "../../store/workbenchStore";
+import { deleteThread, errorLabel, updateBot, updateProject, updateThread, useWorkbench } from "../../store/workbenchStore";
 import {
   AlertBanner,
   Btn,
@@ -27,8 +27,8 @@ import { ThreadBrandIcon } from "../../widgets/BrandIcons";
 import { entryDisplayName, resolveTriggerModelDisplay } from "../../widgets/ChatCore/ModelPicker";
 import { ProjectSettingsModal } from "../../widgets/ProjectSettingsModal";
 
-export type ArchivedTab = "threads" | "rooms" | "projects";
-const isArchivedTab = (v: unknown): v is ArchivedTab => v === "threads" || v === "rooms" || v === "projects";
+export type ArchivedTab = "threads" | "rooms" | "bots" | "projects";
+const isArchivedTab = (v: unknown): v is ArchivedTab => v === "threads" || v === "rooms" || v === "bots" || v === "projects";
 
 interface ArchivedRoomItem {
   nodeId: string;
@@ -110,7 +110,7 @@ export function ArchivedView({
     void loadArchivedRooms();
   }, [loadArchivedRooms, roomsRevision]);
 
-  const { rows, projectOptions, archivedProjects } = useMemo(() => {
+  const { rows, projectOptions, archivedProjects, archivedBots } = useMemo(() => {
     const projectMap = new Map<string, string>();
     const items: {
       nodeId: string;
@@ -137,6 +137,13 @@ export function ArchivedView({
       online: boolean;
       project: ProjectRecord;
       threadCount: number;
+    }[] = [];
+    const botItems: {
+      nodeId: string;
+      nodeLabel: string;
+      online: boolean;
+      bot: BotRecord;
+      entryLabel: string;
     }[] = [];
 
     for (const n of nodes) {
@@ -170,6 +177,18 @@ export function ArchivedView({
           online: n.status === "online",
           project: proj,
           threadCount,
+        });
+      }
+
+      for (const bot of snap.bots ?? []) {
+        if (!bot.archived) continue;
+        const entry = snap.entries.find((e) => e.id === bot.entryId);
+        botItems.push({
+          nodeId: n.config.nodeId,
+          nodeLabel: n.config.label,
+          online: n.status === "online",
+          bot,
+          entryLabel: entryDisplayName(entry ?? { id: bot.entryId, label: bot.entryId }),
         });
       }
 
@@ -214,6 +233,9 @@ export function ArchivedView({
     projItems.sort(
       (a, b) => b.project.updatedAt.localeCompare(a.project.updatedAt) || a.project.name.localeCompare(b.project.name),
     );
+    botItems.sort(
+      (a, b) => b.bot.updatedAt.localeCompare(a.bot.updatedAt) || a.bot.name.localeCompare(b.bot.name),
+    );
     return {
       rows: items,
       projectOptions: [
@@ -221,6 +243,7 @@ export function ArchivedView({
         ...[...projectMap.entries()].map(([value, label]) => ({ value, label })),
       ],
       archivedProjects: projItems,
+      archivedBots: botItems,
     };
   }, [nodes, multiNode]);
 
@@ -299,6 +322,12 @@ export function ArchivedView({
     (p) =>
       (effectiveNodeFilter === "all" || p.nodeId === effectiveNodeFilter) &&
       (!needle || p.project.name.toLowerCase().includes(needle) || p.project.cwd.toLowerCase().includes(needle)),
+  );
+
+  const visibleBots = archivedBots.filter(
+    (b) =>
+      (effectiveNodeFilter === "all" || b.nodeId === effectiveNodeFilter) &&
+      (!needle || b.bot.name.toLowerCase().includes(needle) || b.entryLabel.toLowerCase().includes(needle)),
   );
 
   function addBusy(key: string) {
@@ -382,7 +411,7 @@ export function ArchivedView({
     addBusy(key);
     try {
       await updateProject(nodeId, project.projectId, { archived: false });
-      toast.success(`项目「${project.name}」已移回对话列表`);
+      toast.success(`项目「${project.name}」及关联对话已恢复`);
     } catch (e) {
       toast.error(errorLabel(e));
     } finally {
@@ -390,13 +419,28 @@ export function ArchivedView({
     }
   }
 
-  const totalCount = rows.length + archivedRooms.length + archivedProjects.length;
+  async function restoreBot(nodeId: string, bot: BotRecord) {
+    const key = "b:" + nodeId + ":" + bot.botId;
+    addBusy(key);
+    try {
+      await updateBot(nodeId, bot.botId, { archived: false });
+      toast.success(`助手「${bot.name}」已恢复到助手列表`);
+    } catch (e) {
+      toast.error(errorLabel(e));
+    } finally {
+      delBusy(key);
+    }
+  }
+
+  const totalCount = rows.length + archivedRooms.length + archivedBots.length + archivedProjects.length;
   const searchPlaceholder =
     tab === "threads"
       ? "搜索已归档对话或项目…"
       : tab === "rooms"
         ? "搜索已归档讨论组或成员…"
-        : "搜索已归档项目名或路径…";
+        : tab === "bots"
+          ? "搜索已归档助手名称或模型…"
+          : "搜索已归档项目名或路径…";
 
   const header = (
     <PageHeader
@@ -404,7 +448,7 @@ export function ArchivedView({
       sub={
         totalCount > 0 ? (
           <span className="num">
-            对话 {rows.length} · 讨论组 {archivedRooms.length} · 项目 {archivedProjects.length}
+            对话 {rows.length} · 讨论组 {archivedRooms.length} · 助手 {archivedBots.length} · 项目 {archivedProjects.length}
           </span>
         ) : undefined
       }
@@ -420,6 +464,7 @@ export function ArchivedView({
           options={[
             { v: "threads", l: `对话 (${rows.length})` },
             { v: "rooms", l: `讨论组 (${archivedRooms.length})` },
+            { v: "bots", l: `助手 (${archivedBots.length})` },
             { v: "projects", l: `项目 (${archivedProjects.length})` },
           ]}
         />
@@ -725,7 +770,7 @@ export function ArchivedView({
                             onClick={() => void restoreRoom(nodeId, room)}
                           >
                             <ArchiveRestore size={12} />
-                            取消归档
+                            恢复
                           </Btn>
                         </div>
                       </div>
@@ -734,6 +779,74 @@ export function ArchivedView({
                 </Card>
               )}
             </>
+          ) : tab === "bots" ? (
+            archivedBots.length === 0 ? (
+              <Card>
+                <EmptyState
+                  icon={<Bot size={22} />}
+                  title="还没有已归档的助手"
+                  hint="归档后的助手会集中收进这里，随时可以一键恢复。"
+                />
+              </Card>
+            ) : visibleBots.length === 0 ? (
+              <Card>
+                <EmptyState
+                  title="没有找到匹配的已归档助手"
+                  action={
+                    <Btn
+                      variant="outline"
+                      onClick={() => {
+                        setQuery("");
+                        setNodeFilter("all");
+                      }}
+                    >
+                      清除筛选
+                    </Btn>
+                  }
+                />
+              </Card>
+            ) : (
+              <Card className="divide-y">
+                {visibleBots.map((item) => {
+                  const rowKey = "b:" + item.nodeId + ":" + item.bot.botId;
+                  const isBusy = busyIds.has(rowKey);
+                  return (
+                    <div
+                      key={rowKey}
+                      data-archived-bot={item.bot.botId}
+                      className="flex flex-wrap items-center gap-2.5 px-3.5 py-2.5 transition-colors hover:bg-accent/35"
+                    >
+                      <Bot size={15} className="shrink-0 text-muted-foreground" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5 font-medium">
+                          <span className="truncate">{item.bot.name}</span>
+                          <Tag>{item.bot.mode === "persistent" ? "持续陪伴" : "单次"}</Tag>
+                          <Tag>{item.entryLabel}</Tag>
+                          {multiNode && <Tag>{item.nodeLabel}</Tag>}
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-muted-foreground">
+                          归档于 {formatRelativeTime(item.bot.updatedAt)}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {!item.online && <Tag>机器离线</Tag>}
+                        <Btn
+                          size="xs"
+                          variant="outline"
+                          loading={isBusy}
+                          disabled={!item.online || isBusy}
+                          data-testid={`restore-bot-${item.bot.botId}`}
+                          onClick={() => void restoreBot(item.nodeId, item.bot)}
+                        >
+                          <ArchiveRestore size={12} />
+                          恢复
+                        </Btn>
+                      </div>
+                    </div>
+                  );
+                })}
+              </Card>
+            )
           ) : archivedProjects.length === 0 ? (
             <Card>
               <EmptyState
@@ -776,7 +889,7 @@ export function ArchivedView({
                         <span className="truncate">{item.project.name}</span>
                         {multiNode && <Tag>{item.nodeLabel}</Tag>}
                         <span className="num text-[11px] font-normal text-muted-foreground">
-                          {item.threadCount} 条对话
+                          {item.threadCount} 条关联对话（恢复项目将一并恢复）
                         </span>
                       </div>
                       <p className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">{item.project.cwd}</p>
@@ -797,10 +910,11 @@ export function ArchivedView({
                         variant="outline"
                         loading={isBusy}
                         disabled={!item.online || isBusy}
+                        title="恢复项目并同步恢复其关联的已归档对话"
                         onClick={() => void restoreProject(item.nodeId, item.project)}
                       >
                         <ArchiveRestore size={12} />
-                        取消归档
+                        恢复
                       </Btn>
                     </div>
                   </div>

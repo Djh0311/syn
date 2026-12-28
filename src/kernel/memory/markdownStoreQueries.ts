@@ -88,6 +88,7 @@ export function searchKbDocuments(host: KbQueryHost, query: string, limit = 30):
   ];
   if (!terms.length) return [];
 
+  const phrase = query.trim().toLowerCase();
   const hits: KbSearchHit[] = [];
   const match = (relPath: string, title: string, content: string) => {
     const heading = title.toLowerCase();
@@ -95,12 +96,28 @@ export function searchKbDocuments(host: KbQueryHost, query: string, limit = 30):
     const found = terms.filter((term) => heading.includes(term) || body.includes(term));
     if (!found.length) return;
     const lines = content.split("\n");
-    const i = Math.max(
-      0,
-      lines.findIndex((line) => found.some((term) => line.toLowerCase().includes(term))),
-    );
+    const exactLineIdx = phrase
+      ? lines.findIndex((line) => line.toLowerCase().includes(phrase))
+      : -1;
+    let bestIdx = exactLineIdx;
+    if (bestIdx < 0) {
+      let bestHits = 0;
+      for (let idx = 0; idx < lines.length; idx++) {
+        const lower = lines[idx].toLowerCase();
+        let lineHits = 0;
+        for (const term of found) {
+          if (lower.includes(term)) lineHits++;
+        }
+        if (lineHits > bestHits) {
+          bestHits = lineHits;
+          bestIdx = idx;
+        }
+      }
+    }
+    const i = Math.max(0, bestIdx);
+    const phraseBonus = (phrase && heading.includes(phrase) ? 20 : 0) + (phrase && body.includes(phrase) ? 10 : 0);
     const score =
-      found.reduce((sum, t) => sum + (heading.includes(t) ? 10 : 1) * t.length, 0) / terms.length;
+      found.reduce((sum, t) => sum + (heading.includes(t) ? 10 : 1) * t.length, 0) / terms.length + phraseBonus;
     hits.push({
       relPath,
       title,

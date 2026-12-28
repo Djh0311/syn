@@ -1014,12 +1014,55 @@ export function updateBotRecordInStore(opts: {
     setThreadEffort,
   } = opts;
   const bot = getBot(id);
-  if (bot.archived) throw httpError(409, `助手「${bot.name}」已随项目归档，归档期间禁止修改配置或绑定`);
+  const keys = Object.entries(patch)
+    .filter(([, value]) => value !== undefined)
+    .map(([key]) => key);
+  if (keys.length === 0) throw httpError(400, "助手设置不能为空");
+  // Allow restoring an archived standalone bot (or archiving a standalone bot) without modifying other settings.
+  if (patch.archived !== undefined) {
+    if (keys.length > 1) throw httpError(400, "归档或恢复助手时请勿同时修改其他配置");
+    if (patch.archived === false) {
+      if (!bot.archived) return bot;
+      if (bot.projectId && isProjectArchived(db, bot.projectId)) {
+        throw httpError(409, `助手「${bot.name}」所属项目已归档，请先在「项目」标签页恢复所属项目`);
+      }
+      const suspendedThread = bot.suspendedThreadId ? findThread(bot.suspendedThreadId) : undefined;
+      const canRestoreSuspendedThread = Boolean(
+        suspendedThread &&
+          !suspendedThread.archived &&
+          !suspendedThread.rolloverRetired &&
+          suspendedThread.originKind !== "room" &&
+          (!suspendedThread.botId || suspendedThread.botId === id) &&
+          (!bot.projectId || !suspendedThread.projectId || suspendedThread.projectId === bot.projectId),
+      );
+      const restored = patchBot(id, {
+        archived: false,
+        archiveBatchId: null,
+        activeThreadId: canRestoreSuspendedThread ? suspendedThread!.threadId : (bot.activeThreadId ?? null),
+        suspendedThreadId: null,
+      });
+      bus.emit({ type: "bot-updated", bot: restored });
+      return restored;
+    }
+    if (bot.isProtected) throw httpError(409, `内置助手「${bot.name}」不可归档`);
+    if (bot.archived) return bot;
+    const busyNow = bot.activeThreadId && (hasThreadLock(bot.activeThreadId) || isThreadBusy(bot.activeThreadId));
+    if (hasBotStateLock(id) || busyNow) throw httpError(409, "Bot busy");
+    const archivedBot = patchBot(id, {
+      archived: true,
+      archiveBatchId: null,
+      suspendedThreadId: bot.activeThreadId ?? bot.suspendedThreadId ?? null,
+      activeThreadId: null,
+      status: "idle",
+    });
+    bus.emit({ type: "bot-updated", bot: archivedBot });
+    return archivedBot;
+  }
+  if (bot.archived) throw httpError(409, `助手「${bot.name}」已归档，归档期间禁止修改配置或绑定`);
   if (bot.projectId && isProjectArchived(db, bot.projectId)) {
     throw httpError(409, "助手所属项目已归档或正在归档中，归档期间禁止修改配置或绑定");
   }
-  const { enabled, projectId, useWorktree, worktreeBaseBranch, effort, ...dbPatch } = patch;
-  if (!Object.values(patch).some((v) => v !== undefined)) throw httpError(400, "助手设置不能为空");
+  const { enabled, projectId, useWorktree, worktreeBaseBranch, effort, archived: _archived, ...dbPatch } = patch;
   if (enabled !== false || Object.entries(patch).some(([key, value]) => key !== "enabled" && value !== undefined)) {
     checkEntry(dbPatch.entryId ?? bot.entryId, dbPatch.mode ?? bot.mode, id);
   }

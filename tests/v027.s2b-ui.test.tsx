@@ -394,7 +394,11 @@ describe("v0.2.7 S2-B UI deliverables & bug fixes", () => {
         close: vi.fn(),
       }),
     );
+    // [旧预期: 原生 input[name="useWorktree"] checkbox → 新预期: Switch 组件（开启后附隐藏域） → 依据: v0.3.19 L3-07]
     expect(document.querySelector('[aria-label="绑定项目"]')).toBeTruthy();
+    const wtSwitch = document.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="默认在独立工作副本运行"]');
+    expect(wtSwitch).toBeTruthy();
+    await act(async () => wtSwitch!.click());
     expect(document.querySelector('input[name="useWorktree"]')).toBeTruthy();
   });
 
@@ -1052,7 +1056,8 @@ describe("v0.2.7 S2-B UI deliverables & bug fixes", () => {
   });
 
   it("13. Lovable 总览 + 内联微策略胶囊: channel chip focuses pool, order/toggle/strategy are zero-modal, delete uses 428 GavelModal", async () => {
-    expect(USAGE_TABS.map((t) => t.l)).toEqual(["总览", "全部模型"]);
+    // [旧预期: ["总览", "全部模型"] → 新预期: ["总览", "全部模型", "分组"] → 依据: v0.3.19 Q2=A/L3-01]
+    expect(USAGE_TABS.map((t) => t.l)).toEqual(["总览", "全部模型", "分组"]);
     expect(normalizeUsageTab("quotas")).toBe("overview");
     expect(normalizeUsageTab("routing")).toBe("overview");
     expect(normalizeUsageTab("models")).toBe("models");

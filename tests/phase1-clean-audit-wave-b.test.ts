@@ -367,7 +367,7 @@ describe("Phase 1 · Clean Audit Wave B Fixes", () => {
     const proj = ctx.db.createProject(ctx.machine.machineId, "恢复调度项目", bizDir, false);
     const t = ctx.db.createThread(proj.projectId, "mock", "活跃工作");
     const day14 = "2026-12-14";
-    const t0750 = Date.parse(`${day14}T07:50:00+08:00`);
+    const t0750 = Date.parse(`${day14}T08:00:00+08:00`);
     ctx.db.update(t.threadId, { lastActivityAt: new Date(t0750 - 3600_000).toISOString() });
     ctx.store.append({
       itemId: randomUUID(), threadId: t.threadId, type: "user", text: "请整理恢复调度的进展。",
@@ -422,7 +422,7 @@ describe("Phase 1 · Clean Audit Wave B Fixes", () => {
 
     // 3. Max 3 automatic retries cap on day15
     const day15 = "2026-12-15";
-    const d15_0750 = Date.parse(`${day15}T07:50:00+08:00`);
+    const d15_0750 = Date.parse(`${day15}T08:00:00+08:00`);
     ctx.db.update(t.threadId, { lastActivityAt: new Date(d15_0750 - 3600_000).toISOString() });
     ctx.store.append({
       itemId: randomUUID(), threadId: t.threadId, type: "user", text: "请继续检查自动重试的恢复情况。",

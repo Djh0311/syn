@@ -70,6 +70,7 @@ export const EXCLUDED_SYN_LOCAL_CAPABILITIES: ReadonlySet<string> = new Set([
   "invoke_command",
   "list_capabilities",
   "list_capability_catalog",
+  "manus_config_set",
 ]);
 
 export function isCapabilityEligibleForSynLocal(capabilityId: string): boolean {

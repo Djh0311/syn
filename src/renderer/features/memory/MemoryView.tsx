@@ -17,6 +17,7 @@ import {
   PageHeader,
   PageShell,
   PageSubBar,
+  SearchInput,
   Seg,
   Tag,
   cn,
@@ -109,6 +110,7 @@ export function MemoryPanel({
     "core",
     isMemoryHistoryFilter,
   );
+  const [historyQuery, setHistoryQuery] = useState("");
   const [changesCollapsed, setChangesCollapsed] = useUiPersistedState<boolean>(
     "syn-ui:memory-changes-collapsed",
     false,
@@ -125,8 +127,17 @@ export function MemoryPanel({
     return { entry, category, human: humanizeMemoryChangeSummary(entry) };
   });
   const coreCount = historyRows.filter((row) => row.category === "core").length;
-  const mergedHistory =
-    historyFilter === "all" ? historyRows : historyRows.filter((row) => row.category === "core");
+  const historyNeedle = historyQuery.trim().toLowerCase();
+  const mergedHistory = (historyFilter === "all" ? historyRows : historyRows.filter((row) => row.category === "core"))
+    .filter((row) => {
+      if (!historyNeedle) return true;
+      return [
+        row.human.headline,
+        row.human.categoryLabel,
+        actorLabel(row.entry.by),
+        ...row.entry.paths.map((p) => memoryDocBase(p) || p),
+      ].some((v) => v.toLowerCase().includes(historyNeedle));
+    });
   const totalHistory = state.history.length + gitHistory.length;
 
   async function run(key: string, task: () => Promise<unknown>, done?: string) {
@@ -147,7 +158,14 @@ export function MemoryPanel({
   const { startupContext: ctx } = state;
   const observedAt = (state as typeof state & { observedAt?: string }).observedAt ?? state.kbSyncStatus?.checkedAt;
   const offlineReadOnly = isKbOfflineReadOnly(state.kbSyncStatus);
-  const writeModeLabel = offlineReadOnly ? "离线只读降级" : state.kbSyncStatus ? "远端知识主本直写" : "可直接编辑";
+  const syncAbnormal = Boolean(state.kbSyncStatus && !state.kbSyncStatus.healthy);
+  const writeModeLabel = offlineReadOnly
+    ? "离线只读降级"
+    : syncAbnormal
+      ? "同步异常"
+      : state.kbSyncStatus
+        ? "远端知识主本直写"
+        : "可直接编辑";
   const historyWidth = changesCollapsed ? 44 : historyPane.width;
 
   async function beginEditWhoami() {
@@ -209,12 +227,14 @@ export function MemoryPanel({
                 title={
                   offlineReadOnly
                     ? "当前远端知识主本不可达或处于只读模式，仅可只读查看本机镜像"
-                    : "支持直接编辑并一步保存至远端知识主本（零确认弹窗）"
+                    : syncAbnormal
+                      ? "当前远端同步异常，请先参考上方同步提示恢复"
+                      : "支持直接编辑并一步保存至远端知识主本（零确认弹窗）"
                 }
               >
                 <Tag
                   data-testid="kb-write-mode-badge"
-                  className={offlineReadOnly ? "border-warn/40 text-warn" : "border-ok/40 text-ok"}
+                  className={offlineReadOnly || syncAbnormal ? "border-warn/40 text-warn" : "border-ok/40 text-ok"}
                 >
                   {writeModeLabel}
                 </Tag>
@@ -311,7 +331,6 @@ export function MemoryPanel({
                   kbDocPath="我是谁.md"
                   onOpenKbDoc={openKbDoc}
                 />
-                {ctx.verificationHint && <p className="mt-2 text-xs text-muted-foreground">{ctx.verificationHint}</p>}
               </div>
             )}
           </Card>
@@ -380,10 +399,26 @@ export function MemoryPanel({
                     );
                   })}
                 </div>
+                <SearchInput
+                  size="sm"
+                  value={historyQuery}
+                  onChange={setHistoryQuery}
+                  placeholder="搜索记忆变更、文件或来源…"
+                  aria-label="搜索记忆变更"
+                  data-testid="memory-history-search"
+                  className="mt-2 w-full"
+                />
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto p-3">
                 {!mergedHistory.length &&
-                  (historyFilter === "core" && coreCount === 0 && totalHistory > 0 ? (
+                  (historyNeedle ? (
+                    <div className="rounded-lg bg-accent/45 p-3 text-xs text-muted-foreground">
+                      <p>没有匹配的记忆变更记录</p>
+                      <Btn size="xs" variant="outline" className="mt-2" onClick={() => setHistoryQuery("")}>
+                        清除搜索
+                      </Btn>
+                    </div>
+                  ) : historyFilter === "core" && coreCount === 0 && totalHistory > 0 ? (
                     <div className="rounded-lg bg-accent/45 p-3 text-xs text-muted-foreground">
                       <p>{`近期没有核心结论变动（另有 ${totalHistory} 条例行同步/备份已自动收起）`}</p>
                       <Btn size="xs" variant="outline" className="mt-2" onClick={() => setHistoryFilter("all")}>

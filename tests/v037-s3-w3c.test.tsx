@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KernelSnapshot, type InboxResponse, type KbDoc, type MemoryState, type MorningReport } from "../src/shared/protocol";
 import * as wb from "../src/renderer/store/workbenchStore";
+import { resetSharedInboxCacheForTest } from "../src/renderer/store/useSiteAttentionCount";
 import { TodoInboxView, UnifiedInboxPane } from "../src/renderer/features/todo/UnifiedInboxPane";
 import { MemoryPanel, MemoryView } from "../src/renderer/features/memory/MemoryView";
 import { DocumentReader } from "../src/renderer/features/memory/MemoryDocumentReader";
@@ -57,6 +58,7 @@ const initialWb = wb.useWorkbench.getState();
 beforeEach(() => {
   ensureTestStorage();
   localStorage.clear();
+  resetSharedInboxCacheForTest();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   wb.useWorkbench.setState({ ...initialWb, nodes: { "n-frontend": baseNode }, selected: { nodeId: "n-frontend", threadId: "t1" } }, true);
   host = document.createElement("div");
@@ -69,6 +71,7 @@ afterEach(async () => {
   host.remove();
   document.body.replaceChildren();
   localStorage.clear();
+  resetSharedInboxCacheForTest();
   wb.useWorkbench.setState(initialWb, true);
   vi.useRealTimers();
   vi.restoreAllMocks();

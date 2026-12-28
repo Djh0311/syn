@@ -174,14 +174,13 @@ export async function runGate2({ cdp, getKernel, front }) {
   await cdp.frame(2);
   details.quotaStripMinimalAndHover = true;
 
-  // 3. Navigate to Usage view -> check new v0.3.7 2-tab top bar (总览 | 全部模型), 9-vendor ribbon, 4 Hero KPIs, 70/30 chart + quick board, and global rules button
+  // 3. Navigate to Usage view -> check v0.3.19 3-tab top bar (总览 | 全部模型 | 分组), 9-vendor ribbon, 4 Hero KPIs, and global rules button
   await clickButtonByText(cdp, "[data-rail-nav-id='usage']", "用量");
   await waitFor(() => cdp.js(`!![...document.querySelectorAll('[data-testid="usage-view"] [data-testid="page-sub-bar"] button')].find(b => (b.textContent || '').trim() === '总览')`), "总览 tab", 15_000);
   await clickButtonByText(cdp, '[data-testid="usage-view"] [data-testid="page-sub-bar"] button', "总览");
   await waitFor(() => cdp.js(`!!document.querySelector('[data-testid="usage-slim-quota-top"]')`), "usage-slim-quota-top", 15_000);
   await waitFor(() => cdp.js(`!!document.querySelector('[data-testid="usage-slim-chart"]')`), "usage slim summary render", 10_000);
   await waitFor(() => cdp.js(`!!document.querySelector('[data-testid="usage-hero-kpis"]')`), "usage-hero-kpis", 10_000);
-  await waitFor(() => cdp.js(`!!document.querySelector('[data-testid="unified-account-quick-board"]')`), "unified-account-quick-board", 10_000);
 
   const tab1Check = await cdp.js(`(() => {
     const codex = document.querySelector('[data-testid="usage-slim-quota-item"][data-source="codex"]');

@@ -7,20 +7,27 @@ import type { InboxResponse, MonitoringSummary } from "../../../shared/protocol"
 import { apiWrite } from "../../store/apiClient";
 import * as wb from "../../store/workbenchStore";
 import {
-  collectNodeErrors, mergeMultiNodeInbox,
   type InboxGroup,
   type NodeEntry,
   type NodeInboxSlice,
   type UnifiedInboxItem,
+  mergeMultiNodeInbox,
 } from "../../store/unifiedInbox";
-import { useNodeInboxSlices } from "../../store/useSiteAttentionCount";
+import {
+  dismissInboxItemsOptimistically,
+  restoreInboxItemsOptimistically,
+  useNodeInboxSlices,
+  useOptimisticInboxDismissed,
+} from "../../store/useSiteAttentionCount";
 import { AlertBanner } from "../../ui/AlertBanner";
 import { useClock } from "../../widgets/GavelModal";
 import { toastKbWriteOutcome } from "../../widgets/kbSyncToast";
 import { Btn, Card, EmptyState, PageHeader, PageShell, Seg, SplitPane, Tag, cn, useUiPersistedState } from "../../ui";
 import {
   firstNodeId,
+  formatInboxReadErrors,
   groupMeta,
+  humanizeAlertText,
   isInboxFilter,
   readPayload,
   requiresInboxDecision,
@@ -129,7 +136,9 @@ export function UnifiedInboxPane(props: UnifiedInboxPaneProps & { header?: React
   const [suppressionNow, setSuppressionNow] = useState(Date.now);
   const now = props.now ?? (hasPendingGavel ? Math.max(tickNow, suppressionNow) : suppressionNow);
   const [localReloadVersion, setLocalReloadVersion] = useState(0);
+  const sharedOptimisticDismissed = useOptimisticInboxDismissed();
   const [optimisticDismissed, setOptimisticDismissed] = useState<Record<string, number>>({});
+  const [clearingReminders, setClearingReminders] = useState(false);
   const ackInFlightRef = useRef<Set<string>>(new Set());
   const [undoStack, setUndoStack] = useState<UndoEntry[]>([]);
   const undoStackRef = useRef<UndoEntry[]>([]);
@@ -338,7 +347,11 @@ export function UnifiedInboxPane(props: UnifiedInboxPaneProps & { header?: React
     const combined = rawProjection.items.filter((item) => {
       if (item.sourceKind === "whoami_proposal" || item.sourceKind === "distill_candidate") return false;
       const dismissKey = getItemDismissKey(item);
-      const optUntil = optimisticDismissed[dismissKey];
+      const optUntil = hasControlledSlices
+        ? optimisticDismissed[dismissKey]
+        : (optimisticDismissed[dismissKey] ??
+            sharedOptimisticDismissed[`${item.nodeId}::${dismissKey}`] ??
+            sharedOptimisticDismissed[dismissKey]);
       if (typeof optUntil === "number" && optUntil > now) return false;
       return true;
     });
@@ -355,32 +368,12 @@ export function UnifiedInboxPane(props: UnifiedInboxPaneProps & { header?: React
         urgent: combined.filter((item) => item.severity === "critical").length,
       },
     };
-  }, [rawProjection, optimisticDismissed, now]);
+  }, [rawProjection, optimisticDismissed, sharedOptimisticDismissed, now]);
 
-  const readErrors = useMemo(() => {
-    const list: string[] = [];
-    for (const [nid, slice] of Object.entries(slicesByNode)) {
-      for (const se of slice?.inbox?.sourceErrors ?? []) {
-        list.push(`${se.source}：${se.message}`);
-      }
-      if (slice?.sourceErrors) {
-        for (const [src, msg] of Object.entries(slice.sourceErrors)) {
-          if (msg && !slice.inbox?.sourceErrors?.some((se) => se.source === src && se.message === msg)) {
-            list.push(`${nid} · ${src}：${msg}`);
-          }
-        }
-      }
-    }
-    if (!hasControlledSlices) {
-      const { nodeErrors } = collectNodeErrors(slicesByNode);
-      for (const [nid, msg] of Object.entries(nodeErrors)) {
-        if (msg && !list.some((entry) => entry.includes(msg))) {
-          list.push(`${nid}：${msg}`);
-        }
-      }
-    }
-    return list;
-  }, [slicesByNode, hasControlledSlices]);
+  const readErrors = useMemo(
+    () => formatInboxReadErrors(slicesByNode, nodes, hasControlledSlices),
+    [slicesByNode, nodes, hasControlledSlices],
+  );
 
   const [filter, setFilter] = useUiPersistedState<InboxFilter>("syn-ui:inbox-filter", "all", isInboxFilter);
   const [urgentOnly, setUrgentOnly] = useUiPersistedState<boolean>(
@@ -478,13 +471,14 @@ export function UnifiedInboxPane(props: UnifiedInboxPaneProps & { header?: React
       const dismissAt = props.now ?? Date.now();
       if (props.now === undefined) setSuppressionNow(dismissAt);
       setOptimisticDismissed((prev) => ({ ...prev, [dismissKey]: dismissAt + 30_000 }));
+      if (!hasControlledSlices) dismissInboxItemsOptimistically([`${item.nodeId}::${dismissKey}`], dismissAt + 30_000);
       const resolvedUndoOp =
         opts?.undoOp ?? (!opts?.auditId && opts?.undoable !== false ? buildNotificationUndoOp(item) : undefined);
       const canUndo = opts?.undoable !== false && Boolean(opts?.auditId || resolvedUndoOp);
       if (canUndo) {
-        setUndoStack((prev) => [...prev, { item, dismissKey, auditId: opts?.auditId, undoOp: resolvedUndoOp, message }]);
+        setUndoStack((prev) => [...prev, { item, dismissKey, auditId: opts?.auditId, undoOp: resolvedUndoOp, message: humanizeAlertText(message) }]);
       }
-      showFloatingToast(message, canUndo);
+      showFloatingToast(humanizeAlertText(message), canUndo);
       void reload();
     },
     [selectionPool, props.now, buildNotificationUndoOp, showFloatingToast, reload],
@@ -509,6 +503,7 @@ export function UnifiedInboxPane(props: UnifiedInboxPaneProps & { header?: React
         delete next[snap.dismissKey];
         return next;
       });
+      if (!hasControlledSlices) restoreInboxItemsOptimistically([`${snap.item.nodeId}::${snap.dismissKey}`]);
       setUndoStack((prev) => {
         const idx = prev.lastIndexOf(snap);
         if (idx < 0) return prev;
@@ -522,7 +517,7 @@ export function UnifiedInboxPane(props: UnifiedInboxPaneProps & { header?: React
       }
       await reload();
       setSelectedId(snap.item.id);
-      showFloatingToast(`已撤销，恢复「${shortInboxTitle(stripInlineMarkdown(snap.item.title))}」`, false);
+      showFloatingToast(`已撤销，恢复「${shortInboxTitle(stripInlineMarkdown(humanizeAlertText(snap.item.title)))}」`, false);
     } catch (err) {
       toast.error(wb.errorLabel(err));
     } finally {
@@ -530,37 +525,46 @@ export function UnifiedInboxPane(props: UnifiedInboxPaneProps & { header?: React
     }
   }, [filter, setFilter, urgentOnly, setUrgentOnly, reload, showFloatingToast]);
 
+  const ackSingleItemRemote = useCallback(
+    async (item: UnifiedInboxItem): Promise<(() => Promise<unknown>) | undefined> => {
+      const payload = readPayload(item);
+      if (payload.kind === "notification" && !item.unifiedAlert) {
+        await wb.resolveNotification(item.nodeId, payload.notification.notificationId);
+        return buildNotificationUndoOp(item);
+      }
+      if (payload.kind === "evolution_brief") {
+        await wb.governanceClient(item.nodeId).archiveEvolutionBrief(payload.brief.briefId);
+        return undefined;
+      }
+      const alertObj = payload.kind === "unified_alert" ? (payload.alert as UnifiedAlertLike | undefined) : item.unifiedAlert;
+      const targetAlertId = alertObj?.id ?? item.alertId ?? item.id;
+      const wbAny = wb as typeof wb & {
+        ackNodeAlert?: (nodeId: string, alertId: string) => Promise<unknown>;
+      };
+      const apiAny = safeClientFor(item.nodeId) as
+        | (ReturnType<typeof wb.governanceClient> & {
+            ackAlert?: (alertId: string) => Promise<unknown>;
+          })
+        | undefined;
+      if (typeof apiAny?.ackAlert === "function") {
+        await apiAny.ackAlert(targetAlertId);
+        wb.useWorkbench.setState((s) => ({ alertsVersion: s.alertsVersion + 1 }));
+        if (typeof window !== "undefined") window.dispatchEvent(new Event("syn:inbox-sync"));
+      } else if (typeof wbAny.ackNodeAlert === "function") {
+        await wbAny.ackNodeAlert(item.nodeId, targetAlertId);
+      }
+      return buildAlertUndoOp(item, targetAlertId);
+    },
+    [safeClientFor, buildNotificationUndoOp, buildAlertUndoOp],
+  );
+
   const handleAckItem = useCallback(
     async (item: UnifiedInboxItem) => {
       if (ackInFlightRef.current.has(item.id)) return;
       ackInFlightRef.current.add(item.id);
       try {
-        const payload = readPayload(item);
-        let undoOp: (() => Promise<unknown>) | undefined;
-        if (payload.kind === "notification" && !item.unifiedAlert) {
-          await wb.resolveNotification(item.nodeId, payload.notification.notificationId);
-          undoOp = buildNotificationUndoOp(item);
-        } else {
-          const alertObj = payload.kind === "unified_alert" ? (payload.alert as UnifiedAlertLike | undefined) : item.unifiedAlert;
-          const targetAlertId = alertObj?.id ?? item.alertId ?? item.id;
-          const wbAny = wb as typeof wb & {
-            ackNodeAlert?: (nodeId: string, alertId: string) => Promise<unknown>;
-          };
-          const apiAny = safeClientFor(item.nodeId) as
-            | (ReturnType<typeof wb.governanceClient> & {
-                ackAlert?: (alertId: string) => Promise<unknown>;
-              })
-            | undefined;
-          if (typeof apiAny?.ackAlert === "function") {
-            await apiAny.ackAlert(targetAlertId);
-            wb.useWorkbench.setState((s) => ({ alertsVersion: s.alertsVersion + 1 }));
-            if (typeof window !== "undefined") window.dispatchEvent(new Event("syn:inbox-sync"));
-          } else if (typeof wbAny.ackNodeAlert === "function") {
-            await wbAny.ackNodeAlert(item.nodeId, targetAlertId);
-          }
-          undoOp = buildAlertUndoOp(item, targetAlertId);
-        }
-        completeAndAdvance(item, `已标记知道了：${shortInboxTitle(stripInlineMarkdown(item.title))}`, {
+        const undoOp = await ackSingleItemRemote(item);
+        completeAndAdvance(item, `已标记知道了：${shortInboxTitle(stripInlineMarkdown(humanizeAlertText(item.title)))}`, {
           undoable: Boolean(undoOp),
           undoOp,
         });
@@ -568,8 +572,71 @@ export function UnifiedInboxPane(props: UnifiedInboxPaneProps & { header?: React
         ackInFlightRef.current.delete(item.id);
       }
     },
-    [safeClientFor, buildNotificationUndoOp, buildAlertUndoOp, completeAndAdvance],
+    [ackSingleItemRemote, completeAndAdvance],
   );
+
+  const clearableReminders = useMemo(
+    () =>
+      projection.grouped.reminders.filter(
+        (item) =>
+          !item.offline &&
+          !requiresInboxDecision(item) &&
+          !["approval", "gavel", "thread_error"].includes(item.sourceKind),
+      ),
+    [projection.grouped.reminders],
+  );
+
+  const handleClearAllReminders = useCallback(async () => {
+    if (clearingReminders || !clearableReminders.length) return;
+    setClearingReminders(true);
+    const targets = clearableReminders;
+    const dismissAt = props.now ?? Date.now();
+    if (props.now === undefined) setSuppressionNow(dismissAt);
+    const localPatch: Record<string, number> = {};
+    const sharedKeys: string[] = [];
+    for (const item of targets) {
+      const dk = getItemDismissKey(item);
+      localPatch[dk] = dismissAt + 30_000;
+      sharedKeys.push(`${item.nodeId}::${dk}`);
+    }
+    setOptimisticDismissed((prev) => ({ ...prev, ...localPatch }));
+    dismissInboxItemsOptimistically(sharedKeys, dismissAt + 30_000);
+
+    try {
+      const results = await Promise.allSettled(targets.map((item) => ackSingleItemRemote(item)));
+      const failedKeys: string[] = [];
+      const failedSharedKeys: string[] = [];
+      let succeededCount = 0;
+      results.forEach((res, idx) => {
+        if (res.status === "fulfilled") {
+          succeededCount++;
+        } else {
+          const item = targets[idx];
+          const dk = getItemDismissKey(item);
+          failedKeys.push(dk);
+          failedSharedKeys.push(`${item.nodeId}::${dk}`);
+        }
+      });
+      if (failedKeys.length) {
+        setOptimisticDismissed((prev) => {
+          const next = { ...prev };
+          for (const dk of failedKeys) delete next[dk];
+          return next;
+        });
+        restoreInboxItemsOptimistically(failedSharedKeys);
+      }
+      if (succeededCount > 0 && failedKeys.length === 0) {
+        showFloatingToast(`已清空 ${succeededCount} 条普通提醒`, false);
+      } else if (succeededCount > 0) {
+        toast.warning(`已清空 ${succeededCount} 条提醒，另有 ${failedKeys.length} 条未能清除`);
+      } else {
+        toast.error("清空提醒失败，请稍后重试");
+      }
+      await reload();
+    } finally {
+      setClearingReminders(false);
+    }
+  }, [clearingReminders, clearableReminders, props.now, ackSingleItemRemote, showFloatingToast, reload]);
 
   const handleSnoozeItem = useCallback(
     async (item: UnifiedInboxItem, spec: InboxSnoozeSpec, label?: string) => {
@@ -736,6 +803,7 @@ export function UnifiedInboxPane(props: UnifiedInboxPaneProps & { header?: React
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selectionPool, selectedId, undoStack.length, undoLastAction, deepLinkReqKey, props.selectionSeq, showFloatingToast, detailRunner, handleAckItem]);
 
+  const actionableCount = projection.counts.blocked + projection.counts.decisions;
   const filterBar = (
     <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b bg-background px-4 py-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -763,6 +831,26 @@ export function UnifiedInboxPane(props: UnifiedInboxPaneProps & { header?: React
           <span>仅看紧急</span>
           {projection.counts.urgent > 0 && <span className="num opacity-75">({projection.counts.urgent})</span>}
         </button>
+      </div>
+      <div className="flex items-center gap-2">
+        {projection.counts.total > 0 && (
+          <span data-testid="todo-actionable-summary" className="num text-[11px] text-muted-foreground">
+            需处理 {actionableCount} · 提醒 {projection.counts.reminders}
+          </span>
+        )}
+        {clearableReminders.length > 0 && (
+          <Btn
+            size="xs"
+            variant="outline"
+            data-testid="todo-clear-reminders-btn"
+            loading={clearingReminders}
+            disabled={clearingReminders}
+            title="批量确认当前所有普通提醒，不会影响待审批、落槌或卡住事项"
+            onClick={() => void handleClearAllReminders()}
+          >
+            一键清空提醒 ({clearableReminders.length})
+          </Btn>
+        )}
       </div>
     </div>
   );

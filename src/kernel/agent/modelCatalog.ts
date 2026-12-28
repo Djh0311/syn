@@ -12,8 +12,14 @@ import { createBlackboxLogger } from "../../shared/blackbox";
 import { splitHyphenEffortSuffix, splitLegacyModelEffort, stripModelEffortSuffix } from "../../shared/modelIdentity";
 import { sanitizeErrorText, type AcpModelDescriptor, type ErrorEnvelope, type ThreadRecord } from "../../shared/protocol";
 import { isOfficialCursorEntry, isOfficialDevinEntry, isOfficialFactoryEntry, isOfficialOpenCodeEntry, type Entry } from "../acpEntries";
-import { assertDevinSessionAuthenticated, withCursorAntiHangEnv, withFactorySafeArgs } from "./nativeAcpAuth";
-import { probeDevinAuth, withDevinInProcessArgs } from "./devinAuth";
+import {
+  assertDevinSessionAuthenticated,
+  isDevinAuthError,
+  nativeVaultProviderForEntry,
+  withCursorAntiHangEnv,
+  withFactorySafeArgs,
+} from "./nativeAcpAuth";
+import { createNativeAccountRpc, probeDevinAuth, withDevinInProcessArgs } from "./devinAuth";
 import {
   assertEntryModelEnabled,
   isEntryModelDisabled,
@@ -51,6 +57,7 @@ import {
   type EngineHost,
   type ManagedModelResolution,
   type Session,
+  type SessionRpc,
 } from "./types";
 
 const execFileAsync = promisify(execFile);
@@ -318,9 +325,12 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
     capabilities: { ...entry.capabilities },
     models: [...entry.models],
   };
-  let rpc: Rpc | undefined;
+  let rpc: SessionRpc | undefined;
   let probeScratchDir: string | undefined;
   let opencodeAuthPromise: Promise<OpenCodeAuthStatusSnapshot> | undefined;
+  let devinAuthPromise: ReturnType<typeof probeDevinAuth> | undefined;
+  let devinSpawnEnv: NodeJS.ProcessEnv | undefined;
+  let resolvedVaultAccount: string | undefined;
   try {
     const probeEnv = { ...buildManagedSelectorEnv(host.dir) };
     if (entry.id === "omp") {
@@ -343,13 +353,6 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
         ? { ...entry, args: withFactorySafeArgs(entry.args) }
         : entry;
     const effectiveProbeEnv = withCursorAntiHangEnv(probeEntrySpec, probeEnv);
-    const devinAuthPromise = isDevin ? probeDevinAuth(entry.command) : undefined;
-    const devinModelsPromise = isDevin
-      ? probeDevinModelsQuick({
-          bin: entry.command,
-          env: { ...process.env, ...effectiveProbeEnv, ...entry.env },
-        })
-      : undefined;
     const isOpenCode = isOfficialOpenCodeEntry(entry);
     opencodeAuthPromise = isOpenCode
       ? probeOpenCodeAuthStatus({
@@ -358,18 +361,37 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
           timeoutMs: 4000,
         })
       : undefined;
-    rpc = new Rpc(
-      probeEntrySpec,
-      cwd,
-      host.dir,
-      (m) => {
-        if (m.id != null) rpc?.send({ id: m.id, error: { code: -32601, message: "Unsupported" } });
-      },
-      () => {},
-      effectiveProbeEnv,
-    );
+    const nativeProvider = nativeVaultProviderForEntry(probeEntrySpec);
+    const receiveProbe = (m: RpcData) => {
+      if (m.id != null) rpc?.send({ id: m.id, error: { code: -32601, message: "Unsupported" } });
+    };
+    rpc = nativeProvider
+      ? createNativeAccountRpc(nativeProvider, {
+          entry: probeEntrySpec,
+          cwd,
+          dir: host.dir,
+          receive: receiveProbe,
+          exit: () => {},
+          env: effectiveProbeEnv,
+          ownGatewayUrl: host.getOwnGatewayUrl?.(),
+          onResolvedAccount: (acct) => {
+            resolvedVaultAccount = acct;
+          },
+        })
+      : new Rpc(probeEntrySpec, cwd, host.dir, receiveProbe, () => {}, effectiveProbeEnv);
     host.probes.add(rpc);
     const initResult = await rpc.init();
+    devinSpawnEnv =
+      isDevin && "getAccountEnv" in rpc && typeof rpc.getAccountEnv === "function"
+        ? (rpc.getAccountEnv as () => NodeJS.ProcessEnv | undefined)()
+        : undefined;
+    devinAuthPromise = isDevin ? probeDevinAuth(entry.command, undefined, devinSpawnEnv) : undefined;
+    const devinModelsPromise = isDevin
+      ? probeDevinModelsQuick({
+          bin: entry.command,
+          env: { ...process.env, ...effectiveProbeEnv, ...entry.env, ...devinSpawnEnv },
+        })
+      : undefined;
     const cliVersion = publicField(initResult?.agentInfo?.version);
     const agentCaps = initResult?.agentCapabilities ?? {};
     const observedCapabilities = { ...entry.capabilities };
@@ -383,16 +405,6 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
     // catalog/capability summary in one object.
     if (projected.models !== undefined) {
       let resolvedModels = projected.models;
-      if (isOpenCode) {
-        const effortOpt = findNormalizedEffortOption(normalized);
-        const effortChoices = effortOpt ? flattenOptionChoices(effortOpt).map((c) => c.value) : [];
-        if (effortChoices.length) {
-          const defEffort = effortOpt?.currentValue || (effortChoices.includes("default") ? "default" : effortChoices[0]);
-          resolvedModels = resolvedModels.map((m) =>
-            m.efforts?.length ? m : { ...m, efforts: effortChoices, ...(defEffort ? { defaultEffort: defEffort } : {}) },
-          );
-        }
-      }
       if (isDevin) {
         const effortOpt = findNormalizedEffortOption(normalized);
         const devinFamilies = await devinModelsPromise;
@@ -403,6 +415,30 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
         });
       }
       resolvedModels = applyEntryModelVisibility(host.dir, next.id, resolvedModels);
+      if (!isDevin) {
+        const effortOpt = findNormalizedEffortOption(normalized);
+        const effortChoices = effortOpt ? flattenOptionChoices(effortOpt).map((c) => c.value) : [];
+        if (effortChoices.length) {
+          const defEffort = effortOpt?.currentValue || (effortChoices.includes("default") ? "default" : effortChoices[0]);
+          const enabledModels = resolvedModels.filter((m) => m.enabled !== false);
+          const hasLegacyModels = Array.isArray(result.models?.availableModels) && result.models.availableModels.length > 0;
+          const isPrebakedEntry =
+            !isOpenCode &&
+            enabledModels.some(
+              (m) =>
+                Boolean(m.variantEffort) ||
+                (hasLegacyModels && hasAcpPrebakedEffortModelId(m.modelId)),
+            );
+          if (!isPrebakedEntry) {
+            resolvedModels = resolvedModels.map((m) => {
+              if (m.efforts?.length || m.variantEffort) return m;
+              if (hasLegacyModels && hasAcpPrebakedEffortModelId(m.modelId)) return m;
+              if (/orchestrator/i.test(m.modelId)) return m;
+              return { ...m, efforts: effortChoices, ...(defEffort ? { defaultEffort: defEffort } : {}) };
+            });
+          }
+        }
+      }
       next.models = resolvedModels;
       next.defaultModelId = projected.defaultModelId;
     } else if (projected.defaultModelId !== undefined) {
@@ -433,9 +469,11 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
     } else {
       next.probeSucceeded = true;
       next.probeError = null;
+      const activeModels = next.models.filter((m) => m.enabled !== false);
+      const verifyTarget = activeModels.length > 0 ? activeModels : next.models;
       const allModelsVerified =
-        projected.models.length > 0 &&
-        projected.models.every(
+        verifyTarget.length > 0 &&
+        verifyTarget.every(
           (m) =>
             m.capabilitySource === "session_verified" ||
             Boolean(m.variantEffort) ||
@@ -443,13 +481,17 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
         );
       next.capabilitySource = allModelsVerified ? "session_verified" : "static_seed";
     }
+    if (nativeProvider && resolvedVaultAccount) {
+      host.setNativeAccountLabel?.(nativeProvider, resolvedVaultAccount);
+    }
     if (isOfficialDevinEntry(entry)) {
       next.authState = "ready";
       next.authDetail = undefined;
-      const devinAuth = await (devinAuthPromise ?? probeDevinAuth(entry.command));
-      if (devinAuth.email) host.setDevinAccountLabel(devinAuth.email);
+      const devinAuth = await (devinAuthPromise ?? probeDevinAuth(entry.command, undefined, devinSpawnEnv));
+      const devinLabel = devinAuth.email || resolvedVaultAccount;
+      if (devinLabel) host.setDevinAccountLabel(devinLabel);
       if (devinAuth.tier) {
-        next.authDetail = devinAuth.email ? `${devinAuth.email} · ${devinAuth.tier}` : devinAuth.tier;
+        next.authDetail = devinLabel ? `${devinLabel} · ${devinAuth.tier}` : devinAuth.tier;
         host.setDevinAccountTier?.(devinAuth.tier);
       }
     } else if ((isOfficialFactoryEntry(entry) || isOfficialCursorEntry(entry)) && next.models.length > 0) {
@@ -478,19 +520,35 @@ async function probeOnce(host: EngineHost, entry: Entry, cwd: string): Promise<E
     next.probeSucceeded = false;
     next.probeError = sanitizeErrorText(rawMsg) || "模型探测失败";
     next.capabilitySource = preserveStaticCatalog ? "static_seed" : "probe_failed";
+    const errEnv = (error as { errorEnvelope?: ErrorEnvelope })?.errorEnvelope;
+    const errCode = (error as { code?: unknown })?.code;
     if (isOfficialDevinEntry(entry)) {
-      const env = (error as { errorEnvelope?: ErrorEnvelope })?.errorEnvelope;
-      if (env?.category === "login_expired" || (error as { code?: unknown })?.code === "login_expired" || /not logged in|auth login|unauthorized|\b401\b/i.test(String(error))) {
+      const devinAuth = devinAuthPromise
+        ? await devinAuthPromise.catch(() => undefined)
+        : errCode === -32603 || errCode === "-32603"
+          ? await probeDevinAuth(entry.command, 2500, devinSpawnEnv).catch(() => undefined)
+          : undefined;
+      if (isDevinAuthError(error, devinAuth) || ((errCode === -32603 || errCode === "-32603") && devinAuth?.loggedIn !== true)) {
         next.authState = "logged_out";
         next.authDetail = "请前往用量页一键重新登录或在本机终端执行 devin auth login";
       }
     } else if (isOfficialFactoryEntry(entry)) {
-      if ((error as { code?: unknown })?.code === -32000 || /authentication required|FACTORY_API_KEY/i.test(String(error))) {
+      if (
+        errEnv?.category === "login_expired" ||
+        errCode === -32000 ||
+        errCode === "login_expired" ||
+        /authentication required|FACTORY_API_KEY|重新登录/i.test(String(error))
+      ) {
         next.authState = "logged_out";
         next.authDetail = "请前往用量页一键重新登录或运行 droid 完成官方登录";
       }
     } else if (isOfficialCursorEntry(entry)) {
-      if ((error as { code?: unknown })?.code === -32000 || (error as { code?: unknown })?.code === "login_expired" || /authentication required|cursor_login|agent login/i.test(String(error))) {
+      if (
+        errEnv?.category === "login_expired" ||
+        errCode === -32000 ||
+        errCode === "login_expired" ||
+        /authentication required|cursor_login|agent login|重新登录/i.test(String(error))
+      ) {
         next.authState = "logged_out";
         next.authDetail = "请前往用量页一键重新登录或执行 agent login";
       }

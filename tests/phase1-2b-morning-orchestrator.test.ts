@@ -988,7 +988,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     );
     expect(statusRes.finalized).toBe(true);
     expect(statusRes.day).toBe(day);
-    expect(statusRes.schedule.cron).toBe("50 7 * * *");
+    expect(statusRes.schedule.cron).toBe("0 8 * * *");
     expect(statusRes.schedule.editorEntryId).toBe("codex");
     expect(statusRes.schedule.editorModelId).toBe("gpt-6.3-astra[high]");
     expect(statusRes.schedule.projectAssistantEntryId).toBe("agy");

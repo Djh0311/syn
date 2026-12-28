@@ -39,6 +39,8 @@ export interface WorkerBlockedTool {
   annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } | null;
   serviceAllowWrite?: boolean;
   mutating?: boolean;
+  denyCode?: string;
+  denyReason?: string;
 }
 
 export interface WorkerRecordedToolCall {
@@ -440,7 +442,13 @@ export async function executeCodeModeRequest(
           serviceAllowWrite: blockedMeta.serviceAllowWrite,
           mutating: blockedMeta.mutating,
         });
+        const isPolicyHardDeny = Boolean(
+          blockedMeta.denyReason &&
+            blockedMeta.denyCode &&
+            !["CODEMODE_WRITE_NOT_ALLOWED", "CODEMODE_HARD_BLOCKED"].includes(blockedMeta.denyCode),
+        );
         const reason =
+          blockedMeta.denyReason ??
           verdict.reason ??
           `工具 ${blockedMeta.fullToolName} 未获准进入批量 Code Mode，请改用单步 call_tool。`;
         blockedCalls.push({
@@ -455,7 +463,9 @@ export async function executeCodeModeRequest(
           kind: "ToolFailure",
           message: reason,
           ...(errorObj.location ? { location: errorObj.location } : {}),
-          suggestions: ["请改用 syn-hub 的单步 call_tool 工具执行该操作。"],
+          suggestions: isPolicyHardDeny
+            ? ["当前权限策略或分组已禁止该调用，请勿改用单步 call_tool 重试，请向用户说明权限受限原因。"]
+            : ["请改用 syn-hub 的单步 call_tool 工具执行该操作。"],
         };
       }
     }
@@ -471,9 +481,6 @@ export async function executeCodeModeRequest(
     } else if (rawResult.truncated === true || errorObj.kind === "Truncated") {
       fuseTriggered = "maxOutputBytes";
       tuningHint = `输出或日志已超过字节保险丝（当前上限 ${Math.round(limits.maxOutputBytes / 1024)} KB）。${CODEMODE_SETTINGS_TUNING_HINT}`;
-    } else if (concurrencyThrottled) {
-      fuseTriggered = "maxConcurrentCalls";
-      tuningHint = `单脚本突发并发已按上限 ${limits.maxConcurrentCalls} 自动排队限流（共排队 ${concurrencyQueuedCalls} 次）。${CODEMODE_SETTINGS_TUNING_HINT}`;
     }
 
     return {

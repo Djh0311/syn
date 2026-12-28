@@ -401,6 +401,7 @@ const ApproveRoomConclusionResponseSchema = z.object({
   ok: z.literal(true),
   room: DiscussionRoomSchema,
   approvedItems: z.array(z.string()),
+  remainingPending: z.array(z.string()).optional(),
   memoryWritebackCount: z.number().int().nonnegative(),
   memoryWritebackSkippedEval: z.boolean(),
 });

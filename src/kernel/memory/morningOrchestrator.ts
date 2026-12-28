@@ -6,11 +6,11 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { z } from "zod";
 import { MorningCompanion, type MorningMissingSource } from "../../shared/contracts/morningCompanion";
-import type { ProjectHarnessPlanResolution, ProjectTodoItem } from "../../shared/contracts/projectHarnessPlan";
-import { DiscussionRoomSchema, DiscussionRoomSummarySchema } from "../../shared/contracts/rooms";
 import type {
   BotRecord, KernelSnapshot, MachineNodeConfig, ProjectRecord, ThreadRecord, TranscriptItem,
 } from "../../shared/protocol";
+import type { ProjectHarnessPlanResolution } from "../../shared/contracts/projectHarnessPlan";
+import { DiscussionRoomSchema, DiscussionRoomSummarySchema } from "../../shared/contracts/rooms";
 import { redactSecrets } from "../../shared/redaction";
 import type { AcpEngine } from "../acpEngine";
 import type { BotManager } from "../botManager";
@@ -20,7 +20,6 @@ import type { EventBus } from "../eventBus";
 import { readSealedFeishuWebhook } from "../feishuEvents";
 import { openProjectFile } from "../filePreview";
 import { resolveArtifactWorkspaceRoots } from "./decisionHelpers";
-import { resolveProjectHarnessPlan } from "../harness/projectPlanReader";
 import { auditSharedFactSyncForProjects } from "../harness/sharedFactSync";
 import { sendFeishuText } from "../ops/feishuAlert";
 import { getPeerBridge } from "../peerBridge";
@@ -31,7 +30,7 @@ import {
   MORNING_ORCHESTRATE_TIMEZONE, MORNING_REPORT_DIR, MorningOrchestrateRequestSchema,
   buildCheckpointPayload, buildMorningLeaseFields, MorningOrchestrateStatusRecordSchema, ProjectBriefCheckpointSchema,
   buildFeishuMorningDigestFromFinalized, buildMorningEditorPrompt, buildProjectBriefPrompt,
-  collectLongUserMessages, collectRemoteProjectBriefInputs, extractLatestAssistantReply,
+  collectLongUserMessages, collectRemoteProjectBriefInputs, extractLatestAssistantReply, extractRecurringIssuesFromKb,
   foldStaleMorningInventory, formatFeishuMorningDigestText, gatherOpsAndRenewalAnomalies, gatherRadarAndClipsFromKb,
   gatherRoomsAndOrphanThreadsWithRemotes, isMorningLeaseAlive, isNonSoftwareMissingPlanOnly, morningLocalDay, morningWallClock,
   morningBriefCheckpointPath, morningBriefsDir, morningCompanionRelPath,
@@ -42,6 +41,14 @@ import {
   type ProjectBriefCheckpoint, type RemoteNodeRoomAndThreadSource,
   type SilentProjectTodoSummary,
 } from "./morningOrchestratorHelpers";
+import {
+  collectRecentPendingDecisionStreaks,
+  gatherBusinessBotsAndScheduleSummaries,
+  readProjectPlanTodosSafe,
+  resolveMorningWindowCursor,
+  runLocalTempBriefTurn,
+  runRemoteTempBriefTurn,
+} from "./morningWindowHelpers";
 import {
   ensureActiveProjectAssistants, hasDirectUserTurnInItems, isMasterControlBot,
   type EnsureProjectAssistantsOptions, type FleetClientLike,
@@ -119,6 +126,25 @@ export interface RemoteBriefClientLike extends FleetClientLike {
     pendingQuestion?: unknown;
   }>;
   getProjectHarnessPlan?(projectId: string, signal?: AbortSignal): Promise<ProjectHarnessPlanResolution>;
+  createThread?(
+    body: {
+      projectId: string;
+      entryId: string;
+      title?: string;
+      modelId?: string;
+      originKind?: "user" | "bot" | "schedule" | "room";
+      originId?: string;
+      permissionMode?: "ask" | "auto" | "bypass";
+      bootstrapContext?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<ThreadRecord>;
+  sendMessage?(
+    threadId: string,
+    body: { requestId: string; text: string; creationSource?: "bot" | "schedule" | "user" | "mcp" | "cli" },
+    signal?: AbortSignal,
+  ): Promise<unknown>;
+  updateThread?(threadId: string, body: { archived?: boolean }, signal?: AbortSignal): Promise<ThreadRecord>;
 }
 
 export interface MorningExecutionReceipt { invocationId: string; realModel: true; entryId?: string; modelId?: string; provider?: string; }
@@ -294,6 +320,9 @@ function makeDefaultRemoteBriefClient(ctx: MorningOrchestratorContext, node: Mac
     sendBotMessage: (botId, body) => rawClient.sendBotMessage(botId, body),
     getThreadDetail: (threadId, signal, page) => rawClient.getThreadDetail(threadId, signal, page),
     getProjectHarnessPlan: (projectId, signal) => rawClient.getProjectHarnessPlan(projectId, signal),
+    createThread: (body, signal) => rawClient.createThread(body, signal),
+    sendMessage: (threadId, body, signal) => rawClient.sendMessage(threadId, body, signal),
+    updateThread: (threadId, body, signal) => rawClient.updateThread(threadId, body, signal),
     listRooms: async (includeArchived = true) => {
       const qs = includeArchived ? "?includeArchived=1" : "";
       const res = await rawClient.request(`/api/rooms${qs}`, z.object({ rooms: z.array(DiscussionRoomSummarySchema) }));
@@ -329,15 +358,17 @@ function buildReplyAnchor(
   threadId: string,
   preSendItems: readonly TranscriptItem[],
   promptText: string,
+  afterCreatedAtMs?: number,
 ): AssistantReplyAnchor {
   if (preSendThreadId && threadId === preSendThreadId && preSendItems.length > 0) {
     return {
       afterItemId: preSendItems.at(-1)?.itemId ?? null,
       priorItemIds: new Set(preSendItems.map((i) => i.itemId)),
       promptText,
+      afterCreatedAtMs,
     };
   }
-  return { promptText };
+  return { promptText, afterCreatedAtMs };
 }
 
 function enrichArtifactFingerprints(
@@ -383,122 +414,14 @@ function enrichArtifactFingerprints(
 }
 
 const QA_SANDBOX_NAME_RE = /(?:^|[\s_-])(?:qa[\s_-]?sandbox|验收沙箱|沙箱夹具)/i;
-const RESOLVED_ISSUE_RE = /\[x\]|已解决|已关闭|已根治|已结案|已处理|已归档|\b(?:resolved|closed|done)\b/i;
-const RESOLVED_SECTION_RE = /^#{2,3}\s+.*(?:已解决|已关闭|历史归档|已结案)/;
-
-function parseRecurringCount(text: string, isTableRow: boolean): number | null {
-  const m = /第?\s*(\d+)\s*次/.exec(text) ?? /(?:次数|频次|累计|重复|count)\s*[:：=]?\s*(\d+)/i.exec(text);
-  if (m) return Number(m[1]);
-  if (isTableRow) {
-    for (const cell of text.split("|").map((c) => c.trim())) {
-      if (/^\d{1,3}$/.test(cell)) return Number(cell);
-    }
-  }
-  return null;
-}
-
-/** Extract unresolved recurring issues with count >= 2 from KB `工具/重复毛病台账.md` (if present). */
-export function extractRecurringIssuesFromKb(store: Pick<MarkdownStore, "readOptional">): string[] {
-  const raw = store.readOptional("工具/重复毛病台账.md");
-  if (!raw || !raw.trim()) return [];
-  const results: string[] = [];
-  let inResolvedSection = false;
-  let pendingHeading = "";
-  let pendingBody: string[] = [];
-  let pendingMatched = false;
-  const flushHeading = () => {
-    if (pendingHeading && !pendingMatched) {
-      const combined = [pendingHeading, ...pendingBody].join("；");
-      if (!RESOLVED_ISSUE_RE.test(combined)) {
-        const count = parseRecurringCount(combined, false);
-        if (count !== null && count >= 2) results.push(`- ${combined.slice(0, 360)}`);
-      }
-    }
-    pendingHeading = "";
-    pendingBody = [];
-    pendingMatched = false;
-  };
-  for (const rawLine of raw.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    if (/^#{2,3}\s+/.test(line)) {
-      flushHeading();
-      if (RESOLVED_SECTION_RE.test(line)) { inResolvedSection = true; continue; }
-      if (/^##\s+/.test(line)) { inResolvedSection = false; continue; }
-      if (!inResolvedSection) pendingHeading = line.replace(/^###\s+/, "").trim();
-      continue;
-    }
-    if (inResolvedSection || /^#\s+/.test(line) || /^\|(?:\s*:?-+:?\s*\|)+\s*$/.test(line)) continue;
-    const isTable = line.startsWith("|") && line.endsWith("|");
-    if (isTable && /次数|毛病|状态|原因/.test(line) && parseRecurringCount(line, true) === null) continue;
-    if (isTable || /^(?:[-*+]|\d+\.)\s+/.test(line)) {
-      if (!RESOLVED_ISSUE_RE.test(line)) {
-        const count = parseRecurringCount(line, isTable);
-        if (count !== null && count >= 2) {
-          results.push(isTable ? `- ${line.slice(0, 360)}` : line.slice(0, 360));
-          pendingMatched = true;
-          continue;
-        }
-      } else {
-        pendingMatched = true;
-        continue;
-      }
-    }
-    if (pendingHeading) pendingBody.push(line);
-  }
-  flushHeading();
-  return results.slice(0, 20);
-}
-
-async function readProjectPlanTodosSafe(params: {
-  isLocal: boolean;
-  nodeId: string;
-  projectId: string;
-  projectName: string;
-  cwd: string;
-  nowIso: string;
-  getRemoteClient?: (nodeId: string) => RemoteBriefClientLike;
-  missingSources: MorningMissingSource[];
-}): Promise<{ ok: boolean; error: string | null; pendingTodos: ProjectTodoItem[]; currentStage: string | null }> {
-  const recordMissing = (reason: string) => params.missingSources.push({
-    sourceKind: "project_assistant", label: `${params.projectName}（plan.md）`,
-    nodeId: params.nodeId, projectId: params.projectId, reason, coveredUntil: params.nowIso,
-  });
-  try {
-    let plan: ProjectHarnessPlanResolution | null = null;
-    if (params.isLocal) {
-      plan = resolveProjectHarnessPlan(params.cwd);
-    } else if (params.getRemoteClient) {
-      const client = params.getRemoteClient(params.nodeId);
-      if (client.getProjectHarnessPlan) {
-        plan = await client.getProjectHarnessPlan(params.projectId);
-      }
-    }
-    if (!plan || plan.status === "absent") {
-      return { ok: true, error: null, pendingTodos: [], currentStage: null };
-    }
-    if (plan.status === "needs_check" && !isNonSoftwareMissingPlanOnly(plan, params.isLocal ? { projectCwd: params.cwd } : undefined)) {
-      recordMissing(`项目计划未核全：${redactSecrets(plan.conflicts.map((c) => c.message).join("；") || "计划解析存在疑点")}`);
-    }
-    return {
-      ok: true,
-      error: null,
-      pendingTodos: plan.todos.filter((t) => t.status !== "done"),
-      currentStage: plan.currentStage,
-    };
-  } catch (err) {
-    const reason = redactSecrets(err instanceof Error ? err.message : String(err));
-    recordMissing(`读取 docs/harness/plan.md 失败：${reason}`);
-    return { ok: false, error: reason, pendingTodos: [], currentStage: null };
-  }
-}
+export { extractRecurringIssuesFromKb };
 
 const activeOrchestrations = new Map<string, Promise<MorningOrchestrationResult>>();
 
 /**
  * Morning Briefing Orchestrator:
  * - Daily once-per-calendar-day (Asia/Shanghai) finalization idempotency lock (0 model calls if already finalized)
- * - Phase 1 (07:50): Parallel no-timeout project assistant briefing collection + immediate per-project checkpointing
+ * - Phase 1 (08:00): Parallel no-timeout project assistant briefing collection + immediate per-project checkpointing
  * - Phase 2: Immediately auto-triggers independent Morning Editor (`codex` / `gpt-6.3-astra[high]`)
  * - Pre-press suppression check + secret redaction & `checkSecrets()` gate + atomic dual-artifact KB write
  */
@@ -512,7 +435,7 @@ export class MorningBriefingOrchestrator {
     return {
       cron: MORNING_ORCHESTRATE_CRON,
       timeZone: MORNING_ORCHESTRATE_TIMEZONE,
-      label: "每日 07:50（Asia/Shanghai）双端无超时并行取材并自动触发独立晨报主编定稿",
+      label: "每日 08:00（Asia/Shanghai）双端无超时并行取材并自动触发独立晨报主编定稿",
       projectAssistantEntryId: "agy",
       projectAssistantModelId: "gemini-4-neon-high",
       editorEntryId: MORNING_EDITOR_ENTRY_ID,
@@ -553,8 +476,8 @@ export class MorningBriefingOrchestrator {
     if (!isMorningOrchestratorOwner(this.ctx.dir, { machineId: this.ctx.machine.machineId, osKind: effectiveOsKind })) {
       return { triggered: false, day, reason: "not_orchestrator_owner" };
     }
-    if (hour < 7 || (hour === 7 && minute < 50)) {
-      return { triggered: false, day, reason: "before_0750" };
+    if (hour < 8) {
+      return { triggered: false, day, reason: "before_0800" };
     }
     if (this.ctx.memory.getWriteMode() === "read-only") {
       return { triggered: false, day, reason: "read_only_kb" };
@@ -594,7 +517,7 @@ export class MorningBriefingOrchestrator {
       }
     }
     await this.orchestrate({ day, nowMs });
-    return { triggered: true, day, reason: "scheduled_0750" };
+    return { triggered: true, day, reason: "scheduled_0800" };
   }
 
   async sendFeishuDigestForDay(
@@ -664,6 +587,8 @@ export class MorningBriefingOrchestrator {
     day: string;
     cutoffMs: number;
     cutoffIso: string;
+    untilMs: number;
+    untilIso: string;
     countCall: () => void;
     nowIso: string;
     assistant: ProvisionedProjectAssistant;
@@ -671,14 +596,19 @@ export class MorningBriefingOrchestrator {
     getRemoteClient: (nodeId: string) => RemoteBriefClientLike;
     getRemoteSnapshot: (nodeId: string) => Promise<Pick<KernelSnapshot, "projects" | "threads" | "bots" | "machine"> | null>;
     missingSources: MorningMissingSource[];
+    onReusedCheckpoint?: (coveredUntilMs: number) => void;
   }): Promise<"reused" | "generated" | "synthetic" | "missing"> {
-    const { day, cutoffMs, cutoffIso, nowIso, assistant, deps, getRemoteClient, getRemoteSnapshot, missingSources } = params;
+    const { day, cutoffMs, cutoffIso, untilMs, untilIso, nowIso, assistant, deps, getRemoteClient, getRemoteSnapshot, missingSources } = params;
     if (isMasterControlBot(assistant.bot)) {
       throw new Error(`安全拦截：拒绝向总控助手 ${assistant.bot.name} 派发项目晨报任务`);
     }
     const cpPath = morningBriefCheckpointPath(this.ctx.dir, day, assistant.nodeId, assistant.project.projectId);
     const cached = readJsonSafe(cpPath, ProjectBriefCheckpointSchema);
-    if (cached && cached.day === day) return "reused";
+    if (cached && cached.day === day) {
+      const coveredMs = Date.parse(cached.coveredUntil);
+      if (Number.isFinite(coveredMs)) params.onReusedCheckpoint?.(coveredMs);
+      return "reused";
+    }
     if (assistant.bot.enabled === false) {
       missingSources.push({
         sourceKind: "project_assistant", label: assistant.project.name, nodeId: assistant.nodeId,
@@ -696,13 +626,13 @@ export class MorningBriefingOrchestrator {
         const isBriefing = t.originKind === "schedule" || tBot === assistant.bot.botId;
         if (!isBriefing) return true;
         try {
-          return hasDirectUserTurnInItems(this.ctx.store.read(t.threadId), cutoffMs);
+          return hasDirectUserTurnInItems(this.ctx.store.read(t.threadId), cutoffMs, untilMs);
         } catch (err) {
           console.warn("[morningOrchestrator] read local thread skipped:", t.threadId, err);
           return false;
         }
       });
-      longUserMessages = collectLongUserMessages(projectThreads, (tid) => this.ctx.store.read(tid), cutoffMs);
+      longUserMessages = collectLongUserMessages(projectThreads, (tid) => this.ctx.store.read(tid), cutoffMs, untilMs);
     } else {
       const snap = await getRemoteSnapshot(assistant.nodeId);
       const client = getRemoteClient(assistant.nodeId);
@@ -712,6 +642,7 @@ export class MorningBriefingOrchestrator {
           botId: assistant.bot.botId,
           threads: snap.threads,
           cutoffMs,
+          untilMs,
           getThreadDetail: (tid) => client.getThreadDetail(tid, undefined, { userOnly: true }),
         });
         projectThreads = collected.projectThreads;
@@ -727,30 +658,12 @@ export class MorningBriefingOrchestrator {
       nowIso,
       getRemoteClient,
       missingSources,
+      isNonSoftwareMissingPlanOnly,
     });
     const prompt = buildProjectBriefPrompt({
-      day, cutoffIso, nowIso: morningActivityWindow(day).endIso, activity: assistant.activity, threads: projectThreads, longUserMessages,
+      day, cutoffIso, nowIso: untilIso, activity: assistant.activity, threads: projectThreads, longUserMessages,
       planTodos: planRes.pendingTodos, planCurrentStage: planRes.currentStage, planReadError: planRes.ok ? null : planRes.error,
     });
-
-    // Respect live user foreground conversations without interrupting them.
-    if (assistant.isLocal && assistant.bot.activeThreadId) {
-      let activeThread: ThreadRecord | undefined;
-      try { activeThread = this.ctx.db.thread(assistant.bot.activeThreadId); } catch (err) {
-        if ((err as { status?: number })?.status !== 404) console.warn("[morningOrchestrator] inspect active bot thread failed:", err);
-      }
-      if (activeThread && !activeThread.archived) {
-        if (hasLocalHumanWait(this.ctx, activeThread)) {
-          return this.recordHumanWaitFallback(cpPath, day, assistant, activeThread.threadId, nowIso, longUserMessages, missingSources);
-        }
-        if (this.ctx.engine.busy(activeThread.threadId) || activeThread.status === "running") {
-          const preSettled = await waitForLocalThreadSettle(this.ctx, activeThread.threadId, { abortOnHumanWait: true });
-          if (preSettled.outcome === "waiting_human") {
-            return this.recordHumanWaitFallback(cpPath, day, assistant, activeThread.threadId, nowIso, longUserMessages, missingSources);
-          }
-        }
-      }
-    }
 
     try {
       let threadId = "";
@@ -764,65 +677,104 @@ export class MorningBriefingOrchestrator {
         threadId = res.threadId; replyText = res.text;
         if (res.status) briefStatus = res.status;
       } else if (assistant.isLocal) {
-        const preSendThreadId = assistant.bot.activeThreadId ?? null;
-        let preSendItems: TranscriptItem[] = [];
-        if (preSendThreadId) {
-          try {
-            preSendItems = this.ctx.store.read(preSendThreadId);
-          } catch (readErr) {
-            console.warn("[morningOrchestrator] pre-send transcript read skipped:", preSendThreadId, readErr);
+        let activeThread: ThreadRecord | undefined;
+        if (assistant.bot.activeThreadId) {
+          try { activeThread = this.ctx.db.thread(assistant.bot.activeThreadId); } catch (err) {
+            if ((err as { status?: number })?.status !== 404) console.warn("[morningOrchestrator] inspect active bot thread failed:", err);
           }
         }
-        params.countCall();
-        const sent = await this.ctx.bots.sendMessage(assistant.bot.botId, { requestId: randomUUID(), text: prompt, creationSource: "schedule" });
-        threadId = sent.thread.threadId;
-        const settled = await waitForLocalThreadSettle(this.ctx, threadId, { abortOnHumanWait: true });
-        if (settled.outcome === "waiting_human") {
-          return this.recordHumanWaitFallback(cpPath, day, assistant, threadId, nowIso, longUserMessages, missingSources);
+        const isMainBusy =
+          assistant.bot.status === "running" ||
+          assistant.bot.status === "maintaining" ||
+          Boolean(this.ctx.bots.isMaintaining?.(assistant.bot.botId)) ||
+          Boolean(activeThread && !activeThread.archived && (hasLocalHumanWait(this.ctx, activeThread) || this.ctx.engine.busy(activeThread.threadId) || activeThread.status === "running"));
+        if (isMainBusy) {
+          params.countCall();
+          const tempRes = await runLocalTempBriefTurn({
+            day, project: assistant.project, bot: assistant.bot, prompt, db: this.ctx.db, store: this.ctx.store,
+            bots: this.ctx.bots, engine: this.ctx.engine, bus: this.ctx.bus,
+            waitSettle: (tid) => waitForLocalThreadSettle(this.ctx, tid, { abortOnHumanWait: true }),
+          });
+          if (tempRes.waitingHuman) {
+            return this.recordHumanWaitFallback(cpPath, day, assistant, tempRes.threadId, nowIso, longUserMessages, missingSources);
+          }
+          threadId = tempRes.threadId;
+          replyText = tempRes.text;
+        } else {
+          const preSendThreadId = assistant.bot.activeThreadId ?? null;
+          let preSendItems: TranscriptItem[] = [];
+          if (preSendThreadId) {
+            try { preSendItems = this.ctx.store.read(preSendThreadId); } catch (readErr) {
+              console.warn("[morningOrchestrator] pre-send transcript read skipped:", preSendThreadId, readErr);
+            }
+          }
+          const sentAtMs = Date.now();
+          params.countCall();
+          const sent = await this.ctx.bots.sendMessage(assistant.bot.botId, { requestId: randomUUID(), text: prompt, creationSource: "schedule" });
+          threadId = sent.thread.threadId;
+          const settled = await waitForLocalThreadSettle(this.ctx, threadId, { abortOnHumanWait: true });
+          if (settled.outcome === "waiting_human") {
+            return this.recordHumanWaitFallback(cpPath, day, assistant, threadId, nowIso, longUserMessages, missingSources);
+          }
+          if (settled.outcome !== "ok") throw new Error(settled.thread.errorMessage || `项目助手执行失败（${settled.thread.status}）`);
+          replyText = extractLatestAssistantReply(this.ctx.store.read(threadId), buildReplyAnchor(preSendThreadId, threadId, preSendItems, prompt, sentAtMs));
+          if (!replyText) throw new Error("项目助手未返回有效简报正文");
         }
-        if (settled.outcome !== "ok") throw new Error(settled.thread.errorMessage || `项目助手执行失败（${settled.thread.status}）`);
-        replyText = extractLatestAssistantReply(this.ctx.store.read(threadId), buildReplyAnchor(preSendThreadId, threadId, preSendItems, prompt));
-        if (!replyText) throw new Error("项目助手未返回有效简报正文");
       } else {
         const client = getRemoteClient(assistant.nodeId);
         let preSendThreadId: string | null = null;
         let preSendItems: TranscriptItem[] = [];
+        let isRemoteBusy = assistant.bot.status === "running" || assistant.bot.status === "maintaining";
         if (assistant.bot.activeThreadId) {
           try {
             const preDetail = await client.getThreadDetail(assistant.bot.activeThreadId, undefined, { tail: 20 });
             if (!preDetail.thread.archived) {
-              if (hasRemoteHumanWait(preDetail)) {
-                return this.recordHumanWaitFallback(cpPath, day, assistant, assistant.bot.activeThreadId, nowIso, longUserMessages, missingSources);
-              }
-              if (preDetail.thread.autoResume || preDetail.thread.status === "running") {
-                const preSettled = await waitForRemoteThreadSettle(
-                  client, assistant.bot.activeThreadId, assistant.machineLabel, this.ctx.shutdown?.signal,
-                );
-                if (preSettled.waitingHuman) {
-                  return this.recordHumanWaitFallback(cpPath, day, assistant, assistant.bot.activeThreadId, nowIso, longUserMessages, missingSources);
-                }
-                preSendItems = preSettled.items;
+              if (hasRemoteHumanWait(preDetail) || preDetail.thread.autoResume || preDetail.thread.status === "running") {
+                isRemoteBusy = true;
               } else {
                 preSendItems = preDetail.items;
+                preSendThreadId = assistant.bot.activeThreadId;
               }
-              preSendThreadId = assistant.bot.activeThreadId;
             }
           } catch (err) {
             console.warn("[morningOrchestrator] remote pre-send inspect skipped:", assistant.bot.activeThreadId, err);
           }
         }
-        params.countCall();
-        const sent = await client.sendBotMessage(assistant.bot.botId, { requestId: randomUUID(), text: prompt, creationSource: "schedule" });
-        threadId = sent.thread.threadId;
-        const detail = await waitForRemoteThreadSettle(client, threadId, assistant.machineLabel, this.ctx.shutdown?.signal);
-        if (detail.waitingHuman) {
-          return this.recordHumanWaitFallback(cpPath, day, assistant, threadId, nowIso, longUserMessages, missingSources);
+        if (isRemoteBusy && client.createThread && client.sendMessage) {
+          params.countCall();
+          const tempRes = await runRemoteTempBriefTurn({
+            day, project: assistant.project, bot: assistant.bot, prompt,
+            client: client as Parameters<typeof runRemoteTempBriefTurn>[0]["client"],
+            waitSettle: (tid) => waitForRemoteThreadSettle(client, tid, assistant.machineLabel, this.ctx.shutdown?.signal),
+          });
+          if (tempRes.waitingHuman) {
+            return this.recordHumanWaitFallback(cpPath, day, assistant, tempRes.threadId, nowIso, longUserMessages, missingSources);
+          }
+          threadId = tempRes.threadId;
+          replyText = tempRes.text;
+        } else {
+          if (isRemoteBusy && assistant.bot.activeThreadId) {
+            const preSettled = await waitForRemoteThreadSettle(client, assistant.bot.activeThreadId, assistant.machineLabel, this.ctx.shutdown?.signal);
+            if (preSettled.waitingHuman) {
+              return this.recordHumanWaitFallback(cpPath, day, assistant, assistant.bot.activeThreadId, nowIso, longUserMessages, missingSources);
+            }
+            preSendItems = preSettled.items;
+            preSendThreadId = assistant.bot.activeThreadId;
+          }
+          const sentAtMs = Date.now();
+          params.countCall();
+          const sent = await client.sendBotMessage(assistant.bot.botId, { requestId: randomUUID(), text: prompt, creationSource: "schedule" });
+          threadId = sent.thread.threadId;
+          const detail = await waitForRemoteThreadSettle(client, threadId, assistant.machineLabel, this.ctx.shutdown?.signal);
+          if (detail.waitingHuman) {
+            return this.recordHumanWaitFallback(cpPath, day, assistant, threadId, nowIso, longUserMessages, missingSources);
+          }
+          if (detail.thread.status === "error" || detail.thread.status === "load_error") {
+            throw new Error(detail.thread.errorMessage || `远程项目助手执行失败（${detail.thread.status}）`);
+          }
+          replyText = extractLatestAssistantReply(detail.items, buildReplyAnchor(preSendThreadId, threadId, preSendItems, prompt, sentAtMs));
+          if (!replyText) throw new Error("远程项目助手未返回有效简报正文");
         }
-        if (detail.thread.status === "error" || detail.thread.status === "load_error") {
-          throw new Error(detail.thread.errorMessage || `远程项目助手执行失败（${detail.thread.status}）`);
-        }
-        replyText = extractLatestAssistantReply(detail.items, buildReplyAnchor(preSendThreadId, threadId, preSendItems, prompt));
-        if (!replyText) throw new Error("远程项目助手未返回有效简报正文");
       }
       if (briefStatus === "ok" && /无实质变化/.test(replyText) && replyText.split(/\r?\n/).length <= 2) briefStatus = "no_change";
       writeJsonAtomic(cpPath, buildCheckpointPayload({
@@ -949,7 +901,11 @@ export class MorningBriefingOrchestrator {
       };
     };
 
-    const window = morningActivityWindow(day);
+    const sinceMs = resolveMorningWindowCursor(
+      this.ctx.configDataDir ?? this.ctx.dir, day, nowMs, MorningOrchestrateStatusRecordSchema, readJsonSafe,
+      (candDay) => readFinalizedMorningBriefing(this.ctx.memory, candDay).complete,
+    );
+    const window = morningActivityWindow(day, { sinceMs, untilMs: nowMs });
     const fleet = await ensureActiveProjectAssistants(this.ctx, {
       dailyScreen: { window, decisions: readMorningDecisionsLedgerDoc(this.ctx.memory), missingSources, readLocal: id => this.ctx.store.read(id), dataDir: this.ctx.dir },
       ...deps,
@@ -962,12 +918,14 @@ export class MorningBriefingOrchestrator {
     const offlineNodeIds = new Set(fleet.offlineNodes.map((n) => n.nodeId));
     const cutoffMs = window.startMs;
 
+    const reusedCoveredUntilMs: number[] = [];
     const briefOutcomes = await Promise.allSettled(
       fleet.assistants.map((assistant) =>
         this.collectSingleProjectBrief({
-          day, cutoffMs, cutoffIso: window.startIso, nowIso: fleet.nowIso, assistant, deps,
+          day, cutoffMs, cutoffIso: window.startIso, untilMs: window.endMs, untilIso: window.endIso, nowIso: fleet.nowIso, assistant, deps,
           countCall: () => { projectAssistantCalls++; },
           getRemoteClient, getRemoteSnapshot, missingSources,
+          onReusedCheckpoint: (coveredMs) => { reusedCoveredUntilMs.push(coveredMs); },
         }),
       ),
     );
@@ -993,6 +951,7 @@ export class MorningBriefingOrchestrator {
       silentCandidates.map(async (proj) => {
         const planRes = await readProjectPlanTodosSafe({
           isLocal: proj.nodeId === localNodeId,
+          isSilentProject: true,
           nodeId: proj.nodeId,
           projectId: proj.projectId,
           projectName: proj.name,
@@ -1000,6 +959,7 @@ export class MorningBriefingOrchestrator {
           nowIso: fleet.nowIso,
           getRemoteClient,
           missingSources,
+          isNonSoftwareMissingPlanOnly,
         });
         if (planRes.ok && planRes.pendingTodos.length > 0) {
           silentProjectTodos.push({
@@ -1043,9 +1003,23 @@ export class MorningBriefingOrchestrator {
       localActiveProjectIds,
       remoteNodes: remoteSources,
       cutoffMs,
+      untilMs: window.endMs,
+    });
+    const botAndScheduleSummaries = await gatherBusinessBotsAndScheduleSummaries({
+      windowStartMs: cutoffMs,
+      windowEndMs: window.endMs,
+      localNodeId,
+      localMachineLabel: this.ctx.machine.displayName,
+      localProjects: this.ctx.db.projects(),
+      localBots: this.ctx.bots.list(),
+      localThreads: this.ctx.db.threads(),
+      localSchedules: this.ctx.db.schedules?.() ?? [],
+      readLocalItems: (tid) => this.ctx.store.read(tid),
+      botMemory: this.ctx.bots.memoryStore,
+      remotes: remoteSources,
     });
 
-    const kbRadarClips = gatherRadarAndClipsFromKb(this.ctx.memory);
+    const kbRadarClips = gatherRadarAndClipsFromKb(this.ctx.memory, { day, nowMs });
     for (const m of kbRadarClips.missingMountSources) missingSources.push(m);
     let radarSummary = kbRadarClips.radarSummary;
     if (deps.readExternalRadarDigest) {
@@ -1087,10 +1061,13 @@ export class MorningBriefingOrchestrator {
       projects: this.ctx.db.projects(),
     }).map((f) => `- ${f.summaryLine}`);
     const recentActivityText = this.ctx.memory.readOptional("最近动态.md") ?? "";
+    const previousCompanions = readRecentFinalizedCompanions(this.ctx.memory, day, 10);
+    const pendingDecisionStreaks = collectRecentPendingDecisionStreaks(previousCompanions, answeredIds, snoozedIds);
     const editorPrompt = buildMorningEditorPrompt({
-      day, briefs: allBriefs, silentProjectTodos, missingSources, roomsSummary, orphanThreads, radarSummary, clipsSummary,
-      opsAnomalies, recurringIssues, sharedFactAlerts, recentActivityText, answeredIds, snoozedIds, answeredArtifactVersions,
-      overviewPendingText: this.ctx.memory.readOptional("总览.md") ?? "",
+      day, briefs: allBriefs, silentProjectTodos, missingSources, roomsSummary, orphanThreads, botAndScheduleSummaries,
+      radarSummary, clipsSummary, opsAnomalies, recurringIssues, sharedFactAlerts, recentActivityText, answeredIds,
+      snoozedIds, answeredArtifactVersions, overviewPendingText: this.ctx.memory.readOptional("总览.md") ?? "",
+      pendingDecisionStreaks,
     });
 
     refreshRunningLease();
@@ -1131,7 +1108,7 @@ export class MorningBriefingOrchestrator {
       const merged = mergeMorningScheduleRisks(parsedOutput.markdown, builtCompanion,
         filterPreviouslyDeliveredMorningScheduleRisks(risks, day, (previousDay) => readFinalizedMorningBriefing(this.ctx.memory, previousDay).companion));
       const foldedCompanion = foldStaleMorningInventory(merged.companion, {
-        day, staleDays: deps.staleInventoryDays, previousCompanions: readRecentFinalizedCompanions(this.ctx.memory, day),
+        day, staleDays: deps.staleInventoryDays, previousCompanions,
       });
       const verified = sanitizeAndVerifyMorningArtifacts(merged.markdown, foldedCompanion);
       const mdRelPath = morningReportRelPath(day);
@@ -1156,14 +1133,16 @@ export class MorningBriefingOrchestrator {
         await this.ctx.memory.flushPending?.();
         return null;
       });
+      const finalizedCursorStartedAt =
+        reusedCoveredUntilMs.length > 0 ? new Date(Math.min(nowMs, ...reusedCoveredUntilMs)).toISOString() : startedAt;
       if (preCommitResult) {
         const finishedAt = new Date(nowMs + Math.max(0, Date.now() - wallStartMs)).toISOString();
-        persistOrchestrateStatus(this.ctx.dir, { day, status: "finalized", startedAt, finishedAt, attemptCount, autoRetryCount, bootId: CURRENT_BOOT_ID, heartbeatAt: finishedAt, relPath: preCommitResult.relPath, companionRelPath: preCommitResult.companionRelPath, projectBriefsGenerated, projectBriefsReused, missingSources: preCommitResult.missingSources });
+        persistOrchestrateStatus(this.ctx.dir, { day, status: "finalized", startedAt: finalizedCursorStartedAt, finishedAt, attemptCount, autoRetryCount, bootId: CURRENT_BOOT_ID, heartbeatAt: finishedAt, relPath: preCommitResult.relPath, companionRelPath: preCommitResult.companionRelPath, projectBriefsGenerated, projectBriefsReused, missingSources: preCommitResult.missingSources });
         return preCommitResult;
       }
       this.ctx.publishMemory?.("morning_briefing_finalized", true);
       const finishedAt = new Date(nowMs + Math.max(0, Date.now() - wallStartMs)).toISOString();
-      persistOrchestrateStatus(this.ctx.dir, { day, status: "finalized", startedAt, finishedAt, attemptCount, autoRetryCount, bootId: CURRENT_BOOT_ID, heartbeatAt: finishedAt, relPath: mdRelPath, companionRelPath: compRelPath, projectBriefsGenerated, projectBriefsReused, missingSources: verified.companion.missingSources });
+      persistOrchestrateStatus(this.ctx.dir, { day, status: "finalized", startedAt: finalizedCursorStartedAt, finishedAt, attemptCount, autoRetryCount, bootId: CURRENT_BOOT_ID, heartbeatAt: finishedAt, relPath: mdRelPath, companionRelPath: compRelPath, projectBriefsGenerated, projectBriefsReused, missingSources: verified.companion.missingSources });
       await this.sendFeishuDigestForDay(day, deps);
       return { status: "finalized", day, relPath: mdRelPath, companionRelPath: compRelPath, markdown: verified.markdown, companion: verified.companion, modelCalls: projectAssistantCalls + editorCalls, projectAssistantCalls, editorCalls, projectBriefsReused, projectBriefsGenerated, missingSources: verified.companion.missingSources, excludedMasterControlBots: fleet.excludedMasterControlBots, reusedFinalized: false };
     } catch (err) {

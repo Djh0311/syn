@@ -405,10 +405,12 @@ export function entryShortLabel(entry: Pick<AcpEntryDescriptor, "id" | "label">)
   const canonical = normalizeBrandId(entry.id);
   if (canonical === "devin") return "Devin CLI";
   if (canonical === "claude") return "Claude";
+  if (canonical === "cursor") return "Cursor";
+  if (canonical === "factory") return "Factory";
   if (canonical === "omp") return "OMP";
   if (canonical === "opencode") return "OpenCode";
   if (canonical === "hermes" || /^hermes[:-]/i.test(entry.id.trim())) return "Hermes";
-  return ["agy", "codex", "lenny"].includes(canonical) ? entryLabel(canonical) : (entry.label || entry.id).slice(0, 6);
+  return ["agy", "codex", "lenny"].includes(canonical) ? entryLabel(canonical) : (entry.label || entry.id).slice(0, 8);
 }
 
 /** A session can echo the provider's family ID while the catalog lists separate effort variants. */

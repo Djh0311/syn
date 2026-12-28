@@ -105,19 +105,5 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
   }
 }
 
-const friction = defineDomain("friction", ["friction"], handle, (ctx) => {
-  if (ctx.machine.osKind === "wsl" && !isReadOnlyMachine(ctx.dir)) {
-    ctx.jobs?.registerPeriodic?.({
-      id: "friction.periodic",
-      intervalMs: 5 * 60_000,
-      run: async () => {
-        if (ctx.closing || ctx.machine.osKind !== "wsl" || isReadOnlyMachine(ctx.dir)) return;
-      const analyzed = getService(ctx).analyzeAndSuggest();
-      if (analyzed.emitted && analyzed.suggestion) {
-        deliverFrictionSuggestion(ctx, analyzed.suggestion);
-      }
-    },
-    });
-  }
-});
+const friction = defineDomain("friction", ["friction"], handle);
 export default friction;

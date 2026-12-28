@@ -621,14 +621,68 @@ export async function sendFeishuText(opts: {
   validateFeishuUrl(opts.webhookUrl);
   const timestamp = String(Math.floor((opts.now ?? new Date()).valueOf() / 1000));
   const sign = feishuSignature(opts.signingSecret, timestamp);
+  const sanitize = (raw: string) =>
+    cleanFeishuText(raw, opts.webhookUrl, opts.signingSecret).replace(/\s+/g, " ").trim().slice(0, 200);
   try {
     const response = await (opts.fetch ?? fetch)(opts.webhookUrl, {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(8000),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ msg_type: "text", content: { text: cleanFeishuText(opts.text, opts.webhookUrl, opts.signingSecret) }, ...(sign ? { timestamp, sign } : {}) }),
     });
-    if (response.status !== 200 || (await response.json()).code !== 0) throw Error();
-  } catch { throw Error("飞书消息发送失败"); }
+    const rawBody = await response.text().catch(() => "");
+    let parsed: Record<string, unknown> | undefined;
+    try {
+      const json = rawBody ? JSON.parse(rawBody) : undefined;
+      if (json && typeof json === "object" && !Array.isArray(json)) parsed = json as Record<string, unknown>;
+    } catch {
+      parsed = undefined;
+    }
+    const code = parsed?.code ?? parsed?.StatusCode;
+    const msg = parsed?.msg ?? parsed?.StatusMessage ?? parsed?.message;
+    if (response.status !== 200 || code !== 0) {
+      const parts: string[] = [];
+      if (response.status !== 200) parts.push(`HTTP ${response.status}`);
+      if (code !== undefined && code !== 0) parts.push(`code=${String(code)}`);
+      if (typeof msg === "string" && msg.trim()) parts.push(msg.trim());
+      else if (rawBody.trim() && !parsed) parts.push(rawBody.trim());
+      const detail = sanitize(parts.join(" "));
+      throw Object.assign(Error(detail ? `飞书消息发送失败（${detail}）` : "飞书消息发送失败"), {
+        ...(code !== undefined ? { feishuCode: code } : {}),
+        httpStatus: response.status,
+      });
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("飞书消息发送失败")) throw err;
+    const reason = sanitize(err instanceof Error ? err.message : String(err));
+    throw Error(reason ? `飞书消息发送失败（${reason}）` : "飞书消息发送失败");
+  }
+}
+
+const FeishuQuietHoursSchema = z.object({
+  quietHours: z.object({
+    enabled: z.boolean(),
+    start: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
+    end: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
+  }).optional(),
+});
+
+export function isFeishuQuietHours(dataDir: string, now: Date = new Date()): boolean {
+  try {
+    const storage = createModuleStorage(dataDir, "notifications");
+    if (!fs.existsSync(storage.resolve("feishu-config.json"))) return false;
+    const cfg = withModuleFileLock(storage, "feishu-config.json", () =>
+      storage.readJson("feishu-config.json", FeishuQuietHoursSchema),
+    );
+    const qh = cfg?.quietHours;
+    if (!qh?.enabled) return false;
+    const minutes = (s: string) => Number(s.slice(0, 2)) * 60 + Number(s.slice(3));
+    const minute = now.getHours() * 60 + now.getMinutes();
+    const start = minutes(qh.start);
+    const end = minutes(qh.end);
+    return start === end || (start < end ? minute >= start && minute < end : minute >= start || minute < end);
+  } catch {
+    return false;
+  }
 }
 
 const DispatchLeaseSchema = z.object({
@@ -662,6 +716,12 @@ export async function dispatchFeishuAlerts(opts: {
   const report: FeishuDispatchReport = { configured: !!url, sent: [], recovered: [], failed: [], skipped: 0 };
   if (!url) return report;
   validateFeishuUrl(url);
+  const now = opts.now ?? new Date(),
+    today = day(now);
+  if (isFeishuQuietHours(opts.dataDir, now)) {
+    report.skipped = opts.items.length;
+    return report;
+  }
   const clean = (s: string) =>
     [url, url.slice(url.lastIndexOf("/") + 1), secret].reduce<string>(
       (v, key) => (key ? v.replaceAll(key, "[REDACTED]") : v),
@@ -713,8 +773,6 @@ export async function dispatchFeishuAlerts(opts: {
   const active = initial.active;
   const sentDays = initial.sentDays;
   const items = new Map(opts.items.map((i) => [clean(i.alertKey), clean(i.message)]));
-  const now = opts.now ?? new Date(),
-    today = day(now);
 
   try {
     for (const key of new Set([...items.keys(), ...active.keys()])) {

@@ -323,9 +323,9 @@ describe("v0.3.14 D1 · M3 plain Chinese skill presentation", () => {
     }
     await render(<SkillsResourceView nodeId={id} openMachines={() => {}} onUseSkill={() => {}} />);
     const cards = () => [...host.querySelectorAll<HTMLElement>('[data-testid^="skill-card-"]')];
-    // 旧预期：整机恰好 2 张卡 → 新预期：项目两张卡必须出现，允许发现用户目录技能。
+    // [旧预期: Skill 正面卡片露出物理路径 → 新预期: 正面卡片改为展示「项目：<项目名>」不暴露物理路径 → 依据: v0.3.19 L3-04]
     const skillNames = () => cards().map(card => card.querySelector("p.font-mono")?.textContent);
-    const projectCards = () => cards().filter(card => card.textContent?.includes(path.join(f.root, ".agents", "skills")));
+    const projectCards = () => cards().filter(card => card.textContent?.includes("项目："));
     await until(() => projectCards().map(card => card.querySelector("p.font-mono")?.textContent).sort(),
       value => expect(value).toEqual(["human-writing", "storage-analyzer"]));
     const allNames = skillNames();

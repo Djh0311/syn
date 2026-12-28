@@ -31,7 +31,6 @@ export function CapabilitiesView({
   openMachines,
   openTrash,
   openOps,
-  openBrowser: _openBrowser,
 }: {
   initialTab?: { tab: CapabilitiesTab; seq: number };
   onNewChat: (target: { nodeId: string; workflowIds: string[]; projectId?: string }) => void;
@@ -40,7 +39,6 @@ export function CapabilitiesView({
   openMachines: () => void;
   openTrash: () => void;
   openOps?: () => void;
-  openBrowser?: () => void;
 }) {
   const [tab, setTab] = useUiPersistedState<CapabilitiesTab>(
     "syn-ui:capabilities-tab",
@@ -54,10 +52,7 @@ export function CapabilitiesView({
   const page = wb.usePageNode();
   const allNodes = wb.useWorkbench((s) => s.nodes);
   const mcpRevision = wb.useWorkbench((s) => s.mcpRevision);
-  const onlineNodes = useMemo(
-    () => Object.values(allNodes).filter((n) => n.status === "online"),
-    [allNodes],
-  );
+  const activeNode = page.nodeId ? allNodes[page.nodeId] : undefined;
 
   const workflowsResult = useWorkflows(page.nodeId);
   const workflows = workflowsResult?.data?.items ?? [];
@@ -65,8 +60,8 @@ export function CapabilitiesView({
   const renewalCount = renewalsResult?.data?.items?.length ?? 0;
 
   const toolRows = useMemo(
-    () => onlineNodes.flatMap((node) => (node.snapshot?.tools ?? []).map((tool) => ({ node, tool }))),
-    [onlineNodes],
+    () => (activeNode?.status === "online" ? (activeNode.snapshot?.tools ?? []).map((tool) => ({ node: activeNode, tool })) : []),
+    [activeNode],
   );
 
   const mcpList = wb.useNodeRead(
@@ -77,8 +72,16 @@ export function CapabilitiesView({
       [page.nodeId],
     ),
   );
+  const manusStatusRead = wb.useNodeRead(
+    activeNode?.status === "online" ? page.nodeId : "",
+    mcpRevision,
+    useCallback(
+      () => wb.invokeCapability(page.nodeId, "manus_config_get", {}).then((r) => r.result as { configured?: boolean; lastTestOk?: boolean | null; lastTestedAt?: string | null }),
+      [page.nodeId],
+    ),
+  );
 
-  const mcpDisplayItems = useMemo(() => buildMcpDisplayItems(mcpList?.data), [mcpList?.data]);
+  const mcpDisplayItems = useMemo(() => buildMcpDisplayItems(mcpList?.data, manusStatusRead?.data), [mcpList?.data, manusStatusRead?.data]);
   const mcpSummary = useMemo(() => summarizeMcpDisplayItems(mcpDisplayItems), [mcpDisplayItems]);
   const harnessTemplates = wb.useNodeRead(
     page.nodeId,
@@ -106,7 +109,7 @@ export function CapabilitiesView({
         toast.error(`目标机器「${skill.machineName || targetNodeId}」当前离线，未切换到本机`);
         return;
       }
-      const promptText = `请加载并使用「${skill.name}」技能（${skill.path}）：\n`;
+      const promptText = `请使用「${skill.name}」技能（/${skill.name}）：\n`;
       if (onPrepareDraft) {
         onPrepareDraft(targetNodeId, promptText, skill.projectId);
         return;
@@ -290,7 +293,14 @@ export function CapabilitiesView({
 
       {manusOpen && (
         <Suspense fallback={null}>
-          <ManusConfigDrawer open={manusOpen} onClose={() => setManusOpen(false)} nodeId={page.nodeId} />
+          <ManusConfigDrawer
+            open={manusOpen}
+            onClose={() => {
+              setManusOpen(false);
+              wb.useWorkbench.setState((s) => ({ mcpRevision: s.mcpRevision + 1 }));
+            }}
+            nodeId={page.nodeId}
+          />
         </Suspense>
       )}
     </main>

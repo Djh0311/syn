@@ -221,10 +221,7 @@ const objectNames: Record<string, string> = {
   token: "访问口令",
 };
 
-export function auditSummary(record: AuditRecord) {
-  if (record.summary !== record.capabilityId) return record.summary;
-  if (record.undoSpec?.kind === "thread-unarchive") return "归档对话";
-  const cap = record.capabilityId;
+function translateCapabilityId(cap: string): string | null {
   if (actionNames[cap]) return actionNames[cap];
   const parts = cap.toLowerCase().split(/[._:-]+/).filter(Boolean);
   if (parts.length >= 2) {
@@ -237,7 +234,20 @@ export function auditSummary(record: AuditRecord) {
     if (first === "kb" && verbs[second]) return verbs[second] + "知识库";
     if (first === "mcp" && verbs[second]) return verbs[second] + "外部工具连接";
   }
-  return "系统操作";
+  return null;
+}
+
+export function auditSummary(record: AuditRecord) {
+  if (record.summary !== record.capabilityId) {
+    if (record.summary.startsWith("已撤销：")) {
+      const rawCap = record.summary.slice("已撤销：".length).trim();
+      const translated = translateCapabilityId(rawCap);
+      return translated ? `已撤销：${translated}` : record.summary;
+    }
+    return record.summary;
+  }
+  if (record.undoSpec?.kind === "thread-unarchive") return "归档对话";
+  return translateCapabilityId(record.capabilityId) ?? "系统操作";
 }
 
 export interface AuditEntityLookup {

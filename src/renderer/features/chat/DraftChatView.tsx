@@ -4,10 +4,8 @@ import { toast } from "sonner";
 import { RemoteHttpError } from "../../../shared/remoteClient";
 import { splitLegacyModelEffort } from "../../../shared/modelIdentity";
 import { redactSecrets } from "../../../shared/redaction";
-import { normalizeBrandId } from "../../../shared/brandCatalog";
 import { resolveDefaultOpeningDocs } from "../../../shared/openingDocsDefaults";
-import { attachmentDisplayName, type KernelSnapshot } from "../../../shared/protocol";
-import { flattenSelectOptionsForUi } from "../../widgets/ChatCore/AcpConfigOptionsBar";
+import { attachmentDisplayName } from "../../../shared/protocol";
 import { AlertBanner } from "../../ui/AlertBanner";
 import { ChatComposer } from "../../widgets/ChatCore/ChatComposer";
 import { AttachmentNoticeBar } from "../../widgets/ChatCore/AttachmentNoticeBar";
@@ -30,7 +28,7 @@ import {
   type Files,
 } from "../../widgets/ChatCore/ContextBadge";
 import { clearComposerDraft, draftChatScopeKey, restoreFailedDraftChat } from "../../store/composerEnhancements";
-import { ModelPicker, hasPrebakedEffortModelId, splitPickerModelEffort } from "../../widgets/ChatCore/ModelPicker";
+import { ModelPicker, splitPickerModelEffort } from "../../widgets/ChatCore/ModelPicker";
 import { PermissionPicker } from "../../widgets/ChatCore/PermissionPicker";
 import { Btn, Dot, RightPanelContext, SelectMenu, cn, isWindowsDesktop, useLeftTitlebarInset, useTitlebarInset } from "../../ui";
 import { chatComposerWidthClass, chatWidthModeAttr } from "../../widgets/ChatCore/chatLayoutWidth";
@@ -51,274 +49,24 @@ import {
   saveLastModelChoice,
   selectThread,
   sendMessageToNode,
-  setThreadConfigOption,
   setThreadDraft,
   setThreadReferences,
   setThreadWorkflows,
   startNewChat,
   statusColor,
   statusLabel,
-  updateBot,
   updateDraftChat,
-  updateThread,
   useNodeRead,
   useWorkbench,
   type DraftChat,
 } from "../../store/workbenchStore";
-import { AGY_EFFORT_CACHE_LOSS_TOAST, extractEffortLevel, isEffortConfigOptionId, shouldWarnAgyEffortCacheLoss } from "../../store/agyEffortHint";
 
-type InteractiveConfigOption = Extract<
-  NonNullable<NonNullable<KernelSnapshot["threadRuntimeByThread"]>[string]["configOptions"]>[number],
-  { interactive: true }
->;
-
-export function resolveLiveModelEntries(
-  entries: KernelSnapshot["entries"],
-  thread: KernelSnapshot["threads"][number],
-  runtime?: NonNullable<KernelSnapshot["threadRuntimeByThread"]>[string],
-) {
-  const liveModelOption = runtime?.configOptions?.find(
-    (o): o is InteractiveConfigOption => o.interactive && (o.category === "model" || o.id === "model"),
-  );
-  const liveEffortOption = runtime?.configOptions?.find(
-    (o): o is InteractiveConfigOption => o.interactive && isEffortConfigOptionId(o.id, o.category),
-  );
-  const hasActiveSessionForLiveModels = Boolean(
-    thread.acpSessionId && thread.status !== "error" && thread.status !== "load_error",
-  );
-  const activeEntryForLive =
-    entries.find((e) => e.id === thread.entryId) ??
-    entries.find((e) => normalizeBrandId(e.id) === normalizeBrandId(thread.entryId));
-  const entryHasPrebakedVariants = Boolean(
-    activeEntryForLive?.models.some((m) => Boolean(m.variantEffort || hasPrebakedEffortModelId(m.modelId))),
-  );
-  const liveModelChoices = liveModelOption && thread.entryId !== "lenny" && hasActiveSessionForLiveModels ? flattenSelectOptionsForUi(liveModelOption) : [];
-  const liveEffortChoices = liveEffortOption ? flattenSelectOptionsForUi(liveEffortOption) : [];
-  const activeModelId = thread.entryId !== "lenny" && hasActiveSessionForLiveModels && liveModelOption?.currentValue
-    ? liveModelOption.currentValue : thread.modelId || activeEntryForLive?.defaultModelId || activeEntryForLive?.models[0]?.modelId;
-  const activeModelDesc = activeModelId ? activeEntryForLive?.models.find((m) => m.modelId === activeModelId) : undefined;
-  const projectedLiveEffortOnActive = Boolean(
-    !entryHasPrebakedVariants && liveEffortChoices.length && liveModelOption?.currentValue && liveModelChoices.some((c) => c.value === liveModelOption.currentValue),
-  );
-  const absorbEffortInModelPicker = Boolean(
-    liveEffortOption && (entryHasPrebakedVariants || activeModelDesc?.efforts?.length || projectedLiveEffortOnActive || !hasActiveSessionForLiveModels),
-  );
-  // Keep the backend-curated model catalog as the single source of truth;
-  // never replace or expand e.models with raw unfiltered runtime.configOptions.
-  const entriesWithLiveModels =
-    liveModelOption && liveModelChoices.length
-      ? entries.map((e) => {
-          if (e.id !== thread.entryId) return e;
-          const liveCurrent = liveModelOption.currentValue;
-          const hasMatchingCuratedModel = Boolean(
-            liveCurrent && e.models.some((m) => m.modelId === liveCurrent || m.familyId === liveCurrent),
-          );
-          if (entryHasPrebakedVariants || !liveEffortChoices.length) {
-            return hasMatchingCuratedModel
-              ? { ...e, defaultModelId: liveCurrent || e.defaultModelId }
-              : e;
-          }
-          // Project liveEffortOption only onto the currently active curated model (F-038).
-          return {
-            ...e,
-            ...(hasMatchingCuratedModel ? { defaultModelId: liveCurrent || e.defaultModelId } : {}),
-            models: e.models.map((existing) => {
-              const isActive = existing.modelId === liveCurrent;
-              if (!isActive || existing.efforts?.length) return existing;
-              return {
-                ...existing,
-                efforts: liveEffortChoices.map((o) => o.value),
-                ...(liveEffortOption?.currentValue ? { defaultEffort: liveEffortOption.currentValue } : {}),
-              };
-            }),
-          };
-        })
-      : entries;
-
-  return {
-    liveModelOption,
-    liveEffortOption,
-    hasActiveSessionForLiveModels,
-    activeEntryForLive,
-    absorbEffortInModelPicker,
-    entriesWithLiveModels,
-  };
-}
-
-export const threadRunStartCache = new Map<string, number>();
-
-export function resolveRunStartTimestamp(
-  threadKey: string,
-  serverIso?: string | null,
-  lastUserCreatedAt?: string | null,
-): number {
-  const serverTs = serverIso ? Date.parse(serverIso) : NaN;
-  if (Number.isFinite(serverTs)) {
-    threadRunStartCache.set(threadKey, serverTs);
-    return serverTs;
-  }
-  const cached = threadRunStartCache.get(threadKey);
-  if (cached !== undefined) return cached;
-  const userTs = lastUserCreatedAt ? Date.parse(lastUserCreatedAt) : NaN;
-  const started = Number.isFinite(userTs) ? userTs : Date.now();
-  threadRunStartCache.set(threadKey, started);
-  return started;
-}
-
-export function applyActiveThreadModelSelect(params: {
-  nodeId: string;
-  thread: KernelSnapshot["threads"][number];
-  bot?: KernelSnapshot["bots"][number];
-  entryId?: string;
-  model: string;
-  runtime?: NonNullable<KernelSnapshot["threadRuntimeByThread"]>[string];
-  liveModelOption?: InteractiveConfigOption;
-  liveEffortOption?: InteractiveConfigOption;
-  hasActiveSessionForLiveModels: boolean;
-  activeEntryForLive?: KernelSnapshot["entries"][number];
-  hasStarted: boolean;
-  running: boolean;
-  online: boolean;
-  nextEntryId: string;
-  nextModelId: string;
-  nextEffort?: string;
-  setEntry: (id: string) => void;
-  setModel: (fn: string | ((cur: string | undefined) => string | undefined)) => void;
-  setEffortChoice: (effort: string | undefined) => void;
-}) {
-  const {
-    nodeId,
-    thread,
-    bot,
-    entryId,
-    model,
-    runtime,
-    liveModelOption,
-    liveEffortOption,
-    hasActiveSessionForLiveModels,
-    activeEntryForLive,
-    hasStarted,
-    running,
-    online,
-    nextEntryId,
-    nextModelId,
-    nextEffort,
-    setEntry,
-    setModel,
-    setEffortChoice,
-  } = params;
-  const { threadId } = thread;
-  const cleanModelId = sanitizePoisonedModelId(nextModelId);
-  saveLastModelChoice(nextEntryId, cleanModelId, nodeId);
-  const entryChanged = nextEntryId !== (entryId ?? thread.entryId);
-  if (!entryChanged) {
-    const activeEntryId = entryId ?? thread.entryId;
-    const effectivePrevModel = model || thread.modelId || activeEntryForLive?.defaultModelId;
-    const currentDesc = activeEntryForLive?.models.find((m) => m.modelId === effectivePrevModel);
-    const nextDesc = activeEntryForLive?.models.find((m) => m.modelId === cleanModelId);
-    const switchedModelFamily = Boolean(currentDesc?.familyId && nextDesc?.familyId && currentDesc.familyId !== nextDesc.familyId);
-    const prevEffort = liveEffortOption?.currentValue ?? currentDesc?.variantEffort ?? extractEffortLevel(effectivePrevModel);
-    const nextEffortNorm = nextEffort ?? nextDesc?.variantEffort ?? extractEffortLevel(cleanModelId);
-    if (
-      !switchedModelFamily &&
-      shouldWarnAgyEffortCacheLoss({ entryId: activeEntryId, hasActiveSession: hasStarted, prevEffort, nextEffort: nextEffortNorm })
-    ) {
-      toast.info(AGY_EFFORT_CACHE_LOSS_TOAST.title, {
-        id: AGY_EFFORT_CACHE_LOSS_TOAST.id,
-        description: AGY_EFFORT_CACHE_LOSS_TOAST.description,
-      });
-    }
-  }
-  if (entryChanged) setEntry(nextEntryId);
-  setModel(cleanModelId);
-  setEffortChoice(nextEffort);
-  const toEffortPatch = (cur?: string | null) =>
-    nextEffort ? { effort: nextEffort } : cur != null ? { effort: null } : {};
-  if (!entryChanged && cleanModelId && (liveModelOption || liveEffortOption) && hasActiveSessionForLiveModels && !running && online && !thread.archived) {
-    const matchedDesc = activeEntryForLive?.models.find((m) => m.modelId === cleanModelId);
-    const splitBracket = splitPickerModelEffort(cleanModelId);
-    const liveChoices = liveModelOption ? flattenSelectOptionsForUi(liveModelOption) : [];
-    const exactLiveChoice = liveChoices.some((c) => c.value === cleanModelId);
-    const splitFamily = !liveModelOption ? undefined
-      : exactLiveChoice ? cleanModelId
-      : matchedDesc?.familyId && liveChoices.some((c) => c.value === matchedDesc.familyId) ? matchedDesc.familyId
-      : splitBracket.effort && liveChoices.some((c) => c.value === splitBracket.modelId) ? splitBracket.modelId
-      : undefined;
-    const splitEffort = nextEffort?.toLowerCase() ?? (exactLiveChoice ? undefined : matchedDesc?.variantEffort?.toLowerCase() ?? splitBracket.effort);
-    const hasLiveEffort = Boolean(
-      !splitFamily && cleanModelId === thread.modelId && liveEffortOption && splitEffort &&
-        flattenSelectOptionsForUi(liveEffortOption).some((c) => c.value.toLowerCase() === splitEffort),
-    );
-    if (splitFamily || hasLiveEffort) {
-      const requestModel = cleanModelId;
-      return (async () => {
-        let latestOptions = runtime?.configOptions;
-        let confirmedEffort: string | undefined;
-        if (splitFamily && liveModelOption && splitFamily !== liveModelOption.currentValue) {
-          const res = await setThreadConfigOption(nodeId, threadId, liveModelOption.id, splitFamily);
-          latestOptions = res.runtime?.configOptions ?? latestOptions;
-          const actual = latestOptions?.find(o => o.id === liveModelOption.id);
-          if (actual?.interactive && actual.currentValue !== splitFamily && actual.currentValue !== cleanModelId) {
-            throw new Error("智能体返回了其他模型，已显示实际选择");
-          }
-        }
-        if (splitEffort) {
-          const freshEffortOpt = latestOptions?.find(
-            (o): o is InteractiveConfigOption => o.interactive && isEffortConfigOptionId(o.id, o.category),
-          );
-          const targetEffort = freshEffortOpt && flattenSelectOptionsForUi(freshEffortOpt).find((c) => c.value.toLowerCase() === splitEffort)?.value;
-          if (freshEffortOpt && targetEffort && freshEffortOpt.currentValue !== targetEffort) {
-            const effortRes = await setThreadConfigOption(nodeId, threadId, freshEffortOpt.id, targetEffort);
-            latestOptions = effortRes.runtime?.configOptions ?? latestOptions;
-            confirmedEffort =
-              effortRes.runtime?.configOptions?.find((o): o is InteractiveConfigOption => o.interactive && isEffortConfigOptionId(o.id, o.category))?.currentValue ??
-              effortRes.thread?.effort ??
-              undefined;
-            if (confirmedEffort && confirmedEffort.toLowerCase() !== splitEffort && confirmedEffort !== freshEffortOpt.currentValue) {
-              throw new Error("智能体返回了其他思考档位，已显示实际值");
-            }
-          }
-        }
-        if (requestModel !== thread.modelId || nextEffort !== (thread.effort ?? undefined)) {
-          const updated = await updateThread(nodeId, threadId, { modelId: requestModel, ...toEffortPatch(thread.effort) });
-          confirmedEffort = confirmedEffort ?? updated?.effort ?? undefined;
-        }
-        if (bot) {
-          await updateBot(nodeId, bot.botId, { modelId: requestModel || null, ...toEffortPatch(bot.effort) }).catch((e) => toast.error(errorLabel(e)));
-        }
-        const snap = useWorkbench.getState().nodes[nodeId]?.snapshot;
-        const normNext = nextEffort?.toLowerCase();
-        const liveOpt = snap?.threadRuntimeByThread?.[threadId]?.configOptions?.find(
-          (o): o is InteractiveConfigOption => o.interactive && isEffortConfigOptionId(o.id, o.category),
-        );
-        const liveEffortVal = liveOpt?.currentValue ?? snap?.threads.find((t) => t.threadId === threadId)?.effort;
-        const synced = snap ? (normNext ? liveEffortVal?.toLowerCase() === normNext : !liveEffortVal) : Boolean(!normNext || confirmedEffort?.toLowerCase() === normNext);
-        if (synced) setEffortChoice(undefined);
-      })()
-        .catch((e) => {
-          toast.error(errorLabel(e));
-          setEffortChoice(undefined);
-        })
-        .finally(() => {
-          setModel((current) => (current === requestModel ? undefined : current));
-        });
-    }
-  }
-  if (!entryChanged && !running && online && !thread.archived) {
-    return updateThread(nodeId, threadId, { modelId: cleanModelId || null, ...toEffortPatch(thread.effort) })
-      .then(() => {
-        if (bot) void updateBot(nodeId, bot.botId, { modelId: cleanModelId || null, ...toEffortPatch(bot.effort) }).catch((e) => toast.error(errorLabel(e)));
-      })
-      .catch((e) => {
-        toast.error(errorLabel(e));
-        setEffortChoice(undefined);
-        setModel(current => current === cleanModelId ? undefined : current);
-      });
-  }
-  if ((entryChanged || !cleanModelId) && thread.modelId && !running) {
-    return updateThread(nodeId, threadId, { modelId: null, ...toEffortPatch(thread.effort) }).catch((e) => toast.error(errorLabel(e)));
-  }
-}
+export {
+  applyActiveThreadModelSelect,
+  resolveLiveModelEntries,
+  resolveRunStartTimestamp,
+  threadRunStartCache,
+} from "./chatModelHelpers";
 
 export function DraftChatView({
   draft,
@@ -634,7 +382,7 @@ export function DraftChatView({
           )}
         </div>
 
-        <div className={cn("w-full", chatComposerWidthClass(winWide))}>
+        <div className={cn("w-full [&_[data-testid='composer-bottom-left']]:min-w-[min(220px,100%)]", chatComposerWidthClass(winWide))}>
           <ComposerWithSideAction
             composer={
               <ChatComposer
@@ -666,6 +414,7 @@ export function DraftChatView({
                     effort={effectiveEffort}
                     disabled={busy || !online}
                     refreshing={refreshing}
+                    className="min-w-[120px] max-w-[340px]"
                     onSelect={(nextEntryId, nextModelId, nextEffort) => {
                       const cleanModelId = sanitizePoisonedModelId(nextModelId);
                       setSelectedEffort(nextEffort ?? "");

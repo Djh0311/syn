@@ -363,12 +363,12 @@ export class EvolutionBriefService {
           nowDt.getTime() - Date.parse(b.feishuSentAt) < EVOLUTION_PERIODIC_INTERVAL_MS,
       );
     const blockedRuntime =
-      opts.feishuWebhook === undefined &&
-      (isReadOnlyMachine(this.dataDir) || isFeishuQuietHours(this.dataDir, nowDt));
+      (opts.feishuWebhook === undefined && isReadOnlyMachine(this.dataDir)) ||
+      isFeishuQuietHours(this.dataDir, nowDt);
     const skipPeriodicStandaloneFeishu =
       input.trigger === "periodic_3d" &&
-      (insufficientEvidence || recentPeriodicFeishuSent || blockedRuntime);
-    if (input.sendFeishu && !skipPeriodicStandaloneFeishu) {
+      (insufficientEvidence || recentPeriodicFeishuSent);
+    if (input.sendFeishu && !blockedRuntime && !skipPeriodicStandaloneFeishu) {
       const secret = opts.feishuWebhook !== undefined ? opts.feishuWebhook : readSealedFeishuWebhook(this.dataDir);
       if (secret?.webhookUrl) {
         const feishuSummary = formatEvolutionFeishuSummary({

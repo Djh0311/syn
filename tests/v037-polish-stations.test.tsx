@@ -301,17 +301,17 @@ describe("v0.3.7 Station Polish — Real-Data Visual & Architectural Fixes", () 
     );
     await flush();
 
-    // 4 unique backend records + 1 integrated Manus = 5 total; 3 ready (notion, custom-mcp, manus) -> "3/5" and "全部 (5)"
+    // 4 unique backend records + 1 integrated Manus = 5 total; 2 ready (notion, custom-mcp), unconfigured Manus is not ready -> "2/5" and "全部 (5)"
     const mcpTab = host.querySelector('[data-testid="capabilities-tab-mcp"]')!;
     const allCatPill = host.querySelector('[data-testid="mcp-cat-tab-all"]')!;
-    expect(mcpTab.textContent).toContain("3/5");
+    expect(mcpTab.textContent).toContain("2/5");
     expect(allCatPill.textContent).toContain("(5)");
 
     // Card 2nd line enrichment
     expect(host.querySelector('[data-mcp-id="notion"]')?.textContent).toContain("24 工具 · 读写 Notion 页面与数据库");
     expect(host.querySelector('[data-mcp-id="notion"]')?.textContent).not.toContain("已授权 · 用时自动连接");
 
-    expect(host.querySelector('[data-mcp-id="github"]')?.textContent).toContain("读写代码仓库");
+    expect(host.querySelector('[data-mcp-id="github"]')?.textContent).toContain("尚未验证连接 · 点击一键检测");
     expect(host.querySelector('[data-mcp-id="github"]')?.textContent).not.toContain("尚未连接");
 
     expect(host.querySelector('[data-mcp-id="custom-mcp"]')?.textContent).toContain("12 工具");
@@ -319,7 +319,7 @@ describe("v0.3.7 Station Polish — Real-Data Visual & Architectural Fixes", () 
 
     expect(host.querySelector('[data-mcp-id="figma"]')?.textContent).toContain("需要网页授权");
 
-    // Unknown service with 0 tools and no description falls back to status detail
+    // Unknown service with 0 tools and no description (or http unverified) falls back to expected status detail
     const bareFallback = getItemStatusInfo({
       kind: "record",
       record: {
@@ -327,7 +327,7 @@ describe("v0.3.7 Station Polish — Real-Data Visual & Architectural Fixes", () 
         name: "unknown-svc",
         description: "",
         detail: "尚未连接",
-        transport: "http",
+        transport: "stdio",
         managedBy: "gateway",
         enabled: true,
         status: "stopped",

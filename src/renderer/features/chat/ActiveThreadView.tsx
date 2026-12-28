@@ -29,7 +29,7 @@ import {
 } from "../../widgets/ChatCore/ContextBadge";
 import { isThreadStartedForComposer } from "../../widgets/ChatCore/threadStartState";
 import { clearComposerDraft, getComposerEntry, stashComposerDraft } from "../../store/composerEnhancements";
-import { applyActiveThreadModelSelect, resolveLiveModelEntries } from "./DraftChatView";
+import { applyActiveThreadModelSelect, EntryLoggedOutBanner, resolveLiveModelEntries, useThreadQueueSync } from "./chatModelHelpers";
 import { FollowUpQueueBar } from "../../widgets/ChatCore/FollowUpQueueBar";
 import { HandoffModal } from "../../widgets/HandoffComposer";
 import { openHandoff, setHandoffDraft, useHandoffDraft } from "../../store/handoffDraft";
@@ -64,7 +64,6 @@ import {
   governanceClient,
   isEntryModelAvailable,
   isPoisonedDoubleEffortModelId,
-  openClaudeLoginTerminal,
   refreshModels,
   sanitizePoisonedModelId,
   selectThread,
@@ -74,9 +73,7 @@ import {
   setThreadReferences,
   setThreadWorkflows,
   startNewChat,
-  updateThread,
   updateThreadPermissionMode,
-  useNodeRead,
   useWorkbench,
   type NodeView,
 } from "../../store/workbenchStore";
@@ -109,11 +106,10 @@ export function ActiveThreadView({
   const loading = useWorkbench((s) => s.loading);
   const detailError = useWorkbench((s) => s.detailError);
   const { threadId } = thread;
-  const [queueRevision, setQueueRevision] = useState(0);
-  const queue = useNodeRead(
-    node.config.nodeId + ":" + threadId,
-    thread.queuedCount + queueRevision,
-    useCallback(() => governanceClient(node.config.nodeId).getQueuedMessages(threadId), [node.config.nodeId, threadId]),
+  const { queuedMessages, mutate: mutateQueue, stopAndClear: stopAndClearQueue } = useThreadQueueSync(
+    node.config.nodeId,
+    threadId,
+    thread.queuedCount,
   );
   const docRef = useWorkbench((s) =>
     s.pendingDocRef?.nodeId === node.config.nodeId && s.selected?.threadId === threadId ? s.pendingDocRef : null,
@@ -617,7 +613,7 @@ export function ActiveThreadView({
         )}
       </div>
       <div data-testid="chat-composer-dock" className={cn("w-full shrink-0", floatingDockReserve(floatingState))}>
-        <div className={cn("mx-auto w-full px-4 pb-4 pt-1 @[520px]:px-6 @[520px]:pb-5", chatComposerWidthClass(winWide))}>
+        <div className={cn("mx-auto w-full px-4 pb-4 pt-1 @[520px]:px-6 @[520px]:pb-5 [&_[data-testid='composer-bottom-left']]:min-w-[min(220px,100%)]", chatComposerWidthClass(winWide))}>
           <PlanPanel plan={runtime?.plan} />
           {thread.autoResume && (
             <div role="status" className="mb-2 flex items-center justify-between gap-3 rounded-xl bg-card px-3 py-2 text-xs shadow-xs">
@@ -625,17 +621,13 @@ export function ActiveThreadView({
               <Btn size="xs" variant="outline" disabled={busy || !online} onClick={() => act(async () => { await governanceClient(node.config.nodeId).cancelAutoResume(threadId); toast.success("已取消自动续跑"); })}>取消自动续跑</Btn>
             </div>
           )}
-          {entry?.id === "claude" && entry.authState === "logged_out" && (
-            <div className="mb-2 flex items-center justify-between gap-2 rounded-xl bg-card px-3 py-2 text-xs text-muted-foreground shadow-xs">
-              Claude 官方订阅已停用（未登录），请切换其他模型或在终端重新登录
-              <Btn variant="outline" size="xs" disabled={busy || !online} onClick={() => act(() => openClaudeLoginTerminal(node.config.nodeId, { projectId: thread.projectId }))}>去终端登录</Btn>
-            </div>
-          )}
-          {entry?.id === "devin" && entry.authState === "logged_out" && (
-            <div className="mb-2 flex items-center justify-between gap-2 rounded-xl bg-card px-3 py-2 text-xs text-muted-foreground shadow-xs">
-              <span>Devin（官方 CLI）尚未登录，请在本机终端执行 <code>devin auth login</code>（与 Lenny · Devin 订阅池独立）</span>
-            </div>
-          )}
+          <EntryLoggedOutBanner
+            entry={entry}
+            nodeId={node.config.nodeId}
+            projectId={thread.projectId}
+            disabled={busy || !online}
+            onOpenGatewaySettings={onOpenGatewaySettings}
+          />
           {isLegacyHermes && (
             <div data-testid="legacy-hermes-readonly-banner" role="status" className="mb-2 flex items-center justify-between gap-2 rounded-xl border bg-card px-3 py-2 text-xs text-muted-foreground shadow-xs">
               <span>Hermes 入口已下线，此历史对话仅供只读浏览</span>
@@ -672,7 +664,12 @@ export function ActiveThreadView({
                         }}
                       />
                     )}
-                    <FollowUpQueueBar queuedMessages={queue?.data ?? []} disabled={!online} change={async (mutation) => { await governanceClient(node.config.nodeId).mutateQueue(threadId, mutation); setQueueRevision((v) => v + 1); }} />
+                    <FollowUpQueueBar
+                      queuedMessages={queuedMessages}
+                      disabled={!online}
+                      onStopAndClear={stopAndClearQueue}
+                      change={mutateQueue}
+                    />
                     {quotes?.map((q, i) => (
                       <div key={i} data-testid="quote-capsule" className="mb-2 flex items-center gap-2 rounded-lg bg-accent px-3 py-1 text-xs">
                         <span className="truncate">{typeof q === "string" ? q : q.text}</span>
@@ -729,6 +726,7 @@ export function ActiveThreadView({
                     disabled={!online || thread.archived || isLegacyHermes}
                     selectionPending={busy}
                     refreshing={refreshing}
+                    className="min-w-[120px] max-w-[340px]"
                     onSelect={(nextEntryId, nextModelId, nextEffort) =>
                       void act(async () => applyActiveThreadModelSelect({
                         nodeId: node.config.nodeId, thread, bot, entryId: entry?.id, model, runtime,

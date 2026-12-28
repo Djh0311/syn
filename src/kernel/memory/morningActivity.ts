@@ -15,9 +15,20 @@ import type { FleetClientLike, LocalFileActivity } from "./projectAssistantFleet
 
 const execFileAsync = promisify(execFile);
 const IGNORED_DIRS = new Set([
-  ".git", "node_modules", "dist", "build", "coverage", ".cache", ".turbo", ".next", ".worktrees",
-  ".syn", ".syn-memory", "晨报", ".harness", ".agents", ".claude", ".vscode", ".idea", "cache", "tmp", "temp",
+  ".git", "node_modules", "dist", "build", "coverage", ".cache", ".turbo", ".next", ".nuxt", ".svelte-kit",
+  ".parcel-cache", ".output", "target", ".gradle", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
+  ".ruff_cache", ".worktrees", ".syn", ".syn-memory", "晨报", ".harness", ".agents", ".claude", ".vscode", ".idea",
+  "cache", "tmp", "temp",
 ]);
+const IGNORED_STATIC_ASSET_EXTS = new Set([
+  ".woff", ".woff2", ".ttf", ".eot", ".otf", ".ico", ".map", ".pyc", ".pyo", ".wasm",
+  ".sqlite", ".db", ".class", ".o", ".a", ".so", ".dylib", ".dll", ".exe", ".bin", ".dat",
+]);
+const STATIC_MEDIA_EXTS = new Set([
+  ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".avif", ".mp4", ".mov", ".avi", ".mkv", ".webm",
+  ".wav", ".mp3", ".ogg", ".flac",
+]);
+const STATIC_ASSET_SUBDIR_RE = /(?:^|\/)(?:public\/(?:images?|img|fonts?|media|assets|static|audio|videos?|sounds?)|static|assets|fonts|images?|audio)\//i;
 const MANAGED_PROJECT_TOOL_DOC_PATHS = new Set([
   "tools.md",
   "tools/readme.md",
@@ -59,11 +70,18 @@ export interface MorningActivityWindow { startMs: number; endMs: number; startIs
 export interface MorningFileActivity { paths: string[]; latestMtimeMs: number | null; latestCommitMs: number | null; checked: boolean; }
 export interface MorningProjectActivity { hasActivity: boolean; reasons: MorningActivityReason[]; userMessageCount: number; validReplyCount: number; fileActivity: MorningFileActivity; }
 
-/** Yesterday is the report day's complete Asia/Shanghai calendar day: [start, end). */
-export function morningActivityWindow(reportDay: string): MorningActivityWindow {
-  const endMs = Date.parse(reportDay + "T00:00:00+08:00");
-  if (!Number.isFinite(endMs)) throw new Error("无效业务日期：" + reportDay);
-  const startMs = endMs - 86_400_000;
+/** Return activity window: defaults to yesterday [00:00, 00:00) Asia/Shanghai, or explicit `[sinceMs, untilMs)`. */
+export function morningActivityWindow(
+  reportDay: string,
+  opts?: { sinceMs?: number; untilMs?: number },
+): MorningActivityWindow {
+  const dayStartMs = Date.parse(reportDay + "T00:00:00+08:00");
+  if (!Number.isFinite(dayStartMs)) throw new Error("无效业务日期：" + reportDay);
+  const defaultStartMs = dayStartMs - 86_400_000;
+  const endMs = opts?.untilMs !== undefined && Number.isFinite(opts.untilMs) ? opts.untilMs : dayStartMs;
+  const startMs = opts?.sinceMs !== undefined && Number.isFinite(opts.sinceMs)
+    ? Math.min(opts.sinceMs, endMs)
+    : Math.min(defaultStartMs, endMs - 86_400_000);
   return { startMs, endMs, startIso: new Date(startMs).toISOString(), endIso: new Date(endMs).toISOString(), timeZone: "Asia/Shanghai" };
 }
 function inWindow(value: string | number | undefined, window: MorningActivityWindow): boolean {
@@ -81,7 +99,10 @@ function ignoredFilePath(relPath: string, docCtx?: ToolDocCheckContext): boolean
   if (!normalized) return true;
   const parts = normalized.split("/");
   const basename = parts.at(-1)?.toLowerCase() ?? "";
+  const ext = path.extname(basename);
   return parts.some((part) => IGNORED_DIRS.has(part.toLowerCase()) || part.startsWith(".tmp."))
+    || IGNORED_STATIC_ASSET_EXTS.has(ext)
+    || (STATIC_MEDIA_EXTS.has(ext) && STATIC_ASSET_SUBDIR_RE.test(normalized))
     || isManagedProjectToolDocRelPath(normalized, docCtx?.projectCwd, docCtx?.dataDir, docCtx?.projectId)
     || /^(?:modules\/morning\/|docs\/harness(?:\/|$))/i.test(normalized)
     || IGNORED_BASENAMES.has(basename)
@@ -140,15 +161,16 @@ export async function scanLocalMorningDeliveryFiles(
   let scanned = 0;
   let checked = true;
   const walk = async (dir: string, relBase: string, depth: number) => {
-    if (depth > 8 || scanned >= 4000) { checked = false; return; }
+    if (depth > 12 || scanned >= 12000) { if (scanned >= 12000) checked = false; return; }
     let entries: fs.Dirent[];
     try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch (err) { checked = false; console.warn("[morningActivity] file scan failed:", err); return; }
     for (const entry of entries) {
-      if (scanned >= 4000) { checked = false; break; }
+      if (scanned >= 12000) { checked = false; break; }
       if (entry.isSymbolicLink() || IGNORED_DIRS.has(entry.name.toLowerCase())) continue;
+      const rel = relBase ? relBase + "/" + entry.name : entry.name;
+      if (entry.isFile() && ignoredFilePath(rel, docCtx)) continue;
       scanned++;
       const full = path.join(dir, entry.name);
-      const rel = relBase ? relBase + "/" + entry.name : entry.name;
       let stat: fs.Stats;
       try { stat = await fs.promises.lstat(full); } catch (err) { checked = false; console.warn("[morningActivity] file stat failed:", err); continue; }
       if (stat.isDirectory()) await walk(full, rel, depth + 1);
@@ -193,7 +215,7 @@ export async function scanRemoteMorningDeliveryFiles(client: FleetClientLike, pr
       if (rel && isMorningDeliveryFilePath(rel)) queue.push({dir: path.posix.dirname(rel), depth: 3});
     }
   } catch { checked = false; }
-  while (queue.length && seen.size < 40) {
+  while (queue.length && seen.size < 200) {
     const next = queue.shift()!;
     if (seen.has(next.dir)) continue;
     seen.add(next.dir);
@@ -203,7 +225,7 @@ export async function scanRemoteMorningDeliveryFiles(client: FleetClientLike, pr
         const name = entry.name ?? path.posix.basename(entry.relPath ?? "");
         if (!name || IGNORED_DIRS.has(name.toLowerCase())) continue;
         const rel = entry.relPath ?? (next.dir ? next.dir + "/" + name : name);
-        if (entry.isDir) { if (next.depth < 3) queue.push({ dir: rel, depth: next.depth + 1 }); else checked = false; continue; }
+        if (entry.isDir) { if (next.depth < 12) queue.push({ dir: rel, depth: next.depth + 1 }); continue; }
         if (isMorningDeliveryFilePath(rel) && typeof entry.mtimeMs === "number" && inWindow(entry.mtimeMs, window) && include(rel, entry.mtimeMs)) {
           latestMtimeMs = latestMtimeMs === null ? entry.mtimeMs : Math.max(latestMtimeMs, entry.mtimeMs);
           if (paths.length < 40 && !paths.includes(rel)) paths.push(rel);

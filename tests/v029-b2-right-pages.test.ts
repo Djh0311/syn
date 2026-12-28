@@ -707,7 +707,8 @@ describe("v0.2.9 B2 right dock, FileDrawer, BotsView, CapabilitiesView, and sche
     expect(schedRow.querySelector("svg")).toBeTruthy();
     expect(schedRow.textContent).toContain("夜间构建巡检");
     expect(schedRow.textContent).toContain("已启用");
-    expect(schedRow.textContent).toContain("每天 02:00 · 检查夜间测试失败原因");
+    // [旧预期: 侧栏副文挤入整段提示词 → 新预期: 侧栏仅保留频率与节点避免标题裁切 → 依据: v0.3.19 L3-07]
+    expect(schedRow.textContent).toContain("每天 02:00 · WSL Ubuntu");
     expect(schedRow.querySelector("button")?.className).not.toContain("border-l-2");
     const schedMeta = schedRow.querySelector("[data-schedule-row-meta]")!;
     expect(schedMeta).toBeTruthy();

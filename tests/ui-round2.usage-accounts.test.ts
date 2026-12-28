@@ -57,8 +57,9 @@ const quotas = {
   ],
 } as unknown as P.GatewayQuotasResponse;
 
-it("has two sub-tabs (总览, 全部模型) and maps legacy tabs cleanly", async () => {
-  expect(USAGE_TABS.map(t => t.l)).toEqual(["总览", "全部模型"]);
+// [旧预期: 2 Tab (总览, 全部模型) → 新预期: 3 Tab (总览, 全部模型, 分组) → 依据: v0.3.19 Q2=A/L3-01 分组迁入用量顶栏]
+it("has three sub-tabs (总览, 全部模型, 分组) and maps legacy tabs cleanly", async () => {
+  expect(USAGE_TABS.map(t => t.l)).toEqual(["总览", "全部模型", "分组"]);
   expect(normalizeUsageTab("quotas")).toBe("overview");
   expect(normalizeUsageTab("quota")).toBe("overview");
   expect(normalizeUsageTab("accounts")).toBe("overview");

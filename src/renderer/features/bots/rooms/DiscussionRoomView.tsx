@@ -15,14 +15,23 @@ import { usePersistedState } from "../../../store/persistedState";
 import {
   clearDiscussionRoom,
   clearRoomFocusTarget,
+  updateRoom,
   usePersistedRoomLayoutMode,
   usePersistedRoomViewMode,
   useRoomFocusTarget,
   type RoomLayoutMode,
 } from "../../../store/roomsClient";
 import { useRoomDraft } from "../../../store/roomDraft";
-import { getRoomUiViewState, patchRoomUiViewState, setRoomScrollTop, useRoomDetail, useRoomUiViewState } from "../../../store/roomsStore";
-import { selectThread, useWorkbench } from "../../../store/workbenchStore";
+import {
+  applyRoomDetail,
+  applyRoomSummaryUpsert,
+  getRoomUiViewState,
+  patchRoomUiViewState,
+  setRoomScrollTop,
+  useRoomDetail,
+  useRoomUiViewState,
+} from "../../../store/roomsStore";
+import { errorLabel, selectThread, useWorkbench } from "../../../store/workbenchStore";
 import { Btn, EmptyState, PageHeader, RightPanelContext, Seg, Switch, Tag, cn, isWindowsDesktop, useConfirm, useLeftTitlebarInset, useTitlebarInset } from "../../../ui";
 import { chatComposerWidthClass, chatTranscriptWidthClass, chatWidthModeAttr } from "../../../widgets/ChatCore/chatLayoutWidth";
 import { RoomConclusionExportModal } from "./RoomConclusionExportModal";
@@ -514,6 +523,23 @@ function RoomSession({
   }
   if (!room) return null;
 
+  async function handleMemberUpdate(nextMembers: RoomMember[]): Promise<boolean> {
+    if (!room || room.roomId !== roomId) return false;
+    if (hasActiveStreams || submitting || judgingRound) {
+      applyMemberUpdate(nextMembers);
+      return false;
+    }
+    try {
+      const next = await updateRoom(nodeId, room.roomId, { members: nextMembers });
+      applyRoomDetail(nodeId, { ...next, activeStreams });
+      applyRoomSummaryUpsert(nodeId, next);
+      return true;
+    } catch (err) {
+      toast.error(errorLabel(err));
+      return false;
+    }
+  }
+
   const memberDock = (
     <RoomMemberDock
       nodeId={nodeId}
@@ -532,7 +558,7 @@ function RoomSession({
       archived={room.archived}
       onClose={() => setDockOpen(false)}
       onToggleExpand={(id) => setExpandedMemberId(expandedMemberId === id ? null : id)}
-      onUpdateMembers={applyMemberUpdate}
+      onUpdateMembers={handleMemberUpdate}
       onSwitchMemberAccount={(id, acc) => void switchMemberAccount(id, acc)}
       onToggleEvalMode={(next) => void toggleEvalMode(next)}
       onToggleStewardEnabled={(next) => void toggleStewardEnabled(next)}
@@ -797,21 +823,12 @@ function RoomSession({
           });
           if (!res) return null;
           const latestApproval = res.room.approvals?.findLast((a) => a.roundId === opts.roundId);
-          if (!latestApproval && !opts.approvedItems?.length) return undefined;
+          if (!latestApproval && !opts.approvedItems?.length && !Array.isArray(res.remainingPending)) return undefined;
           const approvedItems = latestApproval?.approvedItems ?? res.approvedItems;
-          const approvedSet = new Set(approvedItems);
-          const allCands = exportState.steward
-            ? Array.from(new Set([...exportState.steward.consensus, ...exportState.steward.pendingDecisions]))
-            : exportState.fallbackText?.trim()
-              ? [exportState.fallbackText.trim().slice(0, 600)]
-              : [];
-          const remainingPending = Array.from(
-            new Set([
-              ...allCands.filter((c) => !approvedSet.has(c)),
-              ...(latestApproval?.objectedItems ?? []).filter((c) => !approvedSet.has(c)),
-            ]),
-          );
-          return { approvedItems, remainingPending };
+          return {
+            approvedItems,
+            ...(Array.isArray(res.remainingPending) ? { remainingPending: res.remainingPending } : {}),
+          };
         }}
         onClose={() => setExportState({ open: false })}
         onSubmit={async (payload) => {

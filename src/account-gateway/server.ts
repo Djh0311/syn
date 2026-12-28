@@ -203,8 +203,17 @@ async function listenGateway(options: Options) {
       scheduleDevinTierReconcile(accountId);
     }
     if (isNativeProvider(canon)) {
-      void native.collect(canon, accountId).then((entry) => { if (!shutdown.signal.aborted) writeQuota([[entry]]); }).catch((err) => {
-        if (!shutdown.signal.aborted) writeQuota([[failedQuotaEntry(canon, accountId, (err as Row)?.statusCode === 504, sanitizeQuotaLastError(err instanceof Error ? err.message : "", "Native quota collection failed"))]]);
+      const beforeEpoch = engine.vault.getAccountAuthWithEpoch(canon, accountId)?.authEpoch;
+      void native.collect(canon, accountId).then((entry) => {
+        if (shutdown.signal.aborted) return;
+        const currentEpoch = engine.vault.getAccountAuthWithEpoch(canon, accountId)?.authEpoch;
+        if (beforeEpoch !== undefined && currentEpoch !== beforeEpoch && (entry.needsReauth === true || entry.authState === "expired")) return;
+        writeQuota([[entry.needsReauth === true && currentEpoch !== undefined ? { ...entry, expiredAuthEpoch: currentEpoch } : entry]]);
+      }).catch((err) => {
+        if (shutdown.signal.aborted) return;
+        const currentEpoch = engine.vault.getAccountAuthWithEpoch(canon, accountId)?.authEpoch;
+        if (beforeEpoch !== undefined && currentEpoch !== beforeEpoch) return;
+        writeQuota([[failedQuotaEntry(canon, accountId, (err as Row)?.statusCode === 504, sanitizeQuotaLastError(err instanceof Error ? err.message : "", "Native quota collection failed"))]]);
       });
     } else if (isLegacyPluginSource(canon)) {
       void plugins.collectAllUsage([canon as Source], accountId, false).then((results) => {
@@ -613,8 +622,10 @@ async function listenGateway(options: Options) {
   let round = 0;
   const eligibleNative = () => {
     const selector = readSelector(engine.dataDir);
+    const quotaByAccount = new Map(engine.quotaCache.read().entries.map((e) => [accountKey(e.provider, e.accountId ?? ""), e]));
     return engine.vault.list().filter((a) => isNativeProvider(a.provider) && a.on !== false && !a.held &&
-      engine.vault.owner(a.provider, a.accountId) === "syn-gateway" && !removed(selector, a.provider, a.accountId));
+      engine.vault.owner(a.provider, a.accountId) === "syn-gateway" && !removed(selector, a.provider, a.accountId) &&
+      !native.isReauthPaused(a.provider, a.accountId, quotaByAccount.get(accountKey(a.provider, a.accountId))));
   };
   const timer =
     options.refreshMs && options.refreshMs > 0
@@ -649,13 +660,17 @@ async function listenGateway(options: Options) {
                       engine.vault.syncAgyFromManagedHome(accountId, options.nativeEnv);
                       return;
                     }
+                    const beforeEpoch = engine.vault.getAccountAuthWithEpoch(provider, accountId)?.authEpoch;
                     try {
                       await native.renew(provider, accountId);
                     } catch (err) {
+                      const currentEpoch = engine.vault.getAccountAuthWithEpoch(provider, accountId)?.authEpoch;
+                      if (!currentEpoch || (beforeEpoch !== undefined && currentEpoch !== beforeEpoch)) return;
                       failed.add(accountKey(provider, accountId));
                       const detail = formatNativeFailure("native_refresh_failed", provider, err);
                       const entry = failedQuotaEntry(provider, accountId, detail.timedOut, detail.safeMessage);
-                      writeQuota([[err instanceof InvalidGrantError ? { ...entry, authState: "expired", lastErrorCode: "auth_expired", needsReauth: true } : entry]]);
+                      const expiredEpoch = err instanceof InvalidGrantError ? currentEpoch : undefined;
+                      writeQuota([[err instanceof InvalidGrantError ? { ...entry, authState: "expired", lastErrorCode: "auth_expired", needsReauth: true, ...(expiredEpoch !== undefined ? { expiredAuthEpoch: expiredEpoch } : {}) } : entry]]);
                       if (!signal.aborted) options.onLog?.("warn", detail.logLine);
                     }
                   }),
@@ -666,9 +681,16 @@ async function listenGateway(options: Options) {
                     if (signal.aborted || failed.has(accountKey(provider, accountId)) || engine.vault.owner(provider, accountId) !== "syn-gateway") {
                       return;
                     }
+                    const beforeEpoch = engine.vault.getAccountAuthWithEpoch(provider, accountId)?.authEpoch;
                     try {
-                      writeQuota([[await native.collect(provider, accountId)]]);
+                      const collected = await native.collect(provider, accountId);
+                      const currentEpoch = engine.vault.getAccountAuthWithEpoch(provider, accountId)?.authEpoch;
+                      if (beforeEpoch !== undefined && currentEpoch !== beforeEpoch && (collected.needsReauth === true || collected.authState === "expired")) return;
+                      const expiredEpoch = collected.needsReauth === true ? currentEpoch : undefined;
+                      writeQuota([[expiredEpoch !== undefined ? { ...collected, expiredAuthEpoch: expiredEpoch } : collected]]);
                     } catch (err) {
+                      const currentEpoch = engine.vault.getAccountAuthWithEpoch(provider, accountId)?.authEpoch;
+                      if (beforeEpoch !== undefined && currentEpoch !== beforeEpoch) return;
                       if (!signal.aborted) {
                         const detail = formatNativeFailure("native_quota_failed", provider, err);
                         options.onLog?.("warn", detail.logLine);

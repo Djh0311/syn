@@ -421,7 +421,7 @@ describe("Phase 1 · Astra Incremental Re-Verification Fixes (All 10 PARTIAL Fin
     expect(linuxEnsureFreshCalls).toBe(0);
     const hzHour = Number(new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Shanghai", hour: "2-digit", hour12: false }).format(new Date()));
     const hzMin = Number(new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Shanghai", minute: "2-digit" }).format(new Date()));
-    if (hzHour > 7 || (hzHour === 7 && hzMin >= 50)) {
+    if (hzHour >= 8) {
       expect(macEnsureFreshCalls).toBe(1);
     }
   });

@@ -196,7 +196,7 @@ export function ManusConfigDrawer({ open, onClose, nodeId }: ManusConfigDrawerPr
 
           <div className="space-y-2.5">
             <label className="block space-y-1">
-              <span className="text-[11px] font-medium text-muted-foreground">MANUS_API_KEY（AES-256-GCM 加密存本机 0600 文件）</span>
+              <span className="text-[11px] font-medium text-muted-foreground">Manus API Key（本机加密保存）</span>
               <input
                 type="password"
                 autoComplete="off"
@@ -210,7 +210,7 @@ export function ManusConfigDrawer({ open, onClose, nodeId }: ManusConfigDrawerPr
             </label>
 
             <label className="block space-y-1">
-              <span className="text-[11px] font-medium text-muted-foreground">Base URL</span>
+              <span className="text-[11px] font-medium text-muted-foreground">接口地址（Base URL）</span>
               <input
                 type="url"
                 data-testid="manus-base-url-input"
@@ -302,7 +302,7 @@ export function ManusConfigDrawer({ open, onClose, nodeId }: ManusConfigDrawerPr
               <EmptyState
                 icon={<Sparkles size={20} />}
                 title="暂无 Manus 异步任务"
-                hint="Agent 通过 manus_submit 或 CLI 提交的任务会实时记录在本机有界账本中。"
+                hint="在对话或定时任务中委派给 Manus 的云端任务，会在这里显示实时进度。"
               />
             </Card>
           ) : (

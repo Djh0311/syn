@@ -40,15 +40,15 @@ export function BrowserDrawerHeader({
     <div
       data-testid="browser-drawer-header"
       className={cn(
-        "flex h-9 shrink-0 items-center justify-between gap-1.5 border-b px-2.5 text-xs transition-colors",
+        "flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-1 border-b px-2 py-1 text-xs transition-colors",
         isHuman
           ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
           : "border-border/70 bg-secondary/45 text-foreground",
         overlayFullscreen && isMacDesktop() && "pl-20",
       )}
     >
-      <div className="flex min-w-0 items-center gap-1.5">
-        <span className="shrink-0 font-medium text-foreground">内置浏览器</span>
+      <div className="flex min-w-0 items-center gap-1">
+        <span className="truncate font-medium text-foreground">内置浏览器</span>
 
         <span
           className={cn(
@@ -79,7 +79,7 @@ export function BrowserDrawerHeader({
         )}
       </div>
 
-      <div className="flex shrink-0 items-center gap-1">
+      <div className="flex shrink-0 items-center gap-0.5">
         <Btn
           type="button"
           size="xs"
@@ -91,7 +91,7 @@ export function BrowserDrawerHeader({
               : `仅接管工作区「${spaceLabel}」，其他工作区不受影响`
           }
           onClick={onToggleControlMode}
-          className="h-6 px-2 text-[11px]"
+          className="h-6 px-1.5 text-[11px]"
         >
           {isHuman ? "交还给 AI" : "接管"}
         </Btn>

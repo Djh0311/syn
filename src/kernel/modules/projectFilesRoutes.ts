@@ -18,9 +18,9 @@ import {
 } from "../filePreview";
 import { readFileChunk, readNodeFileChunk } from "../fileTransfer";
 import { compressFileResponse } from "../fileCompression";
-import { isSensitivePath, collectNodeAllowedRoots, openNodeFile, readNodeFilePreview, readNodeFileRaw, resolveNodeFileCandidates } from "../nodeFileLocator";
+import { isSensitivePath, collectNodeAllowedRoots, openNodeFile, readNodeFilePreview, readNodeFileRaw, resolveNodeFileCandidates, warmWslRootsForPaths } from "../nodeFileLocator";
 import { mutateProjectFile } from "../projectFileOps";
-import { searchProjectFiles } from "../projectFileSearch";
+import { searchProjectFilesAsync } from "../projectFileSearch";
 import { filesRoot } from "../projectFilesRoot";
 import type { DomainRequest, KernelContext } from "./context";
 
@@ -72,6 +72,16 @@ export function isReadOnlyFileResolvePath(pathname: string) {
 }
 
 const mediaSecrets = new WeakMap<KernelContext, string>();
+const inFlightSearches = new WeakMap<KernelContext, Map<string, AbortController>>();
+
+function getSearchControllers(ctx: KernelContext): Map<string, AbortController> {
+  let map = inFlightSearches.get(ctx);
+  if (!map) {
+    map = new Map();
+    inFlightSearches.set(ctx, map);
+  }
+  return map;
+}
 
 function mediaSecret(ctx: KernelContext) {
   let secret = mediaSecrets.get(ctx);
@@ -148,10 +158,18 @@ export async function handleProjectFilesRoute(
   if (method === "POST" && sub === "mutate") {
     const parsed = ProjectFileMutateRequest.parse(data);
     const root = safeFilesRoot(ctx, project.projectId, parsed.threadId ?? null);
+    if (parsed.op === "paste") {
+      await warmWslRootsForPaths(parsed.sourceAbsPaths);
+    }
     return mutateProjectFile(root, parsed, {
       dataDir: ctx.dir,
       kbDir: ctx.memory?.kbDir,
-      allowedSourceRoots: collectNodeAllowedRoots(ctx),
+      allowedSourceRoots: collectNodeAllowedRoots(
+        ctx,
+        true,
+        true,
+        parsed.op === "paste" ? parsed.sourceAbsPaths : undefined,
+      ),
     });
   }
   if (method === "GET" && sub === "list") {
@@ -172,12 +190,27 @@ export async function handleProjectFilesRoute(
       limit = Number(rawLimit);
       if (!Number.isInteger(limit) || limit < 1) throw httpError(400, "Invalid limit");
     }
-    return searchProjectFiles(
-      safeFilesRoot(ctx, project.projectId, url.searchParams.get("threadId")),
-      url.searchParams.get("q") ?? "",
-      limit,
-      ctx.dir,
-    );
+    const threadId = url.searchParams.get("threadId");
+    const root = safeFilesRoot(ctx, project.projectId, threadId);
+    const headerSearchId = req.headers["x-syn-search-id"];
+    const clientSearchId = (url.searchParams.get("clientSearchId") ?? (typeof headerSearchId === "string" ? headerSearchId : "")).trim();
+    const q = url.searchParams.get("q") ?? "";
+    if (!clientSearchId) {
+      return await searchProjectFilesAsync(root, q, limit, ctx.dir, { signal: req.signal });
+    }
+    const searchKey = `${project.projectId}:${threadId ?? ""}:${clientSearchId}`;
+    const controllers = getSearchControllers(ctx);
+    controllers.get(searchKey)?.abort(Object.assign(new Error("Superseded by newer search"), { name: "AbortError", code: "ABORT_ERR" }));
+    const controller = new AbortController();
+    controllers.set(searchKey, controller);
+    const combinedSignal = req.signal ? AbortSignal.any([req.signal, controller.signal]) : controller.signal;
+    try {
+      return await searchProjectFilesAsync(root, q, limit, ctx.dir, { signal: combinedSignal });
+    } finally {
+      if (controllers.get(searchKey) === controller) {
+        controllers.delete(searchKey);
+      }
+    }
   }
   if (method === "GET" && sub === "diff") {
     try {
@@ -262,6 +295,8 @@ function nodeFileQuery(url: URL) {
 
 export async function serveNodeMedia(ctx: KernelContext, url: URL, range: string | undefined, res: ServerResponse) {
   try {
+    const { scope, nodePath } = nodeFileQuery(url);
+    if (scope === "user_root") await warmWslRootsForPaths([nodePath]);
     const opened = verifiedNodeMedia(ctx, url);
     return await streamOpenMedia(opened, range, res);
   } catch (error) { tagFileRouteError(error); }
@@ -280,6 +315,7 @@ export async function handleNodeFilesRoute(ctx: KernelContext, req: DomainReques
     if ((method !== "GET" && !(method === "HEAD" && action === "media")) || !["preview", "raw", "media"].includes(action)) throw httpError(404, "Not found");
     if (action === "media") return await serveNodeMedia(ctx, url, req.headers.range, res!);
     const { scope, nodePath } = nodeFileQuery(url);
+    if (scope === "user_root") await warmWslRootsForPaths([nodePath]);
     if (action === "preview") {
       const { preview, root, absPath } = readNodeFilePreview(ctx, scope, nodePath);
       if (isMediaStreamPath(absPath)) {

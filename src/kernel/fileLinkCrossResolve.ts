@@ -10,13 +10,11 @@ import { EventBus } from "./eventBus";
 import type { KernelContext } from "./modules/context";
 import { isManagedAttachmentPath } from "./filePreview";
 import { filesRoot } from "./projectFilesRoot";
-import { resolveLocalNodeFileCandidates, resolveNodeFileCandidates } from "./nodeFileLocator";
+import { isWslPathNegativelyCached, resolveLocalNodeFileCandidates, resolveNodeFileCandidates } from "./nodeFileLocator";
 
-export function resolveThreadFiles(ctx: KernelContext, projectId: string, req: ResolveFilesRequest & { allowCrossNode: false }): ResolveFilesResponse;
-export function resolveThreadFiles(ctx: KernelContext, projectId: string, req: ResolveFilesRequest): Promise<ResolveFilesResponse>;
-export function resolveThreadFiles(ctx: KernelContext, projectId: string, req: ResolveFilesRequest): ResolveFilesResponse | Promise<ResolveFilesResponse> {
+export function resolveThreadFiles(ctx: KernelContext, projectId: string, req: ResolveFilesRequest): Promise<ResolveFilesResponse> {
   const id = req.threadId ?? null;
-  const root = filesRoot(ctx, projectId, id);
+  const root = filesRoot(ctx, projectId, id, undefined, { allowNegativelyCachedRaw: true });
   const owner = { projectId, threadId: id ?? undefined };
   function withOriginals(response: ResolveFilesResponse) {
     if (!id) return response;
@@ -24,17 +22,24 @@ export function resolveThreadFiles(ctx: KernelContext, projectId: string, req: R
     for (const [i, item] of response.results.entries()) {
       const rel = parseFileReference(item.candidate)?.file;
       if (!rel || !isManagedAttachmentPath(rel)) continue;
-      originals ??= filesRoot(ctx, projectId, id, ".syn/attachments");
-      if (originals !== root && fs.existsSync(path.join(originals, rel))) {
+      originals ??= filesRoot(ctx, projectId, id, ".syn/attachments", { allowNegativelyCachedRaw: true });
+      if (
+        originals !== root &&
+        !isWslPathNegativelyCached(originals) &&
+        fs.existsSync(path.join(originals, rel))
+      ) {
         response.results[i] = resolveLocalNodeFileCandidates(ctx, originals, [item.candidate], owner).results[0];
         for (const match of response.results[i].matches) match.scope = "worktree";
       }
     }
     return response;
   }
-  return req.allowCrossNode === false
-    ? withOriginals(resolveLocalNodeFileCandidates(ctx, root, req.candidates, owner))
-    : resolveNodeFileCandidates(ctx, root, { ...req, allowCrossNode: true }, owner).then(withOriginals);
+  return resolveNodeFileCandidates(
+    ctx,
+    root,
+    { ...req, allowCrossNode: req.allowCrossNode !== false },
+    owner,
+  ).then(withOriginals);
 }
 
 const originStampedStores = new WeakSet<object>();

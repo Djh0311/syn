@@ -20,6 +20,7 @@ const quotaEntry = z.object({ provider: z.string().regex(/^[a-z][a-z0-9-]{0,60}$
   resetCards: z.object({ count: z.int().nonnegative(), until: z.iso.datetime().optional(), cards: z.array(z.object({ id: publicText.optional(), until: z.iso.datetime().optional() })) }).optional(),
   readAt: z.iso.datetime(), plan: publicText.optional(), windows: z.array(windowRow), models: z.array(publicText.refine(id => quotaModelId(id) === id)).optional(),
   authState: AccountAuthStateSchema.optional(), lastErrorCode: QuotaErrorCodeSchema.optional(), needsReauth: z.boolean().optional(),
+  expiredAuthEpoch: z.number().int().positive().optional(),
   lastAttemptAt: z.iso.datetime().optional(), lastError: publicText.optional() });
 const schema = z.object({ version: z.literal(1), revision: z.int().nonnegative(), updatedAt: z.iso.datetime().nullable(), entries: z.array(quotaEntry) });
 export type QuotaEntry = z.infer<typeof quotaEntry>;

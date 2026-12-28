@@ -1,4 +1,4 @@
-import { memo, useContext, useMemo, useRef, useState } from "react";
+import { createContext, memo, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import Markdown, { type Components, type Options, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -30,6 +30,7 @@ const rehypePlugins: Options["rehypePlugins"] = [rehypeExtractInlineImages];
 
 const urlTransform: UrlTransform = (url, key, node) => {
   if (key === "src" && /^https?:/i.test(url)) return "";
+  if (key === "href" && url.startsWith("syn-kb://")) return url;
   if (key === "href" && node.properties["data-file-path"] && isFileCandidate(url, { allowParensAndComma: true })) return url;
   if (key === "href" && isHtmlPreviewPath(url)) return url;
   if (key === "src" && node.properties["data-file-path"] && isFileCandidate(url, { allowParensAndComma: true })) return "";
@@ -37,6 +38,83 @@ const urlTransform: UrlTransform = (url, key, node) => {
   if (key === "href" && /^https?:/i.test(url)) return url;
   return /^[^:/\\]+(?:\/[^:/\\]+)*$/.test(url) ? url : "";
 };
+
+function normalizeWikiLinks(text: string): string {
+  if (!text.includes("[[")) return text;
+  const parts = text.split(/(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)/g);
+  return parts
+    .map((part, idx) => {
+      if (idx % 2 === 1) return part;
+      return part.replace(/\[\[([^\]|\r\n#]+?)(?:#[^\]|\r\n]+)?(?:\|([^\]\r\n]+?))?\]\]/g, (_m, targetRaw: string, aliasRaw?: string) => {
+        const target = targetRaw.trim();
+        if (!target) return _m;
+        const label = (aliasRaw ?? target).trim();
+        return `[${label}](syn-kb://${encodeURIComponent(target)})`;
+      });
+    })
+    .join("");
+}
+
+const WikiLinkContext = createContext<((target: string) => void) | undefined>(undefined);
+
+function resolveWikiKbPath(rawTarget: string, kbPaths?: readonly string[], currentKbDocPath?: string): string {
+  const clean = rawTarget
+    .replaceAll("\\", "/")
+    .replace(/^\/+/, "")
+    .replace(/^01-精华层\//, "")
+    .trim();
+  const withExt = /\.[a-z0-9]{1,8}$/i.test(clean) ? clean : `${clean}.md`;
+  if (kbPaths?.length) {
+    const exact = kbPaths.find((p) => p === clean || p === withExt);
+    if (exact) return exact;
+    if (currentKbDocPath?.includes("/")) {
+      const dir = currentKbDocPath.slice(0, currentKbDocPath.lastIndexOf("/"));
+      const rel = kbPaths.find((p) => p === `${dir}/${clean}` || p === `${dir}/${withExt}`);
+      if (rel) return rel;
+    }
+    const lowerClean = clean.toLowerCase();
+    const lowerWithExt = withExt.toLowerCase();
+    const suffix = kbPaths.find(
+      (p) =>
+        p.toLowerCase() === lowerClean ||
+        p.toLowerCase() === lowerWithExt ||
+        p.toLowerCase().endsWith(`/${lowerWithExt}`) ||
+        p.toLowerCase().endsWith(`/${lowerClean}`),
+    );
+    if (suffix) return suffix;
+  }
+  return withExt;
+}
+
+function WikiKbLink({ href, children }: { href: string; children: ReactNode }) {
+  const onOpenWikiLink = useContext(WikiLinkContext);
+  const { onOpenKbDoc, kbPaths, kbDocPath } = useContext(MessageContext);
+  let decoded = href.slice("syn-kb://".length);
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch (err) {
+    console.warn("[MarkdownBody] decodeURIComponent fallback:", err);
+  }
+  const resolved = resolveWikiKbPath(decoded, kbPaths, kbDocPath);
+  if (!onOpenWikiLink && !onOpenKbDoc) {
+    return <span className="font-medium text-primary/85">{children}</span>;
+  }
+  return (
+    <button
+      type="button"
+      data-testid="kb-wiki-link"
+      data-kb-wikilink={resolved}
+      title={`打开知识库文档：${resolved}`}
+      onClick={() => {
+        if (onOpenWikiLink) onOpenWikiLink(decoded);
+        else onOpenKbDoc?.(resolved);
+      }}
+      className="inline cursor-pointer rounded bg-primary/8 px-1 py-px font-medium text-primary underline decoration-primary/50 underline-offset-2 transition-colors hover:bg-primary/15 hover:text-primary/85"
+    >
+      {children}
+    </button>
+  );
+}
 
 const fastPlainPlugins: Options["remarkPlugins"] = [[remarkFileLinks, { scan: false }]];
 const gfmOnlyPlugins: Options["remarkPlugins"] = [remarkGfm];
@@ -276,6 +354,8 @@ const components: Components = {
       />
     ) : typeof node?.properties?.["data-file-path"] === "string" ? (
       <FileLink path={node.properties["data-file-path"]}>{children}</FileLink>
+    ) : href && href.startsWith("syn-kb://") ? (
+      <WikiKbLink href={href}>{children}</WikiKbLink>
     ) : href && isHtmlPreviewPath(href) ? (
       <HtmlHrefLink href={href}>{children}</HtmlHrefLink>
     ) : href && /^https?:\/\//i.test(href) ? (
@@ -310,8 +390,8 @@ function pickPlainPlugins(text: string): Options["remarkPlugins"] | undefined {
 }
 
 const MarkdownBody = memo(function MarkdownBody({
-  text, nodeId, projectId, threadId, messageId, isStreaming = false, kbDocPath, kbPaths, onOpenKbDoc,
-}: { text: string } & RichTextContext) {
+  text, nodeId, projectId, threadId, messageId, isStreaming = false, kbDocPath, kbPaths, onOpenKbDoc, onOpenWikiLink,
+}: { text: string; onOpenWikiLink?: (target: string) => void } & RichTextContext) {
   const [image, setImage] = useState<string>();
   const markdownRootRef = useRef<HTMLDivElement>(null);
   const streamingMermaidSource = useMemo(() => unclosedMermaidSource(text, isStreaming), [text, isStreaming]);
@@ -319,9 +399,13 @@ const MarkdownBody = memo(function MarkdownBody({
     () => ({ nodeId, projectId, threadId, messageId, isStreaming, kbDocPath, kbPaths, onOpenKbDoc, setImage, streamingMermaidSource }),
     [nodeId, projectId, threadId, messageId, isStreaming, kbDocPath, kbPaths, onOpenKbDoc, streamingMermaidSource],
   );
+  const enableWikiLinks = Boolean(onOpenWikiLink || onOpenKbDoc);
   const markdownText = useMemo(
-    () => normalizeMarkdownFileLinks(stabilizeStreamingMarkdown(text, isStreaming)),
-    [text, isStreaming],
+    () => {
+      const base = normalizeMarkdownFileLinks(stabilizeStreamingMarkdown(text, isStreaming));
+      return enableWikiLinks ? normalizeWikiLinks(base) : base;
+    },
+    [text, isStreaming, enableWikiLinks],
   );
   const galleryImages = useMemo<GalleryImage[]>(() => {
     if (!image) return [];
@@ -354,6 +438,7 @@ const MarkdownBody = memo(function MarkdownBody({
         ? gfmOnlyPlugins
         : undefined;
   return (
+    <WikiLinkContext.Provider value={onOpenWikiLink}>
     <MessageContext.Provider value={context}>
       <div ref={markdownRootRef} className="markdown min-w-0 max-w-full">
         {image && (
@@ -384,6 +469,7 @@ const MarkdownBody = memo(function MarkdownBody({
         )}
       </div>
     </MessageContext.Provider>
+    </WikiLinkContext.Provider>
   );
 });
 

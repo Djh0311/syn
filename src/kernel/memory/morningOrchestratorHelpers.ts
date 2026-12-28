@@ -20,11 +20,19 @@ import type { MarkdownStore } from "./markdownStore";
 import { findArtifactDecisionReceipt, hasConflictingArtifactDecisionReceipt } from "./artifactDecisionReceipts";
 import { compareArtifactVersions, isExplicitReproposal, parseMorningDecisionsLedgerRaw, parseMorningDeferredLedgerRaw } from "./decisionHelpers";
 import { computeStableLedgerId, parseOverviewAwaitingEntries } from "./overviewDecisions";
-import { radarMounts } from "./markdownStorePaths";
+import {
+  extractAnchoredAssistantReply,
+  foldStaleInventoryWithReskin,
+  gatherRadarAndClipsWindowed,
+  gatherWindowedOpsAndRenewals,
+  stripDecisionDateSuffix,
+  type AssistantReplyAnchor,
+  type PendingStreakItem,
+} from "./morningWindowHelpers";
 import { hasDirectUserTurnInItems, readRemoteRoomsFromClient, type ActiveBusinessProject, type ProvisionedProjectAssistant, type FleetClientLike } from "./projectAssistantFleet";
 import type { RenewalStore } from "./renewals";
 
-export const MORNING_ORCHESTRATE_CRON = "50 7 * * *";
+export const MORNING_ORCHESTRATE_CRON = "0 8 * * *";
 export const MORNING_ORCHESTRATE_TIMEZONE = "Asia/Shanghai";
 export const MORNING_EDITOR_ENTRY_ID = "codex";
 export const MORNING_EDITOR_MODEL_ID = "gpt-6.3-astra[high]";
@@ -153,9 +161,14 @@ export function readFinalizedMorningBriefing(store: Pick<MarkdownStore, "readOpt
 /** Format a finalized morning report and companion into a concise Feishu digest string (0 model calls). */
 export function formatFeishuMorningDigestText(day: string, markdown: string, companion: MorningCompanion | null): string {
   const lines = markdown.split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.trim().length > 0).slice(0, 28);
+  const activeDecisions = (companion?.featuredDecisions ?? []).filter((d) => !d.staleArchived);
   const decisionCount = companion?.featuredDecisions.length ?? 0;
   const header = `【Syn 每日晨报 · ${day}】${decisionCount > 0 ? `（含 ${decisionCount} 项待定）` : ""}`;
-  return [header, ...lines].join("\n").slice(0, 3500);
+  const topCards = activeDecisions.slice(0, 5).map(
+    (d, idx) => `${idx + 1}. ${d.locator?.projectName ? `[${d.locator.projectName}] ` : ""}${d.title}`,
+  );
+  const cardBlock = topCards.length > 0 ? ["【待拍板卡片】", ...topCards] : [];
+  return [header, ...cardBlock, ...lines].join("\n").slice(0, 3500);
 }
 
 /** Build a concise Feishu morning digest directly from the finalized KB report with 0 model calls. */
@@ -168,64 +181,21 @@ export function buildFeishuMorningDigestFromFinalized(
   return { ok: true, day, relPath: finalized.relPath, text: formatFeishuMorningDigestText(day, finalized.markdown, finalized.companion), modelCalls: 0 };
 }
 
-export interface AssistantReplyAnchor {
-  afterItemId?: string | null;
-  priorItemIds?: ReadonlySet<string>;
-  promptText?: string;
-}
+export type { AssistantReplyAnchor };
 
-/** Extract the latest non-empty assistant reply; when `anchor` is given, strictly ignore pre-turn items. */
+/** Extract the non-empty assistant reply anchored to the current prompt turn (never overwritten by later turns). */
 export function extractLatestAssistantReply(
   items: readonly TranscriptItem[],
   anchor?: AssistantReplyAnchor,
 ): string {
-  let startIndex = 0;
-  if (anchor) {
-    let anchored = false;
-    if (anchor.priorItemIds && anchor.priorItemIds.size > 0) {
-      for (let i = items.length - 1; i >= 0; i--) {
-        if (anchor.priorItemIds.has(items[i]!.itemId)) {
-          startIndex = Math.max(startIndex, i + 1);
-          anchored = true;
-          break;
-        }
-      }
-    }
-    if (anchor.afterItemId) {
-      for (let i = items.length - 1; i >= 0; i--) {
-        if (items[i]!.itemId === anchor.afterItemId) {
-          startIndex = Math.max(startIndex, i + 1);
-          anchored = true;
-          break;
-        }
-      }
-    }
-    const needle = anchor.promptText?.trim();
-    if (needle) {
-      for (let i = items.length - 1; i >= startIndex; i--) {
-        const item = items[i]!;
-        if (item.type === "user" && typeof item.text === "string" && item.text.trim() === needle) {
-          startIndex = Math.max(startIndex, i + 1);
-          anchored = true;
-          break;
-        }
-      }
-    }
-    if (!anchored) return "";
-  }
-  for (let i = items.length - 1; i >= startIndex; i--) {
-    const item = items[i]!;
-    if (item.type === "assistant" && typeof item.text === "string" && item.text.trim() && !item.text.startsWith("[子代理完工回传]")) {
-      return item.text.trim();
-    }
-  }
-  return "";
+  return extractAnchoredAssistantReply(items, anchor);
 }
 
 export function collectLongUserMessages(
   threads: readonly ThreadRecord[],
   readItems: (threadId: string) => TranscriptItem[],
   cutoffMs: number,
+  untilMs?: number,
 ): ProjectBriefCheckpoint["longUserMessages"] {
   const out: ProjectBriefCheckpoint["longUserMessages"] = [];
   for (const thread of threads) {
@@ -240,6 +210,8 @@ export function collectLongUserMessages(
     }
     for (let i = 0; i < items.length; i++) {
       const item = items[i]!;
+      const itemTs = Date.parse(item.createdAt);
+      if (Number.isFinite(itemTs) && (itemTs < cutoffMs || (untilMs !== undefined && itemTs >= untilMs))) continue;
       if (
         isHumanDirectTranscriptItem(item, {
           thread,
@@ -262,6 +234,7 @@ export async function collectRemoteProjectBriefInputs(params: {
   botId: string;
   threads: readonly ThreadRecord[];
   cutoffMs: number;
+  untilMs?: number;
   getThreadDetail: (threadId: string) => Promise<{ items: TranscriptItem[] }>;
 }): Promise<{ projectThreads: ThreadRecord[]; longUserMessages: ProjectBriefCheckpoint["longUserMessages"] }> {
   const candidates = params.threads
@@ -288,12 +261,13 @@ export async function collectRemoteProjectBriefInputs(params: {
     const isBriefing = t.originKind === "schedule" || tBot === params.botId;
     if (!isBriefing) return true;
     const items = itemsByThread.get(t.threadId);
-    return items ? hasDirectUserTurnInItems(items, params.cutoffMs) : false;
+    return items ? hasDirectUserTurnInItems(items, params.cutoffMs, params.untilMs) : false;
   });
   const longUserMessages = collectLongUserMessages(
     projectThreads,
     (tid) => itemsByThread.get(tid) ?? [],
     params.cutoffMs,
+    params.untilMs,
   );
   return { projectThreads, longUserMessages };
 }
@@ -387,7 +361,7 @@ export interface RemoteNodeRoomAndThreadSource {
   nodeId: string;
   machineLabel: string;
   client: FleetClientLike;
-  snapshot: Pick<KernelSnapshot, "projects" | "threads">;
+  snapshot: Pick<KernelSnapshot, "projects" | "threads"> & Partial<Pick<KernelSnapshot, "bots" | "schedules">>;
   activeProjectIds: ReadonlySet<string>;
 }
 
@@ -395,6 +369,7 @@ function collectRecentRoomsSummary(
   rooms: readonly DiscussionRoom[],
   cutoffMs: number,
   machineLabel?: string,
+  untilMs?: number,
 ) {
   const out: Array<{
     roomId: string;
@@ -405,7 +380,10 @@ function collectRecentRoomsSummary(
   for (const room of rooms) {
     if (Date.parse(room.updatedAt) < cutoffMs) continue;
     const recent = room.messages
-      .filter((m) => Date.parse(m.createdAt) >= cutoffMs)
+      .filter((m) => {
+        const ms = Date.parse(m.createdAt);
+        return Number.isFinite(ms) && ms >= cutoffMs && (untilMs === undefined || ms < untilMs);
+      })
       .slice(-8)
       .map((m) => ({ kind: m.kind, content: m.content.slice(0, 600), createdAt: m.createdAt }));
     if (recent.length > 0) {
@@ -421,13 +399,14 @@ export function filterOrphanThreads(
   projects: readonly ProjectRecord[],
   activeProjectIds: ReadonlySet<string>,
   cutoffMs: number,
+  untilMs?: number,
 ): ThreadRecord[] {
   const projectsById = new Map(projects.map((p) => [p.projectId, p]));
   return threads.filter((thread) => {
     if (thread.archived) return false;
     if (thread.originKind === "bot" || thread.originKind === "schedule" || thread.originKind === "room") return false;
     const ts = Math.max(Date.parse(thread.lastActivityAt) || 0, Date.parse(thread.updatedAt) || 0);
-    if (ts < cutoffMs) return false;
+    if (ts < cutoffMs || (untilMs !== undefined && ts >= untilMs)) return false;
     const proj = projectsById.get(thread.projectId);
     if (isProjectRecordArchived(proj)) return false;
     if (proj && !proj.isSystem && activeProjectIds.has(thread.projectId)) return false;
@@ -437,7 +416,7 @@ export function filterOrphanThreads(
 
 export async function gatherRoomsAndOrphanThreadsWithRemotes(params: {
   dir: string; bus: EventBus; db: Pick<IndexDb, "projects" | "threads">; store: Pick<TranscriptStore, "read">;
-  localActiveProjectIds: ReadonlySet<string>; remoteNodes: readonly RemoteNodeRoomAndThreadSource[]; cutoffMs: number;
+  localActiveProjectIds: ReadonlySet<string>; remoteNodes: readonly RemoteNodeRoomAndThreadSource[]; cutoffMs: number; untilMs?: number;
 }) {
   const roomsSummary: ReturnType<typeof collectRecentRoomsSummary> = [];
   try {
@@ -448,11 +427,11 @@ export async function gatherRoomsAndOrphanThreadsWithRemotes(params: {
       try { localRooms.push(svc.getRoom(summary.roomId)); }
       catch (err) { console.warn("[morningOrchestrator] read room failed:", summary.roomId, err); }
     }
-    roomsSummary.push(...collectRecentRoomsSummary(localRooms, params.cutoffMs));
+    roomsSummary.push(...collectRecentRoomsSummary(localRooms, params.cutoffMs, undefined, params.untilMs));
   } catch (err) { console.warn("[morningOrchestrator] list rooms failed:", err); }
 
   const orphanThreads: Array<{ threadId: string; title: string; projectId: string; archived: boolean; updatedAt: string; lastUserQuote: string }> = [];
-  for (const thread of filterOrphanThreads(params.db.threads(), params.db.projects(), params.localActiveProjectIds, params.cutoffMs)) {
+  for (const thread of filterOrphanThreads(params.db.threads(), params.db.projects(), params.localActiveProjectIds, params.cutoffMs, params.untilMs)) {
     let lastUserQuote = "";
     try {
       const items = params.store.read(thread.threadId);
@@ -468,8 +447,8 @@ export async function gatherRoomsAndOrphanThreadsWithRemotes(params: {
   }
 
   for (const remote of params.remoteNodes) {
-    roomsSummary.push(...collectRecentRoomsSummary(await readRemoteRoomsFromClient(remote.client), params.cutoffMs, remote.machineLabel));
-    const remoteOrphans = filterOrphanThreads(remote.snapshot.threads, remote.snapshot.projects, remote.activeProjectIds, params.cutoffMs).slice(0, 12);
+    roomsSummary.push(...collectRecentRoomsSummary(await readRemoteRoomsFromClient(remote.client), params.cutoffMs, remote.machineLabel, params.untilMs));
+    const remoteOrphans = filterOrphanThreads(remote.snapshot.threads, remote.snapshot.projects, remote.activeProjectIds, params.cutoffMs, params.untilMs).slice(0, 12);
     await Promise.all(
       remoteOrphans.map(async (thread) => {
         let lastUserQuote = "";
@@ -489,26 +468,8 @@ export async function gatherRoomsAndOrphanThreadsWithRemotes(params: {
   return { roomsSummary, orphanThreads: orphanThreads.slice(0, 25) };
 }
 
-export function gatherRadarAndClipsFromKb(store: MarkdownStore) {
-  const radarLines: string[] = [], clipLines: string[] = [];
-  let hasRadarDoc = false;
-  try {
-    const shelves = store.listShelves((p) => p.includes("情报雷达") || p.startsWith("02-Topics/") || p.includes("剪藏") || p === "我的想法.md" || p === "教训.md", true);
-    for (const shelf of shelves) {
-      for (const doc of shelf.docs.slice(0, 12)) {
-        try {
-          const content = store.readOptional(doc.relPath) ?? "";
-          if (!content.trim()) continue;
-          const excerpt = content.trim().slice(0, 800);
-          if (doc.relPath.includes("情报雷达")) { hasRadarDoc = true; radarLines.push(`### ${doc.relPath}\n${excerpt}`); }
-          else clipLines.push(`### ${doc.relPath}\n${excerpt}`);
-        } catch (err) { console.warn("[morningOrchestrator] read KB doc skipped:", doc.relPath, err); }
-      }
-    }
-  } catch (err) { console.warn("[morningOrchestrator] scan KB radar/clips failed:", err); }
-  const missingMountSources: MorningMissingSource[] = (store.getMissingReadOnlyMounts?.() ?? []).map((m) => ({ sourceKind: "radar", label: m.shelf, reason: m.reason }));
-  const mounts = radarMounts(store.kbDir);
-  return { radarSummary: radarLines.join("\n\n"), clipsSummary: clipLines.join("\n\n"), radarMissing: !hasRadarDoc && mounts.length > 0 && missingMountSources.length === 0, missingMountSources };
+export function gatherRadarAndClipsFromKb(store: MarkdownStore, opts?: { day?: string; nowMs?: number }) {
+  return gatherRadarAndClipsWindowed(store, opts);
 }
 
 export function gatherOpsAndRenewalAnomalies(
@@ -516,44 +477,7 @@ export function gatherOpsAndRenewalAnomalies(
   nowMs: number,
   snoozedSet: ReadonlySet<string>,
 ) {
-  const renewalAlerts: string[] = [];
-  try {
-    const renewals = ctx.renewals?.list?.(new Date(nowMs));
-    if (renewals) {
-      for (const r of [...renewals.redAlerts, ...renewals.yellowWindow].slice(0, 12)) {
-        if (snoozedSet.has(`renewal:${r.id}`) || snoozedSet.has(r.id)) continue;
-        renewalAlerts.push(`[${r.alertLevel}] ${r.name}（${r.category}）：到期=${r.nextDueDate}，原因=${r.alertReason ?? "临近/异常"}`);
-      }
-      for (const a of (renewals.anomalies ?? []).slice(0, 6)) {
-        const msg = (a.anomalies ?? []).map((x: { message: string }) => x.message).join("；");
-        renewalAlerts.push(`[账本异常:${a.name}] ${msg}`);
-      }
-    }
-  } catch (err) {
-    console.warn("[morningOrchestrator] read renewals failed:", err);
-  }
-
-  const activeAlerts: string[] = [];
-  try {
-    for (const alert of new AlertStateStore(ctx.dir).list(nowMs)) {
-      if (alert.status === "active" && !snoozedSet.has(alert.id)) {
-        activeAlerts.push(`[${alert.severity}/${alert.source}] ${alert.title}：${alert.summary}`);
-      }
-    }
-  } catch (err) {
-    console.warn("[morningOrchestrator] read AlertStateStore failed:", err);
-  }
-
-  const unresolvedNotifications: string[] = [];
-  try {
-    for (const n of ctx.db.notifications().filter((x) => !x.resolved && x.level !== "info" && !x.dedupKey?.startsWith("schedule-err:")).slice(0, 12)) {
-      if (snoozedSet.has(n.notificationId) || (n.dedupKey && snoozedSet.has(n.dedupKey))) continue;
-      unresolvedNotifications.push(`[${n.level}] ${n.title}：${n.message}`);
-    }
-  } catch (err) {
-    console.warn("[morningOrchestrator] read notifications failed:", err);
-  }
-  return { renewalAlerts, activeAlerts, unresolvedNotifications };
+  return gatherWindowedOpsAndRenewals(ctx, nowMs, snoozedSet);
 }
 
 export function readAnsweredAndSnoozedSets(
@@ -699,6 +623,7 @@ export function buildMorningEditorPrompt(input: {
   missingSources: MorningMissingSource[];
   roomsSummary: Awaited<ReturnType<typeof gatherRoomsAndOrphanThreadsWithRemotes>>["roomsSummary"];
   orphanThreads: Awaited<ReturnType<typeof gatherRoomsAndOrphanThreadsWithRemotes>>["orphanThreads"];
+  botAndScheduleSummaries?: readonly string[];
   radarSummary: string;
   clipsSummary: string;
   opsAnomalies: ReturnType<typeof gatherOpsAndRenewalAnomalies>;
@@ -709,6 +634,7 @@ export function buildMorningEditorPrompt(input: {
   snoozedIds: ReadonlySet<string>;
   answeredArtifactVersions?: ReadonlyMap<string, string>;
   overviewPendingText: string;
+  pendingDecisionStreaks?: readonly PendingStreakItem[];
 }): string {
   const briefBlocks = input.briefs.map(
     (b) => `### 项目：${b.projectName}（nodeId=${b.nodeId} / machine=${b.machineLabel} / projectId=${b.projectId} / threadId=${b.threadId} / status=${b.status} / coveredUntil=${b.coveredUntil}）\n${b.briefMarkdown}`,
@@ -739,7 +665,10 @@ export function buildMorningEditorPrompt(input: {
     .filter(([k]) => !k.includes("::"))
     .map(([k, v]) => `${k}@${v}`);
   const recentRaw = input.recentActivityText?.trim() ?? "";
-  const recentExcerpt = recentRaw.length > 4000 ? `${recentRaw.slice(0, 2000)}\n...\n${recentRaw.slice(-2000)}` : recentRaw;
+  const recentExcerpt = recentRaw.length > 3000 ? recentRaw.slice(0, 3000) : recentRaw;
+  const streakLines = (input.pendingDecisionStreaks ?? [])
+    .filter((s) => s.streak >= 1)
+    .map((s) => `- decisionId=${s.id} | 项目=${s.projectName} | 已连续未决=${s.streak}天 | title=${s.title}`);
   return [
     `你是独立晨报主编（GPT-6.3 Astra），脱离电脑总控直接编撰 ${input.day} 每日晨报定稿。`,
     "",
@@ -750,8 +679,9 @@ export function buildMorningEditorPrompt(input: {
     "## 二、缺失来源清单（必须透明呈现，禁止隐瞒或脑补）",
     missingBlocks.length ? missingBlocks.join("\n") : "（无缺源）",
     "",
-    "## 三、独立讨论组与无项目归属对话",
+    "## 三、独立讨论组、独立业务机器人与无项目归属对话",
     roomBlocks.length ? roomBlocks.join("\n") : "（近期无独立讨论组新动态）",
+    input.botAndScheduleSummaries?.length ? "### 独立业务机器人与定时任务完结结论摘要\n" + input.botAndScheduleSummaries.join("\n") : "",
     orphanBlocks.length ? orphanBlocks.join("\n") : "（近期无无归属独立对话）",
     "",
     "## 四、07:30 情报雷达、个人典藏/随手记/剪藏、重复毛病与运维异常",
@@ -765,7 +695,7 @@ export function buildMorningEditorPrompt(input: {
     input.sharedFactAlerts?.length
       ? `### 公共设施变更未同步提醒（须在晨报清晰提示 1 句“需同步更新”，防下游项目沿用旧写法）\n${input.sharedFactAlerts.join("\n")}`
       : "",
-    recentExcerpt ? `### 《最近动态.md》近期变动（供顺带汇总“按最新想法改过哪几处，可一句话撤回”）\n${recentExcerpt}` : "",
+    recentExcerpt ? `### 《最近动态.md》近期变动（仅近期头部，供顺带汇总“按最新想法改过哪几处，可一句话撤回”）\n${recentExcerpt}` : "",
     "",
     "## 五、截稿前最新状态核对（硬约束）",
     `- 已答复/已决定的 decisionId（禁止直接重选旧 decisionId；仅当新硬证据推翻当时理由且影响大时，才可新建 \`reopen-...\` 新 decisionId 发起重提）：${hardAnsweredIds.join(", ") || "无"}`,
@@ -773,9 +703,13 @@ export function buildMorningEditorPrompt(input: {
       ? `- 已验收的特定版本成品（同版本或旧版本禁止重选；若今日产出更高版本成品如 v3 可正常选入验收）：${versionedArtifacts.join(", ")}`
       : "",
     `- 截稿时处于暂闭期（snoozed）或已确认的条目（禁止再选入 featuredDecisions）：${visibleSnoozedIds.join(", ") || "无"}`,
+    streakLines.length
+      ? `- 近 3 日仍未决定的既有卡片（若仍需保留，**必须强制复用原 decisionId**，严禁追加 \`-YYYYMMDD\`/\`_YYYY-MM-DD\` 换马甲新建 ID；其中 \`已连续未决 >= 2天\` 的未变动旧卡**禁止在正文重复铺写或重提**）：\n${streakLines.join("\n")}`
+      : "",
     input.overviewPendingText ? `- 《总览.md》现存待定片段：\n${input.overviewPendingText.slice(0, 6000)}` : "",
     "",
     "## 六、编撰范式与双形态输出格式要求",
+    "0. **采信优先级（硬规则，冲突时严格按此顺序仲裁）**：**本次一手项目助手简报 > 近 24h 会话/窗口实态 > 旧精华层**（《总览.md》《最近动态.md》《项目卡-*.md》等可能因第二大脑 07:35 精华层沉淀延迟或尚未落盘而滞后，严禁用旧精华层否定本次一手简报与窗口实态）。",
     "1. **精炼三段正文与社交棋汇报范式**：Markdown 正文严格限定且仅使用 3 个二级标题：`## 今日真需出面`、`## 昨日实质推进`、`## 关注与背景`。严禁逐字或逐段复述 `featuredDecisions` / `highlights` 卡片正文（卡片已写清的事项正文仅做一句话导览或补充脉络），严禁新增第 4 个 `## 定时任务风险` 等额外二级分区（定时任务风险统一并入 `## 今日真需出面`）。先核用户最新原话与实际交付，优先呈现需要决定、成品验收和真实授权的事项；项目简报只取有价值的变化、证据、阻塞、下一步、需要决定及经验。",
     "2. **待决不限数量，宁缺毋滥，没事不凑数**：相似但独立的事项、方案与成品版本分别保留，讲清关联与差异；禁止按相似度或相近文案合并、删除。只有用户明确一并决定的范围才填 `coveredSubQuestionIds` 与 `scopeNote`，`locator` 准确指向各自来源。",
     "   每个候选先问：本人今天不回应，哪件真实工作就不能安全继续？只交当前确实卡住的取舍、验收、本人才能做的实操核验或授权。排期池、归档备忘、待补资料和助手可查的状态不出题。不为每件库存或历史样品另问效果，不凭空要求选代表作。",
@@ -880,11 +814,17 @@ function isDecisionSuppressed(
   }
   if (decision.locator.projectId && snoozedIds.has(`project:${decision.locator.projectId}`)) return true;
 
+  const baseId = stripDecisionDateSuffix(decision.decisionId);
+  const hasBaseIn = (set: ReadonlySet<string>) =>
+    Boolean(baseId && baseId !== decision.decisionId.toLowerCase() && [...set].some((k) => stripDecisionDateSuffix(k) === baseId));
+  if (hasBaseIn(snoozedIds)) return true;
+
   const cardVer = decision.locator.artifactVersion?.trim();
   if (!artifactReceiptConflict && answeredIds.has(decision.decisionId) && !isNewerThanReceiptVersion(cardVer, answeredArtifactVersions?.get(decision.decisionId))) {
     return true;
   }
   if (isExplicitReproposal(decision)) return false;
+  if (!artifactReceiptConflict && !cardVer && hasBaseIn(answeredIds)) return true;
 
   for (const key of directKeys) {
     if (artifactReceiptConflict || key === decision.decisionId || !answeredIds.has(key)) continue;
@@ -1140,58 +1080,81 @@ export function readRecentFinalizedCompanions(store: Pick<MarkdownStore, "readOp
   return out;
 }
 
-const itemVersionSignature = (item: { versionTag?: string; locator?: { artifactVersion?: string; artifactSha256?: string } }): string =>
-  [item.versionTag?.trim() ?? "", item.locator?.artifactVersion?.trim() ?? "", item.locator?.artifactSha256?.trim() ?? ""].join("|");
-const extractItemUpdatedMs = (item: { updatedAt?: string; locator?: { artifactMtimeMs?: number } }): number | null => {
-  const parsed = item.updatedAt ? Date.parse(item.updatedAt) : Number.NaN;
-  if (Number.isFinite(parsed)) return parsed;
-  const mtime = item.locator?.artifactMtimeMs;
-  return typeof mtime === "number" && Number.isFinite(mtime) && mtime > 0 ? mtime : null;
-};
 export function foldStaleMorningInventory(
   companion: MorningCompanion,
   opts: { day: string; staleDays?: number; dataDir?: string; previousCompanions?: readonly MorningCompanion[] },
 ): MorningCompanion {
-  const staleDays = resolveStaleInventoryDays(opts.staleDays, opts.dataDir);
-  const refMs = Date.parse(`${opts.day}T08:00:00+08:00`);
-  if (!Number.isFinite(refMs)) return companion;
-  const thresholdMs = staleDays * 86_400_000;
-  const sortedPrev = [...(opts.previousCompanions ?? [])].filter((c) => c.date < opts.day).sort((a, b) => b.date.localeCompare(a.date));
-  type PriorTrack = { latestSig: string; earliestSameSigMs: number | null; earliestUpdatedMs: number | null; sealed: boolean };
-  const buildTrack = (pick: (c: MorningCompanion) => Array<{ key: string; sig: string; updatedMs: number | null }>) => {
-    const map = new Map<string, PriorTrack>();
-    for (const prev of sortedPrev) {
-      const dayMs = Date.parse(`${prev.date}T08:00:00+08:00`);
-      const seenAtMs = Number.isFinite(dayMs) ? dayMs : Date.parse(prev.finalizedAt);
-      for (const e of pick(prev)) {
-        const cur = map.get(e.key);
-        if (!cur) map.set(e.key, { latestSig: e.sig, earliestSameSigMs: Number.isFinite(seenAtMs) ? seenAtMs : null, earliestUpdatedMs: e.updatedMs, sealed: false });
-        else if (!cur.sealed) {
-          if (cur.latestSig !== e.sig) cur.sealed = true;
-          else {
-            if (Number.isFinite(seenAtMs) && (cur.earliestSameSigMs === null || seenAtMs < cur.earliestSameSigMs)) cur.earliestSameSigMs = seenAtMs;
-            if (e.updatedMs !== null && (cur.earliestUpdatedMs === null || e.updatedMs < cur.earliestUpdatedMs)) cur.earliestUpdatedMs = e.updatedMs;
-          }
-        }
+  return foldStaleInventoryWithReskin(
+    companion,
+    opts.day,
+    resolveStaleInventoryDays(opts.staleDays, opts.dataDir),
+    opts.previousCompanions ?? [],
+  );
+}
+
+const RESOLVED_ISSUE_RE = /\[x\]|已解决|已关闭|已根治|已结案|已处理|已归档|\b(?:resolved|closed|done)\b/i;
+const RESOLVED_SECTION_RE = /^#{2,3}\s+.*(?:已解决|已关闭|历史归档|已结案)/;
+
+function parseRecurringCount(text: string, isTableRow: boolean): number | null {
+  const m = /第?\s*(\d+)\s*次/.exec(text) ?? /(?:次数|频次|累计|重复|count)\s*[:：=]?\s*(\d+)/i.exec(text);
+  if (m) return Number(m[1]);
+  if (isTableRow) {
+    for (const cell of text.split("|").map((c) => c.trim())) {
+      if (/^\d{1,3}$/.test(cell)) return Number(cell);
+    }
+  }
+  return null;
+}
+
+/** Extract unresolved recurring issues with count >= 2 from KB `工具/重复毛病台账.md` (if present). */
+export function extractRecurringIssuesFromKb(store: Pick<MarkdownStore, "readOptional">): string[] {
+  const raw = store.readOptional("工具/重复毛病台账.md");
+  if (!raw || !raw.trim()) return [];
+  const results: string[] = [];
+  let inResolvedSection = false;
+  let pendingHeading = "";
+  let pendingBody: string[] = [];
+  let pendingMatched = false;
+  const flushHeading = () => {
+    if (pendingHeading && !pendingMatched) {
+      const combined = [pendingHeading, ...pendingBody].join("；");
+      if (!RESOLVED_ISSUE_RE.test(combined)) {
+        const count = parseRecurringCount(combined, false);
+        if (count !== null && count >= 2) results.push(`- ${combined.slice(0, 360)}`);
       }
     }
-    return map;
+    pendingHeading = "";
+    pendingBody = [];
+    pendingMatched = false;
   };
-  const prevDecisions = buildTrack((c) => c.featuredDecisions.map((d) => ({ key: d.decisionId, sig: itemVersionSignature(d), updatedMs: extractItemUpdatedMs(d) })));
-  const prevHighlights = buildTrack((c) => c.highlights.map((h) => ({ key: h.id, sig: itemVersionSignature(h), updatedMs: extractItemUpdatedMs(h) })));
-  const evaluate = <T extends { updatedAt?: string; versionTag?: string; staleArchived?: boolean; locator?: { artifactVersion?: string; artifactSha256?: string; artifactMtimeMs?: number } }>(
-    item: T, key: string, priorMap: Map<string, PriorTrack>,
-  ): T => {
-    const sig = itemVersionSignature(item);
-    const prior = priorMap.get(key);
-    if (prior && sig !== prior.latestSig && (sig !== "||" || prior.latestSig !== "||")) return { ...item, staleArchived: false };
-    if (item.staleArchived === true) return item;
-    const itemMs = extractItemUpdatedMs(item) ?? (prior && prior.latestSig === sig ? (prior.earliestUpdatedMs ?? prior.earliestSameSigMs) : null);
-    return { ...item, staleArchived: itemMs !== null && refMs - itemMs >= thresholdMs };
-  };
-  return {
-    ...companion,
-    featuredDecisions: companion.featuredDecisions.map((d) => evaluate(d, d.decisionId, prevDecisions)),
-    highlights: companion.highlights.map((h) => evaluate(h, h.id, prevHighlights)),
-  };
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^#{2,3}\s+/.test(line)) {
+      flushHeading();
+      if (RESOLVED_SECTION_RE.test(line)) { inResolvedSection = true; continue; }
+      if (/^##\s+/.test(line)) { inResolvedSection = false; continue; }
+      if (!inResolvedSection) pendingHeading = line.replace(/^###\s+/, "").trim();
+      continue;
+    }
+    if (inResolvedSection || /^#\s+/.test(line) || /^\|(?:\s*:?-+:?\s*\|)+\s*$/.test(line)) continue;
+    const isTable = line.startsWith("|") && line.endsWith("|");
+    if (isTable && /次数|毛病|状态|原因/.test(line) && parseRecurringCount(line, true) === null) continue;
+    if (isTable || /^(?:[-*+]|\d+\.)\s+/.test(line)) {
+      if (!RESOLVED_ISSUE_RE.test(line)) {
+        const count = parseRecurringCount(line, isTable);
+        if (count !== null && count >= 2) {
+          results.push(isTable ? `- ${line.slice(0, 360)}` : line.slice(0, 360));
+          pendingMatched = true;
+          continue;
+        }
+      } else {
+        pendingMatched = true;
+        continue;
+      }
+    }
+    if (pendingHeading) pendingBody.push(line);
+  }
+  flushHeading();
+  return results.slice(0, 20);
 }

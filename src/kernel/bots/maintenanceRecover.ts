@@ -79,6 +79,15 @@ export interface EmptyShellBotItem {
   action: "pruned" | "would_prune" | "suggested";
 }
 
+export interface ArchivedOrphanBotThreadItem {
+  threadId: string;
+  projectId: string;
+  projectName: string;
+  title: string;
+  lastActivityAt: string;
+  botId: string | null;
+}
+
 export interface OfflineMaintenanceRecoverReport {
   mode: "dry_run" | "apply";
   dataDir: string;
@@ -88,6 +97,7 @@ export interface OfflineMaintenanceRecoverReport {
   archivedProjectsCloseout: ArchivedProjectCloseoutItem[];
   orphanedProjectAssistants: RecoveredProjectAssistantItem[];
   skippedOrphanProjects: SkippedOrphanProjectItem[];
+  archivedOrphanBotThreads: ArchivedOrphanBotThreadItem[];
   legacyBotThreads: {
     retiredHistoricalArchivedCount: number;
     retiredDuplicateActiveCount: number;
@@ -403,11 +413,13 @@ function executeRecoveryPass(params: {
     for (const project of db.projects()) {
       if (project.isSystem || isProjectArchived(db, project.projectId)) continue;
       const allBots = botsAdapter.list();
-      const hasActiveAssistant = allBots.some(
+      const activeAssistant = allBots.find(
         (b) => !b.archived && b.projectId === project.projectId && isDedicatedProjectAssistantBot(b, project),
       );
-      if (hasActiveAssistant) continue;
-      const otherLiveBotIds = new Set(allBots.filter((b) => !b.archived).map((b) => b.botId));
+      if (activeAssistant && activeAssistant.activeThreadId) continue;
+      const otherLiveBotIds = new Set(
+        allBots.filter((b) => !b.archived && b.botId !== activeAssistant?.botId).map((b) => b.botId),
+      );
       const candidates = db
         .threads()
         .filter(
@@ -463,8 +475,45 @@ function executeRecoveryPass(params: {
     // 3. Reconcile legacy archived bot rollover windows & duplicate active bot threads.
     const legacyBotThreads = reconcileLegacyBotThreads(db, botsAdapter, noopBus, { publish: false });
 
-    // 4. Archive stale dead error `lenny` SUBTHREADS ONLY (parentThreadId required; top-level threads preserved).
+    // 3b. Losslessly archive residual unowned orphan bot threads in active projects that already have a live assistant.
     const projectsById = new Map(db.projects().map((p) => [p.projectId, p]));
+    const liveBotsAfterReconcile = botsAdapter.list().filter((b) => !b.archived);
+    const liveBotIds = new Set(liveBotsAfterReconcile.map((b) => b.botId));
+    const liveActiveBotThreadIds = new Set(
+      liveBotsAfterReconcile.map((b) => b.activeThreadId).filter((tid): tid is string => Boolean(tid)),
+    );
+    const projectsWithLiveAssistant = new Set(
+      db
+        .projects()
+        .filter(
+          (p) =>
+            !p.isSystem &&
+            !isProjectArchived(db, p.projectId) &&
+            liveBotsAfterReconcile.some((b) => b.projectId === p.projectId && isDedicatedProjectAssistantBot(b, p)),
+        )
+        .map((p) => p.projectId),
+    );
+    const archivedOrphanBotThreads: ArchivedOrphanBotThreadItem[] = [];
+    db.transaction(() => {
+      for (const thread of db.threads()) {
+        if (thread.archived || thread.rolloverRetired) continue;
+        if (thread.originKind !== "bot") continue;
+        if (!projectsWithLiveAssistant.has(thread.projectId)) continue;
+        if (liveActiveBotThreadIds.has(thread.threadId)) continue;
+        if (thread.botId && liveBotIds.has(thread.botId)) continue;
+        db.update(thread.threadId, { archived: true, rolloverRetired: true, archiveBatchId: null });
+        archivedOrphanBotThreads.push({
+          threadId: thread.threadId,
+          projectId: thread.projectId,
+          projectName: projectsById.get(thread.projectId)?.name ?? thread.projectId,
+          title: thread.title,
+          lastActivityAt: thread.lastActivityAt,
+          botId: thread.botId ?? null,
+        });
+      }
+    });
+
+    // 4. Archive stale dead error `lenny` SUBTHREADS ONLY (parentThreadId required; top-level threads preserved).
     const staleCutoffMs = nowMs - Math.max(0, staleLennyDays) * 86_400_000;
     const staleErrorLennyThreads: StaleErrorLennyThreadItem[] = [];
     db.transaction(() => {
@@ -538,6 +587,7 @@ function executeRecoveryPass(params: {
     const totalMutations =
       archivedProjectsCloseout.length +
       orphanedProjectAssistants.length +
+      archivedOrphanBotThreads.length +
       legacyBotThreads.retiredHistoricalArchivedCount +
       legacyBotThreads.retiredDuplicateActiveCount +
       staleErrorLennyThreads.length +
@@ -550,6 +600,7 @@ function executeRecoveryPass(params: {
       archivedProjectsCloseout,
       orphanedProjectAssistants,
       skippedOrphanProjects,
+      archivedOrphanBotThreads,
       legacyBotThreads,
       staleErrorLennyThreads,
       emptyShellBots,
@@ -657,6 +708,10 @@ export function formatOfflineMaintenanceRecoverSummary(report: OfflineMaintenanc
   lines.push(`\n3. 历史换窗会话与重复活跃会话收敛:`);
   lines.push(`   - 历史已归档换窗转 rollover_retired: ${report.legacyBotThreads.retiredHistoricalArchivedCount} 条`);
   lines.push(`   - 重复活跃助手会话收口: ${report.legacyBotThreads.retiredDuplicateActiveCount} 条`);
+  lines.push(`   - 现存助手项目残留旧孤儿会话无损归档: ${report.archivedOrphanBotThreads.length} 条`);
+  for (const orphan of report.archivedOrphanBotThreads) {
+    lines.push(`     · [${orphan.projectName}] ${orphan.title} (${orphan.threadId}, ${orphan.lastActivityAt})`);
+  }
 
   lines.push(
     `\n4. 过期死报错 lenny 子对话归档收口 (阈值 >= ${report.staleLennyDays} 天, 共 ${report.staleErrorLennyThreads.length} 条):`,

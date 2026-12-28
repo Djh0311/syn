@@ -310,12 +310,13 @@ afterEach(async () => {
 });
 
 describe("v0.3.7 Stage 3 W3-A Deliverables", () => {
-  it("1. UsageView: 2-tab header, 11-vendor bar, OpenCode casing, backendGuidance passthrough, inline SVG routing, micro-strategy pills", async () => {
-    expect(USAGE_TABS.map((t) => t.l)).toEqual(["总览", "全部模型"]);
+  it("1. UsageView: 3-tab header, 11-vendor bar, OpenCode casing, backendGuidance passthrough, inline SVG routing, micro-strategy pills", async () => {
+    expect(USAGE_TABS.map((t) => t.l)).toEqual(["总览", "全部模型", "分组"]);
     expect(normalizeUsageTab("accounts")).toBe("overview");
     expect(normalizeUsageTab("routing")).toBe("overview");
     expect(normalizeUsageTab("route")).toBe("overview");
     expect(normalizeUsageTab("models")).toBe("models");
+    expect(normalizeUsageTab("groups")).toBe("groups");
     expect(providerName("opencode")).toBe("OpenCode");
     expect(providerName("Opencode")).toBe("OpenCode");
 
@@ -365,24 +366,10 @@ describe("v0.3.7 Stage 3 W3-A Deliverables", () => {
     expect(host.textContent).toContain("按渠道");
     expect(host.textContent).toContain("按项目");
     expect(host.textContent).toContain("按模型");
-    // Right 11-row channel quick board
-    const quickRows = [...host.querySelectorAll('[data-testid="quick-board-channel-row"]')];
-    expect(quickRows).toHaveLength(11);
-    expect(quickRows.map((r) => r.getAttribute("data-channel"))).toEqual([
-      "agy",
-      "devin",
-      "codex",
-      "cursor",
-      "factory",
-      "warp",
-      "claude",
-      "opencode",
-      "omp",
-      "apikey",
-      "pure-labor",
-    ]);
+    // 11-vendor ribbon (including omp & pure-labor; UnifiedAccountQuickBoard removed from overview in L3-07)
     expect(host.querySelector('[data-testid="ribbon-chip-omp"]')).toBeTruthy();
     expect(host.querySelector('[data-testid="ribbon-chip-pure-labor"]')).toBeTruthy();
+    expect(host.querySelector('[data-testid="unified-account-quick-board"]')).toBeNull();
 
     // Click per-card "分流" button -> expands inline SVG Bezier routing view connected to live thread
     const routingBtn = host.querySelector<HTMLButtonElement>('[data-testid="account-routing-btn"]')!;

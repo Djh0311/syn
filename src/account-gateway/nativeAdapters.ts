@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs, { constants } from "node:fs";
 import { access as checkAccess, stat, mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -396,6 +397,7 @@ export class NativeAdapters {
   private readonly consumes = new Map<string, Promise<void>>();
   private readonly renewals = new Map<string, Promise<void>>();
   private readonly collections = new Map<string, Promise<QuotaEntry>>();
+  private readonly invalidatedAuthEpochs = new Map<string, { authEpoch: number; fingerprint: string }>();
   private readonly env: NodeJS.ProcessEnv;
   private readonly timeoutMs: number;
   private closing = false;
@@ -555,7 +557,9 @@ export class NativeAdapters {
     if (this.closing) return fail("Native provider is closing", 503);
     const active = map.get(key);
     if (active) return active;
-    const next = Promise.resolve().then(task).finally(() => map.delete(key));
+    const next = Promise.resolve().then(task).finally(() => {
+      if (map.get(key) === next) map.delete(key);
+    });
     map.set(key, next);
     return next;
   }
@@ -576,17 +580,99 @@ export class NativeAdapters {
       ...(provider ? { renewAccount: (id: string, lead?: number) => this.renew(provider, id, lead) } : {}),
     };
   }
+  private credentialFingerprint(auth: Row): string {
+    return createHash("sha256")
+      .update(
+        JSON.stringify([
+          authString(auth.refresh, auth.refresh_token, auth.refreshToken) ?? "",
+          authString(auth.key, auth.windsurf_api_key, auth.apiKey, auth.api_key) ?? "",
+          authString(auth.access, auth.access_token, auth.accessToken) ?? "",
+        ]),
+      )
+      .digest("hex");
+  }
+  private readAuthWithEpoch(provider: string, accountId: string) {
+    return typeof this.vault.getAccountAuthWithEpoch === "function"
+      ? this.vault.getAccountAuthWithEpoch(provider, accountId)
+      : undefined;
+  }
+  markNeedsReauth(provider: string, accountId: string, authEpoch?: number, auth?: Row): void {
+    const key = accountKey(provider, accountId);
+    const latest = this.readAuthWithEpoch(provider, accountId);
+    if (!latest) return;
+    if (authEpoch !== undefined && latest.authEpoch !== authEpoch) return;
+    if (auth && this.credentialFingerprint(latest.auth) !== this.credentialFingerprint(auth)) return;
+    this.invalidatedAuthEpochs.set(key, {
+      authEpoch: latest.authEpoch,
+      fingerprint: this.credentialFingerprint(latest.auth),
+    });
+  }
+  clearNeedsReauth(provider: string, accountId: string): void {
+    this.invalidatedAuthEpochs.delete(accountKey(provider, accountId));
+  }
+  isReauthPaused(
+    provider: string,
+    accountId: string,
+    quotaEntry?: Pick<QuotaEntry, "needsReauth" | "authState" | "expiredAuthEpoch" | "lastAttemptAt" | "readAt">,
+  ): boolean {
+    const key = accountKey(provider, accountId);
+    const snap = this.readAuthWithEpoch(provider, accountId);
+    if (!snap) return false;
+    const fp = this.credentialFingerprint(snap.auth);
+    const recorded = this.invalidatedAuthEpochs.get(key);
+    if (recorded) {
+      if (recorded.authEpoch === snap.authEpoch && recorded.fingerprint === fp) return true;
+      this.invalidatedAuthEpochs.delete(key);
+      return false;
+    }
+    if (quotaEntry?.needsReauth === true || quotaEntry?.authState === "expired") {
+      if (quotaEntry.expiredAuthEpoch !== undefined) {
+        if (quotaEntry.expiredAuthEpoch === snap.authEpoch) {
+          this.invalidatedAuthEpochs.set(key, { authEpoch: snap.authEpoch, fingerprint: fp });
+          return true;
+        }
+        return false;
+      }
+      const markedMs = Date.parse(quotaEntry.lastAttemptAt ?? quotaEntry.readAt ?? "");
+      const updatedMs = snap.updatedAt ? Date.parse(snap.updatedAt) : NaN;
+      if (Number.isFinite(markedMs) && (!Number.isFinite(updatedMs) || updatedMs <= markedMs)) {
+        this.invalidatedAuthEpochs.set(key, { authEpoch: snap.authEpoch, fingerprint: fp });
+        return true;
+      }
+    }
+    return false;
+  }
   async renew(provider: string, accountId: string, leadMs = NATIVE_LEAD_MS): Promise<void> {
     this.allowed(provider, accountId);
-    return this.flight(this.renewals, accountKey(provider, accountId), async () => {
+    const beforeSnap = this.readAuthWithEpoch(provider, accountId);
+    const beforeEpoch = beforeSnap?.authEpoch;
+    const flightKey = `${accountKey(provider, accountId)}:${beforeEpoch ?? "none"}`;
+    return this.flight(this.renewals, flightKey, async () => {
       this.allowed(provider, accountId);
       const account = this.vault.list().find(a => accountKey(a.provider, a.accountId) === accountKey(provider, accountId));
-      const snap = this.vault.getAccountAuthWithEpoch(provider, accountId);
+      const snap = this.readAuthWithEpoch(provider, accountId);
       const auth = snap?.auth;
       if (!account || !auth || !snap) fail("Unknown vault account", 404);
+      if (beforeEpoch !== undefined && snap.authEpoch !== beforeEpoch) {
+        throw new TransientRenewalError("账号凭据已更新，请使用新凭据重试");
+      }
       if (account.on === false || account.held || this.vault.owner(provider, accountId) !== "syn-gateway") fail("Account cannot be renewed by Syn", 409);
+      if (this.isReauthPaused(provider, accountId)) {
+        throw new InvalidGrantError(`${provider} account requires manual re-login (invalid_grant)`);
+      }
       if (isExtraNativeProvider(provider)) {
-        await renewExtraNativeProvider(provider, this.extraContext(provider), account.accountId, leadMs);
+        try {
+          await renewExtraNativeProvider(provider, this.extraContext(provider), account.accountId, leadMs);
+        } catch (err) {
+          if (err instanceof InvalidGrantError) {
+            const latestSnap = this.vault.getAccountAuthWithEpoch(provider, account.accountId);
+            if (!latestSnap || latestSnap.authEpoch !== snap.authEpoch || (beforeEpoch !== undefined && latestSnap.authEpoch !== beforeEpoch)) {
+              throw new TransientRenewalError("账号凭据已更新，已丢弃旧请求的认证失效结果");
+            }
+            this.markNeedsReauth(provider, account.accountId, snap.authEpoch, auth);
+          }
+          throw err;
+        }
         return;
       }
       if (provider === "antigravity" && hasReclaimedAgyInvalidGrant(this.vault.paths.dataDir, account.accountId, snap.authEpoch)) {
@@ -632,19 +718,27 @@ export class NativeAdapters {
           ...(provider === "codex" ? { lastRefresh: new Date(now).toISOString() } : {}),
           ...(refreshedChatgptAccountId ? { chatgptAccountId: refreshedChatgptAccountId } : {}),
         });
+        this.clearNeedsReauth(provider, accountId);
       } catch (error) {
-        if (error instanceof InvalidGrantError && provider === "antigravity") {
-          reclaimAgyInvalidGrantOnce({
-            dataDir: this.vault.paths.dataDir,
-            accountId: account.accountId,
-            authEpoch: op.authEpoch,
-            grantFingerprint: computeAgyGrantFingerprint(account.accountId, refresh),
-            allowedRoots: collectAllowedAgyHomeRoots({
+        if (error instanceof InvalidGrantError) {
+          const latestSnap = this.vault.getAccountAuthWithEpoch(provider, account.accountId);
+          if (!latestSnap || latestSnap.authEpoch !== op.authEpoch || (beforeEpoch !== undefined && latestSnap.authEpoch !== beforeEpoch)) {
+            throw new TransientRenewalError("账号凭据已更新，已丢弃旧请求的认证失效结果");
+          }
+          this.markNeedsReauth(provider, account.accountId, op.authEpoch, auth);
+          if (provider === "antigravity") {
+            reclaimAgyInvalidGrantOnce({
               dataDir: this.vault.paths.dataDir,
-              lennyHome: this.options.lennyHome,
-              nativeEnv: this.env,
-            }),
-          });
+              accountId: account.accountId,
+              authEpoch: op.authEpoch,
+              grantFingerprint: computeAgyGrantFingerprint(account.accountId, refresh),
+              allowedRoots: collectAllowedAgyHomeRoots({
+                dataDir: this.vault.paths.dataDir,
+                lennyHome: this.options.lennyHome,
+                nativeEnv: this.env,
+              }),
+            });
+          }
         }
         throw error;
       } finally { this.vault.cancelAuthOp(op.opId); }
@@ -827,22 +921,42 @@ export class NativeAdapters {
         else this.agyCollections++;
       }
       if (this.closing) throw Error("Native adapters closed");
+      const beforeSnap = this.readAuthWithEpoch(provider, accountId);
+      const beforeFp = beforeSnap ? this.credentialFingerprint(beforeSnap.auth) : undefined;
       try {
+        let entry: QuotaEntry;
         if (isExtraNativeProvider(provider)) {
-          return await collectExtraNativeProviderQuota(provider, this.extraContext(provider), accountId);
+          entry = await collectExtraNativeProviderQuota(provider, this.extraContext(provider), accountId);
+        } else {
+          const canRenew =
+            typeof this.vault.owner === "function" &&
+            this.vault.owner(provider, accountId) === "syn-gateway";
+          try {
+            entry = await this.collectOnce(provider, accountId, !canRenew);
+          } catch (error) {
+            const status = (error as { statusCode?: number; status?: number })?.statusCode ??
+              (error as { statusCode?: number; status?: number })?.status;
+            if (status !== 401 || !canRenew) throw error;
+            await this.renew(provider, accountId, Infinity);
+            entry = await this.collectOnce(provider, accountId, true);
+          }
         }
-        const canRenew =
-          typeof this.vault.owner === "function" &&
-          this.vault.owner(provider, accountId) === "syn-gateway";
-        try {
-          return await this.collectOnce(provider, accountId, !canRenew);
-        } catch (error) {
-          const status = (error as { statusCode?: number; status?: number })?.statusCode ??
-            (error as { statusCode?: number; status?: number })?.status;
-          if (status !== 401 || !canRenew) throw error;
-          await this.renew(provider, accountId, Infinity);
-          return await this.collectOnce(provider, accountId, true);
+        if (entry.needsReauth === true || entry.authState === "expired") {
+          const currentSnap = this.readAuthWithEpoch(provider, accountId);
+          const rotated = Boolean(
+            beforeSnap &&
+            (!currentSnap ||
+              currentSnap.authEpoch !== beforeSnap.authEpoch ||
+              (beforeFp !== undefined && this.credentialFingerprint(currentSnap.auth) !== beforeFp)),
+          );
+          if (rotated) {
+            throw new TransientRenewalError("账号凭据已更新，已丢弃旧请求的认证失效结果");
+          }
+          this.markNeedsReauth(provider, accountId, currentSnap?.authEpoch ?? beforeSnap?.authEpoch, currentSnap?.auth ?? beforeSnap?.auth);
+        } else if (entry.needsReauth === false && entry.authState === "ok") {
+          this.clearNeedsReauth(provider, accountId);
         }
+        return entry;
       } finally {
         if (limited) {
           const next = this.waitingCollections.shift();

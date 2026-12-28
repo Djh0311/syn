@@ -10,6 +10,7 @@ import {
   digestArgs,
   GavelGate,
   GavelRequiredError,
+  sanitizeGavelPayload,
   type GavelCategory,
   type GavelTicket,
   type FrozenGavelInvocation,
@@ -222,8 +223,8 @@ export class CapabilityRegistry {
             frozenInvocation: {
               kind: "capability",
               capabilityId: id,
-              args,
-              rawInput,
+              args: sanitizeGavelPayload(args),
+              rawInput: sanitizeGavelPayload(rawInput),
               argsDigest: digest,
               originalCaller: ctx.authCaller ?? ctx.caller,
               originalTokenId: ctx.caller,

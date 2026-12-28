@@ -24,6 +24,50 @@ function countChars(text: string): number {
   return text.replace(/\s+/g, "").length;
 }
 
+function resolveWikiLinkDocPath(
+  rawTarget: string,
+  docs: readonly { relPath: string; title: string }[],
+  currentRelPath?: string,
+): string | null {
+  const clean = rawTarget
+    .split("#")[0]
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^\/+/, "")
+    .replace(/^01-精华层\//, "");
+  if (!clean) return null;
+  const withExt = /\.[a-z0-9]{1,8}$/i.test(clean) ? clean : `${clean}.md`;
+  const lowerClean = clean.toLowerCase();
+  const lowerWithExt = withExt.toLowerCase();
+
+  const exact = docs.find((d) => d.relPath === clean || d.relPath === withExt);
+  if (exact) return exact.relPath;
+
+  if (currentRelPath?.includes("/")) {
+    const dir = currentRelPath.slice(0, currentRelPath.lastIndexOf("/"));
+    const rel = docs.find((d) => d.relPath === `${dir}/${clean}` || d.relPath === `${dir}/${withExt}`);
+    if (rel) return rel.relPath;
+  }
+
+  const byTitle = docs.find(
+    (d) =>
+      d.title.trim().toLowerCase() === lowerClean ||
+      d.title.trim().toLowerCase() === lowerClean.replace(/\.md$/i, ""),
+  );
+  if (byTitle) return byTitle.relPath;
+
+  const bySuffix = docs.find(
+    (d) =>
+      d.relPath.toLowerCase() === lowerClean ||
+      d.relPath.toLowerCase() === lowerWithExt ||
+      d.relPath.toLowerCase().endsWith(`/${lowerWithExt}`) ||
+      d.relPath.toLowerCase().endsWith(`/${lowerClean}`),
+  );
+  if (bySuffix) return bySuffix.relPath;
+
+  return docs.length === 0 ? withExt : null;
+}
+
 export function DocumentReader({
   doc,
   ask,
@@ -34,6 +78,7 @@ export function DocumentReader({
   onSaved,
   kbPaths,
   onOpenKbDoc,
+  onOpenWikiLink,
 }: {
   doc: KbDoc;
   ask: () => Promise<void>;
@@ -44,6 +89,7 @@ export function DocumentReader({
   onSaved?: () => void;
   kbPaths?: readonly string[];
   onOpenKbDoc?: (relPath: string) => void;
+  onOpenWikiLink?: (target: string) => void;
 }) {
   const defaultProjectId = wb.useWorkbench((s) => {
     const ps = nodeId ? s.nodes[nodeId]?.snapshot?.projects ?? [] : [];
@@ -180,6 +226,7 @@ export function DocumentReader({
   const protectedDoc = isProtectedKbDoc(doc.relPath);
   const docReadOnly = Boolean(doc.readOnly || protectedDoc || inboxLike);
   const offlineReadOnly = isKbOfflineReadOnly(kbSyncStatus);
+  const syncUnhealthy = Boolean(kbSyncStatus && !kbSyncStatus.healthy);
   const readOnlyLabel =
     doc.relPath === "体检.md" || doc.relPath.endsWith("/体检.md")
       ? "仅周日体检可写"
@@ -254,9 +301,15 @@ export function DocumentReader({
             ) : (
               <Tag
                 data-testid="kb-doc-write-mode"
-                className={offlineReadOnly ? "border-warn/40 text-warn" : "border-ok/40 text-ok"}
+                className={offlineReadOnly || syncUnhealthy ? "border-warn/40 text-warn" : "border-ok/40 text-ok"}
               >
-                {offlineReadOnly ? "离线只读降级" : kbSyncStatus ? "远端知识主本直写" : "可直接编辑"}
+                {offlineReadOnly
+                  ? "离线只读降级"
+                  : syncUnhealthy
+                    ? "同步异常"
+                    : kbSyncStatus
+                      ? "远端知识主本直写"
+                      : "可直接编辑"}
               </Tag>
             )}
           </h2>
@@ -400,6 +453,7 @@ export function DocumentReader({
                   kbDocPath={doc.relPath}
                   kbPaths={kbPaths}
                   onOpenKbDoc={onOpenKbDoc}
+                  onOpenWikiLink={onOpenWikiLink}
                 />
               </div>
             )}
@@ -417,6 +471,7 @@ export function DocumentReader({
                 kbDocPath={doc.relPath}
                 kbPaths={kbPaths}
                 onOpenKbDoc={onOpenKbDoc}
+                onOpenWikiLink={onOpenWikiLink}
               />
             </div>
           </article>
@@ -604,6 +659,15 @@ export function Library({
           kbPaths={allDocs.map((d) => d.relPath)}
           onOpenKbDoc={(rel) => {
             choose(rel);
+            setHighlight(undefined);
+          }}
+          onOpenWikiLink={(target) => {
+            const resolved = resolveWikiLinkDocPath(target, allDocs, path);
+            if (!resolved) {
+              toast.info(`知识库中未找到「${target}」`);
+              return;
+            }
+            choose(resolved);
             setHighlight(undefined);
           }}
           ask={() => ask(nodeId, doc.data!)}

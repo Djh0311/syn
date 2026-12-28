@@ -158,11 +158,14 @@ it("opens a same-name Manus MCP connection and the built-in configuration indepe
   }));
   await act(async () => root.render(createElement(McpPanel, { nodeId: "a" })));
   const cards = [...document.querySelectorAll<HTMLElement>("[data-mcp-id]")];
+  // [旧预期: 未配置 Manus 也展示 "4 工具" → 新预期: 未配置时如实展示 "Syn 托管"/"未配置" → 依据: v0.3.19 L3-06]
   const ordinary = cards.find(card => card.textContent?.includes(description));
-  const builtIn = cards.find(card => card.textContent?.includes("4 工具"));
+  const builtIn = cards.find(card => card !== ordinary && (card.textContent?.includes("Syn 托管") || card.textContent?.includes("未配置")));
   expect(ordinary).toBeDefined();
   expect(builtIn).toBeDefined();
   expect(ordinary).not.toBe(builtIn);
+  // [旧预期: 挂起时不查 manus 状态 → 新预期: 挂载即查真实状态避免假就绪，点击普通连接不新增调用 → 依据: v0.3.19 L3-06]
+  invoke.mockClear();
   await act(async () => ordinary!.click());
   expect(content()).toContain("编辑配置与凭据");
   expect(invoke).not.toHaveBeenCalled();

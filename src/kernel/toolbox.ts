@@ -378,12 +378,23 @@ export class ToolboxManager {
     return this.updated(this.db.updateTool(id, { status: "running", lastRunAt: now(),
       errorMessage: null, lastDurationMs: null, lastExitCode: null }));
   }
+  isRunning(id: string) {
+    return this.runs.has(id);
+  }
   async stop(id: string) {
     const run = this.runs.get(id);
     if (!run) return this.get(id);
     run.stopRequested = true;
     await run.kill();
     return run.done;
+  }
+  async stopByProject(projectId: string) {
+    if (!projectId) return [];
+    const runningProjectTools = this.list().filter(
+      (t) => t.projectId === projectId && (this.runs.has(t.toolId) || t.status === "running"),
+    );
+    await Promise.all(runningProjectTools.map((t) => this.stop(t.toolId)));
+    return runningProjectTools.map((t) => t.toolId);
   }
   async delete(id: string) {
     this.get(id);

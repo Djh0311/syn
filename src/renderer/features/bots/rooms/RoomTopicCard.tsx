@@ -420,23 +420,25 @@ export function RoomTopicCard({
           if (layoutMode === "grid") {
             return (
               <div key={rep.replyKey} data-testid={`room-grid-tile-${rep.memberId}`} className="group/msg flex min-w-0 flex-col rounded-xl border border-border bg-sidebar p-3">
-                <div className="mb-2 flex flex-col gap-1">
-                  <div className="flex items-center gap-1.5 text-xs">
-                    <button type="button" title={`配置 ${rep.memberLabel}`} onClick={() => onFocusMemberConfig(rep.memberId)} className="grid size-6 shrink-0 place-items-center rounded-md border border-border bg-card hover:bg-accent">
+                <div className="mb-2 flex flex-col gap-1.5">
+                  <div className="flex items-start gap-1.5 text-xs">
+                    <button type="button" title={`配置 ${rep.memberLabel}`} onClick={() => onFocusMemberConfig(rep.memberId)} className="mt-0.5 grid size-6 shrink-0 place-items-center rounded-md border border-border bg-card hover:bg-accent">
                       <ThreadBrandIcon entryId={rep.entryId} modelId={rep.modelId} className="size-3.5" />
                     </button>
-                    <button type="button" onClick={() => onFocusMemberConfig(rep.memberId)} className="min-w-0 flex-1 truncate text-left font-semibold text-foreground hover:underline">
+                    <button type="button" onClick={() => onFocusMemberConfig(rep.memberId)} className="min-w-0 flex-1 break-words text-left font-semibold leading-snug text-foreground hover:underline">
                       {rep.memberLabel}
                     </button>
-                    <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-[10.5px] text-muted-foreground">
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] text-muted-foreground">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <span className="truncate">{shortModelLabel(entryObj, rep.modelId)} · {effortLabel}</span>
+                      <SeatAccountTag roundId={round.roundId} memberId={rep.memberId} account={rep.account} />
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                       {renderQuoteBtn(rep.message, rep.masked)}
                       {renderSeatActions(rep)}
                       <ReplyStatus {...rep} roundId={round.roundId} />
                     </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 truncate text-[10.5px] text-muted-foreground">
-                    <span>{shortModelLabel(entryObj, rep.modelId)} · {effortLabel}</span>
-                    <SeatAccountTag roundId={round.roundId} memberId={rep.memberId} account={rep.account} />
                   </div>
                 </div>
                 <div className="text-[12.5px] leading-relaxed text-foreground">

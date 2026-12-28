@@ -567,19 +567,19 @@ async function verifyMatrixProfile(cdp, front, { width, height, scale, label }) 
   const hasQuickDrawer = await cdp.js(`Boolean(document.querySelector('[data-testid="inbox-quick-action-drawer"]') || document.body.textContent.includes('InboxQuickActionDrawer'))`);
   assert.equal(hasQuickDrawer, false, `${label}: Todo must not render legacy InboxQuickActionDrawer`);
 
-  // [旧预期：设置页左侧导航 5 项 → 新预期：W4-D 新增 "统一配置与规则" 分区，设置页左侧导航为 6 项 → 依据：W4-D 老板拍板]
+  // [旧预期：设置页左侧导航 6 项含 "统一配置与规则" → 新预期：v0.3.19 L3-01 物理删除 "统一配置与规则"，设置页左侧导航为 5 项]
   const settingsRailRect = await findUnoccludedRect(cdp, `() => document.querySelector('[data-rail-nav-id="settings"], button[aria-label="设置"]')`, `${label}: settings rail nav`);
   await cdp.clickRect(settingsRailRect);
   const settingsSectionsOk = await waitFor(
     () =>
       cdp.js(`(() => {
         const navBtns = [...document.querySelectorAll('nav[aria-label="设置分类"] button')].map(b => (b.textContent || '').trim());
-        return navBtns.length === 6 && ['通用与外观', '智能体与默认值', '通知与飞书', '快捷键与唤起', '统一配置与规则', '诊断与高级'].every(s => navBtns.includes(s));
+        return navBtns.length === 5 && ['通用与外观', '智能体与默认值', '通知与飞书', '快捷键与唤起', '诊断与高级'].every(s => navBtns.includes(s));
       })()`),
-    `${label}: Settings 6 sections`,
+    `${label}: Settings 5 sections`,
     8_000,
   );
-  assert(settingsSectionsOk, `${label}: Settings must have exactly 6 expected sections`);
+  assert(settingsSectionsOk, `${label}: Settings must have exactly 5 expected sections`);
 
   // Also run enhanced truncation + horizontal bar audit on final settled view
   const trunc = await cdp.js(`window.__smoke.auditTruncationWithoutTitle()`);

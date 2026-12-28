@@ -5,6 +5,7 @@ import path from "node:path";
 import { httpError } from "../db";
 import {
   parseStewardMention,
+  resolveRoomConclusionCandidates,
   ROOM_BOT_MEMORY_BLOCK_MAX_BYTES,
   ROOM_IDLE_DISTILL_MS,
   ROOM_MENTION_CONTEXT_BUDGET_CHARS,
@@ -392,27 +393,6 @@ export function computeRoomSummaryHash(
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
-function extractCandidatesFromPlainSummary(rawText: string): string[] {
-  const trimmed = rawText.trim();
-  if (!trimmed) return [];
-  const hasKnownHeading = /^#{1,4}\s*(?:共识|分歧|待拍板|仅建议)/m.test(trimmed);
-  if (hasKnownHeading) {
-    const parsed = parseStewardStructuredSummary(trimmed, []).summary;
-    const combined = [...new Set([...parsed.consensus, ...parsed.pendingDecisions])];
-    if (combined.length > 0) return combined;
-  }
-  const bullets: string[] = [];
-  for (const line of trimmed.split(/\r?\n/)) {
-    const m = /^\s*(?:[-*+•]|\d+[.)、])\s*(.+)$/.exec(line);
-    if (m?.[1]) {
-      const cleaned = m[1].trim();
-      if (cleaned && !isPlaceholderItem(cleaned)) bullets.push(cleaned);
-    }
-  }
-  if (bullets.length > 0) return [...new Set(bullets)];
-  return [trimmed.slice(0, 1200)];
-}
-
 function matchesSingleObjection(item: string, cleanObjection: string): boolean {
   const itemLow = item.trim().toLowerCase();
   const objLow = cleanObjection.trim().toLowerCase();
@@ -434,10 +414,7 @@ export function resolveApprovedItemsFromSteward(
   req: Pick<ApproveRoomConclusionRequest, "approveAll" | "objections" | "approvedItems">,
   fallbackContent?: string,
 ): ResolveApprovedItemsResult {
-  const fallbackCandidates = !summary && fallbackContent ? extractCandidatesFromPlainSummary(fallbackContent) : [];
-  const candidates = summary
-    ? [...new Set([...summary.consensus, ...summary.pendingDecisions])]
-    : fallbackCandidates;
+  const candidates = resolveRoomConclusionCandidates(summary, fallbackContent);
   const candidateByNorm = new Map(candidates.map((c) => [c.trim(), c]));
   const objections = req.objections ?? [];
 

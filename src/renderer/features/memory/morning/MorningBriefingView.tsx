@@ -627,11 +627,14 @@ export function MorningBriefingView({
         </div>
       )}
 
-      {/* VIEW 1: 今日总览 (42% / 58% Dual Independent Scroll Panes) */}
+      {/* VIEW 1: 今日总览 (42% / 58% when changes exist; widen main content when 0 changes) */}
       {view === "overview" && (
         <div
           data-testid="morning-view-overview"
-          className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[42fr_58fr]"
+          className={cn(
+            "grid min-h-0 flex-1 grid-cols-1 overflow-hidden",
+            adapted.changes.length === 0 ? "lg:grid-cols-[minmax(0,1fr)_260px]" : "lg:grid-cols-[42fr_58fr]",
+          )}
         >
           {/* Left Pane: Independent Scroll */}
           <div
@@ -788,26 +791,28 @@ export function MorningBriefingView({
                   </Btn>
                 )}
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <Seg
-                  value={changeFilter}
-                  onChange={setChangeFilter}
-                  options={[
-                    { v: "all", l: `全部 (${filterCounts.all})` },
-                    { v: "whoami", l: `我是谁 (${filterCounts.whoami})` },
-                    { v: "ideas", l: `我的想法 (${filterCounts.ideas})` },
-                    { v: "projects", l: `项目卡 (${filterCounts.projects})` },
-                  ]}
-                />
-                <SearchInput
-                  size="xs"
-                  value={changeQuery}
-                  onChange={setChangeQuery}
-                  placeholder="搜索变动内容或文件名…"
-                  aria-label="搜索昨晚记忆变动"
-                  className="w-52"
-                />
-              </div>
+              {adapted.changes.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Seg
+                    value={changeFilter}
+                    onChange={setChangeFilter}
+                    options={[
+                      { v: "all", l: `全部 (${filterCounts.all})` },
+                      { v: "whoami", l: `我是谁 (${filterCounts.whoami})` },
+                      { v: "ideas", l: `我的想法 (${filterCounts.ideas})` },
+                      { v: "projects", l: `项目卡 (${filterCounts.projects})` },
+                    ]}
+                  />
+                  <SearchInput
+                    size="xs"
+                    value={changeQuery}
+                    onChange={setChangeQuery}
+                    placeholder="搜索变动内容或文件名…"
+                    aria-label="搜索昨晚记忆变动"
+                    className="w-52"
+                  />
+                </div>
+              )}
             </div>
             <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-5 py-4">
               {filteredChanges.length === 0 ? (

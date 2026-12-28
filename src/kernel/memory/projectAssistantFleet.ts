@@ -72,6 +72,13 @@ const SKIPPED_SCAN_DIRS = new Set([
   "dist",
   "build",
   ".next",
+  ".nuxt",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
   ".turbo",
   ".cache",
   "coverage",
@@ -870,10 +877,11 @@ function findReusableProjectAssistant(
 }
 
 /** Check whether transcript items contain a real user-initiated turn within the activity window. */
-export function hasDirectUserTurnInItems(items: readonly TranscriptItem[], cutoffMs: number): boolean {
+export function hasDirectUserTurnInItems(items: readonly TranscriptItem[], cutoffMs: number, untilMs?: number): boolean {
   return items.some((item, itemIndex) => {
     if (item.type !== "user") return false;
-    if (parseTs(item.createdAt) < cutoffMs) return false;
+    const ts = parseTs(item.createdAt);
+    if (ts < cutoffMs || (untilMs !== undefined && ts >= untilMs)) return false;
     return isHumanDirectTranscriptItem(item, {
       prevItem: itemIndex > 0 ? items[itemIndex - 1] ?? null : null,
       itemIndex,

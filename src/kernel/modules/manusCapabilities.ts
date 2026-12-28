@@ -291,6 +291,20 @@ export function registerManusCapabilities(deps: RegisterManusCapabilitiesDeps) {
     permission: "normal",
     mutating: true,
     ephemeral: true,
+    evaluatePolicy: (_input, invocation) => {
+      const authCaller = invocation.authCaller?.trim().toLowerCase();
+      if (authCaller !== undefined) {
+        if (!["desktop", "desktop_ui", "main"].includes(authCaller)) {
+          throw httpError(403, "仅桌面本人或主会话可修改 Manus 配置", { statusCode: 403, code: "FORBIDDEN" });
+        }
+        return undefined;
+      }
+      const rawCaller = invocation.caller.trim().toLowerCase();
+      if (["cli", "remote", "legacy", "subagent", "schedule", "bot", "mcp", "feishu", "room"].includes(rawCaller)) {
+        throw httpError(403, "仅桌面本人或主会话可修改 Manus 配置", { statusCode: 403, code: "FORBIDDEN" });
+      }
+      return undefined;
+    },
     handler: (input) =>
       guarded(() => {
         const parsed = ManusConfigSetInput.parse(input);

@@ -407,7 +407,8 @@ describe("v0.2.6 product E2E fixes (#1-#5)", () => {
       const projTab = [...archContainer.querySelectorAll("button")].find((b) => b.textContent?.startsWith("项目"))!;
       await act(async () => projTab.click());
       expect(archContainer.textContent).toContain("旧项目");
-      const unarchiveBtn = [...archContainer.querySelectorAll("button")].find((b) => b.textContent?.includes("取消归档"))!;
+      // [旧预期: 按钮文案"取消归档" → 新预期: 三 Tab 统一文案"恢复" → 依据: v0.3.19 L3-03]
+      const unarchiveBtn = [...archContainer.querySelectorAll("button")].find((b) => b.textContent?.includes("恢复"))!;
       await act(async () => unarchiveBtn.click());
       expect(updateProjectSpy).toHaveBeenCalledWith("n1", "p-arch", { archived: false });
 

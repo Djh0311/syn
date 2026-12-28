@@ -60,9 +60,10 @@ const SYN_LOCAL_GOVERNED_EXCLUSIONS = new Set([
   "upgrade_apply",
   "upgrade_rollback",
   "desktop_upgrade_rollback",
-  // Auth tokens & legacy meta aliases
+  // Auth tokens, credential config mutations & legacy meta aliases
   "issue_token",
   "revoke_token",
+  "manus_config_set",
   "invoke_command",
   "list_capabilities",
 ]);

@@ -11,6 +11,7 @@ import { SettingsManager } from "../settingsManager";
 import { lennyModels } from "../acpEntries";
 import { detectClaudeBinary, getClaudeMode, probeClaudeAuth, probeClaudeUsageQuota } from "../claudeAdapter";
 import { redactSecrets } from "../../shared/redaction";
+import { isLiveFreeModel } from "../../shared/liveModelCurator";
 import { resolveOriginalModelVendor } from "../../shared/modelIdentity";
 import { getModelRoleTagsSummary } from "../../shared/modelRoleTags";
 import {
@@ -613,6 +614,23 @@ export class GatewayService {
         } else if (e.probeSucceeded === false) {
           const errText = e.probeError ? redactSecrets(e.probeError).slice(0, 120) : "目录未完全探测";
           limitReason = claudeReady ? `已登录可用，目录探测受限（${errText}）` : errText;
+        } else if (e.automationAllowed === false) {
+          limitReason = "禁止自动化调用";
+        }
+      } else if (e.id === "opencode" || /^opencode[:-]/i.test(e.id)) {
+        const hasEnabledFreeModel = e.models.some(
+          (m) =>
+            m.enabled !== false &&
+            (m.isFree === true || isLiveFreeModel({ id: m.modelId, displayName: m.name, isFree: m.isFree })),
+        );
+        available =
+          e.installed &&
+          e.probeSucceeded !== false &&
+          (e.authState !== "logged_out" || hasEnabledFreeModel);
+        if (!e.installed) limitReason = "CLI 未安装";
+        else if (e.authState === "logged_out" && !hasEnabledFreeModel) limitReason = "未登录";
+        else if (e.probeSucceeded === false) {
+          limitReason = e.probeError ? redactSecrets(e.probeError).slice(0, 140) : "探测失败";
         } else if (e.automationAllowed === false) {
           limitReason = "禁止自动化调用";
         }

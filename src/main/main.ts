@@ -17,7 +17,7 @@ import { parseSentryDsn, sanitizeUrlOriginPath } from "../shared/sentrySanitize"
 import { DEFAULT_TELEMETRY_CONFIG, RendererCrashReportSchema, TelemetryConfigSchema, type TelemetryConfig } from "../shared/uxSensorSchema";
 import { createServices } from "./services";
 import { decodeImageData, decodeImagePayload, sanitizeImageFileName, type SaveImageResult } from "./imageSave";
-import { clearDesktopCachesOnUpgrade } from "./upgradeCache";
+import { clearDesktopCachesOnUpgrade, isDesktopUpdaterRunning } from "./upgradeCache";
 import { spawn as spawnDetached } from "node:child_process";
 import {
   acquireDesktopInstanceLock,
@@ -1068,8 +1068,9 @@ ipcMain.handle("syn:desktop-upgrade-status", (event, installDirInput?: unknown) 
         asarRelPath: state.asarRelPath ?? undefined,
       })
     : null;
+  const updaterRunning = isDesktopUpdaterRunning(dataDir, targetInstallDir, state.asarRelPath, logger);
   const failedDeltaBackupId = process.platform === "win32" ? readFailedDeltaBackupId(dataDir) : undefined;
-  return { state, lockReport, safeMode: currentBootReport, ...(failedDeltaBackupId && { failedDeltaBackupId }) };
+  return { state, lockReport, updaterRunning, safeMode: currentBootReport, ...(failedDeltaBackupId && { failedDeltaBackupId }) };
 });
 registerWinUpdaterHandoffIpc({ ipcMain, trusted, dataDir, getInstallDir: () => currentBootReport?.installDir, appQuit: () => app.quit() });
 registerBrowserIpcHandlers({ ipcMain, trusted, getMainWindow: () => win, dataDir, origin });

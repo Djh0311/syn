@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { lstatSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join } from "node:path";
+import { desktopUpgradeLockPath } from "../shared/desktopUpgrade";
 
 export const DESKTOP_LAST_VERSION_FILE = "desktop-last-version.txt";
 export const ELECTRON_CACHE_SUBDIRS = ["Code Cache", "GPUCache"] as const;
@@ -138,4 +141,50 @@ export async function clearDesktopCachesOnUpgrade(
     removedCacheDirs,
     errors,
   };
+}
+
+export function isDesktopUpdaterRunning(
+  lockDataDir: string,
+  installDir?: string,
+  asarRelPath?: string | null,
+  logger?: UpgradeCacheLogger,
+): boolean {
+  const lockPath = desktopUpgradeLockPath(lockDataDir, installDir, asarRelPath);
+  try {
+    const st = lstatSync(lockPath);
+    if (!st.isFile()) return false;
+    const ageMs = Date.now() - st.mtimeMs;
+    let existing: { pid?: unknown; ownerPlatform?: unknown; ownerHost?: unknown } | null = null;
+    try {
+      existing = JSON.parse(readFileSync(lockPath, "utf8")) as {
+        pid?: unknown;
+        ownerPlatform?: unknown;
+        ownerHost?: unknown;
+      };
+    } catch {
+      return ageMs < 5_000;
+    }
+    if (!existing || typeof existing !== "object") return ageMs < 5_000;
+    const samePlatform =
+      typeof existing.ownerPlatform === "string" && existing.ownerPlatform.toLowerCase() === process.platform;
+    const sameHost =
+      typeof existing.ownerHost !== "string" ||
+      !existing.ownerHost.trim() ||
+      existing.ownerHost.toLowerCase() === hostname().toLowerCase();
+    if (samePlatform && sameHost && typeof existing.pid === "number" && Number.isSafeInteger(existing.pid) && existing.pid > 0) {
+      if (existing.pid === process.pid) return false;
+      try {
+        process.kill(existing.pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException)?.code === "EPERM";
+      }
+    }
+    return ageMs < 600_000;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      logger?.write("warn", `Failed to inspect desktop upgrade lock: ${String(err)}`);
+    }
+    return false;
+  }
 }

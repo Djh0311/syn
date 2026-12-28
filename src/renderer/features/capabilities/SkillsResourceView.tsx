@@ -258,7 +258,7 @@ export function SkillsResourceView({
           <SearchInput
             value={query}
             onChange={setQuery}
-            placeholder="搜索 Skill 名称、用途或路径…"
+            placeholder="搜索 Skill 名称或用途…"
             aria-label="搜索 Skill"
             data-testid="skills-search-input"
             className="min-w-0 max-w-full w-48 sm:w-56"
@@ -369,11 +369,8 @@ export function SkillsResourceView({
                   className="mt-auto flex min-w-0 flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5"
                   onClick={(e) => e.stopPropagation()}
                 >
-                  <span
-                    title={skill.path}
-                    className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground/85"
-                  >
-                    {skill.path}
+                  <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground/85">
+                    {skill.projectName ? `项目：${skill.projectName}` : skill.primarySourceLabel}
                   </span>
                   <div className="flex shrink-0 items-center gap-1">
                     <Btn
@@ -447,8 +444,8 @@ export function SkillsResourceView({
             <div className="space-y-1 text-[11px] text-muted-foreground">
               {modalSkill.sources.map((src) => (
                 <div key={`${src.kind}:${src.path}`} className="flex items-center gap-2">
-                  <span className="shrink-0 font-medium text-foreground/80">{src.label}:</span>
-                  <span className="min-w-0 truncate font-mono">{src.path}</span>
+                  <span className="shrink-0 font-medium text-foreground/80">{src.label}</span>
+                  {src.projectName && <span className="min-w-0 truncate">· {src.projectName}</span>}
                 </div>
               ))}
             </div>

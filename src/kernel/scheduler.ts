@@ -524,7 +524,7 @@ export class Scheduler {
   runNow(id: string) {
     const schedule = this.db.schedule(id);
     assertProjectRunnable(this.db, schedule.projectId, undefined, "运行定时任务");
-    this.checkEntry(schedule.entryId);
+    this.checkEntry(schedule.entryId, schedule.projectId);
     this.deps.reserveImmediate?.(schedule);
     return this.launch(this.publish(this.db.updateSchedule(id, { lastRunAt: now() })));
   }

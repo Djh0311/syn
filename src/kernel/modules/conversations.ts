@@ -511,19 +511,42 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     if (deleting.has(id)) throw httpError(409, "Project being deleted");
     if (!action && method === "PATCH") {
       const patch = P.UpdateProjectRequest.parse(data);
-      if (patch.defaultPermissionMode !== undefined || patch.archived !== undefined) {
+      const trackUndo =
+        patch.defaultPermissionMode !== undefined ||
+        patch.archived !== undefined ||
+        patch.enableProjectAssistant !== undefined;
+      let previous: P.UpdateProjectRequest | undefined;
+      if (trackUndo) {
         const before = engine.meta.project(project);
         const oldName = patch.name !== undefined ? before.name : undefined;
+        previous = {
+          ...(patch.defaultPermissionMode !== undefined && { defaultPermissionMode: before.defaultPermissionMode }),
+          ...(patch.archived !== undefined && { archived: before.archived }),
+          ...(oldName && redactSecrets(oldName) === oldName && { name: oldName }),
+          ...(patch.enableProjectAssistant !== undefined && !project.isSystem && {
+            enableProjectAssistant: !before.assistantDisabled,
+          }),
+        };
+      }
+      const updated = await updateProject(ctx, id, patch);
+      if (trackUndo && previous) {
+        const after = engine.meta.project(db.project(id));
         req.setUndo({
           kind: "custom",
           section: "conversation-project",
           id,
-          previous: { ...(patch.defaultPermissionMode !== undefined && {defaultPermissionMode:before.defaultPermissionMode}),
-            ...(patch.archived !== undefined && {archived:before.archived}), ...(oldName && redactSecrets(oldName) === oldName && {name:oldName}) },
-          applied: patch,
+          previous,
+          applied: {
+            ...(patch.defaultPermissionMode !== undefined && { defaultPermissionMode: after.defaultPermissionMode }),
+            ...(patch.archived !== undefined && { archived: after.archived }),
+            ...(patch.name !== undefined && redactSecrets(after.name) === after.name && { name: after.name }),
+            ...(patch.enableProjectAssistant !== undefined && !project.isSystem && {
+              assistantDisabled: after.assistantDisabled ? true : null,
+            }),
+          },
         });
       }
-      return updateProject(ctx, id, patch);
+      return updated;
     }
     if (
       action === "git-info" ||

@@ -55,6 +55,7 @@ interface SharedInboxStoreState {
   loadedKey: string;
   loading: boolean;
   syncTick: number;
+  optimisticDismissed: Record<string, number>;
 }
 
 const useSharedInboxStore = create<SharedInboxStoreState>(() => ({
@@ -62,7 +63,49 @@ const useSharedInboxStore = create<SharedInboxStoreState>(() => ({
   loadedKey: "",
   loading: false,
   syncTick: 0,
+  optimisticDismissed: {},
 }));
+
+const EMPTY_GAVEL_OUTCOMES: Record<string, string> = {};
+
+function inboxItemDismissKey(item: { id: string; alertId?: string; payload?: unknown }): string {
+  const payload = item.payload as { kind?: unknown; alert?: { id?: string; status?: string; reopenedAt?: string | null; fingerprint?: string; reopenCount?: number } } | undefined;
+  if (payload?.kind === "unified_alert" && payload.alert) {
+    const a = payload.alert;
+    return `${item.id}::${a.status ?? ""}::${a.reopenedAt ?? ""}::${a.fingerprint ?? ""}::${a.reopenCount ?? 0}`;
+  }
+  return item.id;
+}
+
+export function dismissInboxItemsOptimistically(keys: readonly string[], untilMs: number): void {
+  if (!keys.length) return;
+  useSharedInboxStore.setState((prev) => {
+    const next = { ...prev.optimisticDismissed };
+    for (const key of keys) {
+      if (key) next[key] = untilMs;
+    }
+    return { optimisticDismissed: next };
+  });
+}
+
+export function restoreInboxItemsOptimistically(keys: readonly string[]): void {
+  if (!keys.length) return;
+  useSharedInboxStore.setState((prev) => {
+    let changed = false;
+    const next = { ...prev.optimisticDismissed };
+    for (const key of keys) {
+      if (key in next) {
+        delete next[key];
+        changed = true;
+      }
+    }
+    return changed ? { optimisticDismissed: next } : prev;
+  });
+}
+
+export function useOptimisticInboxDismissed(): Record<string, number> {
+  return useSharedInboxStore((s) => s.optimisticDismissed);
+}
 
 let activeSubscribers = 0;
 let currentFetchKey = "";
@@ -184,7 +227,7 @@ function ensureSharedInboxFetch(fetchKey: string, rawOnlineIds: string[], rawCon
 export function resetSharedInboxCacheForTest(): void {
   abortActiveInboxFetches();
   currentFetchKey = "";
-  useSharedInboxStore.setState({ slicesByNode: {}, loadedKey: "", loading: false, syncTick: 0 });
+  useSharedInboxStore.setState({ slicesByNode: {}, loadedKey: "", loading: false, syncTick: 0, optimisticDismissed: {} });
 }
 
 export function useNodeInboxSlices(nodes: Record<string, NodeView> | readonly NodeEntry[], primaryNodeId?: string) {
@@ -194,35 +237,80 @@ export function useNodeInboxSlices(nodes: Record<string, NodeView> | readonly No
   const gatewayRevision = useWorkbench((s) => s.gatewayRevision ?? 0);
   const alertsVersion = useWorkbench((s) => s.alertsVersion ?? 0);
   const pageNodeChoice = useWorkbench((s) => s.pageNodeChoice ?? "");
+  const gavelOutcomes = useWorkbench((s) => (s as { gavelOutcomes?: Record<string, string> }).gavelOutcomes ?? EMPTY_GAVEL_OUTCOMES);
   const rawSlices = useSharedInboxStore((s) => s.slicesByNode);
+  const optimisticDismissed = useSharedInboxStore((s) => s.optimisticDismissed);
   // Expire retained tickets even when a peer is offline and no new events arrive.
   const [clockRevision, setClockRevision] = useState(0);
-  const slicesByNode = useMemo(() => {
-    const now = Date.now();
-    return Object.fromEntries(Object.entries(rawSlices).map(([key, slice]) => {
-      if (!slice.inbox) return [key, slice];
-      const items = slice.inbox.items.filter((item) => (projectInboxAttention(item).validUntil ?? Infinity) > now);
-      return [key, items.length === slice.inbox.items.length ? slice : { ...slice, inbox: { ...slice.inbox, items } }];
-    })) as Record<string, NodeInboxSlice>;
-  }, [rawSlices, clockRevision]);
-  useEffect(() => {
-    let deadline = Infinity;
-    for (const slice of Object.values(slicesByNode)) {
-      for (const item of slice.inbox?.items ?? []) deadline = Math.min(deadline, projectInboxAttention(item).validUntil ?? Infinity);
-    }
-    if (!Number.isFinite(deadline)) return;
-    const timer = setTimeout(() => setClockRevision((v) => v + 1), Math.min(2_147_483_647, Math.max(1, deadline - Date.now())));
-    return () => clearTimeout(timer);
-  }, [slicesByNode]);
-  const loadedKey = useSharedInboxStore((s) => s.loadedKey);
-  const storeLoading = useSharedInboxStore((s) => s.loading);
-  const syncTick = useSharedInboxStore((s) => s.syncTick);
-  const [, setLocalTick] = useState(0);
 
   const allNodes = useMemo(
     () => (Array.isArray(nodes) ? nodes : Object.values(nodes)).filter((node) => Boolean(node?.config?.nodeId)),
     [nodes],
   );
+  const nodeById = useMemo(
+    () => new Map(allNodes.map((n) => [n.config.nodeId, n] as const)),
+    [allNodes],
+  );
+
+  const slicesByNode = useMemo(() => {
+    const now = Date.now();
+    return Object.fromEntries(Object.entries(rawSlices).map(([key, slice]) => {
+      if (!slice.inbox) return [key, slice];
+      const snap = nodeById.get(key)?.snapshot as {
+        pendingGavels?: readonly { id: string; status: string; expiresAt: number }[];
+        pendingApprovals?: readonly { approvalId: string }[];
+        threads?: readonly { threadId: string; status: string }[];
+      } | undefined;
+      const items = slice.inbox.items.filter((item) => {
+        if ((projectInboxAttention(item).validUntil ?? Infinity) <= now) return false;
+        const dismissKey = inboxItemDismissKey(item);
+        const optUntil = optimisticDismissed[`${key}::${dismissKey}`] ?? optimisticDismissed[dismissKey];
+        if (typeof optUntil === "number" && optUntil > now) return false;
+        if (item.sourceKind === "gavel") {
+          const payload = item.payload as { gavel?: { id?: string } } | undefined;
+          const gid = payload?.gavel?.id ?? item.alertId ?? item.id.split(":").slice(2).join(":");
+          if (gid && gavelOutcomes[`${key}:${gid}`]) return false;
+          if (gid && snap?.pendingGavels && !snap.pendingGavels.some((g) => g.id === gid && g.status === "pending" && g.expiresAt > now)) {
+            return false;
+          }
+        }
+        if (item.sourceKind === "approval") {
+          const payload = item.payload as { approval?: { approvalId?: string } } | undefined;
+          const aid = payload?.approval?.approvalId ?? item.id.split(":").slice(2).join(":");
+          if (aid && snap?.pendingApprovals && !snap.pendingApprovals.some((a) => a.approvalId === aid)) {
+            return false;
+          }
+        }
+        if (item.sourceKind === "thread_error") {
+          const payload = item.payload as { thread?: { threadId?: string } } | undefined;
+          const tid = payload?.thread?.threadId ?? item.id.split(":").slice(2).join(":");
+          const liveThread = tid ? snap?.threads?.find((t) => t.threadId === tid) : undefined;
+          if (liveThread && liveThread.status !== "error" && liveThread.status !== "load_error") {
+            return false;
+          }
+        }
+        return true;
+      });
+      return [key, items.length === slice.inbox.items.length ? slice : { ...slice, inbox: { ...slice.inbox, items } }];
+    })) as Record<string, NodeInboxSlice>;
+  }, [rawSlices, clockRevision, optimisticDismissed, nodeById, gavelOutcomes]);
+  useEffect(() => {
+    const now = Date.now();
+    let deadline = Infinity;
+    for (const slice of Object.values(slicesByNode)) {
+      for (const item of slice.inbox?.items ?? []) deadline = Math.min(deadline, projectInboxAttention(item).validUntil ?? Infinity);
+    }
+    for (const until of Object.values(optimisticDismissed)) {
+      if (until > now) deadline = Math.min(deadline, until);
+    }
+    if (!Number.isFinite(deadline)) return;
+    const timer = setTimeout(() => setClockRevision((v) => v + 1), Math.min(2_147_483_647, Math.max(1, deadline - now)));
+    return () => clearTimeout(timer);
+  }, [slicesByNode, optimisticDismissed]);
+  const loadedKey = useSharedInboxStore((s) => s.loadedKey);
+  const storeLoading = useSharedInboxStore((s) => s.loading);
+  const syncTick = useSharedInboxStore((s) => s.syncTick);
+  const [, setLocalTick] = useState(0);
   const onlineNodes = useMemo(
     () => allNodes.filter((node) => !node.status || node.status === "online"),
     [allNodes],

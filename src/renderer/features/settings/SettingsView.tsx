@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from "react";
-import { Layers } from "lucide-react";
 import { toast } from "sonner";
 import { parseSentryDsn } from "../../../shared/sentrySanitize";
 import { SHORTCUT_GROUPS, formatShortcutKeys } from "../../store/keyboardFlow";
@@ -16,7 +15,6 @@ const sections = [
   "智能体与默认值",
   "通知与飞书",
   "快捷键与唤起",
-  "统一配置与规则",
   "诊断与高级",
 ] as const;
 
@@ -29,7 +27,7 @@ const LEGACY_SECTION_MAP: Record<string, SettingsSection> = {
   "通知与飞书": "通知与飞书",
   "快捷键": "快捷键与唤起",
   "快捷键与唤起": "快捷键与唤起",
-  "统一配置与规则": "统一配置与规则",
+  "统一配置与规则": "通用与外观",
   "诊断与高级": "诊断与高级",
 };
 
@@ -45,8 +43,8 @@ export function SettingsView({
   openMcp: _openMcp,
 }: {
   machines: () => void;
-  gateway: () => void;
-  trash: () => void;
+  gateway?: () => void;
+  trash?: () => void;
   openMcp?: () => void;
 }) {
   const { nodeId, online, choose } = usePageNode();
@@ -55,8 +53,14 @@ export function SettingsView({
   useEffect(() => {
     try {
       const raw = globalThis.localStorage?.getItem("syn-ui:settings-section");
-      if (raw && !isSettingsSection(raw) && LEGACY_SECTION_MAP[raw]) {
-        setSection(LEGACY_SECTION_MAP[raw]);
+      if (!raw) return;
+      let parsed = raw;
+      if (raw.startsWith('"') && raw.endsWith('"')) {
+        const decoded = JSON.parse(raw);
+        if (typeof decoded === "string") parsed = decoded;
+      }
+      if (!isSettingsSection(parsed) && LEGACY_SECTION_MAP[parsed]) {
+        setSection(LEGACY_SECTION_MAP[parsed]);
       }
     } catch {
       /* ignore storage errors */
@@ -101,7 +105,6 @@ export function SettingsView({
             <button
               key={s}
               type="button"
-              data-testid={s === "统一配置与规则" ? "settings-nav-unified-config" : undefined}
               aria-current={s === section ? "page" : undefined}
               className={
                 "flex items-center justify-between gap-1.5 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors " +
@@ -111,10 +114,7 @@ export function SettingsView({
               }
               onClick={() => setSection(s)}
             >
-              <span className="flex min-w-0 items-center gap-1.5 truncate">
-                {s === "统一配置与规则" && <Layers className="size-3.5 shrink-0 opacity-80" aria-hidden="true" />}
-                <span className="truncate">{s}</span>
-              </span>
+              <span className="truncate">{s}</span>
             </button>
           ))}
         </nav>
@@ -176,13 +176,6 @@ export function SettingsView({
               <SettingsPanel key={nodeId + section} section={section} nodeId={nodeId} />
               <FeishuEventsSettings key={"feishu-" + nodeId} nodeId={nodeId} />
             </div>
-          ) : section === "统一配置与规则" ? (
-            <SettingsPanel
-              key={nodeId + section}
-              section={section}
-              nodeId={nodeId}
-              nodeOnline={online.some((n) => n.config.nodeId === nodeId)}
-            />
           ) : (
             <SettingsPanel key={nodeId + section} section={section} nodeId={nodeId} />
           )}
@@ -221,10 +214,9 @@ export function TelemetrySettings() {
   return (
     <div className="max-w-2xl space-y-3 rounded-xl bg-card p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:shadow-none">
       <p className="text-xs text-muted-foreground">
-        默认离线。仅在手动开启后记录交互诊断数据。启用 Sentry 并配置 DSN 后可上报错误与性能数据，不含录屏回放。
+        默认离线。启用 Sentry 并配置 DSN 后可上报错误与性能数据，不含录屏回放。
       </p>
       {([
-        ["sensorEnabled", "交互摩擦传感器"],
         ["sentryEnabled", "错误与性能上报（Sentry）"],
       ] as const).map(([key, label]) => (
         <div key={key} className="flex min-h-8 items-center justify-between gap-3">

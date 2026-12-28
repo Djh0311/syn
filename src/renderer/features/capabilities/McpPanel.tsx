@@ -11,7 +11,7 @@ import type {
 
 type McpRecordItem = z.infer<typeof McpConnectionListItem>;
 import { importMcpAuth, probeAllMcpServices } from "../../store/mcpClient";
-import { errorLabel, governanceClient, useNodeRead, useWorkbench } from "../../store/workbenchStore";
+import { errorLabel, governanceClient, invokeCapability, useNodeRead, useWorkbench } from "../../store/workbenchStore";
 import {
   Btn,
   Card,
@@ -95,8 +95,45 @@ const isRecordBool = (v: unknown): v is Record<string, boolean> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
 export type DisplayMcpItem =
-  | { kind: "manus"; id: "manus"; name: "manus"; description: string; toolCount: number }
+  | {
+      kind: "manus";
+      id: "manus";
+      name: "manus";
+      description: string;
+      toolCount: number;
+      configured?: boolean;
+      lastTestOk?: boolean | null;
+      lastTestedAt?: string | null;
+    }
   | { kind: "record"; record: McpRecordItem };
+
+export function humanizeMcpError(raw?: string | null): string {
+  const clean = raw?.trim();
+  if (!clean) return "";
+  const lower = clean.toLowerCase();
+  if (lower.includes("mcp disconnected") || lower.includes("not connected") || lower === "disconnected") {
+    return "连接已断开 · 点击重连";
+  }
+  if (lower.includes("deadline exceeded") || lower.includes("timed out") || lower.includes("timeout")) {
+    return "连接超时 · 请检查网络或稍后重试";
+  }
+  if (lower.includes("enoent") || lower.includes("spawn ")) {
+    return "未找到启动命令或运行环境 · 请检查配置";
+  }
+  if (lower.includes("connection closed") || lower.includes("exited with code") || lower.includes("epipe")) {
+    return "本地服务进程意外退出 · 请查看配置或重连";
+  }
+  if (lower.includes("fetch failed") || lower.includes("econnrefused") || lower.includes("enotfound") || lower.includes("econnreset")) {
+    return "服务暂不可达 · 请检查本地进程或接口地址";
+  }
+  if (lower.includes("unauthorized") || lower.includes("401") || lower.includes("403") || lower.includes("invalid_token")) {
+    return "授权失效或无权限 · 点击重新授权";
+  }
+  if (/\b(?:502|503|504)\b/.test(lower)) {
+    return "远端服务暂不可用 · 请稍后重试";
+  }
+  return clean;
+}
 
 const GENERIC_MCP_DESCRIPTIONS: Record<string, string> = {
   "syn-vault": "读写知识库文档、全文检索与结构更新",
@@ -165,7 +202,10 @@ function categoryOfItem(item: DisplayMcpItem): McpCategoryId {
 }
 
 /** Shared deduplicated MCP display list (used by both CapabilitiesView tab counter and McpPanel). */
-export function buildMcpDisplayItems(records: readonly McpRecordItem[] | undefined): DisplayMcpItem[] {
+export function buildMcpDisplayItems(
+  records: readonly McpRecordItem[] | undefined,
+  manusStatus?: { configured?: boolean; lastTestOk?: boolean | null; lastTestedAt?: string | null } | null,
+): DisplayMcpItem[] {
   if (!records) return [];
   const seen = new Set<string>();
   const items: DisplayMcpItem[] = [];
@@ -181,6 +221,7 @@ export function buildMcpDisplayItems(records: readonly McpRecordItem[] | undefin
     name: "manus",
     description: "云端深度调研与任务委派，结果自动回传",
     toolCount: 4,
+    ...(manusStatus ? { configured: manusStatus.configured, lastTestOk: manusStatus.lastTestOk, lastTestedAt: manusStatus.lastTestedAt } : {}),
   });
   return items;
 }
@@ -206,13 +247,53 @@ export function getItemStatusInfo(item: DisplayMcpItem): {
   codeModeWrite?: boolean;
 } {
   if (item.kind === "manus") {
+    const configured = item.configured;
+    if (configured === false) {
+      return {
+        id: "manus",
+        name: "manus",
+        enabled: false,
+        ready: false,
+        abnormal: "warn",
+        subText: "未配置 API Key · 点击填写配置",
+        toolCount: item.toolCount,
+        transportText: "Syn 托管",
+        badge: "未配置",
+      };
+    }
+    if (configured === true && item.lastTestOk === false) {
+      return {
+        id: "manus",
+        name: "manus",
+        enabled: true,
+        ready: false,
+        abnormal: "error",
+        subText: "连通性测试未通过 · 点击排查",
+        toolCount: item.toolCount,
+        transportText: "Syn 托管",
+        badge: "Syn托管",
+      };
+    }
+    if (configured === true && !item.lastTestedAt) {
+      return {
+        id: "manus",
+        name: "manus",
+        enabled: true,
+        ready: false,
+        abnormal: "warn",
+        subText: "已配置密钥（尚未测试连通性）· 点击测试",
+        toolCount: item.toolCount,
+        transportText: "Syn 托管",
+        badge: "待验证",
+      };
+    }
     return {
       id: "manus",
       name: "manus",
-      enabled: true,
-      ready: true,
-      abnormal: null,
-      subText: `${item.toolCount} 工具 · ${item.description}`,
+      enabled: configured !== undefined ? Boolean(configured) : true,
+      ready: configured === true && item.lastTestOk === true,
+      abnormal: configured === undefined ? null : null,
+      subText: configured === undefined ? "状态待检测 · 点击查看配置" : `${item.toolCount} 工具 · ${item.description}`,
       toolCount: item.toolCount,
       transportText: "Syn 托管",
       badge: "Syn托管",
@@ -222,15 +303,18 @@ export function getItemStatusInfo(item: DisplayMcpItem): {
   if (c.managedBy === "gateway") {
     const isErr = c.status === "error" || Boolean(c.lastError);
     const needsAuth = loginRequired(c.status);
+    const unverifiedRemote = c.enabled && (c.transport === "http" || c.transport === "sse") && c.status === "stopped" && !c.lastCheckedAt;
     const ready = c.enabled && (c.status === "connected" || c.status === "authorized_idle");
-    const abnormal: "error" | "warn" | null = isErr ? "error" : needsAuth ? "warn" : null;
+    const abnormal: "error" | "warn" | null = isErr ? "error" : (needsAuth || unverifiedRemote) ? "warn" : null;
     const desc = resolveMcpDescription(c.id, c.name, c.description);
     const toolPart = typeof c.toolCount === "number" && c.toolCount > 0 ? `${c.toolCount} 工具` : null;
     let subText: string;
     if (isErr) {
-      subText = c.lastError || c.detail || "连接异常 · 点击排查或重连";
+      subText = humanizeMcpError(c.lastError) || humanizeMcpError(c.detail) || "连接异常 · 点击排查或重连";
     } else if (needsAuth) {
       subText = c.detail || "需要网页授权 · 点击登录";
+    } else if (unverifiedRemote) {
+      subText = "尚未验证连接 · 点击一键检测";
     } else if (!c.enabled) {
       subText = desc ? `已停用 · ${desc}` : "已停用";
     } else if (toolPart && desc) {
@@ -396,7 +480,7 @@ export function GatewayMcpRow({
         </div>
       </div>
       <McpTransportConflictBanner nodeId={nodeId} connection={c} available={available} onAligned={refresh} />
-      {c.lastError && <p className="line-clamp-2 text-[11px] text-destructive/90">{c.lastError}</p>}
+      {c.lastError && <p className="line-clamp-2 text-[11px] text-destructive/90">{humanizeMcpError(c.lastError)}</p>}
       {hasDetails && (
         <details className="text-[11px] text-muted-foreground">
           <summary className="inline-flex cursor-pointer select-none items-center gap-1 text-[11px] text-muted-foreground/70 hover:text-foreground">
@@ -486,6 +570,7 @@ export function McpPanel({
   );
 
   const wsRevision = useWorkbench((s) => s.mcpRevision);
+  const nodeOnline = useWorkbench((s) => (nodeId ? s.nodes[nodeId]?.status === "online" : false));
   const refresh = () => setRevision((v) => v + 1);
   const list = useNodeRead(
     nodeId,
@@ -497,6 +582,14 @@ export function McpPanel({
     revision + wsRevision,
     useCallback((signal) => governanceClient(nodeId).getMcpHubUrl(signal), [nodeId]),
   );
+  const manusStatusRead = useNodeRead(
+    nodeOnline ? nodeId : "",
+    revision + wsRevision,
+    useCallback(
+      () => invokeCapability(nodeId, "manus_config_get", {}).then((r) => r.result as { configured?: boolean; lastTestOk?: boolean | null; lastTestedAt?: string | null }),
+      [nodeId],
+    ),
+  );
 
   const allRecords = list?.data ?? [];
   const hubUrl = hub?.data?.url;
@@ -505,8 +598,8 @@ export function McpPanel({
 
   // Shared deduplicated list with Manus integrated as a standard MCP entry.
   const displayItems = useMemo<DisplayMcpItem[]>(
-    () => buildMcpDisplayItems(list?.data),
-    [list?.data],
+    () => buildMcpDisplayItems(list?.data, manusStatusRead?.data),
+    [list?.data, manusStatusRead?.data],
   );
 
   const categoryCounts = useMemo(() => {
@@ -1080,7 +1173,14 @@ export function McpPanel({
       )}
 
       {localManusOpen && (
-        <ManusConfigDrawer open={localManusOpen} onClose={() => setLocalManusOpen(false)} nodeId={nodeId} />
+        <ManusConfigDrawer
+          open={localManusOpen}
+          onClose={() => {
+            setLocalManusOpen(false);
+            refresh();
+          }}
+          nodeId={nodeId}
+        />
       )}
     </div>
   );

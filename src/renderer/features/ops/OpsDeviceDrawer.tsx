@@ -137,12 +137,12 @@ export function ScanProvenance({
       )}
       {showHost && <Pill title="扫描目标主机">{d.host}</Pill>}
       {hasPort && (
-        <Pill title={`端口采集方式（${d.portCollector}）`}>
+        <Pill title="端口探测方式">
           {d.portCollector === "ss" ? "端口已探测 (Linux)" : "端口已探测 (macOS)"}
         </Pill>
       )}
-      {d.cronStatus === "empty" && <Pill title="Crontab 状态">Crontab 为空</Pill>}
-      {d.cronStatus === "error" && <Pill tone="bad" title="Crontab 读取失败">Crontab 读取失败</Pill>}
+      {d.cronStatus === "empty" && <Pill title="系统定时任务状态">系统定时任务为空</Pill>}
+      {d.cronStatus === "error" && <Pill tone="bad" title="系统定时任务读取失败">系统定时任务读取失败</Pill>}
     </>
   );
 }

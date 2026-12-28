@@ -19,6 +19,7 @@ import {
 } from "../../shared/protocol";
 import { isOfficialCursorEntry, isOfficialDevinEntry, isOfficialFactoryEntry, type Entry } from "../acpEntries";
 import type { RpcData } from "../acpRpc";
+import { canonicalNativeVaultProvider } from "./nativeAcpAuth";
 import { isStickyAgyEntry, safePublicText, type EngineHost, type InternalResult, type Item, type LaunchOptions, type Session, type Turn } from "./types";
 
 export interface LennyTurnGatewayReceipt {
@@ -350,6 +351,51 @@ export function devinRouteAttribution(
   };
 }
 
+export function officialNativeRouteAttribution(
+  entryId: string,
+  entryLabel: string | undefined,
+  account: string | undefined | null,
+  cliVersion?: string | null,
+): z.infer<typeof RouteAttribution> {
+  const cleanVer = publicField(cliVersion);
+  const label = entryLabel || entryId;
+  return {
+    source: publicField(entryId) ?? "unknown",
+    account: publicField(account) ?? null,
+    alias: safePublicText(label).slice(0, 120),
+    why: cleanVer ? `${label} 原生 ACP 直连（v${cleanVer}）` : `${label} 原生 ACP 直连`,
+    ...(cleanVer ? { cliVersion: cleanVer } : {}),
+    accessMode: "official-cli",
+  };
+}
+
+export function resolveThreadDisplayRouteAttribution(
+  host: EngineHost,
+  thread: ThreadRecord,
+  current: z.infer<typeof RouteAttribution> | undefined,
+): z.infer<typeof RouteAttribution> | undefined {
+  if (current?.account) return current;
+  const prov = canonicalNativeVaultProvider(thread.entryId);
+  if (!prov) return current;
+  const live = host.sessions.get(thread.threadId);
+  const override = host.meta.getAccountOverride(thread.threadId);
+  const acct =
+    (override?.provider === prov || !override?.provider ? override?.account : undefined) ??
+    live?.resolvedAccount ??
+    (live?.rpc as { resolvedAccountId?: string } | undefined)?.resolvedAccountId;
+  let entry: Entry | undefined;
+  try {
+    entry = host.lookup(thread.entryId);
+  } catch (err) {
+    void err;
+    entry = undefined;
+  }
+  if (prov === "devin") {
+    return devinRouteAttribution(live, entry, acct);
+  }
+  return acct ? officialNativeRouteAttribution(thread.entryId, entry?.label, acct, live?.cliVersion ?? entry?.version) : current;
+}
+
 export function resolveTurnRouteAttribution(
   host: EngineHost,
   id: string,
@@ -417,16 +463,29 @@ export function resolveTurnRouteAttribution(
     entry.transport === "claude-cli"
       ? { ...claudeRouteAttribution(host.getClaudeAccountLabel()), ...(cliVersion ? { cliVersion } : {}), accessMode: "official-cli" }
       : isOfficialDevinEntry(entry)
-        ? devinRouteAttribution(s, entry, host.meta.getAccountOverride(id)?.account ?? host.getDevinAccountLabel())
+        ? devinRouteAttribution(
+            s,
+            entry,
+            (() => {
+              const ov = host.meta.getAccountOverride(id);
+              return (ov && (!ov.provider || canonicalNativeVaultProvider(ov.provider) === "devin") ? ov.account : undefined) ??
+                s.resolvedAccount ??
+                (s.rpc as { resolvedAccountId?: string })?.resolvedAccountId;
+            })(),
+          )
         : isOfficialFactoryEntry(entry) || isOfficialCursorEntry(entry)
-          ? {
-              source: entry.id,
-              account: publicField(host.meta.getAccountOverride(id)?.account) ?? null,
-              alias: safePublicText(entry.label || entry.id).slice(0, 120),
-              why: cliVersion ? `${entry.label || entry.id} 原生 ACP 直连（v${cliVersion}）` : `${entry.label || entry.id} 原生 ACP 直连`,
-              ...(cliVersion ? { cliVersion } : {}),
-              accessMode: "official-cli" as const,
-            }
+          ? officialNativeRouteAttribution(
+              entry.id,
+              entry.label,
+              (() => {
+                const prov = canonicalNativeVaultProvider(entry.id) ?? (isOfficialFactoryEntry(entry) ? "factory" : "cursor");
+                const ov = host.meta.getAccountOverride(id);
+                return (ov && (!ov.provider || canonicalNativeVaultProvider(ov.provider) === prov) ? ov.account : undefined) ??
+                  s.resolvedAccount ??
+                  (s.rpc as { resolvedAccountId?: string })?.resolvedAccountId;
+              })(),
+              cliVersion,
+            )
           : gatewayEntry
           ? {
               source, account,

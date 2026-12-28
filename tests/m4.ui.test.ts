@@ -59,8 +59,10 @@ test("memory shows compact profile and reversible history without proposal appro
     ],
   };
   const memory = render(h(MemoryPanel, { nodeId: "home", state, reload: vi.fn() }));
-  for (const text of ["查证提示", "查看差异", "一键退回", "已退回"])
+  // [旧预期: 面板露出 AI 系统提示词 verificationHint("查证提示") → 新预期: 对用户隐藏 verificationHint → 依据: v0.3.19 L3-02]
+  for (const text of ["查看差异", "一键退回", "已退回"])
     expect(memory).toContain(text);
+  expect(memory).not.toContain("查证提示");
   expect(memory).not.toContain("需你点头才允许改写");
   expect(memory).not.toContain("确认应用");
   expect(memory).toMatch(/<button[^>]*disabled[^>]*>已退回/);

@@ -169,7 +169,7 @@ export function ScheduleFrequencyPicker({ initial = "0 8 * * *" }: { initial?: s
   const cron = buildCronExpression(s);
   const nextRun = estimateNextCronRun(cron);
   return (
-    <section className="space-y-3 rounded-xl hairline bg-card/60 p-3.5 text-xs">
+    <section className="space-y-2.5 rounded-xl hairline bg-card/60 p-3 text-xs">
       {/* Frequency kind segmented tabs */}
       <div className="flex flex-wrap gap-1 rounded-lg bg-accent/55 p-1" role="group" aria-label="执行频率">
         {kindTabs.map((tab) => (
@@ -334,17 +334,6 @@ export function ScheduleFrequencyPicker({ initial = "0 8 * * *" }: { initial?: s
       </div>
 
       <input type="hidden" name="cron" value={cron} />
-      <details>
-        <summary className="text-muted-foreground">高级：自定义执行规则（cron 表达式）</summary>
-        <p className="mt-2 text-muted-foreground">五段依次是：分 时 日 月 星期，例如「0 9 * * 1-5」= 工作日 09:00。</p>
-        <input
-          aria-label="高级 cron 表达式"
-          className="field mt-2 font-mono"
-          value={cron}
-          onChange={(e) => set({ kind: "custom", expression: e.target.value })}
-          onBlur={() => set(parseCronToScheduleUi(cron))}
-        />
-      </details>
     </section>
   );
 }

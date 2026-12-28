@@ -108,8 +108,9 @@ it.each([
   expect(buildCronExpression(ui)).toBe(cron);
   expect(describeScheduleUi(ui)).toBe(description);
   render(h(ScheduleFrequencyPicker, { initial: cron }));
+  // [旧预期: 折叠 <details> 原始 cron 输入框 → 新预期: 隐藏 [name="cron"] 输入框保值且移除冗余 <details> → 依据: v0.3.19 L3-07]
   expect(document.querySelector<HTMLInputElement>('[name="cron"]')?.value).toBe(cron);
-  expect(document.querySelector("details")?.open).toBe(false);
+  expect(document.querySelector("details")).toBeNull();
 });
 it("orders providers, models and projects by the selected unit and keeps newest dates first", () => {
   const data = mergeUsageSummaries([], "7d").overview;
@@ -461,7 +462,9 @@ it.each([
 ] as const)("edits %s with a visual preset", (expression, expected)=>{
   expect(parseCronToScheduleUi(expression)).toEqual(expected);
   render(h(ScheduleFrequencyPicker,{initial:expression}));
-  expect(document.querySelector("details input")?.hasAttribute("required")).toBe(false);
+  // [旧预期: <details> input 无 required → 新预期: 已移除冗余 <details> 仅保留隐藏 [name="cron"] → 依据: v0.3.19 L3-07]
+  expect(document.querySelector("details")).toBeNull();
+  expect(document.querySelector<HTMLInputElement>('[name="cron"]')?.value).toBeTruthy();
 });
 
 it("keeps the same hour of distinct dates separate in the merged detail", async ()=>{

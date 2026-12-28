@@ -1,5 +1,6 @@
 import { pipeStreamToBlackbox, redactSecrets } from "../shared/blackbox";
 import { spawn, type ChildProcessByStdio } from "node:child_process";
+import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { Row } from "../infra/gateway/storage";
 
@@ -103,11 +104,19 @@ export class StdioMcpGuard {
       if (value !== undefined) env[key] = value;
     }
     Object.assign(env, sealed);
+    const isNodeExe = (arg: string) => {
+      const base = path.posix.basename(arg.trim().replace(/\\/g, "/")).toLowerCase();
+      return base === "node" || base === "node.exe";
+    };
+    const effectiveArgs =
+      isNodeExe(this.command) && this.args.length >= 2 && isNodeExe(this.args[0]!)
+        ? this.args.slice(1)
+        : this.args;
     const source = this.options?.inlineSource;
     const options = { cwd: this.cwd, detached: process.platform !== "win32", env };
     const child = source === undefined
-      ? spawn(this.command, this.args, { ...options, stdio: ["pipe", "pipe", "pipe"] })
-      : spawn(this.command, this.args, { ...options, stdio: ["pipe", "pipe", "pipe", "ipc"] }) as Child;
+      ? spawn(this.command, effectiveArgs, { ...options, stdio: ["pipe", "pipe", "pipe"] })
+      : spawn(this.command, effectiveArgs, { ...options, stdio: ["pipe", "pipe", "pipe", "ipc"] }) as Child;
     this.child = child;
     const exited = new Promise<void>(resolve => child.once("close", () => resolve()));
     this.exits.add(exited);

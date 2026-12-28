@@ -19,7 +19,7 @@ import {
 const steps = (body: string) => body.replace(/^来源[：:][^\n]*\n?/, "").trim();
 
 const READONLY_MAINTENANCE_HINT =
-  "正本在知识库 工作流/ 或对应项目 docs/harness/workflows/ 维护";
+  "正本在知识库「工作流」或对应项目工作流目录维护";
 
 /** Pure generic helper mapping workflow provenance/content to a short clean category label (≤10 chars). */
 export function deriveWorkflowCategory(item: Pick<WorkflowItem, "title" | "source" | "body">): string {
@@ -399,15 +399,7 @@ function WorkflowPage({
                 >
                   <div className="flex min-w-0 items-center gap-2 text-[11px] text-muted-foreground">
                     <span className="num shrink-0">{lines} 行</span>
-                    {i.filePath && (
-                      <span
-                        title={i.filePath}
-                        data-testid={`workflow-card-filepath-${i.id}`}
-                        className="min-w-0 truncate font-mono opacity-80"
-                      >
-                        {i.filePath}
-                      </span>
-                    )}
+                    {i.projectName && <span className="min-w-0 truncate opacity-85">· {i.projectName}</span>}
                   </div>
                   <div className="flex min-w-0 flex-wrap items-center justify-end gap-1">
                     <Btn
@@ -446,14 +438,6 @@ function WorkflowPage({
                 className="mr-auto flex min-w-0 flex-col gap-0.5 text-left text-xs text-muted-foreground"
               >
                 <span>只读汇聚 · {READONLY_MAINTENANCE_HINT}</span>
-                {shown.filePath && (
-                  <span
-                    data-testid="workflow-detail-filepath"
-                    className="truncate font-mono text-[11px] opacity-85"
-                  >
-                    正本路径：{shown.filePath}
-                  </span>
-                )}
               </div>
               <Btn variant="solid" onClick={() => carry(shown)}>
                 <MessageSquarePlus size={13} aria-hidden="true" />
@@ -472,9 +456,6 @@ function WorkflowPage({
             </Tag>
             <Tag className="bg-secondary/75 text-muted-foreground">只读</Tag>
             {shown.source && <Tag>来源 · {shown.source}</Tag>}
-            {shown.filePath && (
-              <span className="ml-auto font-mono text-[11px] text-muted-foreground">{shown.filePath}</span>
-            )}
           </div>
           {steps(shown.body) ? (
             <MarkdownBody text={steps(shown.body)} />

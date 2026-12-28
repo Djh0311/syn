@@ -300,7 +300,8 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       catch (error) {
         const status = (error as { statusCode?: number; status?: number })?.statusCode ?? (error as { status?: number })?.status;
         if (status && status >= 400 && status < 500) throw error;
-        return new OperationFailure(httpError(502, "飞书消息发送失败"));
+        const msg = error instanceof Error && error.message ? redactSecrets(error.message) : "飞书消息发送失败";
+        return new OperationFailure(httpError(502, msg));
       }
     }
   }
@@ -543,6 +544,7 @@ function init(ctx: KernelContext) {
       payload: { threadId: thread.threadId, projectId: thread.projectId, kind },
     });
   }
+  const settledErrorThreads = new Map<string, string>();
   ctx.events.on("thread.settled", id, (p) => {
     const { thread, outcome, willContinueCloseout } = z
       .object({
@@ -559,12 +561,16 @@ function init(ctx: KernelContext) {
       scheduled ? (outcome === "ok" ? "定时任务完成" : "定时任务失败") : (outcome === "ok" ? "对话完成" : "对话报错"),
       outcome === "error" ? thread.errorMessage ?? thread.title : thread.title, thread.threadId + ":" + thread.updatedAt + ":" + outcome, thread.threadId);
     if (outcome === "ok") desktop(thread, "turn_completed", thread.title);
-    if (outcome === "error") desktop(thread, "turn_error", thread.errorMessage ?? thread.title);
+    if (outcome === "error") {
+      settledErrorThreads.set(thread.threadId, thread.updatedAt);
+      desktop(thread, "turn_error", thread.errorMessage ?? thread.title);
+    }
   });
   ctx.events.on("turn_error", id, (p) => {
     const e = z.object({ threadId: z.string(), message: z.string(), eventId: z.string().optional() }).parse(p);
     const thread = ctx.db.thread(e.threadId);
     if (thread.originKind === "room") return;
+    if (settledErrorThreads.get(e.threadId) === thread.updatedAt) return;
     pushFeishu(thread.originKind === "schedule" || thread.originKind === "bot" ? "scheduleError" : "error",
       "运行报错", e.message, e.eventId ?? e.threadId + ":" + thread.updatedAt + ":error", e.threadId);
   });

@@ -369,15 +369,11 @@ describe("wave 3 batch 3 morning activity screening", () => {
     expect(result.projectAssistantCalls).toBe(0);
     expect(editorPrompt).toContain(`[静默待办] ${project.name}`);
     expect(editorPrompt).toContain(pendingTodo);
-    expect(editorPrompt).toContain(`[project_assistant] ${project.name}（plan.md）`);
-    expect(editorPrompt).toContain(missingMaster);
-    const missingPlanSource = expect.objectContaining({
-      sourceKind: "project_assistant", nodeId: project.machineId, projectId: project.projectId,
-      label: `${project.name}（plan.md）`, reason: expect.stringContaining(missingMaster),
-    });
-    expect(editorMissingSources).toEqual(expect.arrayContaining([missingPlanSource]));
-    expect(result.missingSources).toEqual(expect.arrayContaining([missingPlanSource]));
-    expect(result.companion?.missingSources).toEqual(expect.arrayContaining([missingPlanSource]));
+    // L2-04: silent project plan.md hygiene conflicts (missing_target) are suppressed from missingSources noise
+    expect(editorPrompt).not.toContain(`[project_assistant] ${project.name}（plan.md）`);
+    expect(editorMissingSources.some((m) => m.label === `${project.name}（plan.md）`)).toBe(false);
+    expect(result.missingSources.some((m) => m.label === `${project.name}（plan.md）`)).toBe(false);
+    expect(result.companion?.missingSources.some((m) => m.label === `${project.name}（plan.md）`)).toBe(false);
   });
 
   it("does not wake an assistant for one auto-closeout round whose reply spans the plan mtime", async () => {

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { claimWindowsDesktop, failWindowsDesktop, type DesktopClaim } from "../../store/desktopUpgradeReceipt";
+import { claimWindowsDesktop, failWindowsDesktop, reportWindowsUpdaterStarted, type DesktopClaim } from "../../store/desktopUpgradeReceipt";
 import * as api from "../../store/workbenchStore";
 import {
   checkFleetReleaseFeed, clearUpgradeResume, executeFleetUpgrade, findJobInStatusResponse, loadFleetUpgradePlan, loadFleetUpgradeStatus,
@@ -13,17 +13,17 @@ import { Btn, Card, Dot, Tag, Bar, isMacDesktop, isWindowsDesktop } from "../../
 
 const STAGES: { stage: FleetUpgradeStage; label: string }[] = [
   { stage: "prepare", label: "构建与预检" },
-  { stage: "authorize", label: "428 落槌确认" },
+  { stage: "authorize", label: "确认授权" },
   { stage: "backend", label: "后端平滑切换" },
   { stage: "desktop", label: "桌面端换包重连" },
   { stage: "verify", label: "双机体检回执" },
 ];
 
 const STRATEGY_LABEL: Record<FleetUpgradeStrategy, string> = {
-  "wsl-systemd-detached": "WSL 独立 cgroup",
-  "win-delta-handoff": "Win 增量垫片",
-  "win-full-installer": "Win 全量包",
-  "mac-app-atomic": "Mac 原子换包",
+  "wsl-systemd-detached": "WSL 后台平滑升级",
+  "win-delta-handoff": "Windows 快速替换",
+  "win-full-installer": "Windows 完整安装",
+  "mac-app-atomic": "Mac 一键替换",
 };
 
 const STATUS_DOT: Record<FleetUpgradeStatus | "skipped", string> = {
@@ -368,6 +368,7 @@ export function FleetUpgradeCard({
           toast.error(msg);
           return;
         }
+        if (claim) await reportWindowsUpdaterStarted(claim);
         claim = undefined;
         if (alive.current) toast.info("正在切换桌面端，3–5 秒后自动重连并恢复当前对话…");
       }
@@ -419,7 +420,7 @@ export function FleetUpgradeCard({
             )}
           </div>
           <p className="mt-0.5 text-[11px] text-muted-foreground">
-            {plan ? plan.gavelSummary : "单次 428 落槌确认，协调 WSL / Mac 后端切换与 Windows 静默换包重连"}
+            {plan ? plan.gavelSummary : "一次确认即可协调 WSL / Mac 后台升级与 Windows 自动换包重连"}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -465,9 +466,9 @@ export function FleetUpgradeCard({
       {feedStep && (
         <div className="rounded-md border bg-background/60 px-3 py-2 text-[11px] text-muted-foreground" data-testid="fleet-upgrade-feed-progress">
           {{
-            checking: "1/3 检查远端清单：正在查询固定发布源 latest.json…",
-            staging: "2/3 拉取校验包：正在拉取缺失产物并核验 SHA-256…",
-            planning: "3/3 生成双机升级计划：正在汇总双机版本与切换策略…",
+            checking: "1/3 检查更新：正在查询最新版本信息…",
+            staging: "2/3 下载安装包：正在下载缺失产物并校验完整性…",
+            planning: "3/3 生成升级计划：正在汇总双机版本与切换策略…",
           }[feedStep]}
         </div>
       )}
@@ -481,10 +482,10 @@ export function FleetUpgradeCard({
             {plan.releaseFeed && (
               <Tag className="text-ok">
                 {plan.releaseFeed.source === "local-mirror"
-                  ? "本地镜像已校验"
+                  ? "本地安装包已校验"
                   : plan.releaseFeed.source === "ssh-tailscale"
-                    ? `Tailscale 兜底 (${plan.releaseFeed.resolvedHost})`
-                    : `直连 (${plan.releaseFeed.resolvedHost})`} · SHA-256 通过
+                    ? `内网穿透通道 (${plan.releaseFeed.resolvedHost})`
+                    : `直连 (${plan.releaseFeed.resolvedHost})`} · 文件校验通过
               </Tag>
             )}
           </div>

@@ -35,7 +35,6 @@ import { Scheduler } from "../src/kernel/scheduler";
 import { TranscriptStore } from "../src/kernel/transcriptStore";
 import { BotSidebarPane } from "../src/renderer/features/bots/BotSidebarPane";
 import { MorningDecisionCard } from "../src/renderer/features/memory/morning/MorningDecisionCard";
-import { UnifiedConfigSettingsSection } from "../src/renderer/features/settings/UnifiedConfigSettingsSection";
 import { apiModelRows } from "../src/renderer/features/usage/managedModels";
 import * as wb from "../src/renderer/store/workbenchStore";
 import { API_KEY_PAID_CONSENT_REQUIRED, PURE_LABOR_ERROR_CODES, type ApiKeyProviderPublic } from "../src/shared/contracts/apiKeyProviders";
@@ -366,24 +365,6 @@ describe("Batch 1 Realignment Core Regressions", () => {
 
   it("5. Frontend UX: human-readable Settings/BotSidebar/MorningDecisionCard & Toaster top offset non-occlusion", async () => {
     expect(fs.readFileSync(path.resolve(__dirname, "../src/renderer/App.tsx"), "utf8")).toContain('<Toaster position="top-center" offset={{ top: 56 }}');
-
-    const [u1, u2] = ["11111111-2222-4333-8444-555555555555", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"];
-    vi.spyOn(wb, "governanceClient").mockReturnValue({
-      getUnifiedConfig: vi.fn(async () => ({
-        initialized: true, globalRulesMd: "# 规则", machineId: u1, machineLabel: "主力 WSL", machineLabels: { [u1]: "主力 WSL", [u2]: "随身 Mac" }, isPrimaryWriter: true, primaryWriterMachineId: u1, primaryWriterMachineLabel: "主力 WSL", primaryWriterOnline: true,
-        current: { schemaVersion: 1, currentRev: 3, updatedAt: NOW, updatedByMachineId: u1, primaryWriterMachineId: u1, summary: "调整默认权限" },
-        domains: { "entries-and-connections": { entries: { claude: { enabled: true } }, mcpConnections: {}, credentialRefs: {} }, "roles-and-preferences": { primaryWriterMachineId: u1, defaultEntryId: "claude", defaultModelId: "sonnet", defaultPermissionMode: "auto", roles: {}, preferences: {} }, permissions: { allowWrite: { notion: true }, codeModeWriteExceptions: [], globalConfigWriteRoles: ["main"], rolePolicies: {} }, "runtime-and-automation": { projectTools: {}, automation: { morningOrchestratorNode: u1, renewalSyncNode: u2 }, backup: {} } },
-        local: { schemaVersion: 1, machineId: u1, updatedAt: NOW, cliPaths: {}, localEndpoints: {}, projectPaths: {}, credentialBindings: {}, notes: {} },
-        revisions: [{ schemaVersion: 1, rev: 3, parentRev: 2, updatedAt: NOW, updatedByMachineId: u1, primaryWriterMachineId: u1, summary: "调整默认权限", changedDomains: ["permissions"], globalRulesUpdated: false }],
-      })),
-      rollbackUnifiedConfig: vi.fn(), updateUnifiedConfigLocal: vi.fn(), distributeGlobalRules: vi.fn(),
-    } as never);
-    const { host: cfgHost } = await mountUi(h(UnifiedConfigSettingsSection, { nodeId: "n1", nodeOnline: true }));
-    const visibleClone = cfgHost.cloneNode(true) as HTMLElement;
-    visibleClone.querySelectorAll("details").forEach((d) => d.remove());
-    expect(visibleClone.textContent ?? "").not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-    for (const ok of ["第 3 版", "主力 WSL", "随身 Mac", "默认模型与偏好", "权限边界", "自动化与定时"]) expect(visibleClone.textContent).toContain(ok);
-    for (const bad of ["rev #", "allowWrite", "dryRun", "roles-and-preferences", "entries-and-connections", "runtime-and-automation"]) expect(cfgHost.textContent).not.toContain(bad);
 
     const snap = P.KernelSnapshot.parse({
       epoch: "e1", seq: 1, machine: { machineId: "m1", displayName: "M1", hostname: "m1", osKind: "linux" }, entries: [],

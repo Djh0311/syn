@@ -42,13 +42,10 @@ import {
   registerRouterCapabilities,
   type RouterCallContext,
 } from "./routerCapabilities";
+import { isWslPathNegativelyCached } from "../nodeFileLocator";
 import {
-  attachVerifiedCommandDigest,
-  fixedCapabilityGavelCategory,
-  hasProtectedMemoryRevertFile,
-  isReadOnlyOpsCapabilityCall,
-  resolveHarnessVerifyRunTarget,
-  resolveRouterGavelDecision,
+  attachVerifiedCommandDigest, fixedCapabilityGavelCategory, hasProtectedMemoryRevertFile, isDesktopDirectPersonalEdit,
+  isProfileOnlyMemoryRevert, isReadOnlyOpsCapabilityCall, resolveHarnessVerifyRunTarget, resolveRouterGavelDecision,
 } from "./routerGavel";
 import { readGatewayStorageId } from "../gateway/ownGatewayBackend";
 import { buildPatchRowUndoSpec, handleCustomAuditUndo } from "./routerUndo";
@@ -105,13 +102,13 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
     bus.emit({ type: "audit-recorded", record: audit.get(value.auditId)! });
     return { ...value, ...versions, ...(meta?.target !== undefined ? { target: meta.target } : {}) };
   }
-  function stripDesktopUiHeader(headers: http.IncomingHttpHeaders): http.IncomingHttpHeaders {
+  function stripDesktopUiHeader(headers: http.IncomingHttpHeaders, markInternal = true): http.IncomingHttpHeaders {
     const next: http.IncomingHttpHeaders = {};
     for (const [key, value] of Object.entries(headers)) {
       if (key.toLowerCase() === "x-syn-desktop-ui") continue;
       next[key] = value;
     }
-    next["x-syn-internal-capability"] = "1";
+    if (markInternal) next["x-syn-internal-capability"] = "1";
     return next;
   }
   class KernelActions extends RemoteKernelClient {
@@ -353,9 +350,10 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
     };
     if (res.destroyed || req.socket?.destroyed) requestAbort.abort();
     else res.once("close", onClose);
+    const callHeaders = ["desktop", "desktop_ui", "remote"].includes(auth.caller) ? req.headers : stripDesktopUiHeader(req.headers, false);
     try {
       const response = await calls.run(
-        { auth, options: { ...options, signal: requestAbort.signal }, headers: req.headers },
+        { auth, options: { ...options, signal: requestAbort.signal }, headers: callHeaders },
         async () => {
         if (
           method === "GET" &&
@@ -383,7 +381,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
           current().directRoute = true;
           return (await invoke(direct.id, direct.input)).result;
         }
-        const result = await dispatch(url, method, data, req.headers, res, false, requestAbort.signal);
+        const result = await dispatch(url, method, data, callHeaders, res, false, requestAbort.signal);
         return result;
       });
       const maybeJob = response?.result ?? response;
@@ -719,8 +717,8 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
     const target = data.relPath ?? url.searchParams.get("path");
     const file = target && path.resolve(cwd ?? dir, target);
     const command = verifyRunTarget?.command ?? data.command ?? storedTool?.command;
-    const resolvedCwd = cwd && fs.existsSync(cwd) ? fs.realpathSync.native(cwd) : undefined;
-    const resolvedTarget = file && fs.existsSync(file) ? fs.realpathSync(file) : undefined;
+    const resolvedCwd = cwd && !isWslPathNegativelyCached(cwd) && fs.existsSync(cwd) ? fs.realpathSync.native(cwd) : undefined;
+    const resolvedTarget = file && !isWslPathNegativelyCached(file) && fs.existsSync(file) ? fs.realpathSync(file) : undefined;
     assertNotRedline({
       capabilityId: kbDoc ? "kb.doc.get" : undefined,
       mutating: write,
@@ -760,7 +758,8 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
       section === "memory" &&
       id === "history" &&
       sub === "revert" &&
-      hasProtectedMemoryRevertFile(ctx.memory, action);
+      hasProtectedMemoryRevertFile(ctx.memory, action) &&
+      !(isDesktopDirectPersonalEdit(current()) && isProfileOnlyMemoryRevert(ctx.memory, action));
     const isKbDocWrite =
       section === "kb" && id === "doc" && !action && ["POST", "PUT", "PATCH"].includes(method);
     const kbWriteRelPath = isKbDocWrite

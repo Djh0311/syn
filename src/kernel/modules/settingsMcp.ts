@@ -200,12 +200,48 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         // 3. Apply gateway update (local sealed secrets + live transport state sync); if gateway rejects/502s,
         //    abort before committing unified config so there is zero unified-config residue.
         let updatedConn: P.GatewayMcpConnection = existingConn;
+        let clearedServiceAllowWrite = false;
         if (hasGatewayPatch) {
           updatedConn = await control.updateMcpService(serviceId, {
             ...nonSensitivePatch,
             ...secretPatch,
+            ...(hasAllowWrite && !allowWrite ? { allowWrite: false } : {}),
           });
           shouldPushSync = true;
+        } else if (hasAllowWrite && !allowWrite) {
+          // Clear any lingering service-level `allowWrite: true` override on the gateway BEFORE committing unified config.
+          try {
+            updatedConn = await control.updateMcpService(serviceId, { allowWrite: false });
+            clearedServiceAllowWrite = true;
+            shouldPushSync = true;
+          } catch (clearErr) {
+            const errObj = clearErr as {
+              status?: number;
+              statusCode?: number;
+              name?: string;
+              code?: string;
+              message?: string;
+              cause?: { code?: string; message?: string; errors?: Array<{ code?: string }> };
+            };
+            const status = typeof errObj?.statusCode === "number" ? errObj.statusCode : errObj?.status;
+            const code = errObj?.code ?? errObj?.cause?.code ?? errObj?.cause?.errors?.[0]?.code ?? "";
+            const msg = typeof errObj?.message === "string" ? errObj.message : "";
+            const causeMsg = typeof errObj?.cause?.message === "string" ? errObj.cause.message : "";
+            const isTimeout =
+              errObj?.name === "TimeoutError" ||
+              errObj?.name === "AbortError" ||
+              /^(ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)$/.test(code) ||
+              /timeout|timed out|aborted/i.test(`${msg} ${causeMsg}`);
+            const isLocalConnectionRefused =
+              status === undefined &&
+              !isTimeout &&
+              (code === "ECONNREFUSED" || /\b(?:ECONNREFUSED|bad port)\b/i.test(`${msg} ${causeMsg}`));
+            if (status === 404 || isLocalConnectionRefused) {
+              console.warn("[settingsMcp] 清除服务级 allowWrite 覆盖时网关未就绪，已保留统一配置变更:", serviceId, clearErr);
+            } else {
+              throw clearErr;
+            }
+          }
         }
 
         // 4. Commit non-sensitive MCP config (`allowWrite`, `enabled`, `url`, `description`) into unified config SSOT
@@ -218,12 +254,15 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
               buildInput: (committed) => {
                 const domains: Partial<UnifiedConfigDomains> = {};
                 if (hasAllowWrite) {
+                  const nextAllowWrite = { ...committed.domains.permissions.allowWrite };
+                  if (allowWrite) {
+                    nextAllowWrite[serviceId] = true;
+                  } else {
+                    delete nextAllowWrite[serviceId];
+                  }
                   domains.permissions = {
                     ...committed.domains.permissions,
-                    allowWrite: {
-                      ...committed.domains.permissions.allowWrite,
-                      [serviceId]: allowWrite,
-                    },
+                    allowWrite: nextAllowWrite,
                   };
                 }
                 if (hasNonSensitiveConnChange) {
@@ -284,17 +323,22 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
                   baseRev: committed.current?.currentRev ?? 0,
                   domains,
                   summary: hasAllowWrite
-                    ? `Update MCP allowWrite for ${serviceId}: ${allowWrite}`
+                    ? allowWrite
+                      ? `Update MCP allowWrite for ${serviceId}: true`
+                      : `Reset MCP allowWrite for ${serviceId} to default`
                     : `Update MCP connection ${serviceId}`,
                 };
               },
             });
           } catch (commitErr) {
-            if (hasNonSensitiveConnChange) {
+            if (hasNonSensitiveConnChange || ((hasGatewayPatch || clearedServiceAllowWrite) && hasAllowWrite && !allowWrite)) {
               const revertPatch: Partial<P.GatewayMcpUpdateRequest> = {
                 ...(nonSensitivePatch.enabled !== undefined ? { enabled: existingConn.enabled } : {}),
                 ...(nonSensitivePatch.url !== undefined && existingConn.url ? { url: existingConn.url } : {}),
                 ...(nonSensitivePatch.description !== undefined ? { description: existingConn.description ?? "" } : {}),
+                ...(hasAllowWrite && !allowWrite && existingConn.allowWrite !== undefined
+                  ? { allowWrite: existingConn.allowWrite }
+                  : {}),
               };
               if (Object.keys(revertPatch).length > 0) {
                 await control.updateMcpService(serviceId, revertPatch).catch((revertErr) => {

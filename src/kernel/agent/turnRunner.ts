@@ -63,19 +63,9 @@ import {
   noteAsyncContinuationUpdate,
 } from "./asyncContinuation";
 import {
-  assertStickyAgyAccountActive,
-  captureEarlyLoadingUpdate,
-  clearApprovals,
-  clearQueue,
-  createSessionRpc,
-  ensureSessionConnected,
-  reclaimIdle,
-  reportFailure,
-  resolveApproval,
-  resolveFailureEnvelope,
-  retryClose,
-  settleSessionTurnOnce,
-  type LifecycleState,
+  assertStickyAgyAccountActive, captureEarlyLoadingUpdate, clearApprovals, clearQueue, createSessionRpc,
+  ensureSessionConnected, reclaimIdle, reportFailure, resolveApproval, resolveFailureEnvelope, retryClose,
+  runWithCredentialRotationRetry, settleSessionTurnOnce, type LifecycleState,
 } from "./sessionLifecycle";
 import { createInitialTurnState, transitionTurnState } from "./turnStateMachine";
 import { processQuestionToolUpdate, reconcileQuestionOnTurnFinalize } from "./agyQuestionExtractor";
@@ -813,38 +803,41 @@ async function executeTurn(
       s.rpc.setResolvedEffort(requestedEffort);
       s.rpc.setManualSelectedTarget(lockedManualTarget);
     }
-    const connected = await ensureSessionConnected(host, probeFlights, id, thread, entry, s, text, fresh, opts, internal, loading);
-    loading = connected.loading;
-    newAcpSession = connected.newAcpSession;
-    combinedTask = connected.combinedTask;
-    text = connected.text;
-    if (connected.aborted) return;
-
-    if (isolated) {
-      s.model = thread.modelId ?? entry.defaultModelId;
-      s.effort = requestedEffort;
-    } else {
-      await negotiateTurnModelAndEffort(host, probeFlights, id, thread, entry, s, requestedEffort, turnGuard);
-    }
-    const restrictedWriteScope = !internal && isHarnessRestrictedCreatedBy(opts.createdBy) ? ("harness_docs_only" as const) : undefined;
-    const skipUncontrolledCloseout = !isolated && await prepareTurnPermissionControl({
-      host, id, thread, entry, s, restrictedWriteScope, createdBy: opts.createdBy, isInternal: Boolean(internal),
-    });
-    if (newAcpSession && !s.closing) {
-      host.update(id, { acpSessionId: s.sid });
-      persistedNew = true;
-    }
-    if (text && !s.closing && !skipUncontrolledCloseout) {
-      try {
-        ({ status, failure, incomplete } = await runTurnPrompt(host, id, thread, entry, s, text, combinedTask, opts, internal, newAcpSession, lockedManualTarget));
-      } finally {
-        if (restrictedWriteScope && !s.closing && s.sid && !(s.rpc instanceof ClaudeCliRunner)) {
-          await restorePreRestrictedPermissionIfReady(host, id, s, entry).catch((restoreErr) => {
-            console.warn("[turnRunner] restore ACP permission after restricted turn failed:", id, restoreErr);
-          });
+    await runWithCredentialRotationRetry(host, id, thread, entry, s, allowFresh, async (attemptLoading) => {
+      newAcpSession = false;
+      persistedNew = false;
+      const connected = await ensureSessionConnected(host, probeFlights, id, thread, entry, s, text, fresh, opts, internal, attemptLoading);
+      loading = connected.loading;
+      newAcpSession = connected.newAcpSession;
+      combinedTask = connected.combinedTask;
+      text = connected.text;
+      if (connected.aborted) return;
+      if (isolated) {
+        s.model = thread.modelId ?? entry.defaultModelId;
+        s.effort = requestedEffort;
+      } else {
+        await negotiateTurnModelAndEffort(host, probeFlights, id, thread, entry, s, requestedEffort, turnGuard);
+      }
+      const restrictedWriteScope = !internal && isHarnessRestrictedCreatedBy(opts.createdBy) ? ("harness_docs_only" as const) : undefined;
+      const skipUncontrolledCloseout = !isolated && await prepareTurnPermissionControl({
+        host, id, thread, entry, s, restrictedWriteScope, createdBy: opts.createdBy, isInternal: Boolean(internal),
+      });
+      if (newAcpSession && !s.closing && (!thread.acpSessionId || allowFresh || Boolean(opts.interruptedTask))) {
+        host.update(id, { acpSessionId: s.sid });
+        persistedNew = true;
+      }
+      if (text && !s.closing && !skipUncontrolledCloseout) {
+        try {
+          ({ status, failure, incomplete } = await runTurnPrompt(host, id, thread, entry, s, text, combinedTask, opts, internal, newAcpSession, lockedManualTarget));
+        } finally {
+          if (restrictedWriteScope && !s.closing && s.sid && !(s.rpc instanceof ClaudeCliRunner)) {
+            await restorePreRestrictedPermissionIfReady(host, id, s, entry).catch((restoreErr) => {
+              console.warn("[turnRunner] restore ACP permission after restricted turn failed:", id, restoreErr);
+            });
+          }
         }
       }
-    }
+    });
   } catch (e) {
     if (s.activeRunToken !== runToken) return;
     if (!s.closing) {

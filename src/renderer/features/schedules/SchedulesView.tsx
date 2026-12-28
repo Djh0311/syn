@@ -179,14 +179,22 @@ export function ScheduleSidebarPane({
                     onClick={() => onSelectSchedule(id, j.scheduleId)}
                     onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); setThreadMenu({ x: e.clientX, y: e.clientY, threadId: j.lastThreadId ?? undefined }); }}
                     aria-current={isCurrent ? "page" : undefined}
-                    className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 py-2 pr-10 text-left transition-colors hover:bg-accent/55 aria-[current=page]:bg-card aria-[current=page]:text-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border/60 aria-[current=page]:shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
+                    className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-2 pr-9 text-left transition-colors hover:bg-accent/55 aria-[current=page]:bg-card aria-[current=page]:text-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border/60 aria-[current=page]:shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
                   >
                     <ThreadBrandIcon entryId={j.entryId} modelId={j.modelId} defaultModelByEntry={defaultModelByNode.get(id)} className="size-4 shrink-0" />
-                    <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex w-full min-w-0 items-center gap-1.5">
+                        {j.lastOutcome === "error" && (
+                          <span aria-hidden title="上次出错" className="size-1.5 shrink-0 rounded-full bg-destructive" />
+                        )}
                         <span title={j.name} className={cn("min-w-0 flex-1 truncate text-[13px] leading-snug", isCurrent ? "font-medium text-foreground" : "font-normal text-foreground/88")}>
                           {j.name}
                         </span>
+                      </div>
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <p title={previewLine} className="min-w-0 flex-1 truncate text-[11px] leading-4 text-muted-foreground/80">
+                          {scheduleFreq(j)}{multi ? ` · ${node.config.label}` : ""}
+                        </p>
                         <div data-schedule-row-meta className="flex shrink-0 items-center gap-1 transition-opacity group-hover/row:opacity-0 group-focus-within/row:opacity-0">
                           {j.lastOutcome === "error" ? (
                             <Tag className="shrink-0 bg-destructive/12 text-destructive text-[10px]">上次出错</Tag>
@@ -196,10 +204,9 @@ export function ScheduleSidebarPane({
                           <span title={formatTime(updatedAt)} className="num shrink-0 text-[11px] text-muted-foreground/75">{formatSidebarRelativeTime(updatedAt)}</span>
                         </div>
                       </div>
-                      <p title={previewLine} className="h-4 truncate text-[11px] leading-4 text-muted-foreground/80">{previewLine}</p>
                     </div>
                   </button>
-                  <div className="absolute right-2 top-2 flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                  <div className="absolute right-2 top-2 flex items-center gap-0.5 rounded-md bg-background/85 backdrop-blur-xs" onClick={(e) => e.stopPropagation()}>
                     <button type="button" title={`立即执行「${j.name}」`} aria-label={`立即执行 ${j.name}`} disabled={isRunning} onClick={() => void runNow(id, j)} className="pointer-events-none grid size-5 place-items-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus:pointer-events-auto focus:opacity-100 disabled:opacity-40"><Play size={11} /></button>
                     <button type="button" title={`编辑定时任务「${j.name}」`} aria-label={`编辑定时任务 ${j.name}`} onClick={() => setEditor({ kind: "schedule", nodeId: id, job: j })} className="pointer-events-none grid size-5 place-items-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus:pointer-events-auto focus:opacity-100"><Settings size={11} /></button>
                     <button type="button" title={`删除定时任务「${j.name}」`} aria-label={`删除定时任务 ${j.name}`} onClick={() => void removeSchedule(id, j)} className="pointer-events-none grid size-5 place-items-center rounded text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/15 hover:text-destructive group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus:pointer-events-auto focus:opacity-100"><Trash2 size={11} /></button>

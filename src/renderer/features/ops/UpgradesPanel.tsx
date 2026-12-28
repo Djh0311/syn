@@ -150,9 +150,9 @@ function MachineUpgrades({id}:{id:string}) {
     {desktopUpgrade && <Card className="space-y-3 p-4 text-xs" data-testid="desktop-self-upgrade-card">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-[13px] font-medium">桌面端无痕自升级与安全恢复</h3>
-        <span data-testid="desktop-lock-status"><Tag className={desktopUpgrade.lockReport?.locked ? "text-warn" : "text-ok"}>{desktopUpgrade.lockReport?.locked ? "D2 检测到文件占用" : "D2 占用检测就绪"}</Tag></span>
+        <span data-testid="desktop-lock-status"><Tag className={desktopUpgrade.lockReport?.locked ? "text-warn" : "text-ok"}>{desktopUpgrade.lockReport?.locked ? "检测到文件正被占用" : "文件未占用，可安全更新"}</Tag></span>
       </div>
-      <p className="text-muted-foreground">当前记录版本 {desktopUpgrade.state.activeVersion ?? "未记录"} · 上一可回退版本 {desktopUpgrade.state.previousVersion ?? "暂无"} · 经内核落槌确认与审计，强制成对替换（exe + app.asar），坏包自动弹 Safe Mode 恢复窗</p>
+      <p className="text-muted-foreground">当前记录版本 {desktopUpgrade.state.activeVersion ?? "未记录"} · 上一可回退版本 {desktopUpgrade.state.previousVersion ?? "暂无"} · 经确认与审计后同步更新程序与资源包，异常时自动进入安全恢复</p>
       {desktopUpgrade.lockReport?.locked && desktopUpgrade.lockReport.blockers.length > 0 && (
         <div className="space-y-1 rounded-md bg-warn/10 px-2.5 py-2 text-warn" data-testid="desktop-lock-blockers">
           <p>{desktopUpgrade.lockReport.blockers.map(b=>b.detail).join("；")}</p>
@@ -165,9 +165,9 @@ function MachineUpgrades({id}:{id:string}) {
           <input className="w-full rounded-md border bg-background px-2.5 py-1.5 text-xs" data-testid="desktop-upgrade-version" placeholder="例如 0.2.6" value={desktopVersion} onChange={e=>setDesktopVersion(e.target.value)}/>
         </label>
         <label className="space-y-1">
-          <span className="text-[11px] text-muted-foreground">候选成对升级包目录</span>
+          <span className="text-[11px] text-muted-foreground">升级包目录</span>
           <div className="flex gap-1">
-            <input className="min-w-0 flex-1 rounded-md border bg-background px-2.5 py-1.5 text-xs" data-testid="desktop-upgrade-package-dir" placeholder="含 exe 与 resources/app.asar" value={desktopPackageDir} onChange={e=>setDesktopPackageDir(e.target.value)}/>
+            <input className="min-w-0 flex-1 rounded-md border bg-background px-2.5 py-1.5 text-xs" data-testid="desktop-upgrade-package-dir" placeholder="选择解压后的新版本目录" value={desktopPackageDir} onChange={e=>setDesktopPackageDir(e.target.value)}/>
             {isLocalNode && typeof window.synDesktop?.selectDirectory === "function" && (
               <Btn size="xs" variant="outline" onClick={async()=>{const picked=await window.synDesktop!.selectDirectory(desktopPackageDir || undefined); if(picked) setDesktopPackageDir(picked);}}>选择</Btn>
             )}
@@ -184,7 +184,7 @@ function MachineUpgrades({id}:{id:string}) {
         </label>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <Btn size="xs" variant="solid" data-testid="desktop-upgrade-apply-btn" loading={busy==="desktop-apply"} disabled={disabled || !desktopVersion.trim() || !desktopPackageDir.trim() || !desktopInstallDir.trim() || desktopUpgrade.lockReport?.locked} title={desktopUpgrade.lockReport?.locked ? "检测到桌面文件正被占用，请先关闭目标桌面进程" : "通过 D2 占用检测与 D3 事务成对替换（执行前需落槌确认）"} onClick={()=>act("desktop-apply", async()=>{
+        <Btn size="xs" variant="solid" data-testid="desktop-upgrade-apply-btn" loading={busy==="desktop-apply"} disabled={disabled || !desktopVersion.trim() || !desktopPackageDir.trim() || !desktopInstallDir.trim() || desktopUpgrade.lockReport?.locked} title={desktopUpgrade.lockReport?.locked ? "检测到桌面文件正被占用，请先关闭目标桌面进程" : "确认文件未被占用后执行成对替换（执行前会请你确认）"} onClick={()=>act("desktop-apply", async()=>{
           await api.applyDesktopUpgrade(id, {
             version: desktopVersion.trim(),
             packageDir: desktopPackageDir.trim(),
@@ -192,7 +192,7 @@ function MachineUpgrades({id}:{id:string}) {
           });
         },"桌面端已完成成对安全升级")}>一键成对自升级</Btn>
         {desktopUpgrade.state.lastGoodBackupId && (
-          <Btn size="xs" variant="warn" data-testid="desktop-upgrade-rollback-btn" loading={busy==="desktop-rollback"} disabled={disabled || desktopUpgrade.lockReport?.locked} title="通过内核落槌确认与成对校验退回到上一正常版本" onClick={()=>act("desktop-rollback", async()=>{
+          <Btn size="xs" variant="warn" data-testid="desktop-upgrade-rollback-btn" loading={busy==="desktop-rollback"} disabled={disabled || desktopUpgrade.lockReport?.locked} title="确认并校验后退回到上一正常版本" onClick={()=>act("desktop-rollback", async()=>{
             await api.rollbackDesktopUpgrade(id, {
               ...(desktopInstallDir.trim() ? { installDir: desktopInstallDir.trim() } : {}),
             });

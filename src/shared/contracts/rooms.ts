@@ -1,5 +1,11 @@
 import { z } from "zod";
 export { parseStewardMention, type StewardMentionParseResult } from "../roomMentionPolicy";
+export {
+  ROOM_PLAIN_SUMMARY_CANDIDATE_MAX_CHARS,
+  extractCandidatesFromPlainSummary,
+  resolveRoomConclusionCandidates,
+  type StewardCandidateSummaryInput,
+} from "../roomSummaryCandidates";
 
 export const ROOM_CANCELLED_MESSAGE = "本轮已取消";
 export const ROOM_SEAT_STOPPED_MESSAGE = "已手动停掉这一席";

@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { join } from "node:path";
+import path, { join } from "node:path";
 import { z } from "zod";
 import type { GatewayMcpConnection } from "../shared/protocol";
 import { fail, isRow, type Row } from "../infra/gateway/storage";
@@ -162,6 +162,11 @@ export interface CatalogState {
   customConfigs: McpServiceConfig[];
 }
 
+function isNodeBinaryArg(arg: string): boolean {
+  const base = path.posix.basename(arg.trim().replace(/\\/g, "/")).toLowerCase();
+  return base === "node" || base === "node.exe";
+}
+
 function nodeExecutable(nodeDir?: string) {
   if (nodeDir) {
     for (const candidate of [
@@ -182,11 +187,14 @@ export function stdioArgv(s: {
 }) {
   if (s.argv?.length) {
     if (s.nodeDir || s.execArgv?.length) {
-      const rest =
-        s.argv[0] === "node" || s.argv[0] === "node.exe"
-          ? s.argv.slice(1)
-          : s.argv;
-      return [nodeExecutable(s.nodeDir), ...(s.execArgv ?? []), ...rest];
+      const firstIsNode = isNodeBinaryArg(s.argv[0]);
+      const rest = firstIsNode ? s.argv.slice(1) : s.argv;
+      const exe = s.nodeDir
+        ? nodeExecutable(s.nodeDir)
+        : firstIsNode && path.isAbsolute(s.argv[0].replace(/\\/g, "/"))
+          ? s.argv[0]
+          : nodeExecutable();
+      return [exe, ...(s.execArgv ?? []), ...rest];
     }
     return [...s.argv];
   }

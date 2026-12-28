@@ -44,6 +44,7 @@ export const SYN_HUB_HEADER_BOT_ID = "x-syn-bot-id";
 export const GLOBAL_CONFIG_WRITE_CAPABILITIES = new Set<string>([
   "update_unified_config",
   "rollback_unified_config",
+  "manus_config_set",
 ]);
 
 export const SynHubCallerIdentitySchema = z.object({
@@ -124,9 +125,9 @@ export function resolveEffectiveAllowWrite(
       displayAllowWrite: true,
     };
   }
-  if (input.serviceAllowWrite === false && input.legacyCodeModeAllowWrite === undefined) {
+  if (input.serviceAllowWrite === false) {
     return {
-      explicitlyBlockedAllModes: true,
+      explicitlyBlockedAllModes: input.legacyCodeModeAllowWrite === undefined,
       effectiveWriteAllowed: false,
       codeModeAllowWrite: false,
       displayAllowWrite: false,

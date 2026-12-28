@@ -38,6 +38,8 @@ const SEARCH_IGNORED_NAMES = new Set([
 const MAX_SEARCH_SCAN_ENTRIES = 60_000;
 const MAX_SEARCH_SCAN_DEPTH = 16;
 const MAX_SEARCH_SCAN_MS = 2_000;
+const SEARCH_BATCH_ENTRIES = 128;
+const SEARCH_BATCH_SLICE_MS = 8;
 const DEFAULT_SEARCH_LIMIT = 50;
 const MAX_SEARCH_LIMIT = 200;
 const MAX_GIT_STATUS_FILES = 2_000;
@@ -206,12 +208,7 @@ function scoreProjectFile(relPath: string, name: string, cleanQuery: string): nu
   return 0;
 }
 
-export function searchProjectFiles(
-  cwd: string,
-  query: string,
-  limit = DEFAULT_SEARCH_LIMIT,
-  dataDir?: string,
-): ProjectFileSearchResponse {
+function prepareProjectSearch(cwd: string, query: string, limit: number, dataDir?: string) {
   const root = assertCleanProjectRoot(cwd);
   const isSensitive = createSensitivePathChecker({ dir: dataDir ?? defaultDataDir() }, root, { projectScoped: true });
   const rawQuery = String(query ?? "");
@@ -227,8 +224,92 @@ export function searchProjectFiles(
   ) {
     throw httpError(403, "Outside project");
   }
-
   const boundedLimit = Math.max(1, Math.min(MAX_SEARCH_LIMIT, Math.floor(Number.isFinite(limit) ? limit : DEFAULT_SEARCH_LIMIT)));
+  return { root, isSensitive, rawQuery, cleanQuery, boundedLimit };
+}
+
+function shouldSkipSearchEntry(name: string): boolean {
+  return SEARCH_IGNORED_NAMES.has(name) || IGNORED_NODE_FILE_SEGMENTS.has(name.toLowerCase()) || name.startsWith("._");
+}
+
+function collectSearchMatch(
+  root: string,
+  filePath: string,
+  name: string,
+  cleanQuery: string,
+  matches: ProjectFileSearchHit[],
+): void {
+  const relPath = path.relative(root, filePath).split(path.sep).join("/");
+  if (!relPath) return;
+  const score = scoreProjectFile(relPath, name, cleanQuery);
+  if (score <= 0) return;
+  const slash = relPath.lastIndexOf("/");
+  matches.push({
+    relPath,
+    name,
+    dir: slash > 0 ? relPath.slice(0, slash) : "",
+    score: Math.round(score * 100) / 100,
+  });
+}
+
+function rankSearchMatches(matches: ProjectFileSearchHit[], scanTruncated: boolean, boundedLimit: number) {
+  matches.sort(
+    (a, b) => b.score - a.score || a.relPath.length - b.relPath.length || a.relPath.localeCompare(b.relPath),
+  );
+  return {
+    truncated: scanTruncated || matches.length > boundedLimit,
+    top: matches.slice(0, boundedLimit),
+  };
+}
+
+async function directoryChildAsync(
+  root: string,
+  dir: string,
+  entry: fs.Dirent,
+): Promise<{ file: string; isDir: boolean } | undefined> {
+  const file = path.join(dir, entry.name);
+  if (entry.isDirectory() || entry.isFile()) {
+    return { file, isDir: entry.isDirectory() };
+  }
+  if (!entry.isSymbolicLink()) return undefined;
+  try {
+    const resolved = await fs.promises.realpath(file);
+    if (!isInsideRoot(root, resolved)) return undefined;
+    const st = await fs.promises.stat(resolved);
+    if (st.isDirectory()) return { file: resolved, isDir: true };
+    if (st.isFile()) return { file: resolved, isDir: false };
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function createSearchAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  const message =
+    reason instanceof Error
+      ? reason.message || "Project file search aborted"
+      : typeof reason === "string" && reason.trim()
+        ? reason
+        : "Project file search aborted";
+  return Object.assign(new Error(message), {
+    name: "AbortError",
+    code: "ABORT_ERR",
+    status: 499,
+    statusCode: 499,
+    ...(reason !== undefined ? { cause: reason } : {}),
+  });
+}
+
+const yieldSearchLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+export function searchProjectFiles(
+  cwd: string,
+  query: string,
+  limit = DEFAULT_SEARCH_LIMIT,
+  dataDir?: string,
+): ProjectFileSearchResponse {
+  const { root, isSensitive, rawQuery, cleanQuery, boundedLimit } = prepareProjectSearch(cwd, query, limit, dataDir);
   const deadline = performance.now() + MAX_SEARCH_SCAN_MS;
   const queue: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
   const visitedDirs = new Set<string>();
@@ -262,7 +343,7 @@ export function searchProjectFiles(
         const ent = handle.readSync();
         if (!ent) break;
         visitedEntries += 1;
-        if (SEARCH_IGNORED_NAMES.has(ent.name) || IGNORED_NODE_FILE_SEGMENTS.has(ent.name.toLowerCase()) || ent.name.startsWith("._")) continue;
+        if (shouldSkipSearchEntry(ent.name)) continue;
 
         const candidatePath = path.join(resolvedDir, ent.name);
         if (isSensitive(candidatePath)) continue;
@@ -274,18 +355,7 @@ export function searchProjectFiles(
           }
           continue;
         }
-        const relPath = path.relative(root, child.file).split(path.sep).join("/");
-        if (!relPath) continue;
-        const score = scoreProjectFile(relPath, ent.name, cleanQuery);
-        if (score <= 0) continue;
-
-        const slash = relPath.lastIndexOf("/");
-        matches.push({
-          relPath,
-          name: ent.name,
-          dir: slash > 0 ? relPath.slice(0, slash) : "",
-          score: Math.round(score * 100) / 100,
-        });
+        collectSearchMatch(root, child.file, ent.name, cleanQuery, matches);
       }
     } catch {
       /* Ignore unreadable subdirectory during bounded search. */
@@ -294,14 +364,124 @@ export function searchProjectFiles(
     }
   }
 
-  matches.sort(
-    (a, b) => b.score - a.score || a.relPath.length - b.relPath.length || a.relPath.localeCompare(b.relPath),
-  );
-  const truncated = scanTruncated || matches.length > boundedLimit;
+  const { truncated, top } = rankSearchMatches(matches, scanTruncated, boundedLimit);
   return {
     query: rawQuery,
     truncated,
-    matches: matches.slice(0, boundedLimit).map(hit => ({ ...hit, sizeBytes: fileSize(path.join(root, hit.relPath)) })),
+    matches: top.map((hit) => ({ ...hit, sizeBytes: fileSize(path.join(root, hit.relPath)) })),
+  };
+}
+
+/**
+ * Non-blocking batched async project file search. Yields to the event loop after each entry
+ * batch or short time slice and supports `AbortSignal` cancellation for superseded/closed requests.
+ */
+export async function searchProjectFilesAsync(
+  cwd: string,
+  query: string,
+  limit = DEFAULT_SEARCH_LIMIT,
+  dataDir?: string,
+  options?: { signal?: AbortSignal; batchEntries?: number; batchTimeSliceMs?: number },
+): Promise<ProjectFileSearchResponse> {
+  const signal = options?.signal;
+  if (signal?.aborted) throw createSearchAbortError(signal);
+  const { root, isSensitive, rawQuery, cleanQuery, boundedLimit } = prepareProjectSearch(cwd, query, limit, dataDir);
+  const batchEntries = Math.max(1, options?.batchEntries ?? SEARCH_BATCH_ENTRIES);
+  const batchSliceMs = Math.max(1, options?.batchTimeSliceMs ?? SEARCH_BATCH_SLICE_MS);
+  const deadline = performance.now() + MAX_SEARCH_SCAN_MS;
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
+  const visitedDirs = new Set<string>();
+  const matches: ProjectFileSearchHit[] = [];
+  let visitedEntries = 0;
+  let batchCount = 0;
+  let sliceStart = performance.now();
+  let scanTruncated = false;
+
+  const maybeYield = async () => {
+    if (signal?.aborted) throw createSearchAbortError(signal);
+    if (batchCount >= batchEntries || performance.now() - sliceStart >= batchSliceMs) {
+      batchCount = 0;
+      await yieldSearchLoop();
+      if (signal?.aborted) throw createSearchAbortError(signal);
+      sliceStart = performance.now();
+    }
+  };
+
+  scan: for (let i = 0; i < queue.length; i++) {
+    if (signal?.aborted) throw createSearchAbortError(signal);
+    const { dir, depth } = queue[i]!;
+    if (visitedEntries >= MAX_SEARCH_SCAN_ENTRIES || performance.now() >= deadline) {
+      scanTruncated = true;
+      break;
+    }
+    let resolvedDir: string;
+    try {
+      resolvedDir = await fs.promises.realpath(dir);
+    } catch {
+      continue;
+    }
+    if (!isInsideRoot(root, resolvedDir) || visitedDirs.has(resolvedDir)) continue;
+    visitedDirs.add(resolvedDir);
+
+    let handle: fs.Dir | undefined;
+    try {
+      handle = await fs.promises.opendir(resolvedDir);
+      for (;;) {
+        if (signal?.aborted) throw createSearchAbortError(signal);
+        if (visitedEntries >= MAX_SEARCH_SCAN_ENTRIES || performance.now() >= deadline) {
+          scanTruncated = true;
+          break scan;
+        }
+        const ent = await handle.read();
+        if (!ent) break;
+        visitedEntries += 1;
+        batchCount += 1;
+        if (!shouldSkipSearchEntry(ent.name)) {
+          const candidatePath = path.join(resolvedDir, ent.name);
+          if (!isSensitive(candidatePath)) {
+            const child = await directoryChildAsync(root, resolvedDir, ent);
+            if (child && !isSensitive(child.file)) {
+              if (child.isDir) {
+                if (depth + 1 <= MAX_SEARCH_SCAN_DEPTH && !visitedDirs.has(child.file)) {
+                  queue.push({ dir: child.file, depth: depth + 1 });
+                }
+              } else {
+                collectSearchMatch(root, child.file, ent.name, cleanQuery, matches);
+              }
+            }
+          }
+        }
+        await maybeYield();
+      }
+    } catch (err) {
+      if ((err as { name?: string })?.name === "AbortError") throw err;
+      /* Ignore unreadable subdirectory during bounded search. */
+    } finally {
+      if (handle) {
+        await handle.close().catch((closeErr) => {
+          console.warn("[projectFileSearch] close dir handle failed:", closeErr);
+        });
+      }
+    }
+  }
+
+  if (signal?.aborted) throw createSearchAbortError(signal);
+  const { truncated, top } = rankSearchMatches(matches, scanTruncated, boundedLimit);
+  const sized = await Promise.all(
+    top.map(async (hit) => {
+      let sizeBytes: number | undefined;
+      try {
+        sizeBytes = (await fs.promises.lstat(path.join(root, hit.relPath))).size;
+      } catch {
+        sizeBytes = undefined;
+      }
+      return { ...hit, ...(sizeBytes !== undefined ? { sizeBytes } : {}) };
+    }),
+  );
+  return {
+    query: rawQuery,
+    truncated,
+    matches: sized,
   };
 }
 

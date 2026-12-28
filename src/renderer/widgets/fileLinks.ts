@@ -89,7 +89,7 @@ const TRAILING_PUNCT_RE = /[。；，、！？]+$/;
 
 function normalizeDirContext(raw: string, requireTrailingSlash = false, fromLabeled = false): string | undefined {
   let clean = raw.trim().replace(TRAILING_PUNCT_RE, "").trim();
-  if ((clean.startsWith("`") && clean.endsWith("`")) || (clean.startsWith('"') && clean.endsWith('"')) || (clean.startsWith("'") && clean.endsWith("'")) || (clean.startsWith("“") && clean.endsWith("”"))) {
+  if ((clean.startsWith("`") && clean.endsWith("`")) || (clean.startsWith('"') && clean.endsWith('"')) || (clean.startsWith("'") && clean.endsWith("'")) || (clean.startsWith("“") && clean.endsWith("”")) || (clean.startsWith("「") && clean.endsWith("」")) || (clean.startsWith("『") && clean.endsWith("』"))) {
     clean = clean.slice(1, -1).trim();
   }
   if (!clean || clean.length > 512 || /[\x00-\x1f<>|]/.test(clean) || /^(?:https?:|mailto:|data:|blob:|javascript:)/i.test(clean)) return undefined;
@@ -107,7 +107,7 @@ function normalizeDirContext(raw: string, requireTrailingSlash = false, fromLabe
     if (!hasTrailingSlash && !fromLabeled) return undefined;
     if (
       trimmed.length > 255 ||
-      /[，。！？：；、（）【】\[\]<>""''“”`?=*:]/.test(trimmed) ||
+      /[，。！？：；、（）【】\[\]<>""''“”「」『』`?=*:]/.test(trimmed) ||
       EXCESSIVE_SPACES_RE.test(trimmed) ||
       PROSE_SPACE_CONNECTOR_RE.test(trimmed)
     ) {
@@ -292,12 +292,12 @@ interface MarkdownNode {
 }
 
 // Match a whole token only. Never turn a suffix inside a URL, command or email into a file.
-const BARE_FILE_RE = /(?:^|(?<=[\s，。！？：；、（【(\[,;]))(?:["“']([^"”'\r\n]{1,512})["”']|([^\s<>()"'“”`，。！？：；、（）【】\[\],;]+))/gu;
+const BARE_FILE_RE = /(?:^|(?<=[\s，。！？：；、（【(\[,;「『]))(?:["“']([^"”'\r\n]{1,512})["”']|([^\s<>()"'“”‘’「」『』`，。！？：；、（）【】\[\],;]+))/gu;
 const UNQUOTED_SPACED_PATH_RE =
-  /(?:^|(?<=[\s，。！？：；、（【(\[,;]))((?:file:\/\/\/|[A-Za-z]:[\\/]|~\/|\.\/|\/|[^\s<>()"'“”`，。！？：；、（）【】\[\],;\/\\]+(?: [^\s<>()"'“”`，。！？：；、（）【】\[\],;\/\\]+){0,2}[\\/])(?:[^\r\n<>""''“”`，。！？：；、（）【】\[\],;]{1,480}?)\.(?:7z|[a-zA-Z][a-zA-Z0-9]{0,7})(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?)(?=$|[\s，。！？：；、）\]）】"'”’<>,;]|[.!]+(?=$|[\s，。！？：；、）\]）】"'”’<>,;]))/gu;
+  /(?:^|(?<=[\s，。！？：；、（【(\[,;「『]))((?:file:\/\/\/|[A-Za-z]:[\\/]|~\/|\.\/|\/|[^\s<>()"'“”‘’「」『』`，。！？：；、（）【】\[\],;\/\\]+(?: [^\s<>()"'“”‘’「」『』`，。！？：；、（）【】\[\],;\/\\]+){0,2}[\\/])(?:[^\r\n<>""''“”‘’「」『』`，。！？：；、（）【】\[\],;]{1,480}?)\.(?:7z|[a-zA-Z][a-zA-Z0-9]{0,7})(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?)(?=$|[\s，。！？：；、）\]）】"'”’」』<>,;]|[.!]+(?=$|[\s，。！？：；、）\]）】"'”’」』<>,;]))/gu;
 const DIR_CTX_LIST_PREFIX_RE = /^\s*(?:[-*+•·]\s+|\d+[.)、]\s+)?/;
 const DIR_CTX_SPACED_BARE_RE =
-  /^([^\s<>""''“”`，。！？：；、（）【】\[\],;\/\\](?:[^\r\n<>""''“”`，。！？：；、（）【】\[\],;\/\\]{0,240}?)\.(?:7z|[a-zA-Z][a-zA-Z0-9]{0,7})(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?)(?=$|[\s，。！？：；、）\]）】"'”’<>,;]|[.!]+(?=$|[\s，。！？：；、）\]）】"'”’<>,;]))/u;
+  /^([^\s<>""''“”‘’「」『』`，。！？：；、（）【】\[\],;\/\\](?:[^\r\n<>""''“”‘’「」『』`，。！？：；、（）【】\[\],;\/\\]{0,240}?)\.(?:7z|[a-zA-Z][a-zA-Z0-9]{0,7})(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?)(?=$|[\s，。！？：；、）\]）】"'”’」』<>,;]|[.!]+(?=$|[\s，。！？：；、）\]）】"'”’」』<>,;]))/u;
 const LEADING_DIR_PROSE_TOKEN_RE =
   /^(?:(?:请|帮我|帮忙|麻烦|可以|需要|应该|尝试|准备|正在|已经|刚刚|顺便|直接|先|再).+|(?:查看|检查|打开|核对|对比|比较|参见|详见|参考|参考下|看下|看看|看一下|一下|读取|阅读|编辑|修改|删除|保存|保存到|输出|输出到|生成|生成了|位于|来自|属于|对应|指向|进入|切换到|访问|加载|预览|显示|展示|附上|附带|包含|包括|如下|以下|上面|下面|这里|这个|那个|这是|那是|路径|文件路径|图片路径|双空格路径|相对路径|绝对路径|原路径|目标路径|当前路径|目录|文件夹|以及|还有|然后|并且|或者|但是|不过|如果|因为|所以|关于|针对|通过|使用|按照|根据)|[和与及或把将给从到在为是有见附看查改读写的了着]|(?:please|see|check|open|view|read|edit|modify|delete|remove|save|saved|write|wrote|created|generated|under|inside|from|to|into|in|at|on|of|for|with|by|via|and|or|then|also|plus|the|a|an|this|that|these|those|here|there|is|are|was|were|be|look|inspect|verify|compare|match|found|located))$/i;
 
@@ -398,7 +398,7 @@ function scanSingleLineCandidates(
         !LEADING_PROSE_TOKEN_RE.test(trimmed.firstSeg) &&
         !PROSE_SPACE_CONNECTOR_RE.test(trimmed.firstSeg) &&
         !EXCESSIVE_SPACES_RE.test(trimmed.firstSeg) &&
-        !/[，。！？：；、（）【】\[\]]/.test(trimmed.firstSeg));
+        !/[，。！？：；、（）【】\[\]「」『』]/.test(trimmed.firstSeg));
     if (!hasCleanLeadingDir && PROSE_SPACE_CONNECTOR_RE.test(matched)) {
       blockedSpans.push({ start, end });
       continue;

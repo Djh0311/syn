@@ -2,8 +2,6 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { act, createElement as h, type ReactNode } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { McpHub } from "../src/account-gateway/mcpHub";
 import { DEFAULT_GLOBAL_RULES_MD, GLOBAL_RULES_BEGIN_MARKER, GLOBAL_RULES_END_MARKER, distributeGlobalRules } from "../src/infra/config/globalRulesDistribute";
@@ -22,36 +20,15 @@ import { MarkdownStore } from "../src/kernel/memory/markdownStore";
 import { ModuleRegistry } from "../src/kernel/moduleRegistry";
 import { Scheduler } from "../src/kernel/scheduler";
 import { ToolboxManager } from "../src/kernel/toolbox";
-import { UnifiedConfigSettingsSection } from "../src/renderer/features/settings/UnifiedConfigSettingsSection";
-import * as wb from "../src/renderer/store/workbenchStore";
 import { authorizeToolCall, type PermissionGroupRule } from "../src/shared/contracts/synHubAuthz";
 import { createDefaultUnifiedConfigDomains } from "../src/shared/contracts/unifiedConfig";
-import { ensureTestStorage } from "./testStorage";
 
 const NOW = "2026-12-26T10:00:00.000Z";
-const setAct = () => { (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true; };
 const makeTempDir = (prefix: string) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix)); onTestFinished(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
-const flushUi = async () => act(async () => { await Promise.resolve(); await Promise.resolve(); });
-
-async function mountUi(el: ReactNode) {
-  ensureTestStorage();
-  const host = document.body.appendChild(document.createElement("div"));
-  const root = createRoot(host);
-  onTestFinished(async () => { await act(async () => root.unmount()); host.remove(); });
-  await act(async () => root.render(el));
-  await flushUi();
-  return host;
-}
-
-function setInput(el: HTMLInputElement, value: string): void {
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(el, value);
-  el.dispatchEvent(new Event("input", { bubbles: true }));
-  el.dispatchEvent(new Event("change", { bubbles: true }));
-}
 
 describe("Batch 2 Realignment Core Regressions", () => {
   const prevSecretStore = process.env.SYN_SECRET_STORE;
-  beforeEach(() => { process.env.SYN_SECRET_STORE = "file"; clearProtectedKeyCacheForTests(); setAct(); });
+  beforeEach(() => { process.env.SYN_SECRET_STORE = "file"; clearProtectedKeyCacheForTests(); });
   afterEach(() => {
     vi.restoreAllMocks();
     if (prevSecretStore === undefined) delete process.env.SYN_SECRET_STORE;
@@ -59,7 +36,7 @@ describe("Batch 2 Realignment Core Regressions", () => {
     clearProtectedKeyCacheForTests();
   });
 
-  it("1. Layer-1 authz, same-group isolation, uniform channelAutomation, McpHub unified SSOT rollback, and pure-Chinese Settings UI", async () => {
+  it("1. Layer-1 authz, same-group isolation, uniform channelAutomation, and McpHub unified SSOT rollback", async () => {
     // 1a. subagent / schedule not blanket-blocked on external MCP writes; explicit allowWrite=false, room, global config writes strictly denied
     expect(authorizeToolCall({ caller: { role: "subagent" } }, "notion", "create_page", "call_tool").allowed).toBe(true);
     expect(authorizeToolCall({ caller: { role: "schedule" } }, "notion", "create_page", "call_tool").allowed).toBe(true);
@@ -136,49 +113,6 @@ describe("Batch 2 Realignment Core Regressions", () => {
     const hubRestartRolled = new McpHub(hubLennyDir, undefined, undefined, 2000, undefined, hubOpts);
     onTestFinished(async () => hubRestartRolled.close());
     expect(hubRestartRolled.connections().find((c) => c.id === "svc-sync")).toMatchObject({ enabled: false, url: "https://v1.example.test/mcp", description: "Rev1 desc", hasHeaders: false });
-
-    // 1e. UnifiedConfigSettingsSection renders permission groups & shared facts cards in pure Chinese and submits a new group
-    const u1 = "11111111-2222-4333-8444-555555555555";
-    const commitSpy = vi.fn(async () => ({ current: { currentRev: 2 } }));
-    vi.spyOn(wb, "governanceClient").mockReturnValue({
-      getUnifiedConfig: vi.fn(async () => ({
-        initialized: true, globalRulesMd: "# 规则", machineId: u1, machineLabel: "主力机", machineLabels: { [u1]: "主力机" },
-        isPrimaryWriter: true, primaryWriterMachineId: u1, primaryWriterMachineLabel: "主力机", primaryWriterOnline: true,
-        current: { schemaVersion: 1, currentRev: 1, updatedAt: NOW, updatedByMachineId: u1, primaryWriterMachineId: u1, summary: "初始化" },
-        domains: {
-          "entries-and-connections": { entries: {}, mcpConnections: {}, credentialRefs: {} },
-          "roles-and-preferences": { primaryWriterMachineId: u1, roles: {}, preferences: {} },
-          permissions: { allowWrite: {}, codeModeWriteExceptions: [], globalConfigWriteRoles: ["main"], rolePolicies: {}, groups: [] },
-          "runtime-and-automation": { projectTools: {}, sharedFacts: [{ id: "colab-a100", name: "Colab 算力", currentFact: "已切换为 Tela", staleTerms: ["ComfyUI"], updatedAt: "2026-12-26", source: "本人拍板" }], automation: {}, backup: {} },
-        },
-        local: { schemaVersion: 1, machineId: u1, updatedAt: NOW, cliPaths: {}, localEndpoints: {}, projectPaths: {}, credentialBindings: {}, notes: {} },
-        revisions: [],
-      })),
-      commitUnifiedConfig: commitSpy, rollbackUnifiedConfig: vi.fn(), updateUnifiedConfigLocal: vi.fn(), distributeGlobalRules: vi.fn(), syncSharedFacts: vi.fn(),
-    } as never);
-
-    const uiHost = await mountUi(h(UnifiedConfigSettingsSection, { nodeId: "n1", nodeOnline: true }));
-    expect(uiHost.querySelector('[data-testid="unified-config-permission-groups"]')).toBeTruthy();
-    expect(uiHost.querySelector('[data-testid="unified-config-shared-facts"]')).toBeTruthy();
-    const visible = uiHost.cloneNode(true) as HTMLElement;
-    visible.querySelectorAll("details").forEach((d) => d.remove());
-    expect(visible.textContent ?? "").not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-    for (const ok of ["分组权限隔离", "公共设施变更提醒同步", "新建分组"]) expect(visible.textContent).toContain(ok);
-    for (const bad of ["allowWrite", "dryRun", "sharedFacts", "roles-and-preferences", "codeModeWriteExceptions"]) expect(uiHost.textContent).not.toContain(bad);
-
-    await act(async () => { (uiHost.querySelector('[data-testid="unified-config-group-add-btn"]') as HTMLButtonElement).click(); });
-    await act(async () => {
-      setInput(uiHost.querySelector('[data-testid="unified-config-group-name-input"]') as HTMLInputElement, "内容创作组");
-      setInput(uiHost.querySelector('[data-testid="unified-config-group-resources-input"]') as HTMLInputElement, "mcp:notion, entry:agy");
-      (uiHost.querySelector('[data-testid="unified-config-group-allow-write"]') as HTMLInputElement).click();
-    });
-    await act(async () => { (uiHost.querySelector('[data-testid="unified-config-group-save-btn"]') as HTMLButtonElement).click(); });
-    await flushUi();
-    expect(commitSpy).toHaveBeenCalledTimes(1);
-    const submitted = (commitSpy.mock.calls as unknown as Array<[{ domains: { permissions: { groups: PermissionGroupRule[] } } }]>)[0]![0];
-    expect(submitted.domains.permissions.groups).toEqual([
-      expect.objectContaining({ name: "内容创作组", members: ["subagent"], resources: ["mcp:notion", "entry:agy"], allowWrite: true }),
-    ]);
   });
 
   it("2. 4-layer rule dedup: empty globalRules clear preserving prose & symlink, zero Poracode in defaults/migration, lean v3 recipe, opening AGENTS.md dedup", async () => {

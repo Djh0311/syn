@@ -32,6 +32,7 @@ import { materialReceipt } from "./distiller";
 import { LedgerStore } from "./ledger";
 import { DEPRECATED_LEDGER_MESSAGE, MarkdownStore, diff, hashContent } from "./markdownStore";
 import { isProtectedRuleDocPath } from "./markdownStorePaths";
+import { matchProjectCardPath } from "./morningWindowHelpers";
 import {
   PROJECT_CARD_DECISIONS_HEADING_RE,
   findReceiptForOverviewItem,
@@ -412,27 +413,20 @@ function atomic(file: FileDetail, record: P.MemoryChange, current: string | null
   }
   return result;
 }
-function projectCard(projectName: string, paths: string[]) {
-  const normalize = (s: string) =>
-    s
-      .normalize("NFKC")
-      .replace(/[\s·・]/g, "")
-      .replace(/[《》<>「」\[\]【】]/g, "")
-      .toLowerCase();
-  const name = normalize(projectName);
-  const names = [
-    name.replace(/\([^()]*\)/g, ""),
-    ...Array.from(name.matchAll(/\(([^()]+)\)/g), (m) => m[1]),
-  ].filter(Boolean);
-  const matches = paths.filter((cardPath) => {
-    const core = normalize(cardPath.slice("项目卡-".length, -3)).replace(/\((?:搁置|结束)\)$/, "");
-    return core && names.some((n) => n.includes(core) || core.includes(n));
-  });
-  return matches.length === 1 ? matches[0] : null;
+function projectCard(
+  projectName: string,
+  paths: string[],
+  store?: Pick<MarkdownStore, "listShelves" | "readOptional">,
+  projectCwd?: string | null,
+) {
+  return matchProjectCardPath(projectName, paths, store, projectCwd);
 }
 
-function overviewRows(text: string, cardPaths: string[]) {
+function overviewRows(text: string, cardPaths: string[], store?: Pick<MarkdownStore, "listShelves" | "readOptional">) {
   const currentFileHash = hashContent(text);
+  const cardCache = new Map<string, string | null>();
+  const cardFor = (n: string) =>
+    cardCache.has(n) ? cardCache.get(n)! : (cardCache.set(n, projectCard(n, cardPaths, store)), cardCache.get(n)!);
   return parseOverviewAwaitingSlots(text).map(({ entry, parts, slot, prefix, ending }) => {
     const item: P.OverviewMorningDecisionItem = {
       source: "overview_md",
@@ -440,7 +434,7 @@ function overviewRows(text: string, cardPaths: string[]) {
       projectName: entry.projectName,
       text: entry.cleanText,
       relPath: "总览.md",
-      projectCardPath: projectCard(entry.projectName, cardPaths),
+      projectCardPath: cardFor(entry.projectName),
       currentFileHash,
     };
     return { item, index: entry.lineIndex, parts, slot, prefix, ending };
@@ -591,7 +585,7 @@ export class MorningService {
     const text = this.store.readOptional("总览.md") ?? "";
     return {
       text,
-      rows: overviewRows(text, docs(this.store, (p) => category(p) === "key_decision").map((d) => d.relPath)),
+      rows: overviewRows(text, docs(this.store, (p) => category(p) === "key_decision").map((d) => d.relPath), this.store),
     };
   }
   report(requestDate?: string, opts?: { staleThresholdDays?: number }): P.MorningReport {
@@ -697,6 +691,8 @@ export class MorningService {
             const fileHash = hashContent(ov.text);
             const resolver = this.ledger ?? new LedgerStore(this.store);
             const resolved = resolver.resolveOverviewDecisionState({ overviewContent: ov.text });
+            const cardPaths = docs(this.store, (p) => category(p) === "key_decision").map((d) => d.relPath);
+            const cardCache = new Map<string, string | null>();
             const out: P.MorningDecisionItem[] = [];
             for (const entry of resolved.entries) {
               if (entry.acceptance) continue;
@@ -705,18 +701,9 @@ export class MorningService {
                 out.push(matched);
                 continue;
               }
-              out.push({
-                source: "overview_md",
-                decisionId: entry.decisionId,
-                projectName: entry.ledgerItem.projectName,
-                text: entry.title,
-                relPath: "总览.md",
-                projectCardPath: projectCard(
-                  entry.ledgerItem.projectName,
-                  docs(this.store, (p) => category(p) === "key_decision").map((d) => d.relPath),
-                ),
-                currentFileHash: fileHash,
-              });
+              const pn = entry.ledgerItem.projectName;
+              const resolvedCard = cardCache.has(pn) ? cardCache.get(pn)! : (cardCache.set(pn, projectCard(pn, cardPaths, this.store)), cardCache.get(pn)!);
+              out.push({ source: "overview_md", decisionId: entry.decisionId, projectName: pn, text: entry.title, relPath: "总览.md", projectCardPath: resolvedCard, currentFileHash: fileHash });
             }
             return out;
           })();
@@ -955,12 +942,21 @@ export class MorningService {
 
     if (!isAuthorizeOnce) {
       const cardPaths = docs(this.store, (p) => category(p) === "key_decision").map((d) => d.relPath);
+      const locator = matchedCompanion?.locator;
+      const resolvedCwd = locator && this.resolveWorkspaceDir
+        ? this.resolveWorkspaceDir({
+            nodeId: locator.nodeId,
+            projectId: locator.projectId,
+            projectName: locator.projectName ?? resolvedProjectName,
+            threadId: locator.threadId,
+          })
+        : null;
       resolvedCardPath =
         meta.projectCardPathInput &&
         /^项目卡-[^/]+\.md$/.test(meta.projectCardPathInput) &&
         this.store.readOptional(meta.projectCardPathInput) !== null
           ? meta.projectCardPathInput
-          : (overviewMatch?.item.projectCardPath ?? projectCard(resolvedProjectName, cardPaths));
+          : (overviewMatch?.item.projectCardPath ?? projectCard(resolvedProjectName, cardPaths, this.store, resolvedCwd));
 
       const isPlainLegacyOverview =
         input.source === "overview_md" &&

@@ -40,6 +40,12 @@ export interface ProjectLifecycleContext {
     }>;
     cancel(id: string): unknown;
   };
+  toolbox?: {
+    list(): P.ToolRecord[];
+    stop(id: string): Promise<unknown>;
+    isRunning?(id: string): boolean;
+    stopByProject?(projectId: string): Promise<string[]>;
+  };
   bus: {
     emit(event: P.WsEventPayload): void;
   };
@@ -405,6 +411,16 @@ export async function archiveProjectCascade(
       }
     }
     cancelProjectScheduleJobs(ctx, projectId);
+    if (ctx.toolbox) {
+      if (ctx.toolbox.stopByProject) {
+        await ctx.toolbox.stopByProject(projectId);
+      } else {
+        const runningTools = ctx.toolbox
+          .list()
+          .filter((t) => t.projectId === projectId && (ctx.toolbox!.isRunning?.(t.toolId) || t.status === "running"));
+        await Promise.all(runningTools.map((t) => ctx.toolbox!.stop(t.toolId)));
+      }
+    }
 
     // Stage 3: BEGIN IMMEDIATE atomic commit (re-read bot bindings to guarantee completeness).
     const boundBotsStage3 = ctx.bots.list().filter((b) => b.projectId === projectId);

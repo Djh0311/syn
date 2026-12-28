@@ -426,11 +426,12 @@ const evolution = defineDomain("evolution", ["evolution"], handle, (ctx) => {
       const created = await svc.briefs.generatePeriodicIfDue({
         collectEvidence: (win) => collectContextEvidence(ctx, win.windowStart, win.projectId),
         onNotifyInbox: (brief) => {
+          if (brief.insufficientEvidence) return;
           ctx.notify?.({
             dedupKey: `evolution:brief:${brief.briefId}`,
             title: brief.title,
             message: brief.summary,
-            level: brief.insufficientEvidence ? "info" : "warn",
+            level: "warn",
           });
         },
       });

@@ -23,9 +23,10 @@ import { AlertBanner, Btn, EmptyState, PageHeader, PageShell, PageSubBar, Seg, S
 import { AccountManagerPanel, type AccountStatusFilter } from "./AccountManagerPanel";
 import { GlobalRoutingDrawer } from "./GlobalRoutingDrawer";
 import { ModelSwitchboardView } from "./ModelSwitchboardView";
-import { CrossSubscriptionGuidanceCard, UnifiedAccountQuickBoard, UsageAnomaliesCard } from "./UnifiedAccountQuickBoard";
+import { CrossSubscriptionGuidanceCard, UsageAnomaliesCard } from "./UnifiedAccountQuickBoard";
 import { UnifiedQuotaRibbon, type WorkbenchChannelId } from "./UnifiedQuotaRibbon";
 import { mergeUsageSummaries, type Metric } from "./UsageCharts";
+import { UsageGroupsTab } from "./UsageGroupsTab";
 import { UsagePeriodControls, OverviewSummary, UsageLedgerDetails, UsageOverviewPanel } from "./UsageOverviewPanel";
 import { UsageProjectPanel } from "./UsageProjectPanel";
 import { UsageVendorStage } from "./UsageVendorStage";
@@ -129,7 +130,7 @@ export function UsageView({
     ) {
       setGlobalRulesOpen(false);
       setActiveChannel("overview");
-    } else if (rawInitialTab === "models") {
+    } else if (rawInitialTab === "models" || rawInitialTab === "groups") {
       setGlobalRulesOpen(false);
     }
   }, [initialTab, rawInitialTab, targetTab, setTab, setActiveChannel]);
@@ -431,10 +432,6 @@ export function UsageView({
     | undefined;
   const effectiveBackendGuidance =
     backendGuidance ?? activeQuotaMeta?.crossSubscriptionGuidance ?? activeQuotaMeta?.backendGuidance;
-  // Keep the ribbon's existing filter. The account summary also needs the
-  // selected node's explicit pause when no machine supplies a live Claude row.
-  const pausedDirect = mergedQuotas.sources.some(s => s.kind === "claude")
-    ? undefined : activeQuota?.sources.find(s => s.kind === "claude" && s.health === "paused");
   const activeShownSources = activeQuota ? visibleQuotaSources(activeQuota.sources).sources : [];
   const guidance = activeQuota
     ? buildCrossSubscriptionGuidance(
@@ -523,21 +520,13 @@ export function UsageView({
     <UsagePeriodControls range={range} metric={metric} onRange={setRange} onMetric={setMetric} refresh={refreshButton} />
   );
 
-  function focusAccountGroup(channel: WorkbenchChannelId) {
-    const owner = mergedQuotas.ownerByBrand.get(channel);
-    const node = nodeList.find(n => n.snapshot?.machine.machineId === owner);
-    if (!owner || !node || ["opencode", "omp", "apikey", "pure-labor"].includes(channel)) return openChannelStage(channel);
-    setAccountNodeOverride(node.config.nodeId);
-    setFocusedPool({sourceId: channel, seq: Date.now()});
-  }
-
   const activeVendorLabel = vendorLabel(activeChannel);
 
   return (
     <>
       <PageShell
         data-testid="usage-view"
-        scroll={tab === "overview"}
+        scroll={tab === "overview" || tab === "groups"}
         className="text-[13px]"
         contentClassName={tab === "models" ? "px-5 py-3" : "space-y-4 px-6 pt-4 pb-8"}
         header={<PageHeader title="用量" />}
@@ -614,6 +603,12 @@ export function UsageView({
             onOpenApiKey={() => openChannelStage("apikey")}
             onOpenPureLabor={() => openChannelStage("pure-labor")}
           />
+        ) : tab === "groups" ? (
+          <UsageGroupsTab
+            nodeId={routeNodeId}
+            nodeSwitcher={subtleAccountNodeSwitcher}
+            refreshKey={refreshTick}
+          />
         ) : (
           <div data-testid="usage-overview-stage" data-density="comfortable" className="space-y-4">
             {missingOverview && <AlertBanner variant="warning">部分机器没有返回用量合计，未计入本页统计</AlertBanner>}
@@ -665,11 +660,7 @@ export function UsageView({
               <>
                 <div
                   data-testid="usage-slim-main"
-                  className={
-                    scope === "proj"
-                      ? "space-y-3.5"
-                      : "grid grid-cols-1 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(236px,260px)]"
-                  }
+                  className="space-y-3.5"
                 >
                   <div className="min-w-0 space-y-3.5">
                     {(!summary || scope === "proj") && (
@@ -709,24 +700,6 @@ export function UsageView({
                       <EmptyState title={missingOverview ? "暂时无法读取用量" : "这段时间还没有用量"} hint={missingOverview ? "请刷新重试。" : "可以试试更长的时间范围。"} />
                     )}
                   </div>
-
-                  {scope === "all" && (
-                    <UnifiedAccountQuickBoard channelOrder={vendorOrder} apiKeyCounts={apiKeyCounts}
-                      sources={(pausedDirect ? [...mergedQuotas.sources, pausedDirect] : mergedQuotas.sources).map(source => {
-                        const owner = mergedQuotas.ownerByBrand.get(normalizeBrandId(source.id));
-                        const node = owner && quotaFetchNodes.find(n => n.snapshot?.machine.machineId === owner);
-                        return node && extrasByNode[node.config.nodeId]?.stale ? { ...source, stale: true } : source;
-                      })}
-                      accounts={quotaFetchNodes.flatMap(n => (extrasByNode[n.config.nodeId]?.accounts ?? []).filter(a => {
-                        const brand = normalizeBrandId(a.agent);
-                        const owner = mergedQuotas.ownerByBrand.get(brand);
-                        if (owner) return owner === n.snapshot?.machine.machineId;
-                        return quotaFetchNodes.length === 1 || (n.config.nodeId === routeNodeId
-                          && !mergedQuotas.sources.some(s => normalizeBrandId(s.id) === brand));
-                      }))}
-                      onSelectChannel={focusAccountGroup}
-                    />
-                  )}
                 </div>
 
                 {renderAccountManager(undefined)}

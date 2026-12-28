@@ -124,23 +124,23 @@ function makeOnlineNodeStatus(nodeId: string, label: string, isLocal: boolean, n
 }
 
 describe("Phase 1 · Astra Adjudicated Batch 2 & KB Mount Fixes", () => {
-  it("P1-04: tickAutoSchedule skips 07:49, runs project assistants then Astra editor once at 07:50, auto-sends Feishu digest, and resends with 0 LLM calls", async () => {
+  it("P1-04: tickAutoSchedule skips 07:59, runs project assistants then Astra editor once at 08:00, auto-sends Feishu digest, and resends with 0 LLM calls", async () => {
     const f = await fixture();
     const ctx = getKernelCtx(f);
     const bizDir = makeTmpDir("p1-04-biz-");
     const proj = ctx.db.createProject(ctx.machine.machineId, "定时晨报项目", bizDir, false);
     const thread = ctx.db.createThread(proj.projectId, "mock", "近期工作");
-    const t0749 = Date.parse("2026-12-14T07:49:00+08:00");
-    const t0750 = Date.parse("2026-12-14T07:50:00+08:00");
-    const t0755 = Date.parse("2026-12-14T07:55:00+08:00");
-    ctx.db.update(thread.threadId, { lastActivityAt: new Date(t0749 - 3600_000).toISOString() });
+    const t0759 = Date.parse("2026-12-14T07:59:00+08:00");
+    const t0800 = Date.parse("2026-12-14T08:00:00+08:00");
+    const t0805 = Date.parse("2026-12-14T08:05:00+08:00");
+    ctx.db.update(thread.threadId, { lastActivityAt: new Date(t0759 - 3600_000).toISOString() });
     ctx.store.append({
       itemId: randomUUID(),
       threadId: thread.threadId,
       type: "user",
       text: "请在明早晨报汇总定时调度验证的进展。",
       creationSource: "user",
-      createdAt: new Date(t0750 - DAY_MS).toISOString(),
+      createdAt: new Date(t0800 - DAY_MS).toISOString(),
     });
 
     syncFeishuEnabledConfig(ctx.dir, true);
@@ -176,26 +176,26 @@ describe("Phase 1 · Astra Adjudicated Batch 2 & KB Mount Fixes", () => {
       },
     });
 
-    // Secondary non-Mac node skips automatic 07:50 trigger so dual-machine deployment never double-fires
+    // Secondary non-Mac node skips automatic 08:00 trigger so dual-machine deployment never double-fires
     const linuxOrchestrator = new MorningBriefingOrchestrator(buildOrchestratorCtxFromFixture(f, "linux"), {
       allowedBusinessRoots: [bizDir],
     });
-    expect(await linuxOrchestrator.tickAutoSchedule(t0750)).toEqual({
+    expect(await linuxOrchestrator.tickAutoSchedule(t0800)).toEqual({
       triggered: false,
       day: "2026-12-14",
       reason: "not_orchestrator_owner",
     });
 
-    // 07:49 Asia/Shanghai on Mac owner -> no-op
-    const early = await orchestrator.tickAutoSchedule(t0749);
-    expect(early).toEqual({ triggered: false, day: "2026-12-14", reason: "before_0750" });
+    // 07:59 Asia/Shanghai on Mac owner -> no-op
+    const early = await orchestrator.tickAutoSchedule(t0759);
+    expect(early).toEqual({ triggered: false, day: "2026-12-14", reason: "before_0800" });
     expect(assistantCalls).toBe(0);
     expect(editorCalls).toBe(0);
     expect(sentDigests).toHaveLength(0);
 
-    // 07:50 Asia/Shanghai -> triggers assistants then Astra editor once + sends Feishu digest
-    const fired = await orchestrator.tickAutoSchedule(t0750);
-    expect(fired).toEqual({ triggered: true, day: "2026-12-14", reason: "scheduled_0750" });
+    // 08:00 Asia/Shanghai -> triggers assistants then Astra editor once + sends Feishu digest
+    const fired = await orchestrator.tickAutoSchedule(t0800);
+    expect(fired).toEqual({ triggered: true, day: "2026-12-14", reason: "scheduled_0800" });
     expect(callOrder).toEqual([`assistant:${proj.projectId}`, "editor"]);
     expect(assistantCalls).toBe(1);
     expect(editorCalls).toBe(1);
@@ -203,8 +203,8 @@ describe("Phase 1 · Astra Adjudicated Batch 2 & KB Mount Fixes", () => {
     expect(sentDigests[0]).toContain("【Syn 每日晨报 · 2026-12-14】");
     expect(ctx.memory.readOptional(morningReportRelPath("2026-12-14"))).toContain("已完成今日梳理");
 
-    // 07:55 same day -> already finalized, 0 reruns
-    const secondTick = await orchestrator.tickAutoSchedule(t0755);
+    // 08:05 same day -> already finalized, 0 reruns
+    const secondTick = await orchestrator.tickAutoSchedule(t0805);
     expect(secondTick).toEqual({ triggered: false, day: "2026-12-14", reason: "already_finalized" });
     expect(assistantCalls).toBe(1);
     expect(editorCalls).toBe(1);
@@ -223,9 +223,9 @@ describe("Phase 1 · Astra Adjudicated Batch 2 & KB Mount Fixes", () => {
     expect(disabledResend.reason).toBe("feishu_disabled");
     expect(sentDigests).toHaveLength(2);
 
-    // Failure at 07:50 enters 15-minute retry backoff instead of tight-looping on 07:55 tick
-    const day15_0750 = Date.parse("2026-12-15T07:50:00+08:00");
-    const day15_0755 = Date.parse("2026-12-15T07:55:00+08:00");
+    // Failure at 08:00 enters 15-minute retry backoff instead of tight-looping on 08:05 tick
+    const day15_0750 = Date.parse("2026-12-15T08:00:00+08:00");
+    const day15_0755 = Date.parse("2026-12-15T08:05:00+08:00");
     ctx.store.append({
       itemId: randomUUID(),
       threadId: thread.threadId,

@@ -7,7 +7,7 @@ import { changedFields, createBot, updateBot, getBotRecipe, saveBotRecipe, creat
   refreshModels, useWorkbench, errorLabel, type NodeView } from "../store/workbenchStore";
 import { isPlainObject, readPersisted, usePersistedState, writePersisted } from "../store/persistedState";
 import { Field, field, NodeForm, EntryFields } from "./NodeForm";
-import { SelectMenu, Tag, cn } from "../ui";
+import { SelectMenu, Switch, Tag, cn } from "../ui";
 import { ModelPicker, resolveTriggerModelDisplay } from "./ChatCore/ModelPicker";
 
 import { ScheduleFrequencyPicker, describeScheduleUi, estimateNextCronRun, parseCronToScheduleUi } from "./ScheduleFrequencyPicker";
@@ -166,6 +166,7 @@ function scheduleSettings(data: FormData) {
 function BotProjectFields({ node, projectId, useWorktree }: { node: NodeView; projectId?: string | null; useWorktree?: boolean }) {
   const projects = (node.snapshot?.projects ?? []).filter(p => !p.isSystem);
   const [project, setProject] = useState(projectId ?? "");
+  const [worktreeEnabled, setWorktreeEnabled] = useState(Boolean(useWorktree));
   return (
     <div className="space-y-2">
       {projects.length > 0 && (
@@ -183,10 +184,11 @@ function BotProjectFields({ node, projectId, useWorktree }: { node: NodeView; pr
           />
         </Field>
       )}
-      <label className="flex cursor-pointer items-center gap-2 rounded-lg hairline bg-background/50 px-3 py-2 text-xs">
-        <input type="checkbox" name="useWorktree" defaultChecked={Boolean(useWorktree)} />
+      <div className="flex items-center justify-between gap-2 rounded-lg hairline bg-background/50 px-3 py-2 text-xs">
         <span>默认在独立工作副本（worktree）运行</span>
-      </label>
+        <Switch on={worktreeEnabled} onChange={setWorktreeEnabled} label="默认在独立工作副本运行" />
+        {worktreeEnabled && <input type="hidden" name="useWorktree" value="1" />}
+      </div>
     </div>
   );
 }
@@ -227,6 +229,7 @@ export function BotEditorForm({editor,close}:{editor:Editor;close:()=>void}) {
   const [name,setName]=useState(bot?.name ?? job?.name ?? "");
   const [prompt,setPrompt]=useState(job?.prompt ?? "");
   const [frequency,setFrequency]=useState({cron:job?.cron,revision:0});
+  const [autoArchive,setAutoArchive]=useState(job?.autoArchiveOnSuccess ?? true);
   const [mode,setMode]=useState<BotRecord["mode"]>("persistent");
   const [recipe,setRecipe] = useState<BotRecipeResponse>();
   const [recipeText,setRecipeText] = useState("");
@@ -360,20 +363,18 @@ export function BotEditorForm({editor,close}:{editor:Editor;close:()=>void}) {
       {editor.kind==="schedule" && !job && (
         <section className="space-y-1.5">
           <p className="text-xs font-medium text-foreground/85">常用模板</p>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
             {scheduleTemplates.map(([title,cron,instruction]) => (
               <button
                 type="button"
                 key={title}
+                title={instruction}
                 aria-pressed={name===title}
-                className="flex min-w-0 flex-col gap-1 rounded-lg hairline bg-card px-3 py-2 text-left transition-colors hover:bg-accent/70 aria-pressed:border-primary/50 aria-pressed:bg-accent"
+                className="flex min-w-0 items-center gap-2 rounded-lg hairline bg-card px-2.5 py-1.5 text-left transition-colors hover:bg-accent/70 aria-pressed:border-primary/50 aria-pressed:bg-accent"
                 onClick={()=>{setName(title);setPrompt(instruction);setFrequency(f=>({cron,revision:f.revision+1}));}}
               >
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <span className="min-w-0 truncate text-[12px] font-medium text-foreground/90">{title}</span>
-                  <Tag className="num ml-auto">{describeScheduleUi(parseCronToScheduleUi(cron))}</Tag>
-                </span>
-                <span className="truncate text-[11px] text-muted-foreground">{instruction}</span>
+                <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-foreground/90">{title}</span>
+                <Tag className="num shrink-0">{describeScheduleUi(parseCronToScheduleUi(cron))}</Tag>
               </button>
             ))}
           </div>
@@ -381,9 +382,9 @@ export function BotEditorForm({editor,close}:{editor:Editor;close:()=>void}) {
       )}
       {editor.kind === "schedule" ? (
         <>
-          <section className="space-y-3 rounded-xl hairline bg-card/60 p-3.5">
+          <section className="space-y-2.5 rounded-xl hairline bg-card/60 p-3">
             <p className="text-xs font-medium text-foreground/85">基本配置</p>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <Field label="名称"><input name="name" className="field" required autoFocus={!job} value={name} onChange={e=>setName(e.target.value)}/></Field>
               <ScheduleProjectField node={node} value={job?.projectId}/>
             </div>
@@ -396,7 +397,7 @@ export function BotEditorForm({editor,close}:{editor:Editor;close:()=>void}) {
           <section className="space-y-2">
             <p className="text-xs font-medium text-foreground/85">执行指令</p>
             <textarea
-              rows={5}
+              rows={3}
               required
               name="prompt"
               className="field"
@@ -404,10 +405,11 @@ export function BotEditorForm({editor,close}:{editor:Editor;close:()=>void}) {
               value={prompt}
               onChange={e=>setPrompt(e.target.value)}
             />
-            <label className="flex cursor-pointer items-center gap-2 rounded-xl hairline bg-card/60 px-3.5 py-2.5 text-xs">
-              <input type="checkbox" name="autoArchive" defaultChecked={job?.autoArchiveOnSuccess ?? true}/>
+            <div className="flex items-center justify-between gap-2 rounded-xl hairline bg-card/60 px-3 py-2 text-xs">
               <span>成功后自动归档<span className="text-muted-foreground">（出错的保留在对话列表）</span></span>
-            </label>
+              <Switch on={autoArchive} onChange={setAutoArchive} label="成功后自动归档" />
+              {autoArchive && <input type="hidden" name="autoArchive" value="1" />}
+            </div>
           </section>
         </>
       ) : (

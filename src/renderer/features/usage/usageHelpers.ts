@@ -11,7 +11,7 @@ import type { Metric } from "./UsageCharts";
 const LOGIN_SOURCE_IDS = new Set(["agy", "antigravity", "codex", "cursor", "factory", "devin", "warp"]);
 export const supportsAccountLogin = (id: string) => LOGIN_SOURCE_IDS.has(normalizeBrandId(id));
 
-export type MainTab = "overview" | "models";
+export type MainTab = "overview" | "models" | "groups";
 export type UsageTab =
   | MainTab
   | "usage"
@@ -27,11 +27,13 @@ export type UsageTab =
 export const USAGE_TABS: { v: MainTab; l: string }[] = [
   { v: "overview", l: "总览" },
   { v: "models", l: "全部模型" },
+  { v: "groups", l: "分组" },
 ];
 
 export function normalizeUsageTab(tab: string | undefined | null): MainTab | undefined {
   if (!tab) return undefined;
   if (tab === "models") return "models";
+  if (tab === "groups") return "groups";
   return "overview";
 }
 

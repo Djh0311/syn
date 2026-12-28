@@ -17,7 +17,11 @@ import {
   type OperationalGavelMatch,
 } from "../gavelGate";
 import { needsDistillResolveGavel } from "../memory/distillApply";
-import { isProtectedRuleDocPath } from "../memory/markdownStorePaths";
+import {
+  KB_ESSENCE_PREFIX,
+  KB_PROFILE_DOC,
+  isProtectedRuleDocPath,
+} from "../memory/markdownStorePaths";
 import { MorningService } from "../memory/morningReport";
 import * as O from "../ops";
 import { resolveDockerContainerNameForGavel } from "../ops/serviceActions";
@@ -71,6 +75,33 @@ const OPERATIONAL_GAVEL_CAPABILITIES = new Set([
   "abort_thread_worktree_merge",
   "thread_worktree_cleanup",
 ]);
+
+/** True only when a normalized KB path refers strictly to `我是谁.md` (with optional `01-精华层/` prefix). */
+export function isProfileDocOnlyPath(relPath: string): boolean {
+  if (typeof relPath !== "string") return false;
+  const clean = relPath.normalize("NFC").replace(/\\/g, "/").trim();
+  if (!clean || clean.includes("\0")) return false;
+  const normalizedPosix = path.posix.normalize(clean).replace(/^\/+/, "");
+  const rawParts = normalizedPosix.split("/").filter((s) => s && s !== ".");
+  if (!rawParts.length || rawParts.some((s) => s === "..")) return false;
+  let idx = 0;
+  while (idx < rawParts.length && rawParts[idx] === KB_ESSENCE_PREFIX) idx++;
+  const stripped = (idx > 0 ? rawParts.slice(idx) : rawParts).join("/");
+  return stripped.toLowerCase() === KB_PROFILE_DOC.toLowerCase();
+}
+
+/** True only when every file touched by a KB history revert is strictly `我是谁.md`. */
+export function isProfileOnlyMemoryRevert(
+  memory: KernelContext["memory"],
+  changeId: string,
+): boolean {
+  const detail = memory.getHistoryDetail(changeId);
+  const paths = [
+    ...detail.files.map((f) => f.relPath),
+    ...(Array.isArray(detail.paths) ? detail.paths : []),
+  ];
+  return paths.length > 0 && paths.every((p) => isProfileDocOnlyPath(p));
+}
 
 export function hasProtectedMemoryRevertFile(
   memory: KernelContext["memory"],
@@ -157,8 +188,37 @@ export interface RouterGavelDeps {
   ctx: KernelContext;
   db: IndexDb;
   audit: AuditStore;
-  getCallState: () => { capabilityId?: string; directRoute?: boolean; auth: { caller: string } } | undefined;
+  getCallState: () => {
+    capabilityId?: string;
+    directRoute?: boolean;
+    auth: { caller: string };
+    headers?: Record<string, string | string[] | undefined>;
+  } | undefined;
   guardThreadWorktree: typeof import("../gitWorktree").guardThreadWorktree;
+}
+
+/** True only for direct desktop UI HTTP edits (never capabilities, MCP, CLI, or agent turns). */
+export function isDesktopDirectPersonalEdit(
+  call?: {
+    capabilityId?: string;
+    directRoute?: boolean;
+    auth: { caller: string };
+    headers?: Record<string, string | string[] | undefined>;
+  },
+): boolean {
+  // `/api/kb/doc` and `/api/memory/history/:id/revert` run via `dispatch` (where `directRoute` is unset),
+  // while capability/command invocations set `capabilityId` and strip `x-syn-desktop-ui`.
+  // Never trust `legacy`, `remote`, `cli`, `mcp`, `bot`, or `feishu` callers with a client-supplied header.
+  if (!call || call.capabilityId) return false;
+  if (call.auth.caller !== "desktop" && call.auth.caller !== "desktop_ui") return false;
+  let hasDesktopUi = false;
+  for (const [key, value] of Object.entries(call.headers ?? {})) {
+    const lower = key.toLowerCase();
+    const hit = Array.isArray(value) ? value.some((entry) => entry.trim() === "1") : typeof value === "string" && value.trim() === "1";
+    if (lower === "x-syn-internal-capability" && hit) return false;
+    if (lower === "x-syn-desktop-ui" && hit) hasDesktopUi = true;
+  }
+  return hasDesktopUi;
 }
 
 export async function resolveRouterGavelDecision(
@@ -293,6 +353,9 @@ export async function resolveRouterGavelDecision(
           : typeof input.path === "string"
             ? input.path
             : "";
+    if (id !== "kb_write" && isDesktopDirectPersonalEdit(getCallState()) && isProfileDocOnlyPath(rawRelPath)) {
+      return undefined;
+    }
     const normalized = path.posix.normalize(rawRelPath.trim().replaceAll("\\", "/")).replace(/^\/+/, "");
     const lessons = /(?:^|\/)教训\.md$/.test(normalized);
     if (lessons || isProtectedRuleDocPath(rawRelPath)) {

@@ -268,9 +268,49 @@ export function diff(before: string | null, after: string) {
   return result;
 }
 
+export const TOPIC_CLIPS_MOUNT_PREFIX = "主题剪藏收件箱";
+const topicClipMountRoots = new Set<string>();
+const DESIGNATED_TOPIC_CLIP_DIRS = new Set(["剪藏", "主题剪藏", "剪藏收件箱"]);
+const DESIGNATED_TOPIC_CLIP_FILE_RE = /^(?:剪藏(?:汇总)?|随手记)-[^/]+\.md$/i;
+
+function stripTopicClipMountPrefix(relPath: string): string {
+  return relPath
+    .normalize("NFC")
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .replace(/^主题剪藏收件箱\//, "")
+    .replace(/^02-Topics\//i, "");
+}
+
+/** Shared SSOT filter: allow only designated clip/note files under `02-Topics` / `主题剪藏收件箱`. */
+export function isAllowedTopicClipRelPath(relPath: string): boolean {
+  const stripped = stripTopicClipMountPrefix(relPath);
+  if (!stripped || stripped === "情报雷达" || stripped.startsWith("情报雷达/")) return false;
+  const segments = stripped.split("/").filter(Boolean);
+  if (segments.length === 0) return false;
+  const base = segments.at(-1)!;
+  if (!/\.md$/i.test(base)) return false;
+  if (segments.length === 1) return DESIGNATED_TOPIC_CLIP_FILE_RE.test(base);
+  return DESIGNATED_TOPIC_CLIP_DIRS.has(segments[0]!);
+}
+
+function isAllowedTopicClipMountTraversal(relPath: string): boolean {
+  const stripped = stripTopicClipMountPrefix(relPath);
+  if (!stripped || stripped === "情报雷达" || stripped.startsWith("情报雷达/")) return false;
+  const segments = stripped.split("/").filter(Boolean);
+  if (segments.length === 0) return false;
+  const base = segments.at(-1)!;
+  if (/\.md$/i.test(base)) return isAllowedTopicClipRelPath(stripped);
+  return DESIGNATED_TOPIC_CLIP_DIRS.has(segments[0]!);
+}
+
 /** Resolve a relative path under a KB root while rejecting symlinks, hardlinks, and escapes. */
 export function resolveChecked(root: string, rel: string): string {
-  if (fs.realpathSync(root) !== root) throw Error("KB root changed");
+  const realRoot = fs.realpathSync(root);
+  if (realRoot !== root) throw Error("KB root changed");
+  if (topicClipMountRoots.has(realRoot) && !isAllowedTopicClipMountTraversal(rel)) {
+    return path.join(realRoot, `.syn-clip-excluded-${randomUUID()}`);
+  }
   let target = root;
   for (const part of normalized(rel).split("/")) {
     target = path.join(target, part);
@@ -309,12 +349,39 @@ export function safeDirectory(dir: string): boolean {
   return Boolean(fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() && fs.realpathSync(dir) === dir);
 }
 
-/** Discover read-only radar mounts relative to the KB directory. */
+function hasClipFilesOrDir(topicsDir: string): boolean {
+  try {
+    return fs.readdirSync(topicsDir, { withFileTypes: true }).some(
+      (entry) =>
+        (entry.isFile() && isAllowedTopicClipRelPath(entry.name)) ||
+        (entry.isDirectory() && DESIGNATED_TOPIC_CLIP_DIRS.has(entry.name.normalize("NFC"))),
+    );
+  } catch (err) {
+    console.warn("[markdownStorePaths] scan 02-Topics clips failed:", topicsDir, err);
+    return false;
+  }
+}
+
+/** Discover read-only radar and topic-clip mounts relative to the KB directory. */
 export function radarMounts(kbDir: string, configured?: string): ReadOnlyShelf[] {
   const selected = process.env.SYN_V2_RADAR_DIR || configured;
   const dirs = selected ? [selected] : [path.resolve(kbDir, "../02-Topics/情报雷达")];
   const dir = dirs.map((d) => path.resolve(d)).find(safeDirectory);
-  return dir ? [{ dir, shelf: "情报雷达", mountPrefix: "情报雷达收件箱" }] : [];
+  const mounts: ReadOnlyShelf[] = dir ? [{ dir, shelf: "情报雷达", mountPrefix: "情报雷达收件箱" }] : [];
+  const topicsDir = path.resolve(kbDir, "../02-Topics");
+  const realKb = safeDirectory(kbDir) ? fs.realpathSync(kbDir) : path.resolve(kbDir);
+  if (
+    safeDirectory(topicsDir) &&
+    topicsDir !== realKb &&
+    !topicsDir.startsWith(realKb + path.sep) &&
+    !realKb.startsWith(topicsDir + path.sep) &&
+    !fs.existsSync(path.join(realKb, TOPIC_CLIPS_MOUNT_PREFIX)) &&
+    hasClipFilesOrDir(topicsDir)
+  ) {
+    topicClipMountRoots.add(fs.realpathSync(topicsDir));
+    mounts.push({ dir: topicsDir, shelf: "主题剪藏", mountPrefix: TOPIC_CLIPS_MOUNT_PREFIX });
+  }
+  return mounts;
 }
 
 /** Ensure or inspect a private memory subdirectory under dataDir without touching kbDir. */

@@ -2,6 +2,7 @@ import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Bot, Link2 } from "lucide-react";
 import { toast } from "sonner";
 import { resolveDefaultOpeningDocs } from "../../../shared/openingDocsDefaults";
+import { normalizeBrandId } from "../../../shared/brandCatalog";
 import { resetBotSession, useBotChatController } from "../../store/useBotChatController";
 import {
   foldUserAttachmentMarkers,
@@ -11,6 +12,7 @@ import {
 } from "../../../shared/protocol";
 import { AlertBanner } from "../../ui/AlertBanner";
 import { BotModelPicker } from "../../widgets/BotEditorForm";
+import { EntryLoggedOutBanner } from "./chatModelHelpers";
 import { BotMemoryDrawer } from "../../widgets/AppShell/BotMemoryDrawer";
 import { ChatComposer } from "../../widgets/ChatCore/ChatComposer";
 import { AttachmentNoticeBar } from "../../widgets/ChatCore/AttachmentNoticeBar";
@@ -265,7 +267,9 @@ export function ThreadErrorRecoverySection({
           systemErrors.findLast(sameFailure);
         const envAction = absorbed?.errorEnvelope?.action;
         const envSource = absorbed?.errorEnvelope?.source;
-        const isGatewayAuth = envSource === "gateway" || thread.entryId === "lenny" || thread.entryId === "agy" || thread.entryId === "antigravity";
+        const isGatewayAuth =
+          envSource === "gateway" ||
+          ["lenny", "agy", "cursor", "factory", "devin", "codex", "warp"].includes(normalizeBrandId(thread.entryId));
         const recoveryButtons = (
           <>
             {(envAction === "choose_model" || envAction === "choose_effort") && entry && (
@@ -377,12 +381,14 @@ export function BotDraftChatView({
   terminalOpen,
   toggleTerminal,
   onManageWorkflows,
+  onOpenGatewaySettings,
 }: {
   draft: DraftBotChat;
   openBots?: () => void;
   terminalOpen?: boolean;
   toggleTerminal?: () => void;
   onManageWorkflows?: (nodeId: string) => void;
+  onOpenGatewaySettings?: () => void;
 }) {
   const nodes = useWorkbench((s) => s.nodes);
   const node = nodes[draft.nodeId];
@@ -587,7 +593,23 @@ export function BotDraftChatView({
             {openBots && <Btn variant="outline" size="xs" onClick={openBots}>去切换</Btn>}
           </div>
         )}
-        <div className={cn("w-full", chatComposerWidthClass(winWide))}>
+        {(() => {
+          const botEntry = !isLegacyHermes && bot
+            ? (snap?.entries.find((e) => e.id === bot.entryId) ?? snap?.entries.find((e) => normalizeBrandId(e.id) === normalizeBrandId(bot.entryId)))
+            : undefined;
+          return (
+            <EntryLoggedOutBanner
+              entry={botEntry}
+              nodeId={draft.nodeId}
+              projectId={botDraftProjectId}
+              disabled={busy || !online}
+              onOpenGatewaySettings={onOpenGatewaySettings}
+              testId="bot-draft-logged-out-banner"
+              className={cn("mb-3 w-full border", chatComposerWidthClass(winWide))}
+            />
+          );
+        })()}
+        <div className={cn("w-full [&_[data-testid='composer-bottom-left']]:min-w-[min(220px,100%)]", chatComposerWidthClass(winWide))}>
           <ComposerWithSideAction
             composer={
               <ChatComposer
@@ -638,7 +660,7 @@ export function BotDraftChatView({
                 busy={busy}
                 canSend={!isLegacyHermes && !!bot && online && (!!text.trim() || !!imageDraft.entries.length) && !busy && (!imageDraft.entries.length || !!targetProjectId)}
                 workflowSlot={node && bot && <WorkflowPicker key={attachmentKey} {...picker} emptyText={workflows?.error} manage={() => { if (onManageWorkflows) onManageWorkflows(draft.nodeId); else useWorkbench.setState({ pageNodeChoice: draft.nodeId }); }} />}
-                modelSlot={node && bot && <BotModelPicker node={node} bot={bot} />}
+                modelSlot={node && bot && <BotModelPicker node={node} bot={bot} className="min-w-[120px] max-w-[340px]" />}
                 permissionSlot={node && bot && <PermissionPicker value={controller.permissionValue} inherited={controller.permissionInherited} disabled={busy || !online} change={(mode) => { void controller.changePermission(mode); }} />}
                 started={controller.hasStarted}
                 auxiliary={

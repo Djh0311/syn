@@ -147,8 +147,9 @@ export function resolveServiceAllowWriteInputs(
     return { sharedAllowWrite };
   }
   const runtimeOverride = host.getServiceAllowWriteOverride?.(serviceId);
+  const entryAllowWrite = host.entries.get(serviceId)?.info.allowWrite;
   const legacyCodeModeAllowWrite =
-    runtimeOverride !== undefined ? runtimeOverride : host.entries.get(serviceId)?.info.allowWrite;
+    runtimeOverride !== undefined ? runtimeOverride : entryAllowWrite;
   return { sharedAllowWrite, legacyCodeModeAllowWrite };
 }
 

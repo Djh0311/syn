@@ -62,12 +62,24 @@ function NodeSwitchboard({
   }, [snapshotEntries]);
 
   const directEntryModels = useMemo(
-    () => directEntries.flatMap(entry => entryModelRows(entry, entryOverrides[entry.id])),
+    () => directEntries.flatMap((entry) => entryModelRows(entry, entryOverrides[entry.id])),
     [directEntries, entryOverrides],
   );
-  const allModels = useMemo(() => [
-    ...aggregateModelRows(routingData), ...enabledProviders.flatMap(apiModelRows), ...directEntryModels,
-  ], [routingData, enabledProviders, directEntryModels]);
+  const allModels = useMemo(() => {
+    const isDirtyMagpiePart = (id: string, enabled: boolean) =>
+      !enabled && /(?:^|\/)custom:magpie(?:\/|:|$)/i.test(id);
+    return [
+      ...aggregateModelRows(routingData),
+      ...enabledProviders.flatMap(apiModelRows),
+      ...directEntryModels,
+    ].flatMap((row) => {
+      if (!row.parts.some((p) => isDirtyMagpiePart(p.id, p.enabled))) return [row];
+      const keptParts = row.parts.filter((p) => !isDirtyMagpiePart(p.id, p.enabled));
+      return keptParts.length > 0
+        ? [{ ...row, parts: keptParts, enabled: keptParts.some((p) => p.enabled) }]
+        : [];
+    });
+  }, [routingData, enabledProviders, directEntryModels]);
   const providerById = useMemo(
     () => new Map(enabledProviders.map((p) => [p.providerId, p])),
     [enabledProviders],
@@ -209,11 +221,11 @@ function NodeSwitchboard({
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden" data-testid="model-switchboard-view">
       {!online && <AlertBanner variant="warning">正在重新连接，显示所选机器上次的模型目录，暂不可修改</AlertBanner>}
-      <header className="shrink-0 space-y-2.5 rounded-xl hairline bg-sidebar/80 p-3">
+      <header className="shrink-0 space-y-2 rounded-xl hairline bg-sidebar/80 p-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-wrap items-baseline gap-2.5">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-2">
             <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-foreground"><SlidersHorizontal size={14} aria-hidden />模型开关</h2>
-            <span className="text-xs text-muted-foreground">“全部”只筛选列表。直连开关控制聊天选模，聚合渠道只含 Lenny 接入的部分厂商。</span>
+            <span className="text-[11.5px] text-muted-foreground">“全部”只筛选列表，直连开关控制聊天选模。</span>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             {nodeSwitcher}

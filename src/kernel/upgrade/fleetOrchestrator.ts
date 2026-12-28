@@ -27,7 +27,15 @@ import { RemoteKernelClient } from "../../shared/remoteClient";
 import { getAppVersion, resolveStableNodeBin } from "../../shared/serviceUnit";
 import type { CapabilityDefinition, InvocationContext } from "../capabilityRegistry";
 import { httpError } from "../db";
-import { expectDesktopReceipt, expireUnclaimedDesktop, recordDesktopReceipt } from "./desktopReceipt";
+import {
+  clearDesktopReceiptMeta,
+  expectDesktopReceipt,
+  expireUnclaimedDesktop,
+  readDesktopReceiptMeta,
+  reconcileClaimedDesktop,
+  recordDesktopReceipt,
+  type DesktopReceiptMeta,
+} from "./desktopReceipt";
 import type { runDoctorChecks } from "../doctor";
 import {
   activeUpgrade, discoverHighestStagedVersion,
@@ -78,7 +86,21 @@ export interface FleetOrchestratorDeps {
   resolveUpdaterScript?: () => string;
   checkReleaseFeed?: typeof checkReleaseFeed;
   stageReleaseArtifacts?: typeof stageReleaseArtifacts;
+  checkDesktopUpdaterStatus?: (opts: {
+    job: FleetUpgradeJob;
+    target: FleetUpgradeJob["targets"][number];
+    receiptMeta?: DesktopReceiptMeta;
+  }) => Promise<{ updaterRunning: boolean; hasInstallRecord: boolean; clientVersion?: string | null }>;
 }
+
+const FleetDesktopReceiptInputSchema = FleetUpgradeDesktopReceipt.extend({
+  event: z.enum(["claim", "updater_started", "reconnect_verify", "installed", "failed"]),
+  updaterStarted: z.boolean().optional(),
+  updaterRunning: z.boolean().optional(),
+  hasInstallRecord: z.boolean().optional(),
+  clientVersion: z.string().optional(),
+  reason: z.string().optional(),
+});
 
 export const FleetUpgradePlanFeedRequest = FleetUpgradePlanRequest.extend({
   fromReleaseFeed: z.boolean().optional(),
@@ -328,8 +350,13 @@ async function buildFleetPlan(deps: FleetOrchestratorDeps, input: FleetUpgradePl
     };
   }
 
+  const strategyLabel = (s: string) =>
+    s === "wsl-systemd-detached" ? "WSL 后台平滑升级"
+      : s === "win-delta-handoff" ? "Windows 快速替换"
+        : s === "mac-launchagent-bundle" ? "Mac 应用平滑替换"
+          : s === "linux-systemd-user" ? "Linux 后台平滑升级" : s;
   const planDigest = computeFleetPlanDigest({ targetVersion, targets });
-  const targetDesc = targets.map((t) => `${t.label}(${t.platform}/${t.strategy})`).join(" + ");
+  const targetDesc = targets.map((t) => `${t.label}（${strategyLabel(t.strategy)}）`).join(" + ");
   const plan: FleetUpgradePlanWithFeed = {
     planId: `plan-${randomUUID().slice(0, 8)}`, planDigest, createdAt: nowIso,
     ...(deps.switchGuard && { checksActiveWork: true }),
@@ -356,11 +383,35 @@ async function reconcileActiveJobStatus(deps: FleetOrchestratorDeps, job: FleetU
       const configs = deps.nodeConfigs();
       const snapshot = await deps.nodeStatus(configs);
       const byId = new Map(snapshot.nodes.map((n) => [n.nodeId, n]));
+      const localLive = snapshot.nodes.find((n) => n.isLocal);
       const hasHandoffId = job.jobId.startsWith("fleet-") && z.uuid().safeParse(job.jobId.slice("fleet-".length)).success;
       updatedTargets = await Promise.all(job.targets.map(async t => {
         if (!activeUpgrade(t.status)) return t;
-        if (t.platform === "win32" && job.desktopReceiptHash) return t;
         const live = byId.get(t.nodeId);
+        if (t.platform === "win32" && job.desktopReceiptHash) {
+          const isVirtualDesktop = t.nodeId === `desktop-${job.jobId}`;
+          if (!isVirtualDesktop && !live?.online) return t;
+          if (isVirtualDesktop && localLive && !localLive.online) return t;
+          const effectiveLive = live ?? { online: true, version: null };
+          const probe = deps.checkDesktopUpdaterStatus
+            ? await deps.checkDesktopUpdaterStatus({
+                job,
+                target: t,
+                receiptMeta: readDesktopReceiptMeta(deps.dir, job.jobId),
+              }).catch(() => undefined)
+            : undefined;
+          const desktopVerdict = reconcileClaimedDesktop(deps.dir, job, effectiveLive, now, probe);
+          if (!desktopVerdict) return t;
+          clearDesktopReceiptMeta(deps.dir, job.jobId);
+          const failure: VerifiedTarget = {
+            status: "failed",
+            rolledBack: false,
+            activeVersion: probe?.clientVersion ?? effectiveLive.version ?? null,
+            detail: desktopVerdict.detail,
+          };
+          verifiedTargets.set(t.nodeId, failure);
+          return { ...t, ...failure };
+        }
         if (!live?.online) return t;
         let verified: VerifiedTarget;
         if (t.platform !== "win32" && hasHandoffId) {
@@ -391,6 +442,7 @@ async function reconcileActiveJobStatus(deps: FleetOrchestratorDeps, job: FleetU
           }
           const cfg = configs.find(n => n.nodeId === t.nodeId && !n.isLocal);
           if (!cfg) return t;
+          const remoteQueryStart = Date.now();
           let receipt: FleetUpgradeJob | null;
           try {
             const client = deps.createRemoteClient?.(cfg) ?? new RemoteKernelClient(cfg.baseUrl, { token: cfg.token });
@@ -401,9 +453,11 @@ async function reconcileActiveJobStatus(deps: FleetOrchestratorDeps, job: FleetU
               receipt = status.history.find(item => item.jobId === job.jobId) ?? null;
               if (!receipt) return missing("远端在线但未查到本次升级记录，未自动重发，请核对版本");
             }
-          } catch {
+          } catch (err) {
             // A peer restarting between health and status must not cancel the other checks.
-            console.warn("[fleet-upgrade] 暂未取得远端升级结果，稍后再核对", t.nodeId);
+            console.warn(
+              `[fleet-upgrade] 暂未取得远端升级结果，稍后再核对 targetNode=${t.nodeId} label=${t.label} stage=reconcile_status durationMs=${Date.now() - remoteQueryStart} error=${err instanceof Error ? err.message : String(err)}`,
+            );
             return t;
           }
           if (receipt?.jobId === job.jobId && receipt.targetVersion === job.targetVersion &&
@@ -531,7 +585,7 @@ export function registerFleetUpgradeCapabilities(deps: FleetOrchestratorDeps): v
     moduleId: "governance",
     title: "确认 Windows 桌面升级接手与结果",
     description: "只更新本次桌面换包的进度，不启动或重试升级",
-    inputSchema: FleetUpgradeDesktopReceipt,
+    inputSchema: FleetDesktopReceiptInputSchema,
     permission: "normal",
     mutating: true,
     handler: async input => recordDesktopReceipt(deps.dir, input, deps.now?.() ?? new Date()),
@@ -603,6 +657,14 @@ export function registerFleetUpgradeCapabilities(deps: FleetOrchestratorDeps): v
     const { plan, configs, resolvedPaths } = await buildFleetPlan(deps, input);
     if (input.planDigest !== plan.planDigest) {
       throw httpError(409, `升级计划摘要不匹配（期望 ${plan.planDigest}，收到 ${input.planDigest}），拒绝执行`);
+    }
+    const existingStore = readFleetJobStore(deps.dir, true);
+    if (!input.dryRun && existingStore.activeJob && !dispatching.has(existingStore.activeJob.jobId)) {
+      await reconcileActiveJobStatus(
+        deps,
+        existingStore.activeJob,
+        existingStore.updaterJobId === existingStore.activeJob.jobId ? existingStore.updaterPid : undefined,
+      );
     }
     const currentStore = readFleetJobStore(deps.dir, true);
     if (!input.dryRun && activeUpgrade(currentStore.activeJob?.status)) {
@@ -741,9 +803,12 @@ export function registerFleetUpgradeCapabilities(deps: FleetOrchestratorDeps): v
             continue;
           }
           let sending = false;
+          const remoteStartMs = Date.now();
+          let remoteStage = "plan";
           try {
             if (deps.dispatchRemoteExecute) {
               // A dispatch refusal is final. Only a sent remote execute can lose its reply.
+              remoteStage = "dispatch";
               await deps.dispatchRemoteExecute(cfg, { ...input, handoffId });
             } else if (ctx?.consumedGavel === true) {
               const client: FleetRemoteClient = deps.createRemoteClient
@@ -758,6 +823,7 @@ export function registerFleetUpgradeCapabilities(deps: FleetOrchestratorDeps): v
               let remotePlan = planRes.result as FleetUpgradePlan;
               let unreadyRemote = remotePlan.targets.find((t) => !t.ready);
               if (unreadyRemote) {
+                remoteStage = "fallback_stage";
                 try {
                   const retryPlanRes = await client.invokeCapability("fleet_upgrade_plan", {
                     targetVersion: plan.targetVersion,
@@ -768,7 +834,10 @@ export function registerFleetUpgradeCapabilities(deps: FleetOrchestratorDeps): v
                   remotePlan = retryPlanRes.result as FleetUpgradePlan;
                   unreadyRemote = remotePlan.targets.find((t) => !t.ready);
                 } catch (retryErr) {
-                  console.warn(`[fleet-upgrade] 远端节点 ${remote.label} 从发布源兜底拉取失败:`, retryErr);
+                  console.warn(
+                    `[fleet-upgrade] 远端节点 ${remote.label} 从发布源兜底拉取失败 targetNode=${remote.nodeId} stage=${remoteStage} durationMs=${Date.now() - remoteStartMs}:`,
+                    retryErr,
+                  );
                 }
               }
               if (unreadyRemote) {
@@ -784,6 +853,7 @@ export function registerFleetUpgradeCapabilities(deps: FleetOrchestratorDeps): v
                 ...(remoteMacSource ? { macAppSourcePath: remoteMacSource } : {}),
               };
               let reply;
+              remoteStage = "execute";
               try {
                 sending = true;
                 reply = await client.invokeCapability("fleet_upgrade_execute", remoteExecInput);
@@ -791,8 +861,10 @@ export function registerFleetUpgradeCapabilities(deps: FleetOrchestratorDeps): v
                 const e = execErr as { status?: number; code?: string; ticket?: { id?: string } };
                 if (e?.status === 428 && e?.code === "GAVEL_REQUIRED" && e.ticket?.id) {
                   sending = false;
+                  remoteStage = "confirm_gavel";
                   await client.confirmGavelTicket(e.ticket.id, { autoExecute: false }, { desktopUiAuthorized: true });
                   sending = true;
+                  remoteStage = "execute_with_gavel";
                   reply = await client.withGavelTicket(e.ticket.id).invokeCapability("fleet_upgrade_execute", remoteExecInput);
                 } else {
                   throw execErr;
@@ -818,7 +890,10 @@ export function registerFleetUpgradeCapabilities(deps: FleetOrchestratorDeps): v
               mergeFleetJobTarget(deps.dir, jobId, remote.nodeId, { detail: "远端是否接手尚未确认，正在按原任务号核对" });
               continue;
             }
-            console.warn(`[fleet-upgrade] 远端节点 ${remote.label} 调度失败:`, err);
+            console.warn(
+              `[fleet-upgrade] 远端节点 ${remote.label} 调度失败 targetNode=${remote.nodeId} stage=${remoteStage} durationMs=${Date.now() - remoteStartMs}:`,
+              err,
+            );
             mergeFleetJobTarget(
               deps.dir,
               jobId,

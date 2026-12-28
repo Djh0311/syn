@@ -258,7 +258,7 @@ export function McpDetailDrawer({
                     ) : item.allowWrite ? (
                       <Tag>已放开常规写入</Tag>
                     ) : (
-                      <Tag>默认仅只读</Tag>
+                      <Tag>单步可写 · Code Mode 只读</Tag>
                     )}
                   </div>
                   <p className="text-[11px] leading-4.5 text-muted-foreground">
@@ -266,8 +266,8 @@ export function McpDetailDrawer({
                       ? genericWriteProbe.reason ??
                         "该服务涉及真花钱生成、对外发信或线上基础设施变更；只读查询已自动进入 Code Mode，所有变更操作永久仅限单步 call_tool 调用，不可批量放开。"
                       : partialHighRiskPublishBlocked
-                        ? "只读工具已零配置进入 Code Mode；开启后仅允许页面与组件等非高危编辑进入批量编排，线上发布与部署（publish / deploy）仍硬性拦截、仅限单步 call_tool。"
-                        : "只读工具（get / list / search 等）已零配置自动支持批量 Code Mode；开启后允许该服务的常规写入工具进入短代码批量编排。"}
+                        ? "只读工具已零配置进入 Code Mode，常规单步 call_tool 写入默认可用；开启后允许页面与组件等非高危编辑进入批量编排，关闭后恢复「单步可写 · Code Mode 只读」（publish / deploy 始终仅限单步）。"
+                        : "只读工具（get / list / search 等）已零配置支持批量 Code Mode，单步 call_tool 写入默认可用；开启后允许该服务的常规写入工具进入短代码批量编排，关闭后仅恢复「单步可写 · Code Mode 只读」。"}
                   </p>
                 </div>
                 <Switch
@@ -280,7 +280,7 @@ export function McpDetailDrawer({
                       () => api().updateMcpService(item.id, { allowWrite }),
                       allowWrite
                         ? `已允许 ${item.name} 常规写入进入 Code Mode`
-                        : `已恢复 ${item.name} 在 Code Mode 下仅只读`,
+                        : `已恢复 ${item.name} 默认策略（单步可写、Code Mode 只读）`,
                     )
                   }
                 />

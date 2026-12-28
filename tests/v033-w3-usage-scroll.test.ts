@@ -317,7 +317,8 @@ describe("v0.3.3 W-3 Usage / Pool / Routing / Switchboard refinement & persisten
       getRenewals: vi.fn().mockResolvedValue({ items: [] }),
     } as never);
 
-    expect(USAGE_TABS.map((t) => t.v)).toEqual(["overview", "models"]);
+    // [旧预期: ["overview", "models"] → 新预期: ["overview", "models", "groups"] → 依据: v0.3.19 Q2=A/L3-01]
+    expect(USAGE_TABS.map((t) => t.v)).toEqual(["overview", "models", "groups"]);
     expect(normalizeUsageTab("accounts")).toBe("overview");
     expect(normalizeUsageTab("quota")).toBe("overview");
     expect(normalizeUsageTab("quotas")).toBe("overview");

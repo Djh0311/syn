@@ -23,8 +23,9 @@ import {
 } from "../shared/protocol";
 import type { TraceContext } from "../shared/contracts/trace";
 import { deriveTurnCallerRole, type SynHubCallerIdentity } from "../shared/contracts/synHubAuthz";
+import type { NativeVaultProvider } from "./agent/nativeAcpAuth";
 import type { Entry } from "./acpEntries";
-import type { Rpc, RpcData } from "./acpRpc";
+import type { RpcData } from "./acpRpc";
 import { ClaudeCliRunner } from "./claudeAdapter";
 import { ConversationMeta } from "./conversationMeta";
 import { IndexDb, httpError, now, type ThreadPatch } from "./db";
@@ -77,9 +78,9 @@ import {
   resolveFailureEnvelope,
   type LifecycleState,
 } from "./agent/sessionLifecycle";
+import { resolveThreadDisplayRouteAttribution } from "./agent/routeAttribution";
 import {
   claudeRouteAttribution,
-  devinRouteAttribution,
   enableAutoResumeOnEngine,
   handleIncomingRpcMessage,
   launchSession,
@@ -130,7 +131,8 @@ export class AcpEngine {
   private sessions = new Map<string, Session>();
   private failureEnvelopes = new Map<string, ErrorEnvelope>();
   private retryCleanup = new Map<string, SessionRpc | ClaudeCliRunner>();
-  private probes = new Set<Rpc>();
+  private probes = new Set<SessionRpc>();
+  private nativeAccountLabels = new Map<NativeVaultProvider, string>();
   private approvals = new Map<string, { approval: PendingApproval; rpcId: string | number }>();
   private questions = new Map<string, PendingQuestionCard>();
   private closedQuestions = new Map<string, PendingQuestionCard>();
@@ -197,16 +199,11 @@ export class AcpEngine {
           : engine.routeBinding.get(thread.threadId);
         if (!lastRouteAttribution?.account) {
           if (thread.entryId === "claude") lastRouteAttribution = claudeRouteAttribution(engine.claudeAccountLabel);
-          else if (thread.entryId === "devin" || thread.entryId === "devin-cli") {
-            const live = engine.sessions.get(thread.threadId);
-            const devinEntry = (() => {
-              try { return engine.lookup(thread.entryId); } catch { return undefined; }
-            })();
-            const devinOverride = engine.meta.getAccountOverride(thread.threadId);
-            lastRouteAttribution = devinRouteAttribution(live, devinEntry, devinOverride?.account ?? engine.devinAccountLabel);
-          } else if (thread.entryId === "codex") {
+          else if (thread.entryId === "codex") {
             const stateDir = engine.routePaths?.stateDir ?? path.join(dir, "account-gateway");
             lastRouteAttribution = resolveSessionAccount(config, stateDir, thread.entryId, thread.acpSessionId, thread.modelId) ?? lastRouteAttribution;
+          } else {
+            lastRouteAttribution = resolveThreadDisplayRouteAttribution(engine.host, thread, lastRouteAttribution);
           }
         }
         const metaState = args[1] ?? this.read();
@@ -291,6 +288,8 @@ export class AcpEngine {
       setDevinAccountLabel: (label) => { this.devinAccountLabel = label; },
       getDevinAccountTier: () => this.devinAccountTier,
       setDevinAccountTier: (tier) => { this.devinAccountTier = tier; },
+      getNativeAccountLabel: (provider) => this.nativeAccountLabels.get(provider),
+      setNativeAccountLabel: (provider, label) => { if (label) this.nativeAccountLabels.set(provider, label); else this.nativeAccountLabels.delete(provider); },
       getMachineId: () => this.machineId,
       notifyTurnIdentity: async (identity, threadId, turnId, mountedManagedHubUrl) => {
         if (!this.turnIdentityListener) return true;

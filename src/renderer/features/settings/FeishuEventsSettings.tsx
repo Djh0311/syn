@@ -7,6 +7,7 @@ import { AlertBanner, Btn, Switch } from "../../ui";
 const schema = z.object({
   configured: z.boolean(),
   maskedUrl: z.string().optional(),
+  hasSigningSecret: z.boolean().optional(),
   enabled: z.boolean(),
   events: z.record(z.string(), z.boolean()),
   quietHours: z.object({ enabled: z.boolean(), start: z.string(), end: z.string() }),
@@ -90,6 +91,31 @@ export function FeishuEventsSettings({ nodeId }: { nodeId: string }) {
     }
   }
 
+  async function clearSigningSecret() {
+    if (!config) return;
+    setBusy(true);
+    try {
+      const updated = await request("", {
+        method: "PATCH",
+        body: JSON.stringify({
+          enabled: config.enabled,
+          events: config.events,
+          quietHours: config.quietHours,
+          cooldownSec: config.cooldownSec,
+          signingSecret: null,
+        }),
+      });
+      setConfig(updated);
+      setSecret("");
+      setMessage("已清空签名密钥");
+      toast.success("已清空飞书签名密钥");
+    } catch (e) {
+      setMessage("清空签名密钥失败：" + errorLabel(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function saveCredentials() {
     if (!config) return;
     setBusy(true);
@@ -152,12 +178,27 @@ export function FeishuEventsSettings({ nodeId }: { nodeId: string }) {
               />
             </label>
             <label className="block space-y-1">
-              <span className="block text-muted-foreground">签名密钥（可选）</span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">
+                  签名密钥（可选）{config.hasSigningSecret ? " · 已配置" : ""}
+                </span>
+                {config.hasSigningSecret && (
+                  <Btn
+                    size="xs"
+                    variant="ghost"
+                    data-testid="feishu-clear-signing-secret"
+                    disabled={busy}
+                    onClick={() => void clearSigningSecret()}
+                  >
+                    清空签名密钥
+                  </Btn>
+                )}
+              </div>
               <input
                 className="field font-mono"
                 type="password"
                 autoComplete="off"
-                placeholder="留空则不启用或保持不变"
+                placeholder={config.hasSigningSecret ? "已配置签名密钥，留空则保持不变" : "留空则不启用或保持不变"}
                 value={secret}
                 onChange={(e) => setSecret(e.target.value)}
               />
@@ -205,7 +246,7 @@ export function FeishuEventsSettings({ nodeId }: { nodeId: string }) {
                 <label key={k} className="space-y-1">
                   <span className="block text-muted-foreground">{k === "start" ? "开始时间" : "结束时间"}</span>
                   <input
-                    className="field w-28"
+                    className="field min-w-[9.5rem] w-auto"
                     aria-label={k === "start" ? "静默开始" : "静默结束"}
                     type="time"
                     value={config.quietHours[k]}

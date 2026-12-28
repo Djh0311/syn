@@ -102,10 +102,12 @@ function GavelDetail({
       : execution.status === "failed" ? "自动执行失败" : "旧版确认单已确认";
     return <Card data-testid="gavel-execution-receipt" className="space-y-3.5 p-4 text-sm">
       <h3 className={execution.status === "failed" ? "font-medium text-destructive" : "font-medium"}>{title}</h3>
-      {(execution.error || execution.summary) && <p className="break-words text-xs leading-5 text-muted-foreground">{execution.error ?? execution.summary}</p>}
+      {(execution.error || execution.summary) && <p className="break-words text-xs leading-5 text-muted-foreground">{humanizeAlertText(execution.error ?? execution.summary ?? "")}</p>}
       {execution.durationMs !== undefined && <p className="text-xs text-muted-foreground">执行耗时：{execution.durationMs} ms</p>}
-      {execution.auditId && <p className="break-all text-xs text-muted-foreground">审计编号：{execution.auditId}</p>}
-      <div className="flex justify-end"><Btn variant="solid" onClick={() => onHandled(item, `已完成：${shortInboxTitle(gavelTitle(ticket))}`, { undoable: false })}>关闭</Btn></div>
+      {execution.auditId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(execution.auditId) && (
+        <p className="break-all text-xs text-muted-foreground">审计编号：{execution.auditId}</p>
+      )}
+      <div className="flex justify-end"><Btn variant="solid" onClick={() => onHandled(item, `已完成：${shortInboxTitle(humanizeAlertText(gavelTitle(ticket)))}`, { undoable: false })}>关闭</Btn></div>
     </Card>;
   }
 
@@ -117,7 +119,7 @@ function GavelDetail({
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
           <Shield size={13} aria-hidden="true" />
-          桌面端落槌确认 · {ticket.id}
+          桌面端落槌确认
         </span>
         <Tag className={seconds <= 60 ? "border border-destructive/40 bg-destructive/10 text-destructive num" : "num"}>
           {seconds ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")} 后失效` : "已失效"}
@@ -611,7 +613,7 @@ function NotificationDetail({
         <Tag>{notification.level === "error" ? "错误通知" : notification.level === "warn" ? "警告通知" : "通知"}</Tag>
         <time className="num text-xs text-muted-foreground">{formatTime(notification.createdAt, "—")}</time>
       </div>
-      <p className="whitespace-pre-wrap break-words text-sm leading-6">{stripInlineMarkdown(notification.message)}</p>
+      <p className="whitespace-pre-wrap break-words text-sm leading-6">{stripInlineMarkdown(humanizeAlertText(notification.message))}</p>
       <div className="flex flex-wrap gap-2">
         <Btn
           variant="solid"
@@ -747,7 +749,7 @@ function OpsDetail({
       </div>
       {(schedule?.lastStatus || schedule?.detail || missedJob?.reason || alert?.message) && (
         <pre className="whitespace-pre-wrap break-words rounded-md bg-background p-3 text-xs leading-5">
-          {schedule ? [schedule.lastStatus, schedule.detail].filter(Boolean).join("\n") : missedJob?.reason ?? alert?.message}
+          {humanizeAlertText(schedule ? [schedule.lastStatus, schedule.detail].filter(Boolean).join("\n") : missedJob?.reason ?? alert?.message ?? "")}
         </pre>
       )}
       <div className="flex flex-wrap gap-2">
@@ -814,8 +816,8 @@ function KbSyncDetail({ item, run, busy, openMemory }: { item: UnifiedInboxItem;
         {status.aheadCount > 0 && <Tag>{status.primary ? `本机镜像多出 ${status.aheadCount} 次提交` : `超前 ${status.aheadCount}`}</Tag>}
         {status.behindCount > 0 && <Tag>{status.primary ? `落后主本 ${status.behindCount} 次` : `落后 ${status.behindCount}`}</Tag>}
       </div>
-      <p className="whitespace-pre-wrap text-xs leading-5">{status.summary}</p>
-      {status.actionHint && <p className="text-xs text-muted-foreground">处置提示：{status.actionHint}</p>}
+      <p className="whitespace-pre-wrap text-xs leading-5">{humanizeAlertText(status.summary)}</p>
+      {status.actionHint && <p className="text-xs text-muted-foreground">处置提示：{humanizeAlertText(status.actionHint)}</p>}
       <div className="flex flex-wrap gap-2">
         <Btn variant="solid" loading={busy === "refresh"} onClick={() => void run("refresh", async () => undefined, { success: "已刷新" })}>
           立即刷新

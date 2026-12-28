@@ -17,6 +17,7 @@ import { formatDuration } from "../../../shared/format";
 import type { ToolRecord } from "../../../shared/protocol";
 import { reviewToolInstall } from "../../../shared/externalInstallReview";
 import { liveTail } from "../../store/liveTail";
+import { NodePicker } from "../../widgets/NodePicker";
 import {
   changedFields,
   createThread,
@@ -30,6 +31,7 @@ import {
   stopTool,
   subscribeToolLogs,
   updateTool,
+  usePageNode,
   useWorkbench,
   type NodeView,
 } from "../../store/workbenchStore";
@@ -254,8 +256,11 @@ export function ToolboxView({
 }) {
   const allNodes = useWorkbench((s) => s.nodes);
   const selected = useWorkbench((s) => s.selected);
+  const page = usePageNode();
   const nodes = Object.values(allNodes).filter((n) => n.status === "online");
-  const rows = nodes.flatMap((node) => (node.snapshot?.tools ?? []).map((tool) => ({ node, tool })));
+  const activeNode = page.nodeId ? nodes.find((n) => n.config.nodeId === page.nodeId) : nodes[0];
+  const scopedNodes = activeNode ? [activeNode] : [];
+  const rows = scopedNodes.flatMap((node) => (node.snapshot?.tools ?? []).map((tool) => ({ node, tool })));
 
   const [filter, setFilter] = useUiPersistedState<ToolboxFilter>(
     "syn-ui:toolbox-filter",
@@ -273,23 +278,34 @@ export function ToolboxView({
   const [log, setLog] = useState<Row>();
   const [scanning, setScanning] = useState(false);
   const [pending, setPending] = useState<string>();
+  const [runErrors, setRunErrors] = useState<Record<string, string>>({});
   const busyKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (createSeq > 0) setEdit("new");
   }, [createSeq]);
 
-  const multiNode = nodes.length > 1;
   const daemon = rows.filter((r) => r.tool.kind === "daemon").length;
   const keyOf = ({ node, tool }: Row) => node.config.nodeId + ":" + tool.toolId;
 
-  async function busy(key: string, task: () => Promise<unknown>) {
+  async function busy(key: string, task: () => Promise<unknown>, errKey?: string) {
     if (busyKeysRef.current.has(key)) return;
     busyKeysRef.current.add(key);
     setPending(key);
+    if (errKey) {
+      setRunErrors((prev) => {
+        if (!prev[errKey]) return prev;
+        const next = { ...prev };
+        delete next[errKey];
+        return next;
+      });
+    }
     try {
       await task();
     } catch (e) {
+      if (errKey) {
+        setRunErrors((prev) => ({ ...prev, [errKey]: errorLabel(e) }));
+      }
       fail(e);
     } finally {
       busyKeysRef.current.delete(key);
@@ -330,10 +346,14 @@ export function ToolboxView({
 
   async function invokeByAi({ node, tool }: Row) {
     const actionHint = tool.kind === "daemon" ? "检查状态或启动" : "运行";
+    const mcpHint =
+      tool.kind === "daemon"
+        ? "可通过 syn MCP 的 invoke_capability 调用 start_tool 启动（或调用 read_tool_logs 查看日志）"
+        : "可直接使用 syn MCP 的 run_tool 工具（或通过 invoke_capability 调用 read_tool_logs 查看日志）";
     await startAiThread(
       node,
       "调用 " + tool.name,
-      `请帮我通过工具箱${actionHint}「${tool.name}」（toolId: ${tool.toolId}，可直接使用 syn MCP 的 run_tool / start_tool 工具），完成后查看日志并把关键结果总结给我。`,
+      `请帮我通过工具箱${actionHint}「${tool.name}」（toolId: ${tool.toolId}，${mcpHint}），完成后把关键结果总结给我。`,
       tool.projectId,
     );
   }
@@ -350,22 +370,35 @@ export function ToolboxView({
   async function toggleRun(row: Row) {
     const { node, tool: t } = row;
     const id = node.config.nodeId;
+    const rowKey = keyOf(row);
     if (t.kind === "oneshot") {
-      return busy(keyOf(row) + ":run", async () => {
-        await runTool(id, t.toolId);
-        toast.success(`「${t.name}」已开始运行`, { description: "点「日志」可以看实时输出" });
-      });
+      return busy(
+        rowKey + ":run",
+        async () => {
+          await runTool(id, t.toolId);
+          toast.success(`「${t.name}」已开始运行`, { description: "点「日志」可以看实时输出" });
+        },
+        rowKey,
+      );
     }
     if (t.status === "running") {
-      return busy(keyOf(row) + ":run", async () => {
-        await stopTool(id, t.toolId);
-        toast.success(`已停止「${t.name}」`);
-      });
+      return busy(
+        rowKey + ":run",
+        async () => {
+          await stopTool(id, t.toolId);
+          toast.success(`已停止「${t.name}」`);
+        },
+        rowKey,
+      );
     }
-    return busy(keyOf(row) + ":run", async () => {
-      await startTool(id, t.toolId);
-      toast.success(`已启动「${t.name}」`);
-    });
+    return busy(
+      rowKey + ":run",
+      async () => {
+        await startTool(id, t.toolId);
+        toast.success(`已启动「${t.name}」`);
+      },
+      rowKey,
+    );
   }
 
   async function remove(row: Row) {
@@ -382,7 +415,10 @@ export function ToolboxView({
   const visible = rows.filter((r) => {
     if (filter !== "all" && r.tool.kind !== filter) return false;
     if (!q) return true;
-    return [r.tool.name, r.tool.purpose, r.tool.command, r.tool.cwd].some((s) =>
+    const projectName = r.tool.projectId
+      ? r.node.snapshot?.projects.find((p) => p.projectId === r.tool.projectId)?.name ?? ""
+      : "全局工具";
+    return [r.tool.name, r.tool.purpose, r.tool.command, r.tool.cwd, projectName].some((s) =>
       s.toLowerCase().includes(q),
     );
   });
@@ -430,6 +466,7 @@ export function ToolboxView({
         </div>
 
         <div className="ml-auto flex flex-wrap items-center gap-2">
+          {!embedded && <NodePicker page={page} />}
           {!hideSearch && rows.length > 0 && (
             <SearchInput
               value={query}
@@ -518,9 +555,19 @@ export function ToolboxView({
             const { node, tool: t } = row;
             const key = keyOf(row);
             const running = t.status === "running";
-            const isErr = t.status === "error";
+            const localErr = runErrors[key];
+            const isErr = t.status === "error" || Boolean(localErr);
+            const errDetail =
+              localErr ||
+              t.errorMessage?.trim() ||
+              (typeof t.lastExitCode === "number" && t.lastExitCode !== 0
+                ? `上次运行退出码 ${t.lastExitCode} · 点击下方「日志」排查`
+                : "上次运行出错 · 点击下方「日志」排查");
             const cmdOpen = !!expandedCmds[key];
             const outcome = describeToolOutcome(t);
+            const projectName = t.projectId
+              ? node.snapshot?.projects.find((p) => p.projectId === t.projectId)?.name
+              : undefined;
 
             return (
               <article
@@ -538,7 +585,9 @@ export function ToolboxView({
                     <div className="flex flex-wrap items-center gap-1.5">
                       {isErr && <Dot c="bg-destructive" />}
                       <h3 title={t.name} className="truncate text-[14px] font-semibold text-foreground">{t.name}</h3>
-                      {multiNode && <Tag>{node.config.label}</Tag>}
+                      <Tag className={projectName || t.projectId ? "bg-primary/10 text-primary" : undefined}>
+                        {projectName ? `项目工具 · ${projectName}` : t.projectId ? "项目工具" : "全局工具"}
+                      </Tag>
                       {running && (
                         <Tag className="bg-primary/10 text-primary">运行中…</Tag>
                       )}
@@ -561,7 +610,7 @@ export function ToolboxView({
                     className="flex items-center gap-2 rounded-lg bg-destructive/10 px-2.5 py-1.5 text-[11.5px] font-medium text-destructive"
                   >
                     <Dot c="bg-destructive" />
-                    <span>上次运行出错 · 点击下方「日志」排查</span>
+                    <span className="min-w-0 flex-1 break-words">{errDetail}</span>
                   </div>
                 )}
 
@@ -664,7 +713,7 @@ export function ToolboxView({
     <>
       {scanning && (
         <ToolboxDiscovery
-          nodes={nodes}
+          nodes={scopedNodes}
           close={() => setScanning(false)}
           manual={() => {
             setScanning(false);
@@ -682,7 +731,7 @@ export function ToolboxView({
       {edit && (
         <NodeForm
           title={edit === "new" ? "添加本机个人脚本" : "编辑本机个人脚本"}
-          nodeId={edit === "new" ? undefined : edit.node.config.nodeId}
+          nodeId={edit === "new" ? activeNode?.config.nodeId : edit.node.config.nodeId}
           close={() => setEdit(undefined)}
           save={async (id, data, initial) => {
             const settings = toolSettings(data);

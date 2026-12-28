@@ -544,12 +544,12 @@ describe("v0.2.11 W-A3 — FleetUpgradeCard, upgradeResume & Windows font clarit
 
     expect(host.querySelector('[data-testid="fleet-upgrade-card"]')).toBeTruthy();
     expect(host.querySelector('[data-testid="fleet-stage-prepare"]')?.textContent).toContain("构建与预检");
-    expect(host.querySelector('[data-testid="fleet-stage-authorize"]')?.textContent).toContain("428 落槌确认");
+    expect(host.querySelector('[data-testid="fleet-stage-authorize"]')?.textContent).toContain("确认授权");
     expect(host.querySelector('[data-testid="fleet-stage-backend"]')?.textContent).toContain("后端平滑切换");
     expect(host.querySelector('[data-testid="fleet-stage-desktop"]')?.textContent).toContain("桌面端换包重连");
     expect(host.querySelector('[data-testid="fleet-stage-verify"]')?.textContent).toContain("双机体检回执");
-    expect(host.querySelector('[data-testid="fleet-target-wsl-local"]')?.textContent).toContain("WSL 独立 cgroup");
-    expect(host.querySelector('[data-testid="fleet-target-win-desktop"]')?.textContent).toContain("Win 增量垫片");
+    expect(host.querySelector('[data-testid="fleet-target-wsl-local"]')?.textContent).toContain("WSL 后台平滑升级");
+    expect(host.querySelector('[data-testid="fleet-target-win-desktop"]')?.textContent).toContain("Windows 快速替换");
 
     const executeBtn = host.querySelector<HTMLButtonElement>('[data-testid="fleet-upgrade-execute-btn"]')!;
     // 1st click: precheck fails -> must abort handoff and clear resume state
@@ -632,7 +632,11 @@ describe("v0.2.11 W-A3 — FleetUpgradeCard, upgradeResume & Windows font clarit
       if (input?.event === "claim" && mode === "denied") throw Object.assign(Error("桌面请求已失效"), { status: 409 });
       if (input?.event === "failed" && mode === "unavailable" && trace.length === 2) throw Error("暂时离线");
       const desktop = job.targets[1];
-      desktop.status = input?.event === "claim" ? "running" : input?.event === "failed" ? "failed" : "succeeded";
+      desktop.status = (input?.event === "claim" || input?.event === "updater_started" || input?.event === "reconnect_verify")
+        ? "running"
+        : input?.event === "failed"
+          ? "failed"
+          : "succeeded";
       return result({ ok: true });
     });
     if (mode === "unavailable") handoff.mockImplementationOnce(async () => ({ ok: false, error: "启动失败" }));
@@ -653,7 +657,7 @@ describe("v0.2.11 W-A3 — FleetUpgradeCard, upgradeResume & Windows font clarit
       expect(trace).toEqual(["claim"]);
     } else if (mode === "writeFailure") {
       await loadFleetUpgradeStatus("wsl-local", job.jobId);
-      expect(trace).toEqual(["claim", "handoff", "failed"]);
+      expect(trace).toEqual(["claim", "handoff", "updater_started", "failed"]);
     } else if (mode === "refused") {
       expect(trace).toEqual(["claim", "handoff", "failed"]);
     } else if (mode === "unavailable") {
@@ -664,11 +668,11 @@ describe("v0.2.11 W-A3 — FleetUpgradeCard, upgradeResume & Windows font clarit
       expect(backendChecks).toBe(mode === "slowBackend" ? 2 : 1);
       expect(handoff).toHaveBeenCalledWith(expect.objectContaining({ fleetJobId: job.jobId }));
       await loadFleetUpgradeStatus("wsl-local", job.jobId);
-      expect(trace).toEqual(["claim", "handoff"]);
+      expect(trace).toEqual(["claim", "handoff", "updater_started"]);
       backupId = "pre-delta-" + job.jobId;
       await loadFleetUpgradeStatus("wsl-local", job.jobId);
       await loadFleetUpgradeStatus("wsl-local", job.jobId);
-      expect(trace).toEqual(["claim", "handoff", mode === "rolledBack" ? "failed" : "installed"]);
+      expect(trace).toEqual(["claim", "handoff", "updater_started", mode === "rolledBack" ? "failed" : "installed"]);
     }
   });
 

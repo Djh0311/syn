@@ -61,10 +61,12 @@ export const ALERT_SOURCE_LABELS: Record<string, string> = {
   mcp_auth: "MCP 授权",
   cli_auth: "CLI 登录",
   ops: "运维",
+  ops_alerts: "运维告警",
   renewal: "续费",
+  renewals: "续费台账",
   kb: "知识库",
   kb_sync: "知识库",
-  schedules: "定时",
+  schedules: "定时任务",
   notifications: "通知",
   notification: "通知",
   evolution: "演进",
@@ -75,6 +77,8 @@ export const ALERT_SOURCE_LABELS: Record<string, string> = {
   overview: "总览",
   morning: "晨报",
   health: "体检",
+  inbox: "待办列表",
+  alerts: "告警服务",
 };
 
 const HRESULT_REASONS: Record<number, string> = {
@@ -88,6 +92,20 @@ const HRESULT_REASONS: Record<number, string> = {
   2147750703: "计划任务尚未就绪",
 };
 
+const UUID_36_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const GIT_CMD_RE =
+  /`?git\s+(?:-C\s+(?:"[^"]+"|\S+)\s+)?(status|pull|push|fetch|merge|rebase|checkout|reset|rev-parse|rev-list|log|diff|clone|clean|add|commit|stash|branch)(?:[^\n`"'，。；）)]*)?`?/gi;
+
+function summarizeGitCommand(subcommand: string): string {
+  const cmd = subcommand.toLowerCase();
+  if (cmd === "pull" || cmd === "fetch") return "「拉取远端更新」";
+  if (cmd === "status") return "「检查本地文件状态」";
+  if (cmd === "merge" || cmd === "rebase") return "「合并远端更新」";
+  if (cmd === "push") return "「推送本地更新」";
+  if (cmd === "checkout" || cmd === "reset" || cmd === "clean") return "「重置文件状态」";
+  return "「同步状态检查」";
+}
+
 export function humanizeAlertText(text: string): string {
   let out = text.replace(/\bwindows-tasks?\b/gi, "Windows 本机");
   out = out.replace(/\b(2147\d{6})\b/g, (_match, rawCode: string) => {
@@ -96,7 +114,88 @@ export function humanizeAlertText(text: string): string {
     const reason = HRESULT_REASONS[num];
     return reason ? `${reason}（退出码 ${rawCode} / ${hex}）` : `Windows 任务异常（退出码 ${rawCode} / ${hex}）`;
   });
+  out = out.replace(GIT_CMD_RE, (_m, subcommand: string) => summarizeGitCommand(subcommand));
+  // Hide 36-char UUIDs in queue/receipt text while keeping surrounding context natural.
+  out = out.replace(/(?:对话|线程)\s*[「"']?\s*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\s*[」"']?/gi, "相关对话");
+  out = out.replace(/[（(\[]\s*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\s*[）)\]]/gi, "");
+  out = out.replace(/(?:threadId|projectId|changeId|ticketId|auditId|botId|alertId|id|编号)\s*[:：=]\s*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "");
+  out = out.replace(UUID_36_RE, "");
+  out = out.replace(/[ \t]{2,}/g, " ").replace(/\s+([，。；：、])/g, "$1").trim();
   return out;
+}
+
+export function translateInboxSourceErrorMessage(raw: string): string {
+  const clean = humanizeAlertText(raw).trim();
+  if (!clean) return "服务暂时不可用";
+  const lower = clean.toLowerCase();
+  if (lower.includes("fetch failed") || lower.includes("econnrefused") || lower.includes("enotfound") || lower.includes("econnreset")) {
+    return "暂时连不上（可能离线或网络未通）";
+  }
+  if (lower.includes("timeout") || lower.includes("timed out") || lower.includes("etimedout") || lower.includes("aborterror")) {
+    return "请求超时，服务响应较慢";
+  }
+  if (lower.includes("unauthorized") || /\b401\b/.test(lower)) {
+    return "登录凭证已失效，请重新授权";
+  }
+  if (lower.includes("forbidden") || /\b403\b/.test(lower)) {
+    return "暂无访问权限";
+  }
+  if (/\b(?:502|503|504)\b/.test(lower) || lower.includes("bad gateway") || lower.includes("service unavailable")) {
+    return "服务暂时不可用，请稍后重试";
+  }
+  return clean;
+}
+
+export function formatInboxReadErrors(
+  slicesByNode: Record<string, NodeInboxSlice>,
+  nodes: readonly NodeEntry[],
+  hasControlledSlices: boolean,
+): string[] {
+  const nodeLabelMap = new Map(nodes.map((n) => [n.config.nodeId, n.config.label || n.config.nodeId] as const));
+  const grouped = new Map<string, { nodeLabel: string; message: string; sources: Set<string> }>();
+  const add = (nodeId: string, source: string, rawMsg: string) => {
+    const message = translateInboxSourceErrorMessage(rawMsg);
+    const nodeLabel = nodeLabelMap.get(nodeId) ?? nodeId;
+    const sourceLabel = ALERT_SOURCE_LABELS[source] ?? source;
+    const key = `${nodeLabel}::${message}`;
+    let entry = grouped.get(key);
+    if (!entry) {
+      entry = { nodeLabel, message, sources: new Set() };
+      grouped.set(key, entry);
+    }
+    if (sourceLabel) entry.sources.add(sourceLabel);
+  };
+
+  for (const [nid, slice] of Object.entries(slicesByNode)) {
+    for (const se of slice?.inbox?.sourceErrors ?? []) {
+      if (se.message) add(nid, se.source, se.message);
+    }
+    if (slice?.sourceErrors) {
+      for (const [src, msg] of Object.entries(slice.sourceErrors)) {
+        if (msg) add(nid, src, msg);
+      }
+    }
+  }
+  if (!hasControlledSlices) {
+    for (const [nid, slice] of Object.entries(slicesByNode)) {
+      if (slice?.sourceErrors) {
+        for (const [src, msg] of Object.entries(slice.sourceErrors)) {
+          if (msg) add(nid, src, msg);
+        }
+      }
+    }
+  }
+
+  const multiNode = nodes.length > 1;
+  return Array.from(grouped.values()).map(({ nodeLabel, message, sources }) => {
+    const srcList = Array.from(sources);
+    const srcText =
+      srcList.length > 2
+        ? `${srcList.slice(0, 2).join("、")}等 ${srcList.length} 项`
+        : srcList.join("、");
+    const prefix = multiNode ? `${nodeLabel}${srcText ? `（${srcText}）` : ""}` : srcText || nodeLabel;
+    return prefix ? `${prefix}：${message}` : message;
+  });
 }
 
 export function validExternalUrl(value: string | null | undefined) {

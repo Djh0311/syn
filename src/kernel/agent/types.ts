@@ -31,8 +31,11 @@ import type { TurnState } from "./turnStateMachine";
 import type { StagedAssistantImage } from "../filePreview";
 import type { Rpc, RpcData } from "../acpRpc";
 
+export type NativeVaultProvider = "devin" | "factory" | "cursor";
+
 export type SessionRpc = Pick<Rpc, "send" | "call" | "init" | "close"> & {
   readonly child?: Rpc["child"];
+  hasRotatedCredentials?(opts?: { requireValid?: boolean }): Promise<boolean>;
 };
 import type { ClaudeCliRunner } from "../claudeAdapter";
 import type { Entry } from "../acpEntries";
@@ -188,6 +191,7 @@ export interface Session {
   reloadOfficialAccount?: boolean;
   mcpConfig?: string;
   mountedManagedHubUrl?: string | null;
+  resolvedAccount?: string;
   rpc: SessionRpc | ClaudeCliRunner;
   cwd: string;
   sid?: string;
@@ -222,6 +226,7 @@ export interface Session {
   needsDefaultProbe?: boolean;
   defaultProbe?: Promise<void>;
   restored?: boolean;
+  rebuiltForRotationFrom?: string;
   lastCreationSource?: string;
   lastRestrictedContext?: { scope: RestrictedWriteScope; createdBy?: string; runId: string };
 }
@@ -273,7 +278,7 @@ export interface EngineHost {
   readonly sessions: Map<string, Session>;
   readonly failureEnvelopes: Map<string, ErrorEnvelope>;
   readonly retryCleanup: Map<string, SessionRpc | ClaudeCliRunner>;
-  readonly probes: Set<Rpc>;
+  readonly probes: Set<SessionRpc>;
   readonly approvals: Map<string, { approval: PendingApproval; rpcId: string | number }>;
   readonly questions: Map<string, PendingQuestionCard>;
   readonly closedQuestions: Map<string, PendingQuestionCard>;
@@ -304,6 +309,8 @@ export interface EngineHost {
   setDevinAccountLabel(label: string | undefined): void;
   getDevinAccountTier?(): string | undefined;
   setDevinAccountTier?(tier: string | undefined): void;
+  getNativeAccountLabel?(provider: NativeVaultProvider): string | undefined;
+  setNativeAccountLabel?(provider: NativeVaultProvider, label: string | undefined): void;
   getMachineId?(): string | undefined;
   notifyTurnIdentity?: TurnIdentityListener;
   busy(id: string): boolean;
@@ -425,7 +432,15 @@ export function resolveLockedManualSelectedTarget(
       const provider = readApiKeyProviderMetadataUnlocked(host.dir).find((p) => p.providerId === parsed.providerId);
       if (!provider) return undefined;
       if (provider.keys?.length) {
-        const activeKey = provider.keys.find((k) => k.enabled && !k.skipReason);
+        // Match proxy candidate eligibility: prefer healthy keys, fall back to chat-capable keys (`responses_unsupported`).
+        const activeKey =
+          provider.keys.find((k) => k.enabled && !k.skipReason) ??
+          provider.keys.find(
+            (k) =>
+              k.enabled &&
+              k.skipReason !== "manual_disabled" &&
+              k.skipReason !== "fake_free_super_balance",
+          );
         if (!activeKey) return undefined;
         keyId = activeKey.id;
       } else {

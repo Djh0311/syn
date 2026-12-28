@@ -815,6 +815,8 @@ async function executeCodeReply(host: McpHubRpcHost, frame: Row, caller?: SynHub
         annotations,
         serviceAllowWrite: allowWriteResolved.codeModeAllowWrite,
         ...(mutating !== undefined ? { mutating } : {}),
+        ...(decision.code ? { denyCode: decision.code } : {}),
+        ...(decision.reason ? { denyReason: decision.reason } : {}),
       });
     }
   }

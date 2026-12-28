@@ -177,10 +177,12 @@ async function flush() {
 }
 
 describe("v0.3.2 Option C Workbench + Standalone Routing & Model Switchboard", () => {
-  it("1. exposes 2-tab Lovable IA (总览 / 全部模型), preserves legacy tab normalization, and switches vendor stages cleanly", async () => {
+  // [旧预期: 2 Tab → 新预期: 3 Tab (总览 / 全部模型 / 分组) → 依据: v0.3.19 Q2=A/L3-01]
+  it("1. exposes 3-tab Lovable IA (总览 / 全部模型 / 分组), preserves legacy tab normalization, and switches vendor stages cleanly", async () => {
     expect(USAGE_TABS.map((t) => [t.v, t.l])).toEqual([
       ["overview", "总览"],
       ["models", "全部模型"],
+      ["groups", "分组"],
     ]);
     expect(normalizeUsageTab("routing")).toBe("overview");
     expect(normalizeUsageTab("route")).toBe("overview");
@@ -224,9 +226,9 @@ describe("v0.3.2 Option C Workbench + Standalone Routing & Model Switchboard", (
     await act(async () => root.render(h(UsageView)));
     await flush();
 
-    // Default Option C overview stage renders UnifiedQuotaRibbon + UnifiedAccountQuickBoard + UsageOverviewPanel
+    // [旧预期: 概览同时渲染 unified-account-quick-board → 新预期: 概览去重后移除重复号池速览 → 依据: v0.3.19 L3-07]
     expect(host.querySelector('[data-testid="unified-quota-ribbon"]')).toBeTruthy();
-    expect(host.querySelector('[data-testid="unified-account-quick-board"]')).toBeTruthy();
+    expect(host.querySelector('[data-testid="unified-account-quick-board"]')).toBeNull();
     expect(host.querySelector('[data-testid="usage-slim-main"]')).toBeTruthy();
     expect(host.querySelector('[data-testid="usage-slim-chart"]')).toBeTruthy();
 
@@ -596,10 +598,8 @@ describe("v0.3.2 Option C Workbench + Standalone Routing & Model Switchboard", (
     expect(apiKeyChip.textContent).not.toContain("3/5");
     expect(apiKeyChip.textContent).not.toContain("3 可用");
 
-    // Quick board has 11 channel rows including data-channel="pure-labor"
-    const quickBoardRows = [...host.querySelectorAll('[data-testid="quick-board-channel-row"]')];
-    expect(quickBoardRows).toHaveLength(11);
-    expect(quickBoardRows.find((r) => r.getAttribute("data-channel") === "pure-labor")).toBeTruthy();
+    // [旧预期: 概览页重复渲染 quick-board 11 行 → 新预期: 概览去重移除重复号池速览，顶栏 ribbon 已呈现 apikey/pure-labor → 依据: v0.3.19 L3-07]
+    expect(host.querySelectorAll('[data-testid="quick-board-channel-row"]')).toHaveLength(0);
 
     // Clicking ribbon-chip-apikey -> usage-apikey-stage (standard only, NO VendorLightweightModelGrid)
     await act(async () => apiKeyChip.click());
