@@ -29,7 +29,7 @@ import type { TranscriptStore } from "../transcriptStore";
 import type { MarkdownStore } from "./markdownStore";
 import {
   classifyKbDocumentTier, getKbRecallStatus, isKbShell, loadKnowledgeRecallConfig, rankAndFilterKbHits,
-  KB_RECALL_CITE_HINT, recordProactiveClipRecall, wrapUntrustedReferenceBlock,
+  recordProactiveClipRecall, wrapUntrustedReferenceBlock,
 } from "./kbRecallPolicy";
 import { isAllowedTopicClipRelPath } from "./markdownStorePaths";
 import { resolveKbProjectCardAliases } from "./overviewDecisions";
@@ -300,7 +300,7 @@ export function gatherRadarAndClipsWindowed(
   }));
   return {
     radarSummary: radarDocs.slice(0, 6).map((d) => `### ${d.relPath}\n${d.excerpt}`).join("\n\n"),
-    clipsSummary: selected.map(d => d.excerpt).join("\n\n") + (external.length && !clipProactiveDisabled ? "\n" + KB_RECALL_CITE_HINT : ""),
+    clipsSummary: selected.map(d => d.excerpt).join("\n\n"),
     clipProactiveDisabled,
     radarMissing: !hasTargetDayRadar,
     missingMountSources,

@@ -1,3 +1,4 @@
+import path from "node:path";
 import { getUnifiedConfigCacheStamp, readCommittedUnifiedConfig } from "../infra/config/unifiedConfigStore";
 import {
   resolveBillingPolicyHotConfig, resolvePureLaborDefaultsHotConfig,
@@ -21,26 +22,73 @@ export {
   type CandidateExecutionMode, type EvaluateCandidateBillingPolicyOpts, type ManualSelectedApiKeyTarget,
 };
 
-function gatewayDefaults(domains?: UnifiedConfigDomains) {
-  return {
-    billing: resolveBillingPolicyHotConfig(domains?.permissions),
-    labor: resolvePureLaborDefaultsHotConfig(domains?.["roles-and-preferences"]),
-  };
+function freezeBillingPolicy(billing: ResolvedBillingPolicyHotConfig): ResolvedBillingPolicyHotConfig {
+  Object.freeze(billing.knownMeteredHosts);
+  Object.freeze(billing.extraMeteredHosts);
+  Object.freeze(billing.trustedFreeWelfareHosts);
+  Object.freeze(billing.blockedWelfareHosts);
+  Object.freeze(billing.fakeFreePatterns);
+  return Object.freeze(billing);
 }
 
-const safeDefaults = gatewayDefaults();
-let cached: { dataDir: string; stamp: string; value: ReturnType<typeof gatewayDefaults> } | undefined;
+function freezePureLaborDefaults(labor: ResolvedPureLaborDefaultsHotConfig): ResolvedPureLaborDefaultsHotConfig {
+  for (const item of labor.modelOrder) Object.freeze(item);
+  Object.freeze(labor.modelOrder);
+  Object.freeze(labor.primaryModel);
+  for (const tier of labor.ownSubscriptionFallbacks) Object.freeze(tier);
+  Object.freeze(labor.ownSubscriptionFallbacks);
+  return Object.freeze(labor);
+}
 
-function readGatewayDefaults(dataDir?: string) {
+function gatewayDefaults(domains?: UnifiedConfigDomains) {
+  return Object.freeze({
+    billing: freezeBillingPolicy(resolveBillingPolicyHotConfig(domains?.permissions)),
+    labor: freezePureLaborDefaults(resolvePureLaborDefaultsHotConfig(domains?.["roles-and-preferences"])),
+  });
+}
+
+type GatewayDefaults = ReturnType<typeof gatewayDefaults>;
+const safeDefaults: GatewayDefaults = gatewayDefaults();
+const conservativeFallbackDefaults: GatewayDefaults = Object.freeze({
+  billing: freezeBillingPolicy({ ...resolveBillingPolicyHotConfig(), allowUnpricedPureLaborAuto: false }),
+  labor: freezePureLaborDefaults(resolvePureLaborDefaultsHotConfig()),
+});
+const MAX_CACHED_DATA_DIRS = 32;
+const cacheByDataDir = new Map<string, { stamp: string; value: GatewayDefaults }>();
+
+function rememberGatewayDefaults(key: string, stamp: string, value: GatewayDefaults) {
+  if (cacheByDataDir.has(key)) cacheByDataDir.delete(key);
+  cacheByDataDir.set(key, { stamp, value });
+  while (cacheByDataDir.size > MAX_CACHED_DATA_DIRS) {
+    const oldest = cacheByDataDir.keys().next().value;
+    if (oldest !== undefined) cacheByDataDir.delete(oldest);
+  }
+}
+
+function readGatewayDefaults(dataDir?: string): GatewayDefaults {
   if (!dataDir) return safeDefaults;
+  const key = path.resolve(dataDir);
   try {
     const stamp = getUnifiedConfigCacheStamp(dataDir);
-    if (cached?.dataDir === dataDir && cached.stamp === stamp) return cached.value;
+    const prev = cacheByDataDir.get(key);
+    if (prev && prev.stamp === stamp) return prev.value;
     const value = gatewayDefaults(readCommittedUnifiedConfig(dataDir).domains);
-    cached = { dataDir, stamp, value };
+    rememberGatewayDefaults(key, stamp, value);
     return value;
-  } catch {
-    return safeDefaults;
+  } catch (err) {
+    const prev = cacheByDataDir.get(key);
+    if (prev) {
+      console.warn(
+        "[paidBillingGate] 读取统一配置失败，沿用上次成功缓存:",
+        err instanceof Error ? err.message : String(err),
+      );
+      return prev.value;
+    }
+    console.warn(
+      "[paidBillingGate] 首次读取统一配置失败且无历史缓存，回落保守默认（allowUnpricedPureLaborAuto=false）:",
+      err instanceof Error ? err.message : String(err),
+    );
+    return conservativeFallbackDefaults;
   }
 }
 

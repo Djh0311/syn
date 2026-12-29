@@ -1,5 +1,5 @@
-import { readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
-import { resolveBillingPolicyHotConfig } from "../../shared/contracts/unifiedConfig";
+import { getUnifiedConfigCacheStamp, readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
+import { resolveBillingPolicyHotConfig, type ResolvedBillingPolicyHotConfig } from "../../shared/contracts/unifiedConfig";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -60,6 +60,55 @@ export interface PureLaborFailureClassification {
   retryable: boolean;
   message: string;
   suggestion?: string;
+}
+
+function freezePreflightBillingPolicy(policy: ResolvedBillingPolicyHotConfig): ResolvedBillingPolicyHotConfig {
+  Object.freeze(policy.knownMeteredHosts);
+  Object.freeze(policy.extraMeteredHosts);
+  Object.freeze(policy.trustedFreeWelfareHosts);
+  Object.freeze(policy.blockedWelfareHosts);
+  Object.freeze(policy.fakeFreePatterns);
+  return Object.freeze(policy);
+}
+
+const CONSERVATIVE_PREFLIGHT_BILLING_POLICY = freezePreflightBillingPolicy({
+  ...resolveBillingPolicyHotConfig(),
+  allowUnpricedPureLaborAuto: false,
+});
+const MAX_PREFLIGHT_BILLING_CACHE = 32;
+const preflightBillingCache = new Map<string, { stamp: string; value: ResolvedBillingPolicyHotConfig }>();
+
+function readPreflightBillingPolicy(dataDir: string): ResolvedBillingPolicyHotConfig {
+  const key = path.resolve(dataDir);
+  try {
+    const stamp = getUnifiedConfigCacheStamp(dataDir);
+    const prev = preflightBillingCache.get(key);
+    if (prev && prev.stamp === stamp) return prev.value;
+    const value = freezePreflightBillingPolicy(
+      resolveBillingPolicyHotConfig(readCommittedUnifiedConfig(dataDir).domains.permissions),
+    );
+    if (preflightBillingCache.has(key)) preflightBillingCache.delete(key);
+    preflightBillingCache.set(key, { stamp, value });
+    while (preflightBillingCache.size > MAX_PREFLIGHT_BILLING_CACHE) {
+      const oldest = preflightBillingCache.keys().next().value;
+      if (oldest !== undefined) preflightBillingCache.delete(oldest);
+    }
+    return value;
+  } catch (err) {
+    const prev = preflightBillingCache.get(key);
+    if (prev) {
+      console.warn(
+        "[pureLaborPreflight] 读取统一配置失败，沿用上次成功缓存:",
+        err instanceof Error ? err.message : String(err),
+      );
+      return prev.value;
+    }
+    console.warn(
+      "[pureLaborPreflight] 首次读取统一配置失败且无历史缓存，回落保守默认（allowUnpricedPureLaborAuto=false）:",
+      err instanceof Error ? err.message : String(err),
+    );
+    return CONSERVATIVE_PREFLIGHT_BILLING_POLICY;
+  }
 }
 
 function gitProbe(cwd: string, args: string[]): Promise<{ ok: true; stdout: string } | { ok: false }> {
@@ -242,12 +291,7 @@ export async function preflightPureLaborEligibility(
     const { apiMetaFile } = resolveCredentialStorePaths(opts.dataDir);
     if (fs.existsSync(apiMetaFile)) {
       const providers = readApiKeyProviderMetadataUnlocked(opts.dataDir);
-      let billingPolicy;
-      try {
-        billingPolicy = resolveBillingPolicyHotConfig(readCommittedUnifiedConfig(opts.dataDir).domains.permissions);
-      } catch {
-        billingPolicy = resolveBillingPolicyHotConfig();
-      }
+      const billingPolicy = readPreflightBillingPolicy(opts.dataDir);
       const normTargetProviderId = opts.targetProviderId?.trim().toLowerCase();
       if (
         opts.isManualTarget === true &&

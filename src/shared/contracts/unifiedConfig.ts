@@ -201,12 +201,52 @@ export const DEFAULT_KNOWN_METERED_HOSTS: readonly string[] = [
   "openrouter.ai", "api.openai.com", "openai.com", "api.anthropic.com", "anthropic.com",
   "api.deepseek.com", "deepseek.com", "generativelanguage.googleapis.com", "api.x.ai",
   "api.groq.com", "api.together.xyz", "api.fireworks.ai", "api.mistral.ai", "api.cohere.com",
-  "api.perplexity.ai", "api.siliconflow.cn", "dashscope.aliyuncs.com", "ark.cn-beijing.volces.com",
-  "api.moonshot.cn", "api.minimax.chat", "open.bigmodel.cn", "api.stepfun.com", "api.aimlapi.com",
+  "api.perplexity.ai", "api.siliconflow.cn", "api.siliconflow.com", "dashscope.aliyuncs.com",
+  "dashscope-intl.aliyuncs.com", "ark.cn-beijing.volces.com", "ark.cn-shanghai.volces.com",
+  "api.moonshot.cn", "api.moonshot.ai", "api.minimax.chat", "api.minimaxi.com",
+  "open.bigmodel.cn", "api.z.ai", "api.stepfun.com", "api.aimlapi.com",
+  "openai.azure.com", "aiplatform.googleapis.com", "api.cerebras.ai", "api.deepinfra.com",
 ];
 
 export const DEFAULT_FAKE_FREE_PATTERNS = ["\\bsuper[-_ ]?balance\\b"] as const;
-const hostList = z.array(z.string().trim().min(1).max(256)).max(256);
+
+const BILLING_HOST_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const BILLING_IPV4_OCTET_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
+export function isValidBillingHost(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256) return false;
+  if (/:\/\/|[\s/@?#*\\]/.test(trimmed) || trimmed.startsWith(".") || trimmed.endsWith(".")) return false;
+  if (trimmed.startsWith("[") || trimmed.endsWith("]")) {
+    if (!/^\[[0-9a-fA-F:.]+\]$/.test(trimmed)) return false;
+    try {
+      const parsed = new URL(`http://${trimmed}`);
+      return parsed.port === "" && parsed.pathname === "/" && parsed.hostname.startsWith("[");
+    } catch {
+      return false;
+    }
+  }
+  if (trimmed.includes(":")) {
+    if ((trimmed.match(/:/g)?.length ?? 0) < 2 || !/^[0-9a-fA-F:.]+$/.test(trimmed)) return false;
+    try {
+      const parsed = new URL(`http://[${trimmed}]`);
+      return parsed.port === "" && parsed.pathname === "/" && parsed.hostname.startsWith("[");
+    } catch {
+      return false;
+    }
+  }
+  const labels = trimmed.split(".");
+  if (labels.every((label) => /^\d+$/.test(label))) {
+    return labels.length === 4 && labels.every((label) => BILLING_IPV4_OCTET_RE.test(label));
+  }
+  return labels.every((label) => BILLING_HOST_LABEL_RE.test(label));
+}
+
+const billingHost = z.string().trim().min(1).max(256).refine(
+  isValidBillingHost,
+  "主机名必须为纯 hostname（禁止包含协议、端口或路径）",
+);
+const hostList = z.array(billingHost).max(256);
 const fakeFreePattern = z.string().trim().min(1).max(256).refine(pattern => {
   try { new RegExp(pattern, "i"); return true; } catch { return false; }
 }, "无效的假免费识别正则");
@@ -525,14 +565,17 @@ export type ResolvedPureLaborDefaultsHotConfig = ReturnType<typeof resolvePureLa
 export const normalizeBillingHost = (host: string) => host.toLowerCase().replace(/^[.\s]+|[.\s]+$/g, "");
 export function resolveBillingPolicyHotConfig(domain?: PermissionsDomain): ResolvedBillingPolicyHotConfig {
   const config = domain?.billingPolicy;
-  const hosts = (items: readonly string[] = []) => [...new Set(items.map(normalizeBillingHost).filter(Boolean))];
+  const hosts = (items: readonly string[] = []) =>
+    [...new Set(items.filter(isValidBillingHost).map(normalizeBillingHost).filter(Boolean))];
+  const patterns = (items: readonly string[] = []) =>
+    [...new Set(items.map((p) => p.trim()).filter(Boolean))];
   return {
     allowUnpricedPureLaborAuto: config?.allowUnpricedPureLaborAuto ?? true,
-    knownMeteredHosts: hosts(config?.knownMeteredHosts?.length ? config.knownMeteredHosts : DEFAULT_KNOWN_METERED_HOSTS),
+    knownMeteredHosts: hosts([...DEFAULT_KNOWN_METERED_HOSTS, ...(config?.knownMeteredHosts ?? [])]),
     extraMeteredHosts: hosts(config?.extraMeteredHosts),
     trustedFreeWelfareHosts: hosts(config?.trustedFreeWelfareHosts),
     blockedWelfareHosts: hosts(config?.blockedWelfareHosts),
-    fakeFreePatterns: [...(config?.fakeFreePatterns ?? DEFAULT_FAKE_FREE_PATTERNS)],
+    fakeFreePatterns: patterns([...DEFAULT_FAKE_FREE_PATTERNS, ...(config?.fakeFreePatterns ?? [])]),
   };
 }
 

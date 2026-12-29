@@ -378,7 +378,7 @@ function MorningDecisionDetail({
       busy={busy}
       onOpenDoc={openMemory}
       extraFooter={
-        <OwnerCorrectionControl nodeId={item.nodeId} sourceRef={sourceRef} disabled={Boolean(busy || item.offline || item.readOnly)}
+        <OwnerCorrectionControl nodeId={item.nodeId} sourceRef={sourceRef} decisionId={m.decisionId} disabled={Boolean(busy || item.offline || item.readOnly)}
           onCorrected={async () => { await reload(); }} />
       }
       onSubmitDecision={async (text, opts) => {
@@ -439,7 +439,7 @@ function OverviewItemDetail({
         busy={busy}
         onOpenDoc={openOverview}
         extraFooter={
-          <OwnerCorrectionControl nodeId={item.nodeId} sourceRef={sourceRef} disabled={Boolean(busy || item.offline || item.readOnly)}
+          <OwnerCorrectionControl nodeId={item.nodeId} sourceRef={sourceRef} decisionId={ledgerItem.itemId} disabled={Boolean(busy || item.offline || item.readOnly)}
             onCorrected={async () => { await reload(); }} />
         }
         onSubmitDecision={async (text, opts) => {
@@ -503,11 +503,11 @@ function NotificationDetail({
   const payload = readPayload(item);
   if (payload.kind !== "notification") return null;
   const notification = payload.notification;
-  const sourceRef = notification.threadId
-    ? `thread:${notification.threadId}`
-    : notification.dedupKey && /^(?:todo:|morning|evolution:|decision:|fact:)/i.test(notification.dedupKey)
+  const exactDedupKey =
+    notification.dedupKey && /^(?:todo:|morning:|evolution:|decision:|fact:|evo:)/i.test(notification.dedupKey)
       ? notification.dedupKey
       : undefined;
+  const sourceRef = exactDedupKey ?? (notification.threadId ? `thread:${notification.threadId}` : undefined);
   return (
     <Card className="space-y-3 p-4">
       <div className="flex flex-wrap items-center gap-2">

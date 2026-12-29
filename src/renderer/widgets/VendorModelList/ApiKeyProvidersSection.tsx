@@ -188,10 +188,16 @@ function ProviderPanel({
       void Promise.resolve().then(() =>
         api.governanceClient(nodeId).getUnifiedConfig({ includeRevisions: false, includeGlobalRules: false }),
       ).catch(() => undefined).then(view => {
-        if (!mounted.current || request !== loadRequest.current) return;
-        const domains = view?.domains as Record<string, unknown> | undefined;
-        setBillingPolicy(resolveBillingPolicyHotConfig(PermissionsDomainSchema.safeParse(domains?.permissions).data));
-        setPureLaborDefaults(resolvePureLaborDefaultsHotConfig(RolesAndPreferencesDomainSchema.safeParse(domains?.["roles-and-preferences"]).data));
+        if (!mounted.current || request !== loadRequest.current || !view?.domains) return;
+        const domains = view.domains as Record<string, unknown>;
+        const parsedPermissions = PermissionsDomainSchema.safeParse(domains.permissions);
+        if (parsedPermissions.success) {
+          setBillingPolicy(resolveBillingPolicyHotConfig(parsedPermissions.data));
+        }
+        const parsedRoles = RolesAndPreferencesDomainSchema.safeParse(domains["roles-and-preferences"]);
+        if (parsedRoles.success) {
+          setPureLaborDefaults(resolvePureLaborDefaultsHotConfig(parsedRoles.data));
+        }
       });
       try {
         const res = await api.invokeCapability(nodeId, "gateway_apikey_providers_list", {});

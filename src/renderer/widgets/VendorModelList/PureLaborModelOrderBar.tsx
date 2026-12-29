@@ -122,8 +122,11 @@ export function PureLaborModelOrderBar({
   disabled = false,
   onPolicyUpdated,
 }: PureLaborModelOrderBarProps) {
-  const configured = policy?.modelOrder.length ? policy.modelOrder : pureLaborDefaults.modelOrder;
-  const merged = useMemo(() => mergePureLaborModelOrder(configured, providers, billingPolicy), [configured, providers, billingPolicy]);
+  const configured = policy?.modelOrder?.length ? policy.modelOrder : pureLaborDefaults.modelOrder;
+  const merged = useMemo(
+    () => mergePureLaborModelOrder(configured, providers, billingPolicy, pureLaborDefaults),
+    [configured, providers, billingPolicy, pureLaborDefaults],
+  );
   const unservedConfigured = useMemo(() => {
     const activeIds = new Set(merged.map((m) => m.id));
     return configured

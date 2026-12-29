@@ -9,6 +9,7 @@ type CorrectionResult = Awaited<ReturnType<RemoteKernelClient["evolutionOwnerCor
 export interface OwnerCorrectionControlProps {
   nodeId: string;
   sourceRef: string;
+  decisionId?: string;
   disabled?: boolean;
   compact?: boolean;
   onCorrected?: (result: CorrectionResult) => void | Promise<void>;
@@ -19,8 +20,12 @@ export function correctionSourceRef(
   locator?: { threadId?: string | null; itemId?: string | null },
   receipt?: { sourceThreadId?: string | null; sourceItemId?: string | null },
 ) {
-  const threadId = locator?.threadId || receipt?.sourceThreadId;
-  const itemId = locator?.threadId ? locator.itemId : receipt?.sourceItemId;
+  const threadId = locator?.threadId?.trim() || receipt?.sourceThreadId?.trim() || undefined;
+  const receiptMatchesThread = !receipt?.sourceThreadId?.trim() || receipt.sourceThreadId.trim() === threadId;
+  const itemId =
+    locator?.itemId?.trim() ||
+    (receiptMatchesThread ? receipt?.sourceItemId?.trim() : undefined) ||
+    undefined;
   return threadId ? `thread:${threadId}${itemId ? "#" + itemId : ""}` : decisionId;
 }
 
@@ -38,10 +43,10 @@ function previewLines(result: CorrectionResult) {
 }
 
 export function OwnerCorrectionControl(props: OwnerCorrectionControlProps) {
-  return <CorrectionForm key={JSON.stringify([props.nodeId, props.sourceRef])} {...props} />;
+  return <CorrectionForm key={JSON.stringify([props.nodeId, props.sourceRef, props.decisionId ?? ""])} {...props} />;
 }
 
-function CorrectionForm({ nodeId, sourceRef, disabled, compact, onCorrected }: OwnerCorrectionControlProps) {
+function CorrectionForm({ nodeId, sourceRef, decisionId, disabled, compact, onCorrected }: OwnerCorrectionControlProps) {
   const [open, setOpen] = useState(false);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -55,7 +60,13 @@ function CorrectionForm({ nodeId, sourceRef, disabled, compact, onCorrected }: O
     setBusy(true);
     setError("");
     try {
-      const res = await wb.governanceClient(nodeId).evolutionOwnerCorrection({ sourceRef, correctionReason });
+      const cleanDecisionId = decisionId?.trim();
+      const body = {
+        sourceRef,
+        correctionReason,
+        ...(cleanDecisionId && cleanDecisionId !== sourceRef ? { decisionId: cleanDecisionId } : {}),
+      };
+      const res = await wb.governanceClient(nodeId).evolutionOwnerCorrection(body);
       setResult(res);
       setReason("");
       setOpen(false);

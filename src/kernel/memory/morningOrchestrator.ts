@@ -22,7 +22,7 @@ import { openProjectFile } from "../filePreview";
 import { resolveArtifactWorkspaceRoots } from "./decisionHelpers";
 import { collectMondayEvolutionPromptLines, markMondayEvolutionProposalsDelivered } from "../evolution/reworkEvolution";
 import { auditSharedFactSyncForProjects } from "../harness/sharedFactSync";
-import { KB_RECALL_CITE_HINT, wrapUntrustedReferenceBlock } from "./kbRecallPolicy";
+import { wrapUntrustedReferenceBlock } from "./kbRecallPolicy";
 import { sendFeishuText } from "../ops/feishuAlert";
 import { getPeerBridge } from "../peerBridge";
 import type { TranscriptStore } from "../transcriptStore";
@@ -1040,7 +1040,7 @@ export class MorningBriefingOrchestrator {
     if (deps.readPersonalClipsDigest && !kbRadarClips.clipProactiveDisabled) {
       try {
         const ext = await deps.readPersonalClipsDigest(day);
-        if (ext.ok && ext.summary.trim()) clipsSummary = wrapUntrustedReferenceBlock("external-clips-digest", ext.summary.trim()) + "\n" + KB_RECALL_CITE_HINT;
+        if (ext.ok && ext.summary.trim()) clipsSummary = wrapUntrustedReferenceBlock("external-clips-digest", ext.summary.trim());
         else if (!ext.ok) missingSources.push({ sourceKind: "clips", label: "个人典藏与剪藏", reason: ext.reason || "个人剪藏暂不可用" });
       } catch (err) {
         missingSources.push({ sourceKind: "clips", label: "个人典藏与剪藏", reason: err instanceof Error ? err.message : String(err) });

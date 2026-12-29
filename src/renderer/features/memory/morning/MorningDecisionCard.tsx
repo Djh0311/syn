@@ -1168,6 +1168,7 @@ export function MorningDecisionCard({
       <div className="mt-2">
         <OwnerCorrectionControl compact nodeId={reportNodeId} disabled={submitting}
           sourceRef={correctionSourceRef(decision.decisionId, locator, receipt)}
+          decisionId={decision.decisionId}
           onCorrected={() => { window.dispatchEvent(new Event("syn:morning-sync")); }} />
       </div>
     </article>

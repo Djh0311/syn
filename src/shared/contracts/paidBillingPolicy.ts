@@ -63,13 +63,35 @@ export interface CandidateBillingPolicyResult {
   keyId?: string;
 }
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"]);
-const LOOPBACK_IPV4_RE = /^127\.(?:\d{1,3}\.){2}\d{1,3}$/;
-const LOOPBACK_MAPPED_IPV6_RE = /^\[?::ffff:(?:7f[0-9a-f]{2}:[0-9a-f]{1,4}|127\.(?:\d{1,3}\.){2}\d{1,3})\]?$/i;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0", "::", "[::]"]);
+const PRIVATE_NETWORK_HOSTS = new Set(["host.docker.internal"]);
 const AUTH_HEADER_NAME_RE =
-  /(?:^|[-_])(?:auth|authorization|api[-_]?key|apikey|token|secret|cookie|session|credential|access[-_]?key|private[-_]?key|pass(?:word|wd)?)(?:$|[-_])|^x-key$/i;
+  /(?:^|[-_])(?:auth|authorization|api[-_]?key|apikey|subscription[-_]?key|token|secret|cookie|session|credential|access[-_]?key|private[-_]?key|pass(?:word|wd)?)(?:$|[-_])|^x-key$/i;
 const AUTH_HEADER_VALUE_RE =
   /^(?:Bearer\s+|Basic\s+|sk-(?:proj-)?[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{12,}\.)/i;
+
+function stripHostBrackets(host: string): string {
+  return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+}
+
+function extractIpv4Octets(host: string): [number, number, number, number] | null {
+  const bare = stripHostBrackets(host);
+  const dotted = /^(?:(?:0{1,4}:){5}ffff:|::ffff:)?(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(bare);
+  if (dotted) {
+    const octets = dotted.slice(1, 5).map(Number);
+    if (octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      return octets as [number, number, number, number];
+    }
+    return null;
+  }
+  const hexMapped = /^(?:(?:0{1,4}:){5}ffff:|::ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(bare);
+  if (hexMapped) {
+    const hi = parseInt(hexMapped[1]!, 16);
+    const lo = parseInt(hexMapped[2]!, 16);
+    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  }
+  return null;
+}
 
 function parseNumericPrice(raw: string | number | null | undefined): number | null {
   if (raw === null || raw === undefined) return null;
@@ -92,15 +114,36 @@ function parseBaseUrlHostAndPort(baseUrl: string): { host?: string; port?: strin
 export const isLoopbackBillingHost = (host: string | undefined): boolean => {
   if (!host) return false;
   const normalized = normalizeBillingHost(host);
-  return LOOPBACK_HOSTS.has(normalized) || LOOPBACK_IPV4_RE.test(normalized) || LOOPBACK_MAPPED_IPV6_RE.test(normalized);
+  if (LOOPBACK_HOSTS.has(normalized) || normalized.endsWith(".localhost")) return true;
+  const octets = extractIpv4Octets(normalized);
+  if (!octets) return false;
+  return octets[0] === 127 || (octets[0] === 0 && octets[1] === 0 && octets[2] === 0 && octets[3] === 0);
+};
+
+export const isPrivateNetworkBillingHost = (host: string | undefined): boolean => {
+  if (!host) return false;
+  const normalized = normalizeBillingHost(host);
+  if (PRIVATE_NETWORK_HOSTS.has(normalized) || normalized.endsWith(".host.docker.internal")) return true;
+  const octets = extractIpv4Octets(normalized);
+  if (!octets) return false;
+  const [o0, o1] = octets;
+  return (
+    o0 === 10 ||
+    (o0 === 172 && o1 >= 16 && o1 <= 31) ||
+    (o0 === 192 && o1 === 168) ||
+    (o0 === 100 && o1 >= 64 && o1 <= 127)
+  );
 };
 
 function matchesHost(host: string | undefined, domains?: readonly string[]): boolean {
   if (!host || !domains?.length) return false;
-  const normalized = normalizeBillingHost(host);
+  const normalized = stripHostBrackets(normalizeBillingHost(host));
+  const isIpv6 = normalized.includes(":");
   return domains.some(raw => {
-    const domain = normalizeBillingHost(raw);
-    return Boolean(domain && (normalized === domain || normalized.endsWith("." + domain)));
+    const domain = stripHostBrackets(normalizeBillingHost(raw));
+    if (!domain) return false;
+    if (normalized === domain) return true;
+    return !isIpv6 && !domain.includes(":") && normalized.endsWith("." + domain);
   });
 }
 
@@ -111,7 +154,8 @@ export const isTrustedFreeWelfareHost = (host: string | undefined, policy: Billi
   matchesHost(host, policy.trustedFreeWelfareHosts);
 
 export const isKnownMeteredCommercialHost = (host: string | undefined, policy: BillingPolicy = defaults): boolean =>
-  matchesHost(host, policy.knownMeteredHosts?.length ? policy.knownMeteredHosts : defaults.knownMeteredHosts) ||
+  matchesHost(host, defaults.knownMeteredHosts) ||
+  matchesHost(host, policy.knownMeteredHosts) ||
   matchesHost(host, policy.extraMeteredHosts);
 
 export function hasAuthLikeDefaultHeaders(defaultHeaders?: Readonly<Record<string, string>> | null): boolean {
@@ -142,8 +186,10 @@ export function isFakeFreeSuperBalanceProvider(
 ): boolean {
   if (provider.skipReason === "fake_free_super_balance") return true;
   const identity = `${provider.providerId ?? ""} ${provider.displayName} ${provider.baseUrl}`;
-  const patterns = policy.fakeFreePatterns ?? defaults.fakeFreePatterns;
-  return compileFakeFreePatterns(patterns).some(re => re.test(identity));
+  if (compileFakeFreePatterns(defaults.fakeFreePatterns).some(re => re.test(identity))) return true;
+  const extra = policy.fakeFreePatterns;
+  if (!extra?.length || extra === defaults.fakeFreePatterns) return false;
+  return compileFakeFreePatterns(extra).some(re => re.test(identity));
 }
 
 export function isBlockedWelfareProvider(provider: Pick<ApiKeyProviderPublic, "baseUrl">, policy?: BillingPolicy): boolean {
@@ -270,7 +316,10 @@ export function evaluateCandidateBillingPolicy(
     };
   }
   const unpricedLabor = host && input.provider.group === "pure_labor" && (policy.allowUnpricedPureLaborAuto ?? true) === true;
-  const isVerifiedLocalFree = isLoopbackBillingHost(host) && !hasKey;
+  const isLoopback = isLoopbackBillingHost(host);
+  const isPrivateNetwork = !isLoopback && isPrivateNetworkBillingHost(host);
+  const isVerifiedLocalFree = isLoopback && !hasKey;
+  const isAuthenticatedLocalOrPrivateProxy = (isLoopback || isPrivateNetwork) && hasKey;
 
   let billingMode: CandidateBillingMode;
   let billingReason: string;
@@ -280,6 +329,13 @@ export function evaluateCandidateBillingPolicy(
   } else if (isVerifiedLocalFree) {
     billingMode = "free";
     billingReason = "本机无密钥免费推理端点";
+  } else if (isFakeFreeSuperBalanceProvider(input.provider, policy)) {
+    billingMode = "unknown";
+    billingReason = "渠道命中假免费规则，未核实为免费";
+  } else if (isAuthenticatedLocalOrPrivateProxy && !isTrustedFreeWelfareHost(host, policy)) {
+    // Only genuinely keyless loopback endpoints (or explicitly whitelisted hosts) are auto-free; authenticated local/private proxies stay unknown even when self-reporting 0/0 pricing.
+    billingMode = "unknown";
+    billingReason = `${isLoopback ? "本机" : "内网"}代理地址 ${host}${port ? `:${port}` : ""} 附带密钥或认证头，未核实为免费`;
   } else if (isKnownMeteredCommercialHost(host, policy)) {
     if ((isOpenRouterHost(host) && hasOfficialFreeIdSuffix) || hasVerifiedZeroPricing) {
       billingMode = "free";
@@ -291,13 +347,6 @@ export function evaluateCandidateBillingPolicy(
   } else if (hasVerifiedZeroPricing) {
     billingMode = "free";
     billingReason = "模型已核实为免费";
-  } else if (isFakeFreeSuperBalanceProvider(input.provider, policy)) {
-    billingMode = "unknown";
-    billingReason = "渠道命中假免费规则，未核实为免费";
-  } else if (isLoopbackBillingHost(host) && !isTrustedFreeWelfareHost(host, policy)) {
-    // Only genuinely keyless loopback endpoints (or explicitly whitelisted hosts) are auto-free; authenticated local proxies stay unknown even under pure_labor.
-    billingMode = "unknown";
-    billingReason = `本机代理地址 ${host}${port ? `:${port}` : ""} 附带密钥或认证头且单价未知，未核实为免费`;
   } else if (unpricedLabor || isTrustedFreeWelfareHost(host, policy)) {
     billingMode = "free";
     billingReason = unpricedLabor ? "允许未标价纯苦力渠道自动轮换" : "已信任的免费公益渠道";

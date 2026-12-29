@@ -843,7 +843,10 @@ export class MorningService {
       if (opts?.callerCanAuthorize === false) throw httpError(403, "仅本人可撤回自进化裁决");
       const prior = meta.existingDirect;
       if (!prior) throw httpError(409, "未找到可撤回的决定回执");
-      if (prior.status === "revoked") return executeRevokeDecision(this.store, meta, input);
+      if (prior.status === "revoked") {
+        revertMorningDecisionOnEvolution(this.store.snapshotDataDir, decisionId);
+        return executeRevokeDecision(this.store, meta, input);
+      }
       const { edit, receipt } = buildLedgerEdit(this.store, allReceipts, decisionId, {
         ...prior, status: "revoked", resolution: undefined, followUp: undefined, revokedAt: nowIso,
         decisionText: oneLineDecisionText(input.decision), reason: input.reason?.trim() || prior.reason,

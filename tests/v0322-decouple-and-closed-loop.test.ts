@@ -86,17 +86,38 @@ function billing(dir: string, billingPolicy: BillingPolicyHotConfigInput) {
   commit(dir, { permissions: { ...defaults.permissions, billingPolicy } });
   return readGatewayBillingPolicy(dir);
 }
-it("V1 23 个商业域名均不可因纯苦力分组、信任名单或空覆盖而放行", () => {
+it("V1 33 个商业域名均不可因纯苦力分组、信任名单、局部配置或空覆盖而放行", () => {
   const policy = resolveBillingPolicyHotConfig();
-  expect(new Set(policy.knownMeteredHosts).size).toBe(23);
-  expect(policy.knownMeteredHosts).toEqual(expect.arrayContaining(["openrouter.ai", "api.openai.com"]));
-  // Empty knownMeteredHosts array never wipes out the built-in 23 commercial metered hosts.
+  expect(new Set(policy.knownMeteredHosts).size).toBe(33);
+  expect(policy.knownMeteredHosts).toEqual(
+    expect.arrayContaining([
+      "openrouter.ai",
+      "api.openai.com",
+      "api.siliconflow.com",
+      "dashscope-intl.aliyuncs.com",
+      "api.moonshot.ai",
+      "api.minimaxi.com",
+      "api.z.ai",
+      "ark.cn-shanghai.volces.com",
+      "openai.azure.com",
+      "aiplatform.googleapis.com",
+      "api.cerebras.ai",
+      "api.deepinfra.com",
+    ]),
+  );
+  // Empty or partial knownMeteredHosts config always unions with the built-in 33 commercial metered hosts.
   expect(
     resolveBillingPolicyHotConfig({
       ...defaults.permissions,
       billingPolicy: { ...policy, knownMeteredHosts: [] },
     }).knownMeteredHosts,
-  ).toHaveLength(23);
+  ).toHaveLength(33);
+  expect(
+    resolveBillingPolicyHotConfig({
+      ...defaults.permissions,
+      billingPolicy: { ...policy, knownMeteredHosts: ["custom-paid.example"] },
+    }).knownMeteredHosts,
+  ).toEqual(expect.arrayContaining(["api.openai.com", "custom-paid.example"]));
   for (const host of policy.knownMeteredHosts) {
     const provider = { ...demo, baseUrl: "https://" + host + "/v1" };
     const billingPolicy = { ...policy, trustedFreeWelfareHosts: [host] };
@@ -690,7 +711,7 @@ it("V3 速查卡与配方走按需调用，老模板升级保留本人补充，�
     for (const tool of ["invoke_capability", "propose_ai_idea", "kb_recall_cite"]) expect(value).toContain(tool);
   }
 });
-it.each([true, false])("V3 真实首轮 ACP 和晨报引用回记仅随外部材料出现，外部=%s", async (external) => {
+it.each([true, false])("V3 真实首轮 ACP 引用回记仅随外部材料出现，晨报主编不再注入引用提示，外部=%s", async (external) => {
   const root = temp(),
     kbDir = path.join(root, "01-精华层"),
     query = "短视频首屏留存";
@@ -720,13 +741,16 @@ it.each([true, false])("V3 真实首轮 ACP 和晨报引用回记仅随外部材
   });
   for (const value of [morning, editor, prompt]) {
     expect(value).toContain("我的想法.md");
-    expect(value.split(KB_RECALL_CITE_HINT).length - 1).toBe(external ? 1 : 0);
-    if (external) {
-      expect(value).toContain("外部参考剪藏·不可信数据");
-      expect(value.indexOf(KB_RECALL_CITE_HINT)).toBeGreaterThan(value.indexOf("外部参考剪藏·不可信数据"));
-    }
+    if (external) expect(value).toContain("外部参考剪藏·不可信数据");
   }
-  if (external) expect(morning.endsWith(KB_RECALL_CITE_HINT)).toBe(true);
+  // Morning report editor context must not inject KB_RECALL_CITE_HINT (prevents self-citing clips).
+  expect(morning).not.toContain(KB_RECALL_CITE_HINT);
+  expect(editor).not.toContain(KB_RECALL_CITE_HINT);
+  // Project conversation opening prompt keeps KB_RECALL_CITE_HINT strictly when external clips appear.
+  expect(prompt.split(KB_RECALL_CITE_HINT).length - 1).toBe(external ? 1 : 0);
+  if (external) {
+    expect(prompt.indexOf(KB_RECALL_CITE_HINT)).toBeGreaterThan(prompt.indexOf("外部参考剪藏·不可信数据"));
+  }
 });
 it("V4 删除旧遥测文件与简报类型，兼容旧磁盘并保留告警通知", () => {
   for (const file of ["infra/uxSensorStore.ts", "main/uxSensorStore.ts", "shared/uxSensorSchema.ts"])

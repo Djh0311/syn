@@ -116,6 +116,8 @@ export const EvolutionAppliedArtifactSchema = z.object({
   markdownRelPath: z.string().regex(/^applied\/[a-zA-Z0-9_-]+\.md$/),
   receiptMessage: z.string().min(1),
   appliedAt: z.string().min(1),
+  status: z.enum(["applied", "revoked"]).optional(),
+  revokedAt: z.string().min(1).optional(),
   sourceQuotes: z.array(z.string()),
 });
 export type EvolutionAppliedArtifact = z.infer<typeof EvolutionAppliedArtifactSchema>;
@@ -149,6 +151,7 @@ export type RecordReworkInput = z.input<typeof RecordReworkInputSchema>;
 
 export const CascadeCorrectionInputSchema = z.object({
   sourceRef: z.string().trim().min(1).max(320),
+  decisionId: z.string().trim().min(1).max(320).optional(),
   correctionReason: z.string().trim().min(1).max(600),
   correctedAt: z.string().trim().min(1).max(64).optional(),
 });

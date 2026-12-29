@@ -234,23 +234,37 @@ function recheckLines(dir: string, doc: Ledger) {
 }
 
 export function cascadeOwnerCorrection(dir: string, input: CascadeCorrectionInput, db?: IndexDb) {
-  const { sourceRef, correctionReason, correctedAt } = CascadeCorrectionInputSchema.parse(input);
+  const { sourceRef, decisionId: explicitDecisionIdRaw, correctionReason, correctedAt } = CascadeCorrectionInputSchema.parse(input);
   const reason = redactSecrets(correctionReason);
   const ref = parseSource(sourceRef);
   if (!ref.id) throw httpError(400, "来源引用不能为空");
   return transact(dir, Date.parse(timestamp(correctedAt)), (doc, now) => {
+    const explicitDecisionId = explicitDecisionIdRaw?.trim() || undefined;
+    const isBareThreadRef = ref.kind === "thread" && !ref.id.includes("#");
     // A card without a thread can still point at a recorded decision or an exact notification.
-    const decisionId = !ref.kind ? ref.id : undefined;
-    const issueKey = decisionId?.startsWith("evo:") ? decisionId.replace(/^evo:(?:retire:)?/, "") : undefined;
-    const notifications = decisionId && db
-      ? new Set(db.notifications().filter(n => n.dedupKey === sourceRef).map(n => n.notificationId))
+    // When an explicit decisionId is paired with a bare thread:<id> ref, prefer precise matching so unrelated items on the same thread are not swept.
+    const decisionId = explicitDecisionId ?? (!ref.kind ? ref.id : undefined);
+    const bareDecisionId = decisionId?.replace(/^decision:/i, "") || undefined;
+    const issueKey = bareDecisionId?.startsWith("evo:") ? bareDecisionId.replace(/^evo:(?:retire:)?/, "") : undefined;
+    const decisionCandidates = new Set<string>();
+    if (decisionId) decisionCandidates.add(decisionId);
+    if (bareDecisionId) decisionCandidates.add(bareDecisionId);
+    const useThreadRefMatch = !(isBareThreadRef && Boolean(explicitDecisionId));
+    const dedupKeys = new Set<string>([sourceRef, ...(explicitDecisionId ? [explicitDecisionId] : [])]);
+    const notifications = (decisionId || !isBareThreadRef) && db
+      ? new Set(db.notifications().filter(n => n.dedupKey && dedupKeys.has(n.dedupKey)).map(n => n.notificationId))
       : undefined;
     const affectedEvolutionIds: string[] = [];
     for (const entry of doc.entries) {
       if (entry.status === "archived" || entry.status === "retired") continue;
-      if (entry.issueKey !== issueKey && !(decisionId && entry.sourceRefs.includes("decision:" + decisionId)) &&
-          !entry.sourceRefs.some(s => matchesReference(ref, s)) &&
-          !entry.occurrences.some(o => matchesSource(ref, o.threadId, o.itemId))) continue;
+      const matchesDecision =
+        (Boolean(issueKey) && entry.issueKey === issueKey) ||
+        [...decisionCandidates].some(id => entry.sourceRefs.includes("decision:" + id) || entry.sourceRefs.includes(id));
+      const matchesRef =
+        useThreadRefMatch &&
+        (entry.sourceRefs.some(s => matchesReference(ref, s)) ||
+          entry.occurrences.some(o => matchesSource(ref, o.threadId, o.itemId)));
+      if (!matchesDecision && !matchesRef) continue;
       changeStatus(entry, "needs_recheck", now);
       entry.needsRecheckReason = reason;
       entry.recheckTriggeredAt = now;
@@ -260,10 +274,11 @@ export function cascadeOwnerCorrection(dir: string, input: CascadeCorrectionInpu
     const restoredNotificationIds: string[] = [];
     const { affectedFactIds, clearedNotificationIdsToRestore } = markProjectFactsNeedsRecheck(
       dir,
-      f => ((!ref.kind || ref.kind === "fact") && f.id === ref.id) || matchesSource(ref, f.sourceThreadId, f.sourceItemId) ||
-        !!(decisionId && f.clearedDecisionIds?.includes(decisionId)) ||
+      f => ((!ref.kind || ref.kind === "fact") && f.id === ref.id) ||
+        (useThreadRefMatch && matchesSource(ref, f.sourceThreadId, f.sourceItemId)) ||
+        [...decisionCandidates].some(id => f.clearedDecisionIds?.includes(id)) ||
         !!(notifications?.size && f.clearedNotificationIds?.some(id => notifications.has(id))) ||
-        (issueKey === f.projectId + ":" + f.topicKey && affectedEvolutionIds.length > 0),
+        (Boolean(issueKey) && issueKey === f.projectId + ":" + f.topicKey && affectedEvolutionIds.length > 0),
       reason,
       now,
       ids => {
@@ -522,23 +537,103 @@ export function isEvoDecisionStateOverride(dir: string, decisionId: string, text
   }, true);
 }
 
+const APPLIED_JSON_REL_RE = /^applied\/[a-zA-Z0-9_-]+\.json$/;
+const APPLIED_MD_REL_RE = /^applied\/[a-zA-Z0-9_-]+\.md$/;
+const REVOKED_MD_BANNER_RE = /^>\s*\*\*状态：已撤回\*\*/m;
+
+function atomicRewriteAppliedMarkdown(storage: ReturnType<typeof createModuleStorage>, relPath: string, content: string) {
+  const target = storage.resolve(relPath);
+  const temp = storage.resolve(`applied/.${randomUUID()}.revoked.tmp`);
+  const fd = fs.openSync(temp, "wx", 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, content, "utf8");
+      fs.fchmodSync(fd, 0o600);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temp, target);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+function markAppliedArtifactsRevoked(dir: string, issueKey: string, now: string, explicitRelPath?: string) {
+  const storage = createModuleStorage(dir, "evolution");
+  const candidateRelPaths = new Set<string>();
+  if (explicitRelPath && APPLIED_JSON_REL_RE.test(explicitRelPath)) {
+    candidateRelPaths.add(explicitRelPath);
+  }
+  const appliedDir = storage.resolve("applied");
+  if (fs.existsSync(appliedDir)) {
+    for (const dirent of fs.readdirSync(appliedDir, { withFileTypes: true })) {
+      if (!dirent.isFile() || dirent.isSymbolicLink()) continue;
+      if (/^evolution-[a-zA-Z0-9_-]+\.json$/.test(dirent.name)) {
+        candidateRelPaths.add(`applied/${dirent.name}`);
+      }
+    }
+  }
+  for (const relPath of candidateRelPaths) {
+    let artifact: EvolutionAppliedArtifact | undefined;
+    try {
+      artifact = storage.readJson(relPath, EvolutionAppliedArtifactSchema);
+    } catch {
+      continue;
+    }
+    if (!artifact || artifact.issueKey !== issueKey) continue;
+    const revokedAt = artifact.revokedAt ?? now;
+    if (artifact.status !== "revoked" || !artifact.revokedAt) {
+      storage.writeJson(relPath, EvolutionAppliedArtifactSchema.parse({
+        ...artifact,
+        status: "revoked",
+        revokedAt,
+      }));
+    }
+    if (!APPLIED_MD_REL_RE.test(artifact.markdownRelPath)) continue;
+    let mdPath: string;
+    let existingMd: string;
+    try {
+      mdPath = storage.resolve(artifact.markdownRelPath);
+      const fd = fs.openSync(mdPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      try {
+        existingMd = fs.readFileSync(fd, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw err;
+    }
+    if (REVOKED_MD_BANNER_RE.test(existingMd)) continue;
+    const banner = [
+      `> **状态：已撤回**（撤回时间：${revokedAt}）`,
+      "> 本方案对应的自进化裁决已由本人撤回，仅供留痕核对，请勿继续执行。",
+      "",
+    ].join("\n");
+    atomicRewriteAppliedMarkdown(storage, artifact.markdownRelPath, banner + existingMd);
+  }
+}
+
 export function revertMorningDecisionOnEvolution(dir: string, decisionId: string) {
   if (!decisionId.startsWith("evo:")) return;
   const retire = decisionId.startsWith("evo:retire:");
   const key = decisionId.slice(retire ? "evo:retire:".length : 4);
   transact(dir, Date.now(), (doc, now) => {
     const entry = doc.entries.find(e => e.issueKey === key);
-    if (!entry) return;
     if (retire) {
-      if (entry.temporalKind === "temporary_patch" && entry.status === "active" && entry.keptActive) {
+      if (entry && entry.temporalKind === "temporary_patch" && entry.status === "active" && entry.keptActive) {
         changeStatus(entry, "pending_retire", now);
       }
-    } else if (entry.status === "approved" || (entry.status === "archived" && entry.archivedReason === "本人驳回")) {
+      return;
+    }
+    const prevArtifactPath = entry?.lastAppliedArtifactPath;
+    if (entry && (entry.status === "approved" || (entry.status === "archived" && entry.archivedReason === "本人驳回"))) {
       delete entry.archivedReason;
       delete entry.lastAppliedReceipt;
       delete entry.lastAppliedArtifactPath;
       changeStatus(entry, "candidate", now);
     }
+    markAppliedArtifactsRevoked(dir, key, now, prevArtifactPath);
   });
 }
 
