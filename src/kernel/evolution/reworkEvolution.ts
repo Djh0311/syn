@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import { z } from "zod";
 import { isUnifiedConfigInitialized, readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
 import { createModuleStorage, withBoundedFileLock, type SyncOnlyResult } from "../../infra/gateway/moduleStorage";
 import {
-  CascadeCorrectionInputSchema, EvolutionEntrySchema, EvolutionLedgerDocSchema,
+  CascadeCorrectionInputSchema, EvolutionAppliedArtifactSchema, EvolutionEntrySchema, EvolutionLedgerDocSchema,
+  type EvolutionAppliedArtifact,
   RecordOpportunityInputSchema, RecordReworkInputSchema,
   type CascadeCorrectionInput, type EvolutionEntry, type RecordOpportunityInput, type RecordReworkInput,
 } from "../../shared/contracts/evolution";
@@ -237,10 +239,17 @@ export function cascadeOwnerCorrection(dir: string, input: CascadeCorrectionInpu
   const ref = parseSource(sourceRef);
   if (!ref.id) throw httpError(400, "来源引用不能为空");
   return transact(dir, Date.parse(timestamp(correctedAt)), (doc, now) => {
+    // A card without a thread can still point at a recorded decision or an exact notification.
+    const decisionId = !ref.kind ? ref.id : undefined;
+    const issueKey = decisionId?.startsWith("evo:") ? decisionId.replace(/^evo:(?:retire:)?/, "") : undefined;
+    const notifications = decisionId && db
+      ? new Set(db.notifications().filter(n => n.dedupKey === sourceRef).map(n => n.notificationId))
+      : undefined;
     const affectedEvolutionIds: string[] = [];
     for (const entry of doc.entries) {
       if (entry.status === "archived" || entry.status === "retired") continue;
-      if (!entry.sourceRefs.some(s => matchesReference(ref, s)) &&
+      if (entry.issueKey !== issueKey && !(decisionId && entry.sourceRefs.includes("decision:" + decisionId)) &&
+          !entry.sourceRefs.some(s => matchesReference(ref, s)) &&
           !entry.occurrences.some(o => matchesSource(ref, o.threadId, o.itemId))) continue;
       changeStatus(entry, "needs_recheck", now);
       entry.needsRecheckReason = reason;
@@ -251,7 +260,10 @@ export function cascadeOwnerCorrection(dir: string, input: CascadeCorrectionInpu
     const restoredNotificationIds: string[] = [];
     const { affectedFactIds, clearedNotificationIdsToRestore } = markProjectFactsNeedsRecheck(
       dir,
-      f => ((!ref.kind || ref.kind === "fact") && f.id === ref.id) || matchesSource(ref, f.sourceThreadId, f.sourceItemId),
+      f => ((!ref.kind || ref.kind === "fact") && f.id === ref.id) || matchesSource(ref, f.sourceThreadId, f.sourceItemId) ||
+        !!(decisionId && f.clearedDecisionIds?.includes(decisionId)) ||
+        !!(notifications?.size && f.clearedNotificationIds?.some(id => notifications.has(id))) ||
+        (issueKey === f.projectId + ":" + f.topicKey && affectedEvolutionIds.length > 0),
       reason,
       now,
       ids => {
@@ -370,7 +382,69 @@ export function scanRetirablePatches(dir: string, nowMs = Date.now()) {
 export const EvolutionDecisionSchema = z.object({
   issueKey: RecordReworkInputSchema.shape.issueKey,
   action: z.enum(["approve", "reject", "retire", "keep_active", "recheck_passed"]),
+  decisionText: z.string().optional(),
 });
+
+function buildAppliedArtifact(entry: EvolutionEntry, appliedAt: string, gavelApproved: boolean,
+  decisionText?: string, project?: { projectId?: string; projectName?: string }): EvolutionAppliedArtifact {
+  const risky = highRisk(entry);
+  const projectId = entry.projectId ?? (!entry.projectName || entry.projectName === project?.projectName ? project?.projectId : undefined);
+  const projectName = entry.projectName ?? (!entry.projectId || entry.projectId === project?.projectId ? project?.projectName : undefined);
+  const owner = projectName || projectId;
+  const targetScope = owner ? `「${owner}」项目助手` : "自进化台账（待本人指定项目助手）";
+  const appliedId = randomUUID();
+  // Never use user-supplied issue keys, titles or project names as path components.
+  const base = `applied/evolution-${Date.parse(appliedAt)}-${appliedId}`;
+  const artifactRelPath = base + ".json", markdownRelPath = base + ".md";
+  const result = risky ? "本人已落槌，已冻结高风险补丁建议与回执" : "已批准，已生成低风险补丁方案";
+  const receiptMessage = `${result}。归属：${targetScope}。方案：modules/evolution/${markdownRelPath}。回执：modules/evolution/${artifactRelPath}。未修改运行配置，未覆盖 Obsidian 正式决定文档。`;
+  const suggestedSteps = [
+    owner ? `由${targetScope}对照下方证据复现「${entry.title}」，记录当前结果。` : "请本人先确认归属项目和负责助手，再对照证据复现问题。",
+    risky ? `按落槌范围拟定差异清单和回滚步骤，单独复核后再执行：${entry.summary}`
+      : `在项目内准备最小补丁，按以下要求逐项核对：${entry.summary}`,
+    `用原返工样例复测并回填证据，连续跟踪 ${entry.requiredCleanOpportunities} 次同类任务。`,
+    ...(entry.temporalKind === "temporary_patch" && entry.retireWhen ? [`达到「${entry.retireWhen}」时提请本人复核退役。`] : []),
+  ];
+  return EvolutionAppliedArtifactSchema.parse({
+    schemaVersion: 1, appliedId, issueKey: entry.issueKey, entryId: entry.id, title: entry.title, summary: entry.summary,
+    riskLevel: risky ? "high" : "low", highRiskDomain: entry.highRiskDomain, temporalKind: entry.temporalKind,
+    projectId, projectName, decisionText: decisionText && redactSecrets(decisionText), gavelApproved,
+    actionMode: risky ? "high_risk_gavel_applied" : "low_risk_patch_plan", targetScope, suggestedSteps,
+    artifactRelPath, markdownRelPath, receiptMessage, appliedAt,
+    sourceQuotes: entry.occurrences.map(o => o.ownerQuote),
+  });
+}
+
+function persistAppliedArtifact(dir: string, artifact: EvolutionAppliedArtifact, persistDecision?: (a: EvolutionAppliedArtifact) => void) {
+  const storage = createModuleStorage(dir, "evolution");
+  const markdown = [
+    `# 自进化补丁建议单 · ${artifact.title}`, "", artifact.receiptMessage, "",
+    `批准时间：${artifact.appliedAt}`, `裁决：${artifact.decisionText || "批准"}`, "",
+    "## 建议步骤", ...artifact.suggestedSteps.map((step, i) => `${i + 1}. ${step}`), "",
+    "## 返工证据（仅供核对）", ...artifact.sourceQuotes.map(quote => "> " + quote.replace(/\r?\n/g, "\n> ")), "",
+  ].join("\n");
+  const temp = storage.resolve(`applied/.${artifact.appliedId}.tmp`);
+  const target = storage.resolve(artifact.markdownRelPath);
+  fs.mkdirSync(storage.resolve("applied"), { recursive: true, mode: 0o700 });
+  const fd = fs.openSync(temp, "wx", 0o600);
+  let cleanup = temp;
+  let json: string | undefined;
+  try {
+    try {
+      fs.writeFileSync(fd, markdown);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temp, target);
+    cleanup = target;
+    json = storage.writeJson(artifact.artifactRelPath, artifact);
+    persistDecision?.(artifact);
+  } catch (error) {
+    fs.rmSync(cleanup, { force: true });
+    if (json) fs.rmSync(json, { force: true });
+    throw error;
+  }
+}
 
 export function morningEvolutionAction(text: string, resolution?: string, rework = false, isRetireCard = false) {
   text = text.trim();
@@ -384,8 +458,8 @@ export function morningEvolutionAction(text: string, resolution?: string, rework
 }
 
 export function resolveEvolutionDecision(dir: string, input: z.infer<typeof EvolutionDecisionSchema> & {
-  gavelApproved?: boolean; nowMs?: number;
-}, persistDecision?: () => void) {
+  gavelApproved?: boolean; nowMs?: number; projectId?: string; projectName?: string;
+}, persistDecision?: (artifact?: EvolutionAppliedArtifact) => void): EvolutionEntry & { appliedAction?: EvolutionAppliedArtifact } {
   const { issueKey, action } = EvolutionDecisionSchema.parse(input);
   const nowMs = input.nowMs ?? Date.now();
   const config = readEvolutionHotConfig(dir);
@@ -393,14 +467,19 @@ export function resolveEvolutionDecision(dir: string, input: z.infer<typeof Evol
   return transact(dir, nowMs, (doc, now) => {
     const entry = findEntry(doc, issueKey);
     switch (action) {
-      case "approve":
+      case "approve": {
         if (entry.sourceKind === "ai_inference") throw httpError(400, "AI 推断不得直接批准为规则");
         if (highRisk(entry) && input.gavelApproved !== true) throw httpError(428, "高风险条目须本人落槌确认");
         if (entry.status !== "candidate" || entry.occurrences.length < minCount ||
             (entry.expiresAt && Date.parse(entry.expiresAt) <= nowMs)) throw httpError(409, "当前无有效候选可批准");
         entry.lastVerified = now;
         changeStatus(entry, "approved", now);
-        break;
+        const appliedAction = buildAppliedArtifact(entry, now, input.gavelApproved === true, input.decisionText, input);
+        entry.lastAppliedArtifactPath = appliedAction.artifactRelPath;
+        entry.lastAppliedReceipt = appliedAction.receiptMessage;
+        persistAppliedArtifact(dir, appliedAction, persistDecision);
+        return { ...entry, appliedAction };
+      }
       case "reject":
         if (entry.status !== "candidate") throw httpError(409, "仅可驳回候选");
         entry.archivedReason = "本人驳回";
@@ -456,6 +535,8 @@ export function revertMorningDecisionOnEvolution(dir: string, decisionId: string
       }
     } else if (entry.status === "approved" || (entry.status === "archived" && entry.archivedReason === "本人驳回")) {
       delete entry.archivedReason;
+      delete entry.lastAppliedReceipt;
+      delete entry.lastAppliedArtifactPath;
       changeStatus(entry, "candidate", now);
     }
   });
@@ -481,7 +562,7 @@ export function applyMorningDecisionToEvolution<T extends { changeId: string }>(
   artifactVersion?: string;
   projectId?: string;
   projectName?: string;
-  persist: () => T;
+  persist: (artifact?: EvolutionAppliedArtifact) => T;
 }): T {
   const { dir, decisionId, persist } = params;
   if (decisionId.startsWith("evo:")) {
@@ -489,9 +570,11 @@ export function applyMorningDecisionToEvolution<T extends { changeId: string }>(
     const isRetireCard = decisionId.startsWith("evo:retire:");
     const issueKey = isRetireCard ? decisionId.slice("evo:retire:".length) : decisionId.slice(4);
     const action = morningEvolutionAction(params.decisionText, params.resolution, params.isRework, isRetireCard);
-    const gavelApproved = Boolean(params.gavelApproved) || (params.isAuthorizeOnce && params.effectiveResolution === "confirmed");
     let change!: T;
-    resolveEvolutionDecision(dir, { issueKey, action, gavelApproved }, () => { change = persist(); });
+    resolveEvolutionDecision(dir, {
+      issueKey, action, gavelApproved: params.gavelApproved === true, decisionText: params.decisionText,
+      projectId: params.projectId, projectName: params.projectName,
+    }, artifact => { change = persist(artifact); });
     return change;
   }
   const change = persist();

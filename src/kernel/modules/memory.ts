@@ -375,7 +375,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
             };
           }
         }
-        out.followUp = fu.followUp;
+        out.followUp = alreadyRecordedInInitialBatch ? (out.decisionReceipt?.followUp ?? fu.followUp) : fu.followUp;
       };
       if (!out.alreadyDecided) {
         const flushed = await safeFlushPending();

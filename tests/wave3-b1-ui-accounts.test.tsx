@@ -315,9 +315,12 @@ describe("Wave 3 Batch 1: Unified 4-Group Account Cards, Order Bar, Login Modal 
       idempotentReplay: false,
     });
     const onPolicyUpdated = vi.fn();
+    // 旧夹具：pl-* 复用 makeProvider 默认的 openrouter.ai 商业计费域名；v0.3.22 线 1 将 PureLaborModelOrderBar 接入统一计费策略后正确过滤商业收费域名
+    // 新夹具：非 OpenRouter 公益站夹具显式使用公益域名 welfare.example.test，OpenRouter 仍保持商业域名（依据：plan-v0322 线 1）
     const providers = [
       makeProvider({
         providerId: "pl-1",
+        baseUrl: "https://welfare-1.example.test/v1",
         group: "pure_labor",
         autoRotate: true,
         models: [
@@ -328,6 +331,7 @@ describe("Wave 3 Batch 1: Unified 4-Group Account Cards, Order Bar, Login Modal 
       }),
       makeProvider({
         providerId: "pl-disabled-site",
+        baseUrl: "https://welfare-disabled.example.test/v1",
         group: "pure_labor",
         enabled: false,
         autoRotate: true,
@@ -335,6 +339,7 @@ describe("Wave 3 Batch 1: Unified 4-Group Account Cards, Order Bar, Login Modal 
       }),
       makeProvider({
         providerId: "pl-no-rotate",
+        baseUrl: "https://welfare-norotate.example.test/v1",
         group: "pure_labor",
         enabled: true,
         autoRotate: false,
@@ -343,6 +348,7 @@ describe("Wave 3 Batch 1: Unified 4-Group Account Cards, Order Bar, Login Modal 
       makeProvider({
         providerId: "super-balance-fake",
         displayName: "Super Balance Fake",
+        baseUrl: "https://welfare-fake.example.test/v1",
         group: "pure_labor",
         enabled: true,
         autoRotate: true,

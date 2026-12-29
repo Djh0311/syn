@@ -11,10 +11,10 @@ import { fetchForDesktopProxy, formatProxyTransportError, proxyTimeoutMs } from 
 import { readLocalCallerToken } from "../infra/localCallerToken";
 import { createOAuthRelayManager, validateOAuthRelayCompletePath, validateOAuthRelayTarget } from "./oauthRelay";
 import { createBlackboxLogger, mirrorProcessOutput, pipeStreamToBlackbox } from "../shared/blackbox";
-import { createTelemetryStore } from "./uxSensorStore";
+import { createTelemetryStore } from "../infra/telemetryStore";
 import { createMainSentry, recordRendererCrashLocally } from "./sentryMain";
 import { parseSentryDsn, sanitizeUrlOriginPath } from "../shared/sentrySanitize";
-import { DEFAULT_TELEMETRY_CONFIG, RendererCrashReportSchema, TelemetryConfigSchema, type TelemetryConfig } from "../shared/uxSensorSchema";
+import { DEFAULT_TELEMETRY_CONFIG, RendererCrashReportSchema, TelemetryConfigPatchSchema, type TelemetryConfig } from "../shared/telemetrySchema";
 import { createServices } from "./services";
 import { decodeImageData, decodeImagePayload, sanitizeImageFileName, type SaveImageResult } from "./imageSave";
 import { clearDesktopCachesOnUpgrade, isDesktopUpdaterRunning } from "./upgradeCache";
@@ -396,10 +396,9 @@ ipcMain.handle("syn:telemetry-get-config", event => {
   trusted(event);
   return telemetryConfig;
 });
-const telemetryPatch = TelemetryConfigSchema.partial();
 ipcMain.handle("syn:telemetry-set-config", (event, patch: unknown) => {
   trusted(event);
-  const result = telemetryPatch.safeParse(patch);
+  const result = TelemetryConfigPatchSchema.safeParse(patch);
   if (!result.success) throw Error("Invalid telemetry configuration");
   const update = result.data;
   if (update.sentryDsn && update.sentryDsn !== envDsnReference && !parseSentryDsn(update.sentryDsn)) throw Error("DSN 格式无效");

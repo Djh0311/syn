@@ -1,3 +1,4 @@
+import { DEFAULT_PURE_LABOR_MODEL_ORDER } from "./unifiedConfig";
 import { z } from "zod";
 import { resolveOriginalModelVendor } from "../modelIdentity";
 import { ModelBlindProbeDefinitionSchema, ModelBlindProbeEvalSchema } from "./modelBlindProbes";
@@ -183,17 +184,9 @@ export const ApiKeyGroupPolicy = z.object({
 });
 export type ApiKeyGroupPolicy = z.infer<typeof ApiKeyGroupPolicy>;
 
-export const DEFAULT_PURE_LABOR_MODEL_ORDER: readonly ApiKeyGroupModelOrderEntry[] = [
-  { modelId: "gpt-6.1-sol", effort: "xhigh" },
-  { modelId: "gpt-6-astra", effort: "xhigh" },
-];
-export const DEFAULT_PURE_LABOR_PRIMARY_MODEL = DEFAULT_PURE_LABOR_MODEL_ORDER[0]!;
-export const DEFAULT_PURE_LABOR_MODEL_IDS = DEFAULT_PURE_LABOR_MODEL_ORDER.map(({ modelId }) => modelId);
-
-export const FIXED_OWN_SUBSCRIPTION_FALLBACKS = [
-  { label: "Gemini 4 Neon", entryId: "agy", modelId: "gemini-4-neon-high", effort: "high", sourceLabel: "自有订阅" },
-  { label: "自有 Codex 订阅", entryId: "codex", effort: "xhigh", sourceLabel: "自有 Codex 订阅" },
-] as const;
+export { DEFAULT_PURE_LABOR_MODEL_ORDER, FIXED_OWN_SUBSCRIPTION_FALLBACKS } from "./unifiedConfig";
+export const DEFAULT_PURE_LABOR_PRIMARY_MODEL: ApiKeyGroupModelOrderEntry = DEFAULT_PURE_LABOR_MODEL_ORDER[0];
+export const DEFAULT_PURE_LABOR_MODEL_IDS: string[] = DEFAULT_PURE_LABOR_MODEL_ORDER.map(({ modelId }) => modelId);
 
 export const ApiKeyGroupPolicyUpdateInput = z.object({
   groupId: z.string().trim().min(1).max(64),

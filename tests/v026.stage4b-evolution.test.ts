@@ -245,42 +245,38 @@ describe("v026 Stage 4b Evolution Engine & Alert Dedupe (4b-1..4b-3)", () => {
     expect(summary).not.toContain("secret-hook-token");
 
     // Deep link parser handles syn://inbox, #inbox, and ?view=inbox formats
+    // 旧预期：parseInboxDeepLink 返回已下线的 3 日简报字段 briefId（已在 v0.3.22 线 3 物理清理死代码）
+    // 新预期：仅保留现役 isInbox / alertKey / itemId 解析，保留 120 字脱敏截断与链接完整断言（依据：plan-v0322 线 3）
     expect(parseInboxDeepLink(link)).toEqual({
       isInbox: true,
-      briefId: "eb-20261205-deadbeef",
       alertKey: undefined,
       itemId: undefined,
     });
-    expect(parseInboxDeepLink("#inbox?brief=eb-123&item=i-1")).toEqual({
+    expect(parseInboxDeepLink("#inbox?item=i-1")).toEqual({
       isInbox: true,
-      briefId: "eb-123",
       alertKey: undefined,
       itemId: "i-1",
     });
     expect(parseInboxDeepLink("http://localhost:5173/?view=inbox&alert=cost_redline%3A2026-12-05#other")).toEqual({
       isInbox: true,
-      briefId: undefined,
       alertKey: "cost_redline:2026-12-05",
       itemId: undefined,
     });
     // MF-2: Trailing-slash and triple-slash syn:// variants + Electron protocol registration contract
-    expect(parseInboxDeepLink("syn://inbox/?brief=eb-trail")).toEqual({
+    expect(parseInboxDeepLink("syn://inbox/?item=trail-1")).toEqual({
       isInbox: true,
-      briefId: "eb-trail",
       alertKey: undefined,
-      itemId: undefined,
+      itemId: "trail-1",
     });
     expect(parseInboxDeepLink("syn:///inbox?alert=ea-1234567890ab")).toEqual({
       isInbox: true,
-      briefId: undefined,
       alertKey: "ea-1234567890ab",
       itemId: undefined,
     });
-    expect(parseInboxDeepLink("#/inbox?brief=eb-hash")).toEqual({
+    expect(parseInboxDeepLink("#/inbox?item=hash-1")).toEqual({
       isInbox: true,
-      briefId: "eb-hash",
       alertKey: undefined,
-      itemId: undefined,
+      itemId: "hash-1",
     });
     const builderSrc = fs.readFileSync(path.resolve("build/electron-builder.config.mjs"), "utf8");
     expect(builderSrc).toContain('schemes: ["syn"]');

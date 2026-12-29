@@ -1,7 +1,9 @@
 // @vitest-environment happy-dom
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { beforeAll, afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import fs, { writeFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
@@ -10,7 +12,8 @@ import { createRequire } from "node:module";
 import { compileFunction } from "node:vm";
 import { TelemetrySettings } from "../src/renderer/features/settings/SettingsView";
 import { App } from "../src/renderer/App";
-import { DEFAULT_TELEMETRY_CONFIG } from "../src/shared/uxSensorSchema";
+// [UX 传感器字段 → 仅保留 Sentry 开关和 DSN → v0.3.22 V4 遥测契约]
+import { DEFAULT_TELEMETRY_CONFIG } from "../src/shared/telemetrySchema";
 import { getRendererSentryDebugState } from "../src/renderer/telemetry/sentryRenderer";
 import { setTelemetryConfig, hydrateTelemetryConfig, getTelemetryConfig } from "../src/renderer/telemetry/telemetryState";
 import * as workbench from "../src/renderer/store/workbenchStore";
@@ -42,6 +45,20 @@ function localFile(name: string) {
 }
 // Execute the compiled CommonJS entries with Electron's window/IPC transport replaced.
 const nativeRequire = createRequire(import.meta.url);
+// [复用上次构建的旧 IPC → 临时编译当前桌面入口 → V4 必须验证实际遥测契约且不覆盖 dist]
+let dist: string;
+beforeAll(() => {
+  dist = mkdtempSync(join(tmpdir(), "syn-telemetry-main-"));
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { build } from "tsdown";
+    await build({
+      config: false, entry: { main: "src/main/main.ts", preload: "src/main/preload.ts" },
+      outDir: process.argv[1], platform: "node", format: "cjs", target: "node24", dts: false,
+      deps: { onlyBundle: ["zod"], alwaysBundle: ["zod"], neverBundle: ["electron"] },
+    });
+  `, dist], { stdio: "pipe" });
+});
+afterAll(() => { if (dist) rmSync(dist, { recursive: true, force: true }); });
 let desktopProcess: EventEmitter;
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -63,7 +80,6 @@ async function boot(envDsn = "") {
     ipcRenderer: { invoke: ipc.invoke, send: vi.fn(), on: vi.fn() },
     contextBridge: { exposeInMainWorld: (name: string, value: unknown) => Object.assign(window, { [name]: value }) },
   };
-  const dist = join(process.cwd(), "dist/main");
   const load = (name: string) => name === "electron" ? electron : nativeRequire(name);
   for (const name of ["main", "preload"]) {
     const file = join(dist, name + ".cjs");
@@ -134,9 +150,8 @@ it("hydrates App and updates privacy settings and both crash transports without 
     expect(host.querySelector('[data-testid="recording-utc-clock"]')).toBeNull();
     expect(getRendererSentryDebugState().enabled).toBe(false);
     expect(network).not.toHaveBeenCalled();
-    await act(async () => { await setTelemetryConfig({ sensorEnabled: true }); });
-    expect(host.querySelector('[data-testid="recording-utc-clock"]')).toBeNull();
-    await act(async () => { await setTelemetryConfig({ sensorEnabled: false, recordingMode: true, sentryEnabled: true, sentryDsn: dsn }); });
+    // [UX 传感器字段 → 仅保留 Sentry 开关和 DSN → v0.3.22 V4 遥测契约]
+    await act(async () => { await setTelemetryConfig({ sentryEnabled: true, sentryDsn: dsn }); });
     expect(getRendererSentryDebugState().enabled).toBe(true);
     expect(host.querySelector('[data-testid="recording-utc-clock"]')).toBeNull();
     expect(existsSync(join(dir, "logs/ux-friction.jsonl"))).toBe(false);
@@ -234,10 +249,11 @@ it("D4a withdrawal wins immediately even if persisting a mixed patch fails", asy
     expect(getRendererSentryDebugState().enabled).toBe(true);
     failSave();
     await act(async () => {
-      const saving = setTelemetryConfig({ sentryEnabled: false, sensorEnabled: true });
+      // [UX 传感器字段 → 仅保留 Sentry 开关和 DSN → v0.3.22 V4 遥测契约]
+      const saving = setTelemetryConfig({ sentryEnabled: false, sentryDsn: dsn.replace("42", "43") });
       expect(getRendererSentryDebugState().enabled).toBe(false);
       const result = await saving;
-      expect(result).toMatchObject({ persisted: false, config: { sentryEnabled: false, sensorEnabled: false } });
+      expect(result).toMatchObject({ persisted: false, config: { sentryEnabled: false, sentryDsn: dsn } });
     });
     expect(await api().getTelemetryConfig()).toEqual(getTelemetryConfig());
     await offlineRequests();
@@ -257,8 +273,9 @@ it("D4c corrupt storage starts offline and can be replaced on first save", async
   writeFileSync(configPath(), "{");
   await boot(dsn);
   expect(await api().getTelemetryConfig()).toEqual(DEFAULT_TELEMETRY_CONFIG);
-  expect(await api().setTelemetryConfig({ sensorEnabled: true })).toMatchObject({ persisted: true });
-  expect(JSON.parse(localFile("telemetry-config.json")).sensorEnabled).toBe(true);
+  // [UX 传感器字段 → 仅保留 Sentry 开关和 DSN → v0.3.22 V4 遥测契约]
+  expect(await api().setTelemetryConfig({ sentryEnabled: true })).toMatchObject({ persisted: true });
+  expect(JSON.parse(localFile("telemetry-config.json")).sentryEnabled).toBe(true);
 });
 it("F1 an environment DSN requires affirmative consent at first startup", async () => {
   await boot(dsn);
@@ -270,7 +287,8 @@ it("F2 preserves the unresolved reference across edits while the environment is 
   writeFileSync(configPath(), JSON.stringify({ ...DEFAULT_TELEMETRY_CONFIG, sentryDsn: "$SYN_SENTRY_DSN" }));
   await boot();
   expect((await api().getTelemetryConfig()).sentryDsn).toBe("");
-  await api().setTelemetryConfig({ sensorEnabled: true });
+  // [UX 传感器字段 → 仅保留 Sentry 开关和 DSN → v0.3.22 V4 遥测契约]
+  await api().setTelemetryConfig({ sentryEnabled: true });
   expect(JSON.parse(localFile("telemetry-config.json")).sentryDsn).toBe("$SYN_SENTRY_DSN");
   await boot(dsn);
   expect((await api().getTelemetryConfig()).sentryDsn).toBe(dsn);
@@ -291,16 +309,18 @@ it("F4 never writes the inherited DSN literal", async () => {
 });
 it("F5 a patch preceding hydrate completion preserves all untouched fields", async () => {
   await boot(dsn);
-  await api().setTelemetryConfig({ sensorEnabled: true });
+  // [UX 传感器字段 → 仅保留 Sentry 开关和 DSN → v0.3.22 V4 遥测契约]
+  await api().setTelemetryConfig({ sentryEnabled: false });
   const before = await api().getTelemetryConfig();
   const gate = deferred<typeof before>();
   vi.spyOn(api(), "getTelemetryConfig").mockReturnValueOnce(gate.promise);
   const hydration = hydrateTelemetryConfig();
-  await setTelemetryConfig({ recordingMode: true });
+  // [UX 传感器字段 → 仅保留 Sentry 开关和 DSN → v0.3.22 V4 遥测契约]
+  await setTelemetryConfig({ sentryEnabled: true });
   gate.resolve(before);
   await hydration;
-  expect(ipc.invoke).toHaveBeenCalledWith("syn:telemetry-set-config", { recordingMode: true });
-  expect(JSON.parse(localFile("telemetry-config.json"))).toMatchObject({ sensorEnabled: true, recordingMode: true, sentryDsn: "$SYN_SENTRY_DSN" });
+  expect(ipc.invoke).toHaveBeenCalledWith("syn:telemetry-set-config", { sentryEnabled: true });
+  expect(JSON.parse(localFile("telemetry-config.json"))).toMatchObject({ sentryEnabled: true, sentryDsn: "$SYN_SENTRY_DSN" });
   expect(getTelemetryConfig()).toEqual(await api().getTelemetryConfig());
 });
 it("N2 shows only configured status with an empty password field", async () => {

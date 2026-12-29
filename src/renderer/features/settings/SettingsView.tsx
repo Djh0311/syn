@@ -235,7 +235,6 @@ export function TelemetrySettings() {
             type="password"
             autoComplete="off"
             spellCheck={false}
-            data-sensor-ignore="true"
             maxLength={512}
             className="min-w-0 flex-1 rounded border bg-background px-2 py-1"
             value={dsn}

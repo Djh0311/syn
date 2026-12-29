@@ -19,6 +19,7 @@ import { DiscussionRoomView } from "./features/bots/rooms/DiscussionRoomView";
 import { clearDiscussionRoom, parseRoomDeepLink, selectDiscussionRoom, useSelectedRoom } from "./store/roomsClient";
 import type { CapabilitiesTab } from "./features/capabilities/CapabilitiesView";
 import type { KbDoc, ThreadRecord } from "../shared/protocol";
+import type { TelemetryConfig } from "../shared/telemetrySchema";
 import { parseInboxDeepLink } from "../shared/evolutionProtocol";
 import type { TodoInboxTarget } from "./features/todo/UnifiedInboxPane";
 import {
@@ -62,7 +63,7 @@ import {
 
 export function App() {
   useEffect(() => {
-    function apply(config: ReturnType<typeof getTelemetryConfig>) {
+    function apply(config: TelemetryConfig) {
       configureRendererSentry({ enabled: config.sentryEnabled, dsn: config.sentryDsn });
     }
     const removeListeners = installRendererCrashListeners();
@@ -213,7 +214,6 @@ function Workbench() {
       setView("todo");
       setInboxTarget({
         seq: Date.now(),
-        briefId: parsed.briefId,
         alertKey: parsed.alertKey,
         itemId: parsed.itemId ?? qs?.get("itemId")?.trim() ?? undefined,
       });

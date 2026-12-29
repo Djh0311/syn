@@ -71,6 +71,8 @@ export function wrapUntrustedReferenceBlock(relPath: string, text: string): stri
 export type KbSearchOptions = { ignoreRecallCap?: boolean; minScore?: number; opening?: { projectName?: string } };
 const priority = { personal_note: 2, annotated_clip: 1, external_clip: 0 };
 
+export const KB_RECALL_CITE_HINT = "> 引用回记提示：若最终成品/定稿真实采用上述外部剪藏，请经 invoke_capability 调用 kb_recall_cite({ relPath, artifactRef }) 回记一次引用。";
+
 export const OPENING_NOTE_MIN_SCORE = 26;
 const OPENING_CLIP_MIN_SCORE = 32;
 const OPENING_EXCERPT_LENGTH = 120;

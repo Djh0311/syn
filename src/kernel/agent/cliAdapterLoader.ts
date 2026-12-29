@@ -21,7 +21,11 @@ const catalog = z.object({
   defaultModelId: z.string().min(1).optional(),
 });
 
-function settings(dataDir: string) {
+export const CliAdapterProviderSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/)
+  .refine(id => !Object.hasOwn(Object.prototype, id) && !id.includes(".."), "非法 CLI 适配器标识");
+
+function settings(dataDir: string, provider = "factory") {
+  CliAdapterProviderSchema.parse(provider);
   const view = readCommittedUnifiedConfig(dataDir);
   const config = resolveCliAdaptersHotConfig(view.domains["runtime-and-automation"]);
   const root = configRootDir(dataDir);
@@ -38,14 +42,14 @@ function settings(dataDir: string) {
   const manifest = CliAdapterManifestSchema.parse(st ? JSON.parse(fs.readFileSync(file, "utf8")) : { updatedAt: new Date(0).toISOString() });
   const primary = config.primaryWriterMachineId ?? view.current?.primaryWriterMachineId ?? manifest.primaryWriterMachineId;
   if (manifest.primaryWriterMachineId && manifest.primaryWriterMachineId !== primary) reject("适配器清单主写机不匹配");
-  return { dir, file, manifest, primary, configRev: view.current?.currentRev ?? 0, enabled: config.enabledProviders.includes("factory") };
+  return { dir, file, manifest, primary, configRev: view.current?.currentRev ?? 0, enabled: config.enabledProviders.includes(provider) };
 }
 
 export type AdapterWriter = { dataDir: string; machineId: string; primaryWriterMachineId: string };
-export function assertAdapterWriter(opts: AdapterWriter) {
-  const state = settings(opts.dataDir);
+export function assertAdapterWriter(opts: AdapterWriter, provider = "factory") {
+  const state = settings(opts.dataDir, provider);
   if (!state.enabled || !opts.machineId || opts.machineId !== opts.primaryWriterMachineId ||
-      (state.primary && state.primary !== opts.machineId)) reject("仅启用 Factory 的主写机可修改适配器");
+      (state.primary && state.primary !== opts.machineId)) reject("仅启用此 CLI 的主写机可修改适配器");
   return state;
 }
 
@@ -73,7 +77,7 @@ export function exportCliAdapterSyncBundle(dataDir: string) {
     for (const ref of adapterRefs(manifest)) files[ref.file] = checkAdapterFile(dir, ref).bytes.toString("utf8");
     return Object.keys(files).length ? { manifest, files } : null;
   } catch (error) {
-    console.warn("[Factory] 适配器导出失败，跳过同步", error);
+    console.warn("[CLI] 适配器导出失败，跳过同步", error);
     return null;
   }
 }
@@ -105,36 +109,37 @@ export function mirrorCliAdapterSyncBundle(dataDir: string, rawBundle: unknown) 
   if (!fs.existsSync(file) || fs.readFileSync(file, "utf8") !== json) writePrivateAtomicSync(file, json);
 }
 
-export function cliAdapterStatus(dataDir: string) {
-  const { dir, manifest, enabled, primary } = settings(dataDir);
+export function cliAdapterStatus(dataDir: string, provider = "factory") {
+  const { dir, manifest, enabled, primary } = settings(dataDir, provider);
   const valid = (ref?: CliAdapterVersionRef) => {
     if (!ref) return null;
     try { checkAdapterFile(dir, ref); return true; } catch { return false; }
   };
-  const row = manifest.providers.factory;
+  const row = manifest.providers[provider];
   return { manifest, enabled, primaryWriterMachineId: primary, activeValid: valid(row?.active), lastGoodValid: valid(row?.lastGood) };
 }
 
-export function writeCliAdapter(opts: AdapterWriter, source: string): CliAdapterVersionRef {
-  const { dir } = assertAdapterWriter(opts);
+export function writeCliAdapter(opts: AdapterWriter, source: string, provider = "factory"): CliAdapterVersionRef {
+  const { dir } = assertAdapterWriter(opts, provider);
   if (!source.trim() || Buffer.byteLength(source) > 512000) reject("适配器内容为空或过大");
   const sha256 = sha(source);
-  const file = "factory-" + sha256 + ".mjs";
+  const file = `${provider}-${sha256}.mjs`;
   writePrivateAtomicSync(path.join(dir, file), source);
   return { file, sha256, updatedAt: new Date().toISOString(), updatedByMachineId: opts.machineId };
 }
 
-export async function importCandidate(dir: string, ref: CliAdapterVersionRef): Promise<CliAdapterModule> {
+export async function importCandidate(dir: string, ref: CliAdapterVersionRef, provider = "factory"): Promise<CliAdapterModule> {
+  CliAdapterProviderSchema.parse(provider);
   const { bytes, mtimeMs } = checkAdapterFile(dir, ref);
   // Import exactly the bytes whose fingerprint was checked, never re-open the path for execution.
   const url = "data:text/javascript;base64," + bytes.toString("base64") + "#" + mtimeMs + "-" + ref.sha256;
   const ns = await import(/* @vite-ignore */ url);
   const mod = ns.default ?? ns;
-  if (mod?.provider !== "factory" || methods.some(k => typeof mod[k] !== "function") ||
-      Object.keys(mod).some(k => k !== "provider" && !methods.some(m => m === k))) reject("Factory 适配器四函数契约不符");
+  if (mod?.provider !== provider || methods.some(k => typeof mod[k] !== "function") ||
+      Object.keys(mod).some(k => k !== "provider" && !methods.some(m => m === k))) reject(provider + " 适配器四函数契约不符");
   // Verification uses the same validators as normal traffic, but never masks faults with a fallback.
   return {
-    provider: "factory",
+    provider,
     async prepareAuth(ctx) { return auth.parse(await mod.prepareAuth({ ...ctx })); },
     buildSpawnArgs(ctx) { return spawn.parse(mod.buildSpawnArgs(structuredClone(ctx))); },
     parseCatalogAndEfforts(raw, models) {
@@ -148,11 +153,11 @@ export async function importCandidate(dir: string, ref: CliAdapterVersionRef): P
 function guarded(mod: CliAdapterModule, fallback: CliAdapterModule): CliAdapterModule {
   let failed = false;
   const fail = (method: string) => {
-    if (!failed) console.warn("[Factory] 适配器 " + method + " 运行异常，已回退到上一可用版本或内置实现");
+    if (!failed) console.warn(mod.provider + " 适配器 " + method + " 运行异常，已回退到上一可用版本或内置实现");
     failed = true;
   };
   return {
-    provider: "factory",
+    provider: mod.provider,
     async prepareAuth(ctx) {
       if (!failed) try { return await mod.prepareAuth(ctx); } catch { fail("prepareAuth"); }
       return fallback.prepareAuth(ctx);
@@ -172,23 +177,29 @@ function guarded(mod: CliAdapterModule, fallback: CliAdapterModule): CliAdapterM
   };
 }
 
-export async function loadCliAdapter(dataDir: string) {
-  let adapter = builtin, adapterSha = "builtin", configRev = 0;
+export async function loadCliAdapter(dataDir: string, provider = "factory", fallbackBuiltin?: CliAdapterModule) {
+  CliAdapterProviderSchema.parse(provider);
+  if (fallbackBuiltin && fallbackBuiltin.provider !== provider) reject("内置适配器与目标 CLI 不匹配");
+  let adapter = fallbackBuiltin ?? (provider === "factory" ? builtin : undefined);
+  let adapterSha = "builtin", configRev = 0;
   try {
-    const state = settings(dataDir);
+    const state = settings(dataDir, provider);
     configRev = state.configRev;
-    const row = state.enabled && state.manifest.providers.factory;
+    const row = state.enabled && state.manifest.providers[provider];
     if (row) for (const ref of [row.lastGood, row.active]) {
       if (!ref) continue;
       try {
-        adapter = guarded(await importCandidate(state.dir, ref), adapter);
+        const candidate = await importCandidate(state.dir, ref, provider);
+        adapter = adapter ? guarded(candidate, adapter) : candidate;
         adapterSha = ref.sha256;
       } catch {
-        console.warn("[Factory] 适配器指纹、语法或契约校验失败，回退到上一可用版本或内置实现", ref.file);
+        console.warn(provider, "适配器指纹、语法或契约校验失败", ref.file);
       }
     }
-  } catch {
-    console.warn("[Factory] 适配器配置或清单损坏，回退到内置实现");
+  } catch (error) {
+    if (!adapter) throw error;
+    console.warn(provider, "适配器配置或清单损坏，回退到内置实现");
   }
+  if (!adapter) throw Error(provider + " 未启用或没有可用的 CLI 适配器");
   return { adapter, adapterSha, configRev };
 }

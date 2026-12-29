@@ -5,7 +5,7 @@ import type {
   DesktopUpgradeStateView,
 } from "../desktopUpgrade";
 import type { HttpProxyRequest, HttpProxyResponse, MachineNodeConfig } from "../protocol";
-import type { TelemetryConfig } from "../uxSensorSchema";
+import type { TelemetryConfig } from "../telemetrySchema";
 import type { AppMemory, TrayThread } from "./tray";
 import type {
   MascotActionResult,

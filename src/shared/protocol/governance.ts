@@ -267,7 +267,6 @@ export const InboxSourceKind = z.enum([
   "kb_sync",
   "whoami_proposal",
   "distill_candidate",
-  "evolution_brief",
   "overview_decision",
   "overview_acceptance",
   "morning_decision",

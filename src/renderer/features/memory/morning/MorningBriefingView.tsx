@@ -333,6 +333,12 @@ export function MorningBriefingView({
     [adapted.changes],
   );
 
+  useEffect(() => {
+    const onMorningSync = () => reloadCurrent();
+    window.addEventListener("syn:morning-sync", onMorningSync);
+    return () => window.removeEventListener("syn:morning-sync", onMorningSync);
+  }, [reloadCurrent]);
+
   const runMutation = useCallback(
     async (task: () => Promise<void>) => {
       setBusy(true);

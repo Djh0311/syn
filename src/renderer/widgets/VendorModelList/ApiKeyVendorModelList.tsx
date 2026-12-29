@@ -7,7 +7,7 @@ import {
   type ApiKeyProviderPublic,
 } from "../../../shared/contracts/apiKeyProviders";
 import {
-  evaluateCandidateBillingPolicy,
+  evaluateCandidateBillingPolicy, type BillingPolicy,
   type CandidateBillingMode,
 } from "../../../shared/contracts/paidBillingPolicy";
 import { isBooleanRecord, pruneRecordKeys, usePersistedState } from "../../store/persistedState";
@@ -28,6 +28,7 @@ function formatContextWindow(tokens: number | null | undefined): string | null {
 
 export function ApiKeyVendorModelList({
   provider,
+  billingPolicy,
   providerId,
   providerDisplayName,
   providerBaseUrl,
@@ -39,9 +40,10 @@ export function ApiKeyVendorModelList({
   onRemoveModel,
   showManualAdd = true,
 }: {
+  billingPolicy?: BillingPolicy;
   provider?: Pick<
     ApiKeyProviderPublic,
-    "providerId" | "displayName" | "baseUrl" | "group" | "allowPaid" | "models" | "hasApiKey" | "defaultHeaders"
+    "providerId" | "displayName" | "baseUrl" | "group" | "allowPaid" | "models" | "hasApiKey" | "defaultHeaders" | "skipReason"
   >;
   providerId: string;
   providerDisplayName: string;
@@ -91,11 +93,11 @@ export function ApiKeyVendorModelList({
           upstreamModelId: m.id,
           model: m,
           isAutoRouted: true,
-        }).billingMode,
+        }, { billingPolicy }).billingMode,
       );
     }
     return map;
-  }, [models, policyProvider]);
+  }, [models, policyProvider, billingPolicy]);
 
   const enabledTotal = useMemo(() => models.filter((m) => isApiKeyModelEnabled(m)).length, [models]);
   const freeTotal = useMemo(() => models.filter((m) => billingModeById.get(m.id) === "free").length, [models, billingModeById]);

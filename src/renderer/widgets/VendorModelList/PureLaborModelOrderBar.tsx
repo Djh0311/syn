@@ -2,14 +2,13 @@ import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, ArrowRight, GripVertical, Lock } from "lucide-react";
 import { toast } from "sonner";
 import {
-  DEFAULT_PURE_LABOR_MODEL_ORDER,
-  FIXED_OWN_SUBSCRIPTION_FALLBACKS,
-  isApiKeyModelEnabled,
   type ApiKeyGroupModelOrderEntry,
   type ApiKeyGroupPolicy,
   type ApiKeyGroupPolicyUpdateResult,
   type ApiKeyProviderPublic,
 } from "../../../shared/contracts/apiKeyProviders";
+import { isEligibleAutoPureLaborModel, isEligibleAutoPureLaborProvider, type BillingPolicy } from "../../../shared/contracts/paidBillingPolicy";
+import { resolvePureLaborDefaultsHotConfig, type ResolvedPureLaborDefaultsHotConfig } from "../../../shared/contracts/unifiedConfig";
 import * as api from "../../store/workbenchStore";
 import { AppleSortable, Tag, cn } from "../../ui";
 
@@ -17,6 +16,8 @@ export interface PureLaborModelOrderBarProps {
   nodeId: string;
   providers: readonly ApiKeyProviderPublic[];
   policy?: ApiKeyGroupPolicy;
+  billingPolicy?: BillingPolicy;
+  pureLaborDefaults?: ResolvedPureLaborDefaultsHotConfig;
   disabled?: boolean;
   onPolicyUpdated?: (nextPolicy: ApiKeyGroupPolicy) => void;
 }
@@ -41,39 +42,27 @@ function formatEffortLabel(effort?: string): string | undefined {
 function humanizeModelLabel(modelId: string, displayNameById: ReadonlyMap<string, string>): string {
   const mapped = displayNameById.get(modelId.toLowerCase());
   if (mapped) return mapped;
-  const lower = modelId.toLowerCase();
-  if (lower === "gpt-6-astra") return "GPT-6 Astra";
-  if (lower === "gpt-6.1-sol") return "GPT-6.1 Sol";
   return modelId;
 }
 
-const FAKE_FREE_SUPER_BALANCE_RE = /\bsuper[-_ ]?balance\b/i;
-
-export function isEligiblePureLaborProvider(provider: ApiKeyProviderPublic): boolean {
-  if (!provider.enabled) return false;
-  if ((provider.group ?? "standard") !== "pure_labor") return false;
-  if (provider.autoRotate !== true) return false;
-  if (provider.skipReason === "manual_disabled" || provider.skipReason === "fake_free_super_balance") {
-    return false;
-  }
-  const hay = `${provider.providerId} ${provider.displayName} ${provider.baseUrl}`;
-  if (FAKE_FREE_SUPER_BALANCE_RE.test(hay)) return false;
-  return true;
-}
+const defaultLabor = resolvePureLaborDefaultsHotConfig();
+export const isEligiblePureLaborProvider = isEligibleAutoPureLaborProvider;
 
 export function mergePureLaborModelOrder(
   policyOrder: readonly ApiKeyGroupModelOrderEntry[] | undefined,
   providers: readonly ApiKeyProviderPublic[],
+  billingPolicy?: BillingPolicy,
+  pureLaborDefaults = defaultLabor,
 ): OrderChipItem[] {
-  const baseOrder = policyOrder && policyOrder.length > 0 ? policyOrder : DEFAULT_PURE_LABOR_MODEL_ORDER;
+  const baseOrder = policyOrder && policyOrder.length > 0 ? policyOrder : pureLaborDefaults.modelOrder;
   const displayNameById = new Map<string, string>();
   const enabledByLower = new Map<string, string>();
   const discoveryOrder: string[] = [];
 
   for (const provider of providers) {
-    if (!isEligiblePureLaborProvider(provider)) continue;
+    if (!isEligiblePureLaborProvider(provider, billingPolicy)) continue;
     for (const model of provider.models) {
-      if (!isApiKeyModelEnabled(model)) continue;
+      if (!isEligibleAutoPureLaborModel(provider, model, billingPolicy)) continue;
       const cleanId = model.id.trim();
       const key = cleanId.toLowerCase();
       if (!key) continue;
@@ -128,17 +117,19 @@ export function PureLaborModelOrderBar({
   nodeId,
   providers,
   policy,
+  billingPolicy,
+  pureLaborDefaults = defaultLabor,
   disabled = false,
   onPolicyUpdated,
 }: PureLaborModelOrderBarProps) {
-  const merged = useMemo(() => mergePureLaborModelOrder(policy?.modelOrder, providers), [policy?.modelOrder, providers]);
+  const configured = policy?.modelOrder.length ? policy.modelOrder : pureLaborDefaults.modelOrder;
+  const merged = useMemo(() => mergePureLaborModelOrder(configured, providers, billingPolicy), [configured, providers, billingPolicy]);
   const unservedConfigured = useMemo(() => {
     const activeIds = new Set(merged.map((m) => m.id));
-    const configured = policy?.modelOrder ?? [];
     return configured
       .map((entry) => entry.modelId.trim())
       .filter((id) => id && !activeIds.has(id.toLowerCase()));
-  }, [merged, policy?.modelOrder]);
+  }, [merged, configured]);
   const [items, setItems] = useState<OrderChipItem[]>(merged);
   const [saving, setSaving] = useState(false);
 
@@ -286,7 +277,7 @@ export function PureLaborModelOrderBar({
         </div>
       )}
 
-      <div
+      {pureLaborDefaults.ownSubscriptionFallbacks.length > 0 && <div
         data-testid="pure-labor-fixed-fallbacks"
         className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-1.5 text-[10.5px] text-muted-foreground"
       >
@@ -294,15 +285,15 @@ export function PureLaborModelOrderBar({
           <Lock size={10} aria-hidden />
           苦力用完交回主管改派 · 固定在后：
         </span>
-        {FIXED_OWN_SUBSCRIPTION_FALLBACKS.map((fb, idx) => (
-          <span key={fb.entryId} className="inline-flex items-center gap-1">
+        {pureLaborDefaults.ownSubscriptionFallbacks.map((fb, idx) => (
+          <span key={fb.entryId + idx} className="inline-flex items-center gap-1">
             {idx > 0 && <span aria-hidden>→</span>}
             <Tag className="border border-dashed border-border/80 bg-background/60 text-muted-foreground">
-              {fb.label} · {formatEffortLabel(fb.effort)}
+              {fb.label}{fb.effort && " · " + formatEffortLabel(fb.effort)}
             </Tag>
           </span>
         ))}
-      </div>
+      </div>}
     </div>
   );
 }

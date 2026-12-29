@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from "react";
-import { AlertTriangle, Bell, Check, MessageSquarePlus, Shield, Sparkles, X } from "lucide-react";
+import { AlertTriangle, Bell, Check, MessageSquarePlus, Shield, X } from "lucide-react";
 import { formatTime } from "../../../../shared/format";
 import type { GavelTicket, KbSyncPublishResult } from "../../../../shared/protocol";
 import type { NodeEntry, UnifiedInboxItem } from "../../../store/unifiedInbox";
 import * as wb from "../../../store/workbenchStore";
+import { correctionSourceRef, OwnerCorrectionControl } from "../../../widgets/OwnerCorrectionControl";
 import { ApprovalCard } from "../../../widgets/ChatCore/ChatTranscript";
 import { callerLabel, gavelTitle } from "../../../widgets/GavelModal";
 import { readAgeLabel } from "../../../store/gatewayLabels";
@@ -318,7 +319,6 @@ function DecisionCard({
           提交后将直接记入知识库 {sourceDoc} 并移出队列
         </span>
         <div className="flex items-center gap-2">
-          {extraFooter}
           <Btn
             type="button"
             variant="outline"
@@ -341,18 +341,21 @@ function DecisionCard({
           </Btn>
         </div>
       </div>
+      {extraFooter}
     </Card>
   );
 }
 
 function MorningDecisionDetail({
   item,
+  reload,
   run,
   busy,
   openMemory,
   onHandled,
 }: {
   item: UnifiedInboxItem;
+  reload: () => void | Promise<void>;
   run: RunDetail;
   busy?: string;
   openMemory: () => void;
@@ -361,6 +364,8 @@ function MorningDecisionDetail({
   const payload = readPayload(item);
   if (payload.kind !== "morning_decision") return null;
   const m = payload.morningItem;
+  const locator = payload.morningReport?.companion?.featuredDecisions.find(d => d.decisionId === m.decisionId)?.locator;
+  const sourceRef = correctionSourceRef(m.decisionId, locator, payload.morningReport?.decisionReceipts?.[m.decisionId]);
   const sourceDoc = m.projectCardPath || m.relPath || "总览.md";
   return (
     <DecisionCard
@@ -372,6 +377,10 @@ function MorningDecisionDetail({
       run={run}
       busy={busy}
       onOpenDoc={openMemory}
+      extraFooter={
+        <OwnerCorrectionControl nodeId={item.nodeId} sourceRef={sourceRef} disabled={Boolean(busy || item.offline || item.readOnly)}
+          onCorrected={async () => { await reload(); }} />
+      }
       onSubmitDecision={async (text, opts) => {
         const res = await wb.decideMorningItem(item.nodeId, {
           source: "overview_md",
@@ -395,12 +404,14 @@ function MorningDecisionDetail({
 
 function OverviewItemDetail({
   item,
+  reload,
   run,
   busy,
   openOverview,
   onHandled,
 }: {
   item: UnifiedInboxItem;
+  reload: () => void | Promise<void>;
   run: RunDetail;
   busy?: string;
   openOverview: () => void;
@@ -413,6 +424,10 @@ function OverviewItemDetail({
   const morningAcceptance = payload.kind === "overview_acceptance" ? payload.morningAcceptance : undefined;
 
   if (!acceptance) {
+    const source = ledgerItem.sources?.find(s => s.role !== "overview_md" && s.threadId);
+    const sourceRef = correctionSourceRef(ledgerItem.itemId, {
+      threadId: source?.threadId ?? ledgerItem.decisionBasis?.sourceThreadId, itemId: source?.messageItemId,
+    });
     return (
       <DecisionCard
         key={item.id}
@@ -423,6 +438,10 @@ function OverviewItemDetail({
         run={run}
         busy={busy}
         onOpenDoc={openOverview}
+        extraFooter={
+          <OwnerCorrectionControl nodeId={item.nodeId} sourceRef={sourceRef} disabled={Boolean(busy || item.offline || item.readOnly)}
+            onCorrected={async () => { await reload(); }} />
+        }
         onSubmitDecision={async (text, opts) => {
           const subQuestionClause = (payload as { subQuestionClause?: string }).subQuestionClause;
           const res = (await wb.decideMorningItem(item.nodeId, {
@@ -466,130 +485,16 @@ function OverviewItemDetail({
   );
 }
 
-function EvolutionBriefDetail({
-  item,
-  run,
-  busy,
-  openThread,
-  onHandled,
-}: {
-  item: UnifiedInboxItem;
-  run: RunDetail;
-  busy?: string;
-  openThread: (nodeId: string, threadId: string) => void;
-  onHandled: InboxHandledHandler;
-}) {
-  const payload = readPayload(item);
-  if (payload.kind !== "evolution_brief") return null;
-  const { brief } = payload;
-  const triggerLabel =
-    brief.trigger === "periodic_3d" ? "3 天定期推演" : brief.trigger === "event" ? "事件触发" : "手动生成";
-  const priorityTone = {
-    p0: "border-destructive/40 text-destructive",
-    p1: "border-warn/40 text-warn",
-    p2: "",
-  } as const;
-  const priorityLabel = { p0: "重要 · P0", p1: "优先 · P1", p2: "常规 · P2" } as const;
-  return (
-    <Card className="space-y-3 p-4" data-testid="evolution-brief-detail">
-      <div className="flex flex-wrap items-center gap-2">
-        <Sparkles size={14} className="text-primary" />
-        <Tag>{triggerLabel}</Tag>
-        {brief.projectName && <Tag>{brief.projectName}</Tag>}
-        <Tag>
-          {brief.items.length} / {brief.maxItems} 条建议
-        </Tag>
-        <time className="num ml-auto text-xs text-muted-foreground">{formatTime(brief.createdAt, "—")}</time>
-      </div>
-      {brief.triggerReason && <p className="text-xs text-muted-foreground">触发原因：{brief.triggerReason}</p>}
-      {brief.insufficientEvidence ? (
-        <div
-          data-testid="evolution-brief-insufficient"
-          className="rounded-md border border-border bg-secondary/40 px-3 py-2.5 text-xs leading-5 text-muted-foreground"
-        >
-          <p className="font-medium text-foreground">证据不足</p>
-          <p className="mt-1">{brief.evidenceNote ?? brief.summary}</p>
-        </div>
-      ) : (
-        <ul className="space-y-2.5" data-testid="evolution-brief-items">
-          {brief.items.map((entry, index) => (
-            <li key={entry.id} className="rounded-lg border border-border/70 bg-background/60 p-3 text-xs">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="num text-muted-foreground">#{index + 1}</span>
-                <Tag className={priorityTone[entry.priority]}>{priorityLabel[entry.priority]}</Tag>
-                <span className="font-medium text-foreground">{stripInlineMarkdown(entry.title)}</span>
-              </div>
-              <p className="mt-1.5 whitespace-pre-wrap leading-5 text-muted-foreground">{entry.rationale}</p>
-              {entry.suggestedAction && <p className="mt-1 text-foreground/90">建议动作：{entry.suggestedAction}</p>}
-              <p className="mt-1.5 break-all text-[11px] text-muted-foreground">依据：{entry.evidence.join(" · ")}</p>
-            </li>
-          ))}
-        </ul>
-      )}
-      <div className="flex flex-wrap items-center gap-2 pt-1">
-        {brief.discussionThreadId ? (
-          <Btn
-            variant="solid"
-            data-testid="evolution-brief-open-thread-btn"
-            onClick={() => openThread(item.nodeId, brief.discussionThreadId!)}
-          >
-            <MessageSquarePlus size={13} />
-            打开已建讨论对话
-          </Btn>
-        ) : (
-          <Btn
-            variant="solid"
-            data-testid="evolution-brief-discuss-btn"
-            loading={busy === "evolution-discuss"}
-            onClick={() =>
-              void run(
-                "evolution-discuss",
-                async () => {
-                  const res = await wb.governanceClient(item.nodeId).discussEvolutionBrief(brief.briefId);
-                  wb.applyWorkbenchEvent(item.nodeId, { type: "thread-updated", thread: res.thread });
-                  openThread(item.nodeId, res.thread.threadId);
-                  return res;
-                },
-                { success: "已转为讨论对话" },
-              )
-            }
-          >
-            <MessageSquarePlus size={13} />
-            一键转为讨论对话
-          </Btn>
-        )}
-        {brief.status === "unread" && (
-          <Btn
-            variant="outline"
-            data-testid="evolution-brief-archive-btn"
-            loading={busy === "evolution-archive"}
-            onClick={() =>
-              void run(
-                "evolution-archive",
-                async () => {
-                  await wb.governanceClient(item.nodeId).archiveEvolutionBrief(brief.briefId);
-                  onHandled(item, `已标记已处理：${shortInboxTitle(item.title)}`, { undoable: false });
-                },
-                { reload: false },
-              )
-            }
-          >
-            标记已处理
-          </Btn>
-        )}
-      </div>
-    </Card>
-  );
-}
-
 function NotificationDetail({
   item,
+  reload,
   run,
   busy,
   openThread,
   onHandled,
 }: {
   item: UnifiedInboxItem;
+  reload: () => void | Promise<void>;
   run: RunDetail;
   busy?: string;
   openThread: (nodeId: string, threadId: string) => void;
@@ -598,6 +503,11 @@ function NotificationDetail({
   const payload = readPayload(item);
   if (payload.kind !== "notification") return null;
   const notification = payload.notification;
+  const sourceRef = notification.threadId
+    ? `thread:${notification.threadId}`
+    : notification.dedupKey && /^(?:todo:|morning|evolution:|decision:|fact:)/i.test(notification.dedupKey)
+      ? notification.dedupKey
+      : undefined;
   return (
     <Card className="space-y-3 p-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -645,13 +555,6 @@ function NotificationDetail({
               void run(
                 "notif-discuss",
                 async () => {
-                  if (notification.dedupKey?.startsWith("evolution:brief:")) {
-                    const briefId = notification.dedupKey.slice("evolution:brief:".length);
-                    const res = await wb.governanceClient(item.nodeId).discussEvolutionBrief(briefId);
-                    wb.applyWorkbenchEvent(item.nodeId, { type: "thread-updated", thread: res.thread });
-                    openThread(item.nodeId, res.thread.threadId);
-                    return res;
-                  }
                   if (notification.dedupKey?.startsWith("evolution:alert:")) {
                     const alertKey = notification.dedupKey.slice("evolution:alert:".length);
                     const api = wb.governanceClient(item.nodeId);
@@ -691,6 +594,10 @@ function NotificationDetail({
           </Btn>
         )}
       </div>
+      {sourceRef && (
+        <OwnerCorrectionControl nodeId={item.nodeId} sourceRef={sourceRef} disabled={Boolean(busy || item.offline || item.readOnly)}
+          onCorrected={async () => { await reload(); }} />
+      )}
     </Card>
   );
 }
@@ -1022,6 +929,7 @@ export function InboxDetail({
         body = (
           <MorningDecisionDetail
             item={item}
+            reload={reload}
             run={run}
             busy={busy}
             openMemory={openMemory}
@@ -1034,6 +942,7 @@ export function InboxDetail({
         body = (
           <OverviewItemDetail
             item={item}
+            reload={reload}
             run={run}
             busy={busy}
             openOverview={openOverview}
@@ -1045,10 +954,7 @@ export function InboxDetail({
         body = <RenewalDetail item={item} run={run} busy={busy} openRenewals={openRenewals} onHandled={onHandled} />;
         break;
       case "notification":
-        body = <NotificationDetail item={item} run={run} busy={busy} openThread={openThread} onHandled={onHandled} />;
-        break;
-      case "evolution_brief":
-        body = <EvolutionBriefDetail item={item} run={run} busy={busy} openThread={openThread} onHandled={onHandled} />;
+        body = <NotificationDetail item={item} reload={reload} run={run} busy={busy} openThread={openThread} onHandled={onHandled} />;
         break;
       case "ops_alert":
       case "missed_job":

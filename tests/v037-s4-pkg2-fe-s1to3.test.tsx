@@ -431,31 +431,15 @@ describe("v0.3.7 Stage 4 PKG-2 — Frontend Store & Stations 1~3", () => {
         },
       },
     };
-    const briefItem: P.InboxItem = {
-      id: "evolution-brief:br-1",
-      nodeId: "n-1",
-      group: "decisions",
-      sourceKind: "evolution_brief",
-      sourceLabel: "演进简报",
-      severity: "info",
-      title: "演进简报",
-      summary: "不可撤销操作",
-      timestamp: Date.parse(NOW_ISO) - 1000,
-      payload: {
-        kind: "evolution_brief",
-        brief: {
-          briefId: "br-1",
-          day: "2026-12-12",
-          title: "演进简报",
-          status: "unread",
-          triggerReason: "日常巡检",
-          items: [],
-          createdAt: NOW_ISO,
-        },
-      },
+    // [已废止简报 → 共享晨报决定 → V4 保留共享作用域和不可撤销操作]
+    const morningItem: P.InboxItem = {
+      id: "morning:br-1", nodeId: "n-1", sharedScope: true, group: "decisions",
+      sourceKind: "morning_decision", sourceLabel: "晨报", severity: "info",
+      title: "晨报决定", summary: "不可撤销操作", timestamp: NOW_ISO,
+      payload: { kind: "morning_decision", morningItem: { decisionId: "br-1", text: "确认", projectName: "Syn" } },
     };
 
-    let activeItems: P.InboxItem[] = [alertItem, briefItem];
+    let activeItems: P.InboxItem[] = [alertItem, morningItem];
     let resolveUnack!: () => void;
     let rejectUnack!: (err: unknown) => void;
     let resolveInboxRefetch!: (r: P.InboxResponse) => void;
@@ -483,9 +467,9 @@ describe("v0.3.7 Stage 4 PKG-2 — Frontend Store & Stations 1~3", () => {
       activeItems = activeItems.filter((it) => it.id !== id);
       return { ok: true };
     });
-    const archiveEvolutionBrief = vi.fn().mockImplementation(async () => {
-      activeItems = activeItems.filter((it) => it.id !== briefItem.id);
-      return { ok: true };
+    const decideMorningItem = vi.spyOn(store, "decideMorningItem").mockImplementation(async () => {
+      activeItems = activeItems.filter((it) => it.id !== morningItem.id);
+      return { alreadyDecided: true } as never;
     });
     const request = vi.fn().mockImplementation(async (apiPath: string) => {
       if (apiPath === "/api/alerts/ua-real-1/unack") {
@@ -508,23 +492,25 @@ describe("v0.3.7 Stage 4 PKG-2 — Frontend Store & Stations 1~3", () => {
     vi.spyOn(store, "governanceClient").mockReturnValue({
       getInbox,
       ackAlert,
-      archiveEvolutionBrief,
       request,
     } as unknown as ReturnType<typeof store.governanceClient>);
 
     await act(async () => root.render(h(UnifiedInboxPane, { nodeId: "n-1" })));
     await flush();
 
-    // Archive evolution brief (no undo endpoint) must NOT show undo button
+    // [简报归档 → 同步已处理决定不允许撤销 → MorningDecisionDetail 的 alreadyDecided]
     await act(async () => {
-      host.querySelector<HTMLElement>('[data-inbox-row="evolution-brief:br-1"]')?.click();
+      host.querySelector<HTMLElement>('[data-inbox-row="morning:br-1"]')?.click();
     });
     await flush();
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="evolution-brief-archive-btn"]')?.click();
+      const input = host.querySelector<HTMLTextAreaElement>('[data-testid="todo-decision-input"]')!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "确认");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
     });
+    await act(async () => { host.querySelector<HTMLButtonElement>('[data-testid="todo-decision-submit-btn"]')!.click(); });
     await flush();
-    expect(archiveEvolutionBrief).toHaveBeenCalledWith("br-1");
+    expect(decideMorningItem).toHaveBeenCalledWith("n-1", expect.objectContaining({ decisionId: "br-1", decision: "确认" }));
     expect(host.querySelector('[data-testid="todo-undo-btn"]')).toBeNull();
 
     // Click "知道了" on alertItem -> removes from server & refetches /api/inbox

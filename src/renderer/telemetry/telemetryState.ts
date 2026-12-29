@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { DEFAULT_TELEMETRY_CONFIG, TelemetryConfigSchema, type TelemetryConfig } from "../../shared/uxSensorSchema";
+import { DEFAULT_TELEMETRY_CONFIG, TelemetryConfigPatchSchema, TelemetryConfigSchema, type TelemetryConfig } from "../../shared/telemetrySchema";
 
 type Patch = Partial<TelemetryConfig>;
 type SaveResult = { config: TelemetryConfig; persisted: boolean };
@@ -26,7 +26,8 @@ let revision = 0;
 function publishConfirmed(next: TelemetryConfig) {
   publish(Object.assign({}, next, ...pending));
 }
-export async function setTelemetryConfig(patch: Patch): Promise<SaveResult> {
+export async function setTelemetryConfig(input: Patch): Promise<SaveResult> {
+  const patch = TelemetryConfigPatchSchema.parse(input);
   const next = TelemetryConfigSchema.parse({ ...config, ...patch });
   revision++;
   const bridge = telemetryBridge();

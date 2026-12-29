@@ -1,3 +1,4 @@
+import { EvolutionAppliedArtifactSchema } from "../contracts/evolution";
 import { KbRecallTierSchema } from "../contracts/kbRecall";
 import { z } from "zod";
 import { count, id, KbSyncPublishResult, KbSyncStatus, timestamp, workflowIds } from "./core";
@@ -522,6 +523,7 @@ export const MorningReport = z.object({
 export type MorningReport = z.infer<typeof MorningReport>;
 export const MorningUndoResult = z.object({ entryId: id, changeId: id, auditId: id, receipt: ActionReceipt, kbSync: KbSyncPublishResult.optional() });
 export const MorningDecideResult = z.object({
+  evolutionApplied: EvolutionAppliedArtifactSchema.optional(),
   writtenTo: id.optional(),
   fallbackReason: z.string().optional(),
   kbSync: KbSyncPublishResult.optional(),

@@ -1,6 +1,6 @@
 import { isKnownCanonicalBrandId, normalizeBrandId } from "../../../shared/brandCatalog";
 import { isApiKeyModelEnabled, isFreeApiKeyModel, type ApiKeyProviderPublic } from "../../../shared/contracts/apiKeyProviders";
-import { evaluateCandidateBillingPolicy } from "../../../shared/contracts/paidBillingPolicy";
+import { evaluateCandidateBillingPolicy, type BillingPolicy } from "../../../shared/contracts/paidBillingPolicy";
 import { KNOWN_EFFORT_LEVELS } from "../../../shared/modelIdentity";
 import type { AcpEntryDescriptor, AcpModelDescriptor, GatewayRoutingResponse } from "../../../shared/protocol";
 import { inferUnifiedModelVendor } from "../../store/apiKeyModelGrouping";
@@ -146,11 +146,11 @@ export function entryModelRows(entry: AcpEntryDescriptor, overrides: Record<stri
   return catalogRows({ ...entry, label: directEntryLabel(entry) }, "entry", overrides);
 }
 
-export function apiModelRows(provider: ApiKeyProviderPublic) {
+export function apiModelRows(provider: ApiKeyProviderPublic, billingPolicy?: BillingPolicy) {
   const models = provider.models.map(m => ({
     modelId: m.id, name: m.displayName || m.id, contextWindow: m.contextWindow,
     vendor: m.vendor, enabled: isApiKeyModelEnabled(m),
-    isFree: evaluateCandidateBillingPolicy({ provider, upstreamModelId: m.id, model: m, isAutoRouted: true }).billingMode === "free",
+    isFree: evaluateCandidateBillingPolicy({ provider, upstreamModelId: m.id, model: m, isAutoRouted: true }, { billingPolicy }).billingMode === "free",
   }));
   return catalogRows({ id: provider.providerId, label: provider.displayName, models }, "apikey", {});
 }

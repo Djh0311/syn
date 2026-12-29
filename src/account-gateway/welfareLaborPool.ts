@@ -1,3 +1,4 @@
+import { readGatewayBillingPolicy } from "./paidBillingGate";
 import path from "node:path";
 import type { StoredApiKeySecretEntry } from "../infra/gateway/credentialBundleOwner";
 import { isRow, type Row } from "../infra/gateway/storage";
@@ -17,7 +18,8 @@ import {
   resolveOrderedPureLaborModels,
 } from "./pureLaborCascade";
 import {
-  isEligibleAutoPureLaborProvider,
+  isBlockedWelfareProvider, isEligibleAutoPureLaborModel, isEligibleAutoPureLaborProvider,
+  isExcludedWelfareProvider, type BillingPolicy,
   isFakeFreeSuperBalanceProvider,
 } from "../shared/contracts/paidBillingPolicy";
 
@@ -58,14 +60,14 @@ export function clearWelfarePoolRuntimeStateForTests(): void {
   responsesUnsupportedMap.clear();
 }
 
-export function isPureLaborProviderUsableForAutoPool(provider: ApiKeyProviderPublic): boolean {
-  return isEligibleAutoPureLaborProvider(provider);
+export function isPureLaborProviderUsableForAutoPool(provider: ApiKeyProviderPublic, policy?: BillingPolicy): boolean {
+  return isEligibleAutoPureLaborProvider(provider, policy);
 }
 
 export function hasUsablePureLaborPoolProvider(
-  providers: readonly ApiKeyProviderPublic[],
+  providers: readonly ApiKeyProviderPublic[], policy?: BillingPolicy,
 ): boolean {
-  return providers.some(isPureLaborProviderUsableForAutoPool);
+  return providers.some(p => isPureLaborProviderUsableForAutoPool(p, policy));
 }
 
 export function isProviderMarkedResponsesUnsupported(
@@ -278,12 +280,11 @@ function resolvePoolUpstreamModelId(
   provider: ApiKeyProviderPublic,
   wantedModelId: string,
   protocol: LennyProtocolKind,
-  requireAutoRotate: boolean,
+  billingPolicy: BillingPolicy,
   nowMs: number,
 ): string | null {
   if (!provider.enabled) return null;
-  if (requireAutoRotate && !provider.autoRotate) return null;
-  if (isFakeFreeSuperBalanceProvider(provider) || provider.skipReason === "manual_disabled") return null;
+  if (!provider.autoRotate || isExcludedWelfareProvider(provider, billingPolicy)) return null;
   if (
     protocol === "openai-responses" &&
     (provider.skipReason === "responses_unsupported" ||
@@ -459,12 +460,14 @@ export function resolveApiKeyExecutionPlan(params: {
   providers: readonly ApiKeyProviderPublic[];
   secretEntriesByProvider: Readonly<Record<string, readonly StoredApiKeySecretEntry[]>>;
   groupPolicies?: Readonly<Record<string, ApiKeyGroupPolicy>>;
+  explicitPaidConsent?: boolean;
   preferredKeyId?: string;
   nowMs?: number;
 }): ApiKeyExecutionPlan {
   const { dataDir, parsedModel, protocol, providers, secretEntriesByProvider, groupPolicies, preferredKeyId } = params;
   const nowMs = params.nowMs ?? Date.now();
 
+  const billingPolicy = readGatewayBillingPolicy(dataDir);
   const collectPureLaborModelReady = (
     wantedModelId: string,
     extra?: { cascadeRank?: number; cascadeModelId?: string; targetEffort?: string },
@@ -473,7 +476,7 @@ export function resolveApiKeyExecutionPlan(params: {
     let seq = 0;
     for (const p of providers) {
       if (p.group !== "pure_labor") continue;
-      const upstreamModelId = resolvePoolUpstreamModelId(dataDir, p, wantedModelId, protocol, true, nowMs);
+      const upstreamModelId = resolvePoolUpstreamModelId(dataDir, p, wantedModelId, protocol, billingPolicy, nowMs);
       if (!upstreamModelId) continue;
       const { ready } = collectProviderCandidates({
         dataDir,
@@ -502,14 +505,10 @@ export function resolveApiKeyExecutionPlan(params: {
     if (isPureLaborAutoModel(parsedModel)) {
       const purePolicy = groupPolicies?.pure_labor;
       const orderedModels = resolveOrderedPureLaborModels({
-        providers,
+        providers, dataDir,
         policy: purePolicy,
-        isProviderEligible: (p) =>
-          p.enabled &&
-          p.group === "pure_labor" &&
-          p.autoRotate === true &&
-          !isFakeFreeSuperBalanceProvider(p) &&
-          p.skipReason !== "manual_disabled",
+        isProviderEligible: p => isEligibleAutoPureLaborProvider(p, billingPolicy, params.explicitPaidConsent),
+        isModelEligible: (p, m) => isEligibleAutoPureLaborModel(p, m, billingPolicy, params.explicitPaidConsent),
       });
       const built = buildPureLaborAutoCandidates({
         orderedModels,
@@ -552,6 +551,13 @@ export function resolveApiKeyExecutionPlan(params: {
     };
   }
 
+  if (isBlockedWelfareProvider(target, billingPolicy)) {
+    return {
+      ok: false, httpStatus: 403, code: "blocked_host", isPureLaborTarget: target.group === "pure_labor",
+      message: "所选渠道已被 blockedWelfareHosts 禁止访问",
+    };
+  }
+
   if (target.group === "pure_labor") {
     const allowFallback = Boolean(target.autoRotate);
     const configuredModel = findConfiguredModel(target, parsedModel.modelId);
@@ -565,12 +571,12 @@ export function resolveApiKeyExecutionPlan(params: {
           isPureLaborTarget: true,
         };
       }
-      if (isFakeFreeSuperBalanceProvider(target) || target.skipReason === "manual_disabled") {
+      if (isExcludedWelfareProvider(target, billingPolicy)) {
         return {
           ok: false,
           httpStatus: 503,
           code: "pure_labor_exhausted",
-          message: `API Key 渠道「${target.displayName}」已被标记跳过（${target.skipReason ?? "fake_free_super_balance"}）`,
+          message: `API Key 渠道「${target.displayName}」已被标记跳过（${target.skipReason ?? "黑名单或假免费规则"}）`,
           isPureLaborTarget: true,
         };
       }
@@ -587,8 +593,7 @@ export function resolveApiKeyExecutionPlan(params: {
 
     const primaryEligible =
       target.enabled &&
-      !isFakeFreeSuperBalanceProvider(target) &&
-      target.skipReason !== "manual_disabled" &&
+      !isExcludedWelfareProvider(target, billingPolicy) &&
       !(
         protocol === "openai-responses" &&
         (target.skipReason === "responses_unsupported" ||
@@ -632,7 +637,7 @@ export function resolveApiKeyExecutionPlan(params: {
     let seq = 0;
     for (const other of providers) {
       if (other.providerId === target.providerId || other.group !== "pure_labor") continue;
-      const upstreamModelId = resolvePoolUpstreamModelId(dataDir, other, parsedModel.modelId, protocol, true, nowMs);
+      const upstreamModelId = resolvePoolUpstreamModelId(dataDir, other, parsedModel.modelId, protocol, billingPolicy, nowMs);
       if (!upstreamModelId) continue;
       const { ready } = collectProviderCandidates({
         dataDir,

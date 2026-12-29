@@ -20,6 +20,7 @@ import {
 import { QuotaCache } from "../src/account-gateway/quotaCache";
 import { hasTrustedExplicitPaidConsentHeader } from "../src/account-gateway/paidBillingGate";
 import { getApiKeyCooldownUntilMs } from "../src/account-gateway/welfareLaborPool";
+import { commitUnifiedConfig } from "../src/infra/config/unifiedConfigStore";
 import { createModuleStorage } from "../src/infra/gateway/moduleStorage";
 import { classifyPureLaborFailure, preflightPureLaborEligibility } from "../src/kernel/agent/pureLaborPreflight";
 import { IndexDb } from "../src/kernel/db";
@@ -33,6 +34,7 @@ import { requestDetails } from "../src/kernel/usage/requestProjection";
 import { recordTurn } from "../src/kernel/usage/turnLedger";
 import { RouteMetadata } from "../src/renderer/widgets/ChatCore/RouteMetadata";
 import { API_KEY_PAID_CONSENT_REQUIRED, PURE_LABOR_ERROR_CODES } from "../src/shared/contracts/apiKeyProviders";
+import { createDefaultUnifiedConfigDomains, resolveBillingPolicyHotConfig } from "../src/shared/contracts/unifiedConfig";
 import { MorningCompanion } from "../src/shared/contracts/morningCompanion";
 import * as P from "../src/shared/protocol";
 import { fixture } from "./kernelFixture";
@@ -459,8 +461,25 @@ describe("Wave 1-C · 纯苦力三类预检 + Devin 套餐合流 + 按量付费�
     expect(fetchSpy).toHaveBeenCalledTimes(2);
 
     // P1-09: Multi-candidate pool attribution isolation & skipping unpaid paid candidate to hit coexisting free candidate!
-    // [旧预期：cand-a-fail 未配免费单价且无 :free 凭 group="pure_labor" 自动判免费 → 新预期：未知单价不得因 pure_labor 分组自动判免费（先验拦截），补齐已核实免费单价 { prompt: "0", completion: "0" } 后继续验证多候选归因隔离 → 依据：第 1 批纠偏重构（paidBillingPolicy.ts）]
+    // [旧预期：未标价 pure_labor 公益站默认拦截 403 → 新预期：v0.3.22 线 1 将纯苦力未标价公益站放行策略迁入统一配置 permissions.billingPolicy.allowUnpricedPureLaborAuto（默认 true），当配置显式关闭 allowUnpricedPureLaborAuto=false 时仍先验 403 拦截且 0 上游请求 → 依据：plan-v0322 线 1]
     const unknownPoolDir = tempDir("syn-w1c-p109-unknown-");
+    const strictDomains = createDefaultUnifiedConfigDomains();
+    commitUnifiedConfig(unknownPoolDir, {
+      machineId: "test-main",
+      primaryWriterMachineId: "test-main",
+      callerRole: "main",
+      input: {
+        baseRev: 0,
+        summary: "disable allowUnpricedPureLaborAuto for strict unknown-price gate check",
+        domains: {
+          ...strictDomains,
+          permissions: {
+            ...strictDomains.permissions,
+            billingPolicy: { ...resolveBillingPolicyHotConfig(), allowUnpricedPureLaborAuto: false },
+          },
+        },
+      },
+    });
     upsertApiKeyProvider(unknownPoolDir, {
       providerId: "cand-unknown-labor", displayName: "Unknown Price Pure Labor", baseUrl: "https://pool-unknown.example.test/v1",
       apiKey: "sk-pool-unknown-001", group: "pure_labor", autoRotate: true, priority: 1, enabled: true,

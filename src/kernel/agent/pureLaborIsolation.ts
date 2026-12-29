@@ -1,4 +1,8 @@
 import { DEFAULT_PURE_LABOR_PRIMARY_MODEL } from "../../shared/contracts/apiKeyProviders";
+import { resolvePureLaborDefaultsHotConfig } from "../../shared/contracts/unifiedConfig";
+import { readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
+import { readApiKeyGroupPoliciesUnlocked, resolveCredentialStorePaths } from "../../infra/gateway/credentialBundleOwner";
+import { parseStoredApiKeyGroupPolicies } from "../../infra/gateway/apiKeyBundleHelpers";
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -19,7 +23,30 @@ const CODEX_ACP = "/opt/codex-acp/node_modules/@agentclientprotocol/codex-acp/di
 const NODE = "/usr/local/bin/node";
 export const PURE_LABOR_CONTAINER_CWD = "/workspace";
 
+export function resolvePureLaborContainerDefaults(dataDir?: string) {
+  if (!dataDir) return resolvePureLaborDefaultsHotConfig().primaryModel;
+  let primary;
+  try {
+    primary = resolvePureLaborDefaultsHotConfig(readCommittedUnifiedConfig(dataDir).domains["roles-and-preferences"]).primaryModel;
+  } catch {
+    primary = resolvePureLaborDefaultsHotConfig().primaryModel;
+  }
+  try {
+    let first = readApiKeyGroupPoliciesUnlocked(dataDir).pure_labor?.modelOrder.at(0);
+    // The legacy reader synthesizes a non-empty order. Disambiguate an explicit identical first tier.
+    if (first?.modelId === DEFAULT_PURE_LABOR_PRIMARY_MODEL.modelId && first.effort === DEFAULT_PURE_LABOR_PRIMARY_MODEL.effort) {
+      const { apiMetaFile } = resolveCredentialStorePaths(dataDir);
+      const raw = fs.existsSync(apiMetaFile) ? fs.readFileSync(apiMetaFile, "utf8").trim() : "";
+      first = raw ? parseStoredApiKeyGroupPolicies(JSON.parse(raw)).pure_labor?.modelOrder[0] : undefined;
+    }
+    return first ? { modelId: first.modelId, effort: first.effort ?? primary.effort } : primary;
+  } catch {
+    return primary;
+  }
+}
+
 export function pureLaborContainerArgs(input: {
+  dataDir?: string;
   name: string;
   workspaceDir: string;
   image: string;
@@ -27,7 +54,10 @@ export function pureLaborContainerArgs(input: {
   model?: string;
   effort?: string;
 }): string[] {
-  const { name, workspaceDir, image, readOnly, model = DEFAULT_PURE_LABOR_PRIMARY_MODEL.modelId, effort = DEFAULT_PURE_LABOR_PRIMARY_MODEL.effort } = input;
+  const { name, workspaceDir, image, readOnly } = input;
+  const defaults = input.model && input.effort !== undefined ? undefined : resolvePureLaborContainerDefaults(input.dataDir);
+  const model = input.model ?? defaults?.modelId;
+  const effort = input.effort ?? defaults?.effort;
   if (!path.isAbsolute(workspaceDir) || /[,"\r\n]/.test(workspaceDir) || !/^[a-z0-9][a-z0-9._/-]*(?::[a-zA-Z0-9._-]+|@sha256:[0-9a-f]{64})?$/.test(image)) {
     throw httpError(409, "苦力 Codex 的沙箱路径或本地镜像配置无效");
   }
@@ -200,7 +230,7 @@ export async function startIsolatedCodex(input: IsolatedCodexInput) {
   const { command: docker, host, env: dockerEnv } = runtime;
   const image = process.env.SYN_PURE_LABOR_IMAGE?.trim() || "syn-pure-labor:local";
   const name = input.containerName ?? "syn-pure-labor-" + randomUUID();
-  const args = pureLaborContainerArgs({ name, workspaceDir: input.workspaceDir, image, model: input.model, effort: input.effort, readOnly: input.readOnly });
+  const args = pureLaborContainerArgs({ name, dataDir: input.dataDir, workspaceDir: input.workspaceDir, image, model: input.model, effort: input.effort, readOnly: input.readOnly });
   const engineId = await dockerEngineId(runtime);
   input.beforeCreate?.(engineId);
   let containerId: string;

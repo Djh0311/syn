@@ -113,6 +113,31 @@ export const EntriesAndConnectionsDomainSchema = z.object({
 export type EntriesAndConnectionsDomain = z.infer<typeof EntriesAndConnectionsDomainSchema>;
 
 /** Domain 2: `roles-and-preferences.json` */
+export const DEFAULT_PURE_LABOR_MODEL_ORDER = [
+  { modelId: "gpt-6.1-sol", effort: "xhigh" },
+  { modelId: "gpt-6-astra", effort: "xhigh" },
+] as const;
+export const FIXED_OWN_SUBSCRIPTION_FALLBACKS = [
+  { label: "Gemini 4 Neon", entryId: "agy", modelId: "gemini-4-neon-high", effort: "high", sourceLabel: "自有订阅" },
+  { label: "自有 Codex 订阅", entryId: "codex", effort: "xhigh", sourceLabel: "自有 Codex 订阅" },
+] as const;
+
+const laborModelId = z.string().trim().min(1).max(256);
+const laborEffort = z.string().trim().min(1).max(32);
+export const PureLaborFallbackTierSchema = z.object({
+  label: z.string().trim().min(1).max(128),
+  entryId: z.string().trim().min(1).max(128),
+  modelId: laborModelId.optional(),
+  effort: laborEffort.optional(),
+  sourceLabel: z.string().trim().min(1).max(128).optional(),
+});
+export const PureLaborDefaultsHotConfigSchema = z.object({
+  modelOrder: z.array(z.object({ modelId: laborModelId, effort: laborEffort.optional() })).max(64).optional(),
+  primaryModelId: laborModelId.optional(),
+  primaryEffort: laborEffort.optional(),
+  ownSubscriptionFallbacks: z.array(PureLaborFallbackTierSchema).max(64).optional(),
+});
+
 export const RolesAndPreferencesDomainSchema = z.object({
   primaryWriterMachineId: z.string().trim().min(1).max(128).optional(),
   defaultEntryId: z.string().trim().min(1).max(128).optional(),
@@ -120,6 +145,7 @@ export const RolesAndPreferencesDomainSchema = z.object({
   defaultScheduleEntryId: z.string().trim().min(1).max(128).nullable().optional(),
   defaultScheduleModelId: z.string().trim().min(1).max(200).nullable().optional(),
   defaultPermissionMode: PermissionMode.optional(),
+  pureLaborDefaults: PureLaborDefaultsHotConfigSchema.optional(),
   projectDefaultAgents: z.record(z.string(), z.string().trim().min(1).max(128)).optional(),
   roles: z
     .record(
@@ -171,7 +197,32 @@ export const PermissionGroupSchema = z.object({
 });
 export type PermissionGroup = z.infer<typeof PermissionGroupSchema>;
 
+export const DEFAULT_KNOWN_METERED_HOSTS: readonly string[] = [
+  "openrouter.ai", "api.openai.com", "openai.com", "api.anthropic.com", "anthropic.com",
+  "api.deepseek.com", "deepseek.com", "generativelanguage.googleapis.com", "api.x.ai",
+  "api.groq.com", "api.together.xyz", "api.fireworks.ai", "api.mistral.ai", "api.cohere.com",
+  "api.perplexity.ai", "api.siliconflow.cn", "dashscope.aliyuncs.com", "ark.cn-beijing.volces.com",
+  "api.moonshot.cn", "api.minimax.chat", "open.bigmodel.cn", "api.stepfun.com", "api.aimlapi.com",
+];
+
+export const DEFAULT_FAKE_FREE_PATTERNS = ["\\bsuper[-_ ]?balance\\b"] as const;
+const hostList = z.array(z.string().trim().min(1).max(256)).max(256);
+const fakeFreePattern = z.string().trim().min(1).max(256).refine(pattern => {
+  try { new RegExp(pattern, "i"); return true; } catch { return false; }
+}, "无效的假免费识别正则");
+export const BillingPolicyHotConfigSchema = z.object({
+  allowUnpricedPureLaborAuto: z.boolean().default(true),
+  knownMeteredHosts: hostList.optional(),
+  extraMeteredHosts: hostList.default([]),
+  trustedFreeWelfareHosts: hostList.default([]),
+  blockedWelfareHosts: hostList.default([]),
+  fakeFreePatterns: z.array(fakeFreePattern).max(64).optional(),
+});
+export type BillingPolicyHotConfigInput = z.input<typeof BillingPolicyHotConfigSchema>;
+export type ResolvedBillingPolicyHotConfig = Required<z.output<typeof BillingPolicyHotConfigSchema>>;
+
 export const PermissionsDomainSchema = z.object({
+  billingPolicy: BillingPolicyHotConfigSchema.optional(),
   /** Service-level `allowWrite` toggles (shared SSOT, e.g. `{ notion: true, github: false }`) */
   allowWrite: z.record(z.string(), z.boolean()).default({}),
   /**
@@ -264,6 +315,8 @@ export const KnowledgeRecallHotConfigSchema = z.object({
 export type KnowledgeRecallHotConfig = z.infer<typeof KnowledgeRecallHotConfigSchema>;
 
 export const CliAdaptersHotConfigSchema = z.object({
+  verifyRequiredModels: z.record(z.string(), z.array(z.string().trim().min(1).max(128)).max(16)).optional(),
+  verifySampleModels: z.record(z.string(), z.array(z.string().trim().min(1).max(128)).max(16)).optional(),
   enabledProviders: z.array(z.string().trim().min(1).max(64)).max(32).default(["factory"]),
   primaryWriterMachineId: z.string().trim().min(1).max(128).optional(),
   adaptersDir: z.string().trim().min(1).max(512).optional(),
@@ -450,6 +503,38 @@ export const UnifiedConfigQuerySchema = z.object({
   machineId: z.string().trim().min(1).max(128).optional(),
 });
 export type UnifiedConfigQuery = z.infer<typeof UnifiedConfigQuerySchema>;
+
+export function resolveProjectAssistantRoleConfig(domain?: RolesAndPreferencesDomain): { entryId: string; modelId: string } {
+  const role = domain?.roles?.["project-assistant"];
+  return { entryId: role?.entryId ?? "agy", modelId: role?.modelId ?? "gemini-4-neon-high" };
+}
+
+export function resolvePureLaborDefaultsHotConfig(domain?: RolesAndPreferencesDomain) {
+  const config = domain?.pureLaborDefaults;
+  const modelOrder = config?.modelOrder?.length ? config.modelOrder : DEFAULT_PURE_LABOR_MODEL_ORDER;
+  const primaryModel = {
+    modelId: config?.primaryModelId ?? modelOrder[0].modelId,
+    effort: config?.primaryEffort ?? modelOrder[0].effort ?? DEFAULT_PURE_LABOR_MODEL_ORDER[0].effort,
+  };
+  const ownSubscriptionFallbacks: z.infer<typeof PureLaborFallbackTierSchema>[] =
+    (config?.ownSubscriptionFallbacks ?? FIXED_OWN_SUBSCRIPTION_FALLBACKS).map(tier => ({ ...tier }));
+  return { modelOrder: modelOrder.map(entry => ({ ...entry })), primaryModel, ownSubscriptionFallbacks };
+}
+export type ResolvedPureLaborDefaultsHotConfig = ReturnType<typeof resolvePureLaborDefaultsHotConfig>;
+
+export const normalizeBillingHost = (host: string) => host.toLowerCase().replace(/^[.\s]+|[.\s]+$/g, "");
+export function resolveBillingPolicyHotConfig(domain?: PermissionsDomain): ResolvedBillingPolicyHotConfig {
+  const config = domain?.billingPolicy;
+  const hosts = (items: readonly string[] = []) => [...new Set(items.map(normalizeBillingHost).filter(Boolean))];
+  return {
+    allowUnpricedPureLaborAuto: config?.allowUnpricedPureLaborAuto ?? true,
+    knownMeteredHosts: hosts(config?.knownMeteredHosts?.length ? config.knownMeteredHosts : DEFAULT_KNOWN_METERED_HOSTS),
+    extraMeteredHosts: hosts(config?.extraMeteredHosts),
+    trustedFreeWelfareHosts: hosts(config?.trustedFreeWelfareHosts),
+    blockedWelfareHosts: hosts(config?.blockedWelfareHosts),
+    fakeFreePatterns: [...(config?.fakeFreePatterns ?? DEFAULT_FAKE_FREE_PATTERNS)],
+  };
+}
 
 export function resolvePromptsHotConfig(domain?: RuntimeAndAutomationDomain): PromptsHotConfig {
   return PromptsHotConfigSchema.parse(domain?.prompts ?? {});

@@ -301,9 +301,6 @@ export function UnifiedInboxPane(props: UnifiedInboxPaneProps & { header?: React
     }
   }, []);
   const safeClient = useCallback(() => safeClientFor(nodeId), [safeClientFor, nodeId]);
-  const pinnedEvolutionBriefId = props.initialSelectedId?.startsWith("evolution-brief:")
-    ? props.initialSelectedId.slice("evolution-brief:".length)
-    : undefined;
   const evolutionAlertsRead = wb.useNodeRead(
     !readKey || !props.initialAlertKey || props.evolutionAlerts !== undefined ? "" : readKey + ":inbox-evolution-alerts",
     readVersion,
@@ -338,10 +335,9 @@ export function UnifiedInboxPane(props: UnifiedInboxPaneProps & { header?: React
         primaryNodeId: nodeId,
         nodes,
         slicesByNode,
-        pinnedEvolutionBriefId,
         now,
       }),
-    [nodeId, nodes, slicesByNode, pinnedEvolutionBriefId, now],
+    [nodeId, nodes, slicesByNode, now],
   );
   const projection = useMemo(() => {
     const combined = rawProjection.items.filter((item) => {
@@ -531,10 +527,6 @@ export function UnifiedInboxPane(props: UnifiedInboxPaneProps & { header?: React
       if (payload.kind === "notification" && !item.unifiedAlert) {
         await wb.resolveNotification(item.nodeId, payload.notification.notificationId);
         return buildNotificationUndoOp(item);
-      }
-      if (payload.kind === "evolution_brief") {
-        await wb.governanceClient(item.nodeId).archiveEvolutionBrief(payload.brief.briefId);
-        return undefined;
       }
       const alertObj = payload.kind === "unified_alert" ? (payload.alert as UnifiedAlertLike | undefined) : item.unifiedAlert;
       const targetAlertId = alertObj?.id ?? item.alertId ?? item.id;
@@ -1129,7 +1121,6 @@ export function TodoInboxView({
   now?: number;
 }) {
   const storeNodes = wb.useWorkbench((s) => s.nodes);
-  const initialSelectedId = inboxTarget?.itemId ?? (inboxTarget?.briefId ? `evolution-brief:${inboxTarget.briefId}` : undefined);
   return (
     <div data-testid="todo-inbox-view" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <UnifiedInboxPane
@@ -1140,7 +1131,7 @@ export function TodoInboxView({
         slicesByNode={slicesByNode}
         monitoring={monitoring}
         now={now}
-        initialSelectedId={initialSelectedId}
+        initialSelectedId={inboxTarget?.itemId}
         initialAlertKey={inboxTarget?.alertKey}
         selectionSeq={(inboxFocusSeq ?? 0) + (inboxTarget?.seq ?? 0)}
         onOpenThread={openThread}

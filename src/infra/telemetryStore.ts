@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { DEFAULT_TELEMETRY_CONFIG, TelemetryConfigSchema,
-  type TelemetryConfig } from "../shared/uxSensorSchema";
+  type TelemetryConfig } from "../shared/telemetrySchema";
 
 export function createTelemetryStore({ dataDir }: { dataDir: string }) {
   const configFile = join(dataDir, "telemetry-config.json");

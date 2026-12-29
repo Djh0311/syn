@@ -14,27 +14,13 @@ import {
   PURE_LABOR_POOL_PROVIDER_ID,
 } from "../shared/contracts/apiKeyProviders";
 import {
-  buildProviderRequestHeaders,
-  CODEX_CLI_RS_ORIGINATOR,
-  CODEX_CLI_RS_USER_AGENT,
-  dedupeModels,
-  httpErr,
-  maskKeyHint,
-  mergeFetchedApiKeyModels,
-  normalizeAndValidateProviderBaseUrl,
-  parseUpstreamModelsPayload,
+  buildProviderRequestHeaders, httpErr, mergeFetchedApiKeyModels, normalizeAndValidateProviderBaseUrl,
+  parseUpstreamModelsPayload as parseCatalog,
 } from "./apiKeyProviderProxyHelpers";
 export {
-  buildProviderRequestHeaders,
-  CODEX_CLI_RS_ORIGINATOR,
-  CODEX_CLI_RS_USER_AGENT,
-  dedupeModels,
-  httpErr,
-  maskKeyHint,
-  mergeFetchedApiKeyModels,
-  normalizeAndValidateProviderBaseUrl,
-  parseUpstreamModelsPayload,
-};
+  buildProviderRequestHeaders, CODEX_CLI_RS_ORIGINATOR, CODEX_CLI_RS_USER_AGENT, dedupeModels,
+  httpErr, maskKeyHint, mergeFetchedApiKeyModels, normalizeAndValidateProviderBaseUrl,
+} from "./apiKeyProviderProxyHelpers";
 import type { LennyProtocolKind } from "../shared/contracts/lenny";
 import {
   buildErrorEnvelope,
@@ -46,7 +32,7 @@ import { maskAccountSecrets } from "./accountVault";
 import { apiKeyUsageCorrelation, apiKeyUsageReceipt, collectHeaderCredentialSecrets, maskProviderText, startApiKeyUsageAttempt } from "./apiKeyUsageAttempts";
 export { maskProviderText };
 import {
-  assertCandidatePaidAllowed,
+  assertCandidatePaidAllowed, isBlockedWelfareHost, readGatewayBillingPolicy,
   parseManualApiKeySelectionHeader,
   type CandidateBillingPolicyResult,
   type ManualSelectedApiKeyTarget,
@@ -79,6 +65,32 @@ import {
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 const DEFAULT_TEST_TIMEOUT_MS = 10_000;
 const DEFAULT_CHAT_TIMEOUT_MS = 300_000;
+
+// The legacy parser infers free from two zeros even if the upstream explicitly denies it.
+export function parseUpstreamModelsPayload(payload: unknown, providerDisplayName?: string): ApiKeyProviderModel[] {
+  const models = parseCatalog(payload, providerDisplayName);
+  const rows = Array.isArray(payload) ? payload : isRow(payload)
+    ? (Array.isArray(payload.data) ? payload.data : payload.models) : undefined;
+  if (!Array.isArray(rows)) return models;
+  const metered = new Set<string>();
+  for (const row of rows) {
+    if (!isRow(row) || !isRow(row.pricing) || row.pricing.isFree !== false) continue;
+    const id = [row.id, row.model, row.name].find(value => typeof value === "string" && value.trim());
+    if (typeof id === "string") metered.add(id.trim());
+  }
+  for (const model of models) {
+    if (metered.has(model.id)) model.pricing = { ...model.pricing, isFree: false };
+  }
+  return models;
+}
+
+function checkedCatalogUrl(dataDir: string, raw: string) {
+  const baseUrl = normalizeAndValidateProviderBaseUrl(raw);
+  if (isBlockedWelfareHost(new URL(baseUrl).hostname, readGatewayBillingPolicy(dataDir))) {
+    throw httpErr("目标主机已被 blockedWelfareHosts 禁止访问", 403, "blocked_host");
+  }
+  return baseUrl;
+}
 
 export interface ApiKeyProviderStoreOps {
   getProvider: (dataDir: string, providerId: string) => ApiKeyProviderPublic | undefined;
@@ -120,7 +132,7 @@ export async function fetchApiKeyProviderModelsWithStore(
   const normId = providerId.trim().toLowerCase();
   const provider = store.getProvider(dataDir, normId);
   if (!provider) throw httpErr(`未找到 API Key 渠道: ${normId}`, 404, "provider_not_found");
-  const baseUrl = normalizeAndValidateProviderBaseUrl(provider.baseUrl);
+  const baseUrl = checkedCatalogUrl(dataDir, provider.baseUrl);
   const apiKey = store.getSecret(dataDir, normId);
   const fetchFn = opts?.fetchImpl ?? fetch;
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
@@ -176,7 +188,7 @@ export async function testApiKeyProviderConnectionWithStore(
   const normId = providerId.trim().toLowerCase();
   const provider = store.getProvider(dataDir, normId);
   if (!provider) throw httpErr(`未找到 API Key 渠道: ${normId}`, 404, "provider_not_found");
-  const baseUrl = normalizeAndValidateProviderBaseUrl(provider.baseUrl);
+  const baseUrl = checkedCatalogUrl(dataDir, provider.baseUrl);
   const apiKey = store.getSecret(dataDir, normId);
   const fetchFn = opts?.fetchImpl ?? fetch;
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_TEST_TIMEOUT_MS;
@@ -437,6 +449,7 @@ export async function forwardApiKeyChatCompletionWithStore(
     dataDir,
     parsedModel,
     protocol,
+    explicitPaidConsent: params.explicitPaidConsent,
     providers: allProviders,
     secretEntriesByProvider,
     ...(groupPolicies ? { groupPolicies } : {}),
@@ -604,7 +617,7 @@ export async function forwardApiKeyChatCompletionWithStore(
           isAutoRouted: Boolean(
             plan.isVirtualPoolRequest || plan.isAutoCascade || candidate.isPoolFailover,
           ),
-        });
+        }, { billingPolicy: readGatewayBillingPolicy(dataDir) });
       } catch (paidErr) {
         const msg = paidErr instanceof Error ? paidErr.message : "未获显式付费许可，已拦截按量付费请求";
         paidBlockedError = { message: msg, candidate };

@@ -28,14 +28,13 @@ const SHARED_INBOX_SOURCE_KINDS = new Set<P.InboxSourceKind>([
   "overview_decision",
   "overview_acceptance",
   "morning_decision",
-  "evolution_brief",
   "distill_candidate",
   "whoami_proposal",
   "kb_sync",
 ]);
 
 const SHARED_INBOX_KEY_RE =
-  /^(?:renewal:|overview[-_](?:decision|acceptance):|morning[-_]decision:|evolution[-_]brief:|evolution:alert:|distill[-_]candidate:|whoami[-_]proposal:|kb_sync:|(?:ops:)?(?:backup:|restic)|missed:)/i;
+  /^(?:renewal:|overview[-_](?:decision|acceptance):|morning[-_]decision:|evolution:alert:|distill[-_]candidate:|whoami[-_]proposal:|kb_sync:|(?:ops:)?(?:backup:|restic)|missed:)/i;
 
 function resolveInboxItemSharedScope(item: P.InboxItem & { sharedScope?: boolean }): boolean {
   if (typeof item.sharedScope === "boolean") return item.sharedScope;

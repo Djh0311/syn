@@ -208,7 +208,7 @@ export async function buildOpeningToolCheatSheet(ctx: ToolCheatSheetContext): Pr
   ];
   if (hasBuiltinSyn) {
     lines.push(
-      "- **Syn 内置核心（`syn`）**：`kb_search`/`kb_read`（检索与读取知识库）；`record_project_fact`（本人明确确认项目进展时按同一 topicKey 更新状态，不代替授权）；`browser_inspect`/`browser_act`（内置多 Space 浏览器快照与操作；本机可用原版 ego-browser 时优先调原版，也可按需任选）；`spawn_subagent`/`wait_threads`（派工与等待；非敏感批量调查/施工/测试优先调 `spawn_subagent` 走纯苦力，主管在任务书中直给目标与红线，勿误拿原生 AGY 子代理当苦力烧自有额度）；`gateway_realtime_state`（账号池实时额度）；`list_capability_catalog`（检索能力目录）；`run_tool`（运行工具箱脚本）",
+      "- **Syn 内置核心（`syn`）**：`kb_search`/`kb_read`（检索与读取知识库）；`record_project_fact`（本人明确确认项目进展时按同一 topicKey 更新状态，不代替授权）；`browser_inspect`/`browser_act`（内置多 Space 浏览器快照与操作；本机可用原版 ego-browser 时优先调原版，也可按需任选）；`spawn_subagent`/`wait_threads`（派工与等待；非敏感批量调查/施工/测试优先调 `spawn_subagent` 走纯苦力，主管在任务书中直给目标与红线，勿误拿原生 AGY 子代理当苦力烧自有额度）；`gateway_realtime_state`（账号池实时额度）；`list_capability_catalog`（检索能力目录）；`run_tool`（运行工具箱脚本）；经 `invoke_capability` 按目录 id 调用「propose_ai_idea」（仅极高价值、有硬证据且直击主业痛点，严禁自嗨）与「kb_recall_cite」（任一项目定稿/成品真实采用主动召回的外部剪藏时回记一次引用，防 30 天误停推）",
     );
   }
   for (const meta of GROUP_META) {

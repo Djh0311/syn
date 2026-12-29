@@ -1,4 +1,4 @@
-import { getKbRecallStatus, OPENING_NOTE_MIN_SCORE, recordProactiveClipRecall } from "../memory/kbRecallPolicy";
+import { getKbRecallStatus, KB_RECALL_CITE_HINT, OPENING_NOTE_MIN_SCORE, recordProactiveClipRecall } from "../memory/kbRecallPolicy";
 import { reconcileInterruptedQueues } from "../agent/queueJournal";
 import { isReadOnlyToolKind } from "../agent/types";
 import { hasPureLaborWorkspace } from "../agent/pureLaborReviewStore";
@@ -322,7 +322,9 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
       const clips = hits.filter(h => h.untrustedReference).map(h => h.relPath);
       if (clips.length) recordProactiveClipRecall(dir, "opening", clips);
       return ["[相关知识库定位提示，仅作参考]", ...hits.map(h => h.untrustedReference
-        ? `- ${h.recallTier}\n${h.snippet}` : `- ${h.recallTier} | ${h.relPath} | ${h.title.slice(0, 80)} | ${h.snippet}`)].join("\n");
+        ? `- ${h.recallTier}\n${h.snippet}` : `- ${h.recallTier} | ${h.relPath} | ${h.title.slice(0, 80)} | ${h.snippet}`),
+        ...(clips.length ? [KB_RECALL_CITE_HINT] : []),
+      ].join("\n");
     },
     resolveOpeningDocs(thread) {
       const memory = deps.getMemory();

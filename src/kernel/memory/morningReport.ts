@@ -5,7 +5,7 @@ import { defaultDataDir } from "../config";
 import { httpError } from "../db";
 import { resolveUserEnvConfig } from "../userEnvConfig";
 import {
-  DEFAULT_DEFER_SNOOZE_MS, MORNING_DECISIONS_LEDGER_REL, type ProjectWorkspaceResolver,
+  DEFAULT_DEFER_SNOOZE_MS, MORNING_DECISIONS_DEFERRED_REL, MORNING_DECISIONS_LEDGER_REL, type ProjectWorkspaceResolver,
   buildDeferredLedgerEdit, buildDeferredLedgerRemovalEdit, buildLedgerEdit, buildOverviewClauseEdit,
   canonicalDecisionText, cleanDecisionClause, deferredNoteToRuntimeReceipt, detectArtifactMutation,
   executeRevokeDecision, findCompanionDecisionContext, findDecisionBulletIndex, guardDecisionFiles,
@@ -795,7 +795,7 @@ export class MorningService {
       ...(meta.targetApprovalId ? { sourceApprovalId: meta.targetApprovalId } : {}),
       decidedAt: meta.nowIso,
     };
-    if (meta.idempotentHit || meta.effectiveKind === "revoke" || meta.isDeferred) {
+    if (meta.idempotentHit || meta.effectiveKind === "revoke" || meta.isDeferred || meta.decisionId.startsWith("evo:")) {
       return { skipThreadDelivery: true, draftReceipt };
     }
     this.store.assertWritable(MORNING_DECISIONS_LEDGER_REL);
@@ -833,22 +833,32 @@ export class MorningService {
     const reopened = Boolean(meta.idempotentHit) && !input.retryDeliveryOf &&
       isEvoDecisionStateOverride(this.store.snapshotDataDir, meta.decisionId, oneLineDecisionText(input.decision));
     if (meta.idempotentHit && !reopened) return meta.idempotentHit;
-    if (meta.effectiveKind === "revoke") {
-      if (meta.decisionId.startsWith("evo:") && opts?.callerCanAuthorize === false) throw httpError(403, "仅本人可撤回自进化裁决");
-      const result = executeRevokeDecision(this.store, meta, input);
-      if (!result.alreadyDecided && meta.decisionId.startsWith("evo:")) {
-        revertMorningDecisionOnEvolution(this.store.snapshotDataDir, meta.decisionId);
-      }
-      return result;
-    }
-
     const { decisionId, targetDecisionId, nowIso, day, allReceipts, matchedCompanion, effectiveKind, isAuthorizeOnce } = meta;
-    const receiptDecisionId =
-      meta.overviewScopeMode === "unknown"
-        ? hashContent(JSON.stringify([targetDecisionId, oneLineDecisionText(input.decision)]))
-        : targetDecisionId;
+    const isEvolution = decisionId.startsWith("evo:");
+    if (decisionId !== targetDecisionId && (isEvolution || targetDecisionId.startsWith("evo:"))) {
+      throw httpError(409, "请从原自进化卡片操作，不能跨条目改写回执");
+    }
+    if (effectiveKind === "revoke") {
+      if (!isEvolution) return executeRevokeDecision(this.store, meta, input);
+      if (opts?.callerCanAuthorize === false) throw httpError(403, "仅本人可撤回自进化裁决");
+      const prior = meta.existingDirect;
+      if (!prior) throw httpError(409, "未找到可撤回的决定回执");
+      if (prior.status === "revoked") return executeRevokeDecision(this.store, meta, input);
+      const { edit, receipt } = buildLedgerEdit(this.store, allReceipts, decisionId, {
+        ...prior, status: "revoked", resolution: undefined, followUp: undefined, revokedAt: nowIso,
+        decisionText: oneLineDecisionText(input.decision), reason: input.reason?.trim() || prior.reason,
+      }, nowIso);
+      guardDecisionFiles([edit]);
+      const { changeId, kbSync } = this.store.applyBatchChanges([edit], { by: "user", summary: `撤回自进化裁决 ${decisionId}` });
+      revertMorningDecisionOnEvolution(this.store.snapshotDataDir, decisionId);
+      return { decisionId, changeId, kbSync, writtenTo: edit.relPath, decisionReceipt: { ...receipt, changeId } };
+    }
+    const receiptDecisionId = !isEvolution && meta.overviewScopeMode === "unknown"
+      ? hashContent(JSON.stringify([targetDecisionId, oneLineDecisionText(input.decision)]))
+      : targetDecisionId;
     const files: Array<{ relPath: string; content: string; expectedFileHash?: string }> = [];
-    const { rows, text: overviewText } = this.overview();
+    const useOverview = !isEvolution || input.source === "overview_md" || input.source === "overview" || input.expectedFileHash !== undefined;
+    const { rows, text: overviewText } = useOverview ? this.overview() : { rows: [], text: "" };
     if (input.expectedFileHash !== undefined && hashContent(overviewText) !== input.expectedFileHash) {
       throw httpError(409, "待定项已变更或无法唯一定位");
     }
@@ -877,9 +887,9 @@ export class MorningService {
     const scopePart = scopeNoteEff?.trim() ? `（范围：${oneLineDecisionText(scopeNoteEff)}）` : "";
 
     if (meta.isDeferred) {
-      const prevRecent = this.store.readOptional("最近动态.md");
+      const prevRecent = isEvolution ? null : this.store.readOptional("最近动态.md");
       const deferBullet = `- ${itemTitle}：暂缓/最新进展 ${verbatim}（项目：${oneLineDecisionText(resolvedProjectName)}）${reasonPart}${scopePart} [decisionId:${targetDecisionId}]`;
-      files.push({
+      if (!isEvolution) files.push({
         relPath: "最近动态.md",
         content: upsertRecentDecision(prevRecent, deferBullet, day, { decisionId: targetDecisionId, title: itemTitle }),
         ...(prevRecent !== null ? { expectedFileHash: hashContent(prevRecent) } : {}),
@@ -905,7 +915,7 @@ export class MorningService {
         ...(meta.targetApprovalId ? { sourceApprovalId: meta.targetApprovalId } : {}),
         ...(overviewMatch ? { sourceOverviewHash: overviewMatch.item.decisionId } : {}),
         ...(sourceTextSnapshot ? { sourceText: sourceTextSnapshot } : {}),
-        writtenTo: "最近动态.md",
+        writtenTo: isEvolution ? MORNING_DECISIONS_DEFERRED_REL : "最近动态.md",
       };
       files.push(buildDeferredLedgerEdit(this.store, targetDecisionId, deferredNote, nowIso));
       guardDecisionFiles(files);
@@ -915,14 +925,14 @@ export class MorningService {
       });
       return {
         decisionId: targetDecisionId,
-        writtenTo: "最近动态.md",
+        writtenTo: deferredNote.writtenTo,
         ...(change.kbSync ? { kbSync: change.kbSync } : {}),
         changeId: change.changeId,
         decisionReceipt: { ...deferredNoteToRuntimeReceipt(deferredNote), changeId: change.changeId },
       };
     }
 
-    if (overviewMatch) {
+    if (!isEvolution && overviewMatch) {
       const ovEdit = buildOverviewClauseEdit(overviewText, overviewMatch, meta);
       if (ovEdit) files.push(ovEdit);
     }
@@ -930,7 +940,7 @@ export class MorningService {
     let fallbackReason: string | undefined;
     let resolvedCardPath: string | null = null;
 
-    if (!isAuthorizeOnce) {
+    if (!isEvolution && !isAuthorizeOnce) {
       const cardPaths = docs(this.store, (p) => category(p) === "key_decision").map((d) => d.relPath);
       const locator = matchedCompanion?.locator;
       const resolvedCwd = locator && this.resolveWorkspaceDir
@@ -1059,9 +1069,7 @@ export class MorningService {
       }
     }
 
-    const isArtifactVerdictStatus =
-      effectiveKind === "accept_artifact" ||
-      effectiveKind === "reject_artifact" ||
+    const isArtifactVerdictStatus = effectiveKind === "accept_artifact" || effectiveKind === "reject_artifact" ||
       (effectiveKind === "amend" && Boolean(meta.isAcceptArtifact));
     const isArtifactRejectedStatus =
       effectiveKind === "reject_artifact" ||
@@ -1084,17 +1092,12 @@ export class MorningService {
         ? { attempted: false, delivered: false, skippedReason: "no_thread" as const }
         : undefined);
     const prevReceipt = meta.isNewInstance ? undefined : meta.existingDirect;
-    const effectiveOverviewId =
-      meta.overviewDecisionId ??
-      prevReceipt?.overviewDecisionId ??
+    const effectiveOverviewId = meta.overviewDecisionId ?? prevReceipt?.overviewDecisionId ??
       (meta.overviewScopeMode === "unknown" ? targetDecisionId : undefined);
     const effectiveSubQId = meta.subQuestionId ?? prevReceipt?.subQuestionId;
-    const effectiveSubQClause =
-      meta.subQuestionClause ??
-      prevReceipt?.subQuestionClause ??
+    const effectiveSubQClause = meta.subQuestionClause ?? prevReceipt?.subQuestionClause ??
       (meta.overviewScopeMode === "unknown" ? verbatim : undefined);
-    const effectiveCoveredIds =
-      meta.coveredSubQuestionIds?.length ? meta.coveredSubQuestionIds : prevReceipt?.coveredSubQuestionIds;
+    const effectiveCoveredIds = meta.coveredSubQuestionIds?.length ? meta.coveredSubQuestionIds : prevReceipt?.coveredSubQuestionIds;
 
     const persistedResolution = meta.effectiveResolution === "deferred" ? undefined : meta.effectiveResolution;
     const sourceTextSnapshot = oneLineDecisionText(
@@ -1153,18 +1156,8 @@ export class MorningService {
       ...(resolvedThreadDelivery ? { threadDelivery: resolvedThreadDelivery } : {}),
     };
 
-    const removeDeferredIds = [decisionId, targetDecisionId, ...(meta.overviewDecisionId && !meta.subQuestionClause ? [meta.overviewDecisionId] : [])];
-    const ledgerWrite = buildLedgerEdit(this.store, allReceipts, receiptDecisionId, nextReceipt, nowIso, removeDeferredIds, {
-      isAmend: effectiveKind === "amend" || reopened, isNewInstance: Boolean(meta.isNewInstance),
-    });
-    files.push(ledgerWrite.edit);
-    const deferredRemoval = buildDeferredLedgerRemovalEdit(this.store, removeDeferredIds, nowIso);
-    if (deferredRemoval) files.push(deferredRemoval);
-    guardDecisionFiles(files);
-    const persist = () => this.store.applyBatchChanges(files, {
-      by: "user", summary: `晨间拍板 ${itemTitle} → ${nextReceipt.decisionText}`,
-    });
-    const change = applyMorningDecisionToEvolution({
+    const removeDeferredIds = isEvolution ? [decisionId] : [decisionId, targetDecisionId, ...(meta.overviewDecisionId && !meta.subQuestionClause ? [meta.overviewDecisionId] : [])];
+    return applyMorningDecisionToEvolution({
       dir: this.store.snapshotDataDir, decisionId, receiptDecisionId, decisionText: nextReceipt.decisionText,
       itemTitle, verbatim, nowIso, resolution: meta.effectiveResolution ?? input.resolution,
       isRework: initIntent === "rework" || effectiveKind === "reject_artifact" || meta.effectiveResolution === "rejected" || input.resolution === "rejected",
@@ -1172,15 +1165,28 @@ export class MorningService {
       isAuthorizeOnce, effectiveResolution: meta.effectiveResolution, callerCanAuthorize: opts?.callerCanAuthorize,
       gavelApproved: opts?.gavelApproved,
       sourceThreadId: meta.sourceThreadId, sourceItemId: meta.sourceItemId, artifactVersion: meta.artifactVersion,
-      projectId: matchedCompanion?.locator.projectId, projectName: resolvedProjectName, persist,
+      projectId: matchedCompanion?.locator.projectId, projectName: isEvolution ? meta.projectName : resolvedProjectName,
+      persist: (evolutionApplied) => {
+        if (isEvolution) {
+          nextReceipt.intent = "record";
+          nextReceipt.followUp = { intent: "record", phase: "recorded", questions: [],
+            assessmentSummary: evolutionApplied?.receiptMessage ?? "自进化裁决已记入台账。" };
+        }
+        const { edit, receipt } = buildLedgerEdit(this.store, allReceipts, receiptDecisionId, nextReceipt, nowIso, removeDeferredIds, {
+          isAmend: effectiveKind === "amend" || reopened, isNewInstance: Boolean(meta.isNewInstance),
+        });
+        files.push(edit);
+        const removal = buildDeferredLedgerRemovalEdit(this.store, removeDeferredIds, nowIso);
+        if (removal) files.push(removal);
+        guardDecisionFiles(files);
+        const { changeId, kbSync } = this.store.applyBatchChanges(files, {
+          by: "user", summary: `晨间拍板 ${itemTitle} → ${nextReceipt.decisionText}`,
+        });
+        return {
+          decisionId: receiptDecisionId, writtenTo, changeId, ...(fallbackReason ? { fallbackReason } : {}), ...(kbSync ? { kbSync } : {}),
+          decisionReceipt: { ...receipt, changeId }, ...(evolutionApplied ? { evolutionApplied, followUp: receipt.followUp } : {}),
+        };
+      },
     });
-    return {
-      decisionId: receiptDecisionId,
-      writtenTo,
-      ...(fallbackReason ? { fallbackReason } : {}),
-      ...(change.kbSync ? { kbSync: change.kbSync } : {}),
-      changeId: change.changeId,
-      decisionReceipt: { ...ledgerWrite.receipt, changeId: change.changeId },
-    };
   }
 }

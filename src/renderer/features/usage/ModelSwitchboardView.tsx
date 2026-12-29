@@ -1,5 +1,6 @@
 import { modelNodeHint } from "./modelNodeHint";
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { resolveBillingPolicyHotConfig, PermissionsDomainSchema } from "../../../shared/contracts/unifiedConfig";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Check, ChevronRight, KeyRound, LayoutGrid, Plus, RefreshCw, RotateCcw, ShieldAlert, SlidersHorizontal, Sparkles, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import { sortModelsForDisplay, vendorDisplayRank } from "../../../shared/modelSorting";
@@ -50,6 +51,15 @@ function NodeSwitchboard({
   const [confirmUi, askConfirm] = useConfirm();
 
   const scope = JSON.stringify([search, sourceFilter, statusFilter, activeVendor]);
+  const settings = api.useWorkbench(state => state.nodes[nodeId]?.snapshot?.settings);
+  const config = api.useNodeRead(nodeId + ":model-billing", refreshKey, useCallback(
+    () => api.governanceClient(nodeId).getUnifiedConfig({ includeRevisions: false, includeGlobalRules: false }),
+    [nodeId, settings],
+  ));
+  const billingPolicy = useMemo(() => {
+    const domains = config?.data?.domains as Record<string, unknown> | undefined;
+    return resolveBillingPolicyHotConfig(PermissionsDomainSchema.safeParse(domains?.permissions).data);
+  }, [config?.data]);
   const management = useModelManagement(nodeId, refreshKey, scope, true);
   const { machine, online, snapshotEntries, routingData, enabledProviders, entryOverrides,
     mutating, syncingCatalog, providersLoading, handleSyncCatalog, addModel, save, blocked } = management;
@@ -70,7 +80,7 @@ function NodeSwitchboard({
       !enabled && /(?:^|\/)custom:magpie(?:\/|:|$)/i.test(id);
     return [
       ...aggregateModelRows(routingData),
-      ...enabledProviders.flatMap(apiModelRows),
+      ...enabledProviders.flatMap(provider => apiModelRows(provider, billingPolicy)),
       ...directEntryModels,
     ].flatMap((row) => {
       if (!row.parts.some((p) => isDirtyMagpiePart(p.id, p.enabled))) return [row];
@@ -79,7 +89,7 @@ function NodeSwitchboard({
         ? [{ ...row, parts: keptParts, enabled: keptParts.some((p) => p.enabled) }]
         : [];
     });
-  }, [routingData, enabledProviders, directEntryModels]);
+  }, [routingData, enabledProviders, directEntryModels, billingPolicy]);
   const providerById = useMemo(
     () => new Map(enabledProviders.map((p) => [p.providerId, p])),
     [enabledProviders],

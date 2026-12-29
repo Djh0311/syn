@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { createDefaultUnifiedConfigDomains, resolveBillingPolicyHotConfig } from "../src/shared/contracts/unifiedConfig";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -84,9 +85,11 @@ describe("Batch 1 Realignment Core Regressions", () => {
     for (const [input, expected] of [
       [{ provider: orFree, upstreamModelId: "meta/llama:free", apiKey: "sk-1", keyId: "key-1", manualSelectedTarget: { providerId: "openrouter", upstreamModelId: "meta/llama:free", keyId: "key-1" } }, { allowed: true, executionMode: "manual_selected", billingMode: "free", requiresPaidConsent: false }],
       [{ provider: metered, upstreamModelId: "anthropic/claude-sonnet-4", apiKey: "sk-1", keyId: "key-1", manualSelectedTarget: { providerId: "or-paid", upstreamModelId: "anthropic/claude-sonnet-4", keyId: "key-1" } }, { allowed: true, executionMode: "manual_selected", billingMode: "metered", requiresPaidConsent: false }],
-      [{ provider: unknownPl, upstreamModelId: "m:free", apiKey: "sk-1", keyId: "key-1", manualSelectedTarget: { providerId: "mystery-labor", upstreamModelId: "m:free", keyId: "key-1" } }, { allowed: true, executionMode: "manual_selected", billingMode: "unknown", requiresPaidConsent: false }],
+      // [未标价纯苦力按未知计费 → 默认免费放行 → V1 未命中商业、黑名单或假免费规则]
+      [{ provider: unknownPl, upstreamModelId: "m:free", apiKey: "sk-1", keyId: "key-1", manualSelectedTarget: { providerId: "mystery-labor", upstreamModelId: "m:free", keyId: "key-1" } }, { allowed: true, executionMode: "manual_selected", billingMode: "free", requiresPaidConsent: false }],
       [{ provider: metered, upstreamModelId: "anthropic/claude-sonnet-4", apiKey: "sk-1", keyId: "key-1", manualSelectedTarget: { providerId: "or-paid", upstreamModelId: "anthropic/claude-sonnet-4", keyId: "key-1" }, isFallbackCandidate: true }, { allowed: false, executionMode: "auto_routed", requiresPaidConsent: true }],
-      [{ provider: unknownPl, upstreamModelId: "m:free", apiKey: "sk-1" }, { billingMode: "unknown", allowed: false }],
+      // [未标价纯苦力按未知计费 → 默认免费放行 → V1 未命中商业、黑名单或假免费规则]
+      [{ provider: unknownPl, upstreamModelId: "m:free", apiKey: "sk-1" }, { billingMode: "free", allowed: true }],
       [{ provider: orFree, upstreamModelId: "meta/llama:free", apiKey: "sk-1" }, { billingMode: "free", allowed: true }],
       [{ provider: { ...ollama, hasApiKey: true }, upstreamModelId: "qwen", apiKey: "sk-proxy", isAutoRouted: true }, { billingMode: "unknown", allowed: false }],
       [{ provider: { ...ollama, hasApiKey: false, defaultHeaders: { Authorization: "Bearer sk-hdr" } }, upstreamModelId: "qwen", apiKey: "", isAutoRouted: true }, { billingMode: "unknown", allowed: false }],
@@ -95,8 +98,23 @@ describe("Batch 1 Realignment Core Regressions", () => {
     ] as const) {
       expect(evaluateCandidateBillingPolicy(input as never)).toMatchObject(expected);
     }
-    expect(apiModelRows({ ...unknownPl, hasApiKey: true, enabled: true, createdAt: NOW, updatedAt: NOW } as ApiKeyProviderPublic)[0]?.isFree).toBe(false);
+    // [未标价纯苦力按未知计费 → 默认免费放行 → V1 未命中商业、黑名单或假免费规则]
+    expect(apiModelRows({ ...unknownPl, hasApiKey: true, enabled: true, createdAt: NOW, updatedAt: NOW } as ApiKeyProviderPublic)[0]?.isFree).toBe(true);
     expect(apiModelRows({ ...orFree, hasApiKey: true, enabled: true, createdAt: NOW, updatedAt: NOW } as ApiKeyProviderPublic)[0]?.isFree).toBe(true);
+
+    const host = "mystery.example.test";
+    for (const [provider, policy] of [
+      [unknownPl, { allowUnpricedPureLaborAuto: false }],
+      [{ ...unknownPl, group: "standard" }, {}],
+      [{ ...unknownPl, baseUrl: metered.baseUrl, models: metered.models }, {}],
+      [{ ...unknownPl, models: [{ id: "m:free", enabled: true, pricing: { prompt: "1" } }] }, {}],
+      [unknownPl, { blockedWelfareHosts: [host] }],
+      [ollama, { allowUnpricedPureLaborAuto: false }],
+      [{ ...ollama, defaultHeaders: { Authorization: "Bearer sk-hdr" } }, { allowUnpricedPureLaborAuto: false }],
+    ] as const) {
+      expect(evaluateCandidateBillingPolicy({ provider, upstreamModelId: provider.models[0].id, apiKey: "defaultHeaders" in provider ? "" : "sk-1", isAutoRouted: true } as never,
+        { billingPolicy: { ...resolveBillingPolicyHotConfig(), ...policy } as never }).allowed).toBe(false);
+    }
 
     const hdr = serializeManualApiKeySelectionHeader({ providerId: "mystery-labor", upstreamModelId: "m:free", keyId: "key-1" });
     expect([
@@ -123,28 +141,51 @@ describe("Batch 1 Realignment Core Regressions", () => {
     ]).toEqual([{ providerId: "mystery-labor", upstreamModelId: "m1", keyId: "key-1" }, { providerId: "ollama-keyless", upstreamModelId: "qwen", keyId: "keyless" }, undefined, undefined, undefined]);
 
     const okSandbox = async () => ({ ok: true, image: "img", summary: "ok" });
-    expect(await preflightPureLaborEligibility({ projectDir: repoDir, dataDir, checkSandbox: okSandbox, checkProviderPool: true })).toMatchObject({ ok: false, code: PURE_LABOR_ERROR_CODES.PROVIDER_UNAVAILABLE });
+    // [未标价纯苦力按未知计费 → 默认免费放行 → V1 未命中商业、黑名单或假免费规则]
+    expect(await preflightPureLaborEligibility({ projectDir: repoDir, dataDir, checkSandbox: okSandbox, checkProviderPool: true })).toMatchObject({ ok: true });
     expect(await preflightPureLaborEligibility({ projectDir: repoDir, dataDir, checkSandbox: okSandbox, checkProviderPool: true, targetProviderId: "mystery-labor", targetModelId: "m1", isManualTarget: true })).toMatchObject({ ok: true });
 
     const verifyFetch = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "OK verified." } }] }), { status: 200, headers: { "content-type": "application/json" } }));
     const verifyBody = { modelId: "m1", customProbes: [{ id: "p1", title: "Ping", category: "custom", description: "d", prompt: "OK", maxOutputTokens: 128 }], probeIds: ["p1"] };
     const nonDeskIo = makeFakeReqRes({ "content-length": "10", "x-syn-desktop-ui": "1", "x-syn-internal-capability": "1" });
-    await expect(handleApiKeyProviderAdminRoute({ req: nonDeskIo.req, res: nonDeskIo.res, path: "/api/api-key-providers/mystery-labor/verify", dataDir, readBody: async () => verifyBody, sendJson: nonDeskIo.sendJson, fetchImpl: verifyFetch as unknown as typeof fetch })).rejects.toMatchObject({ statusCode: 403, code: API_KEY_PAID_CONSENT_REQUIRED });
+    // [未标价纯苦力按未知计费 → 默认免费放行 → V1 未命中商业、黑名单或假免费规则]
+    await handleApiKeyProviderAdminRoute({ req: nonDeskIo.req, res: nonDeskIo.res, path: "/api/api-key-providers/mystery-labor/verify", dataDir, readBody: async () => verifyBody, sendJson: nonDeskIo.sendJson, fetchImpl: verifyFetch as unknown as typeof fetch });
+    expect([nonDeskIo.getStatus(), verifyFetch.mock.calls.length]).toEqual([200, 1]);
     const deskIo = makeFakeReqRes({ "content-length": "10", "x-syn-desktop-ui": "1" });
     await handleApiKeyProviderAdminRoute({ req: deskIo.req, res: deskIo.res, path: "/api/api-key-providers/mystery-labor/verify", dataDir, readBody: async () => verifyBody, sendJson: deskIo.sendJson, fetchImpl: verifyFetch as unknown as typeof fetch });
-    expect([deskIo.getStatus(), verifyFetch.mock.calls.length]).toEqual([200, 1]);
+    expect([deskIo.getStatus(), verifyFetch.mock.calls.length]).toEqual([200, 2]);
 
-    const forwardFetch = vi.fn(async () => new Response(JSON.stringify({ error: { message: "502" } }), { status: 502 }));
+    const forwardFetch = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "OK" } }] }), { status: 200 }));
     const runFwd = async (requestedModel: string, headers: Record<string, string>, callId: string) => {
       const io = makeFakeReqRes(headers);
       await forwardApiKeyChatCompletion({ dataDir, requestedModel, body: { model: requestedModel, stream: false, messages: [{ role: "user", content: "hi" }] }, req: io.req, res: io.res, sendJson: io.sendJson, callId, fetchImpl: forwardFetch as unknown as typeof fetch });
       return io.getStatus();
     };
     const manualHdr = serializeManualApiKeySelectionHeader({ providerId: "mystery-labor", upstreamModelId: "m1", keyId: "key-1" });
-    expect(await runFwd("apikey/mystery-labor/m1", {}, "c1")).toBe(403);
-    await runFwd("apikey/mystery-labor/m1", { "x-syn-desktop-ui": "1", "x-syn-manual-target": manualHdr }, "c2");
-    expect(await runFwd("apikey/pure-labor/auto", { "x-syn-pure-labor-only": "1", "x-syn-desktop-ui": "1", "x-syn-manual-target": manualHdr }, "c3")).toBe(403);
-    expect(forwardFetch).toHaveBeenCalledTimes(1); // fallback key-2 & virtual pool never spend
+    // [未标价纯苦力按未知计费 → 默认免费放行 → V1 未命中商业、黑名单或假免费规则]
+    expect(await runFwd("apikey/mystery-labor/m1", {}, "c1")).toBe(200);
+    expect(await runFwd("apikey/mystery-labor/m1", { "x-syn-desktop-ui": "1", "x-syn-manual-target": manualHdr }, "c2")).toBe(200);
+    // [未标价纯苦力按未知计费 → 默认免费放行 → V1 未命中商业、黑名单或假免费规则]
+    expect(await runFwd("apikey/pure-labor/auto", { "x-syn-pure-labor-only": "1", "x-syn-desktop-ui": "1", "x-syn-manual-target": manualHdr }, "c3")).toBe(200);
+    expect(forwardFetch).toHaveBeenCalledTimes(3); // Each accepted request hits exactly one key.
+
+    // [未标价默认拒绝 → 热关后复测原拒绝路径 → V1 不能冒用手选授权或换密钥付费]
+    commitUnifiedConfig(dataDir, { machineId: "wsl-1", primaryWriterMachineId: "wsl-1", primaryWriterOnline: true,
+      input: { baseRev: 0, summary: "关闭未标价纯苦力", domains: { permissions: {
+        ...createDefaultUnifiedConfigDomains().permissions, billingPolicy: { ...resolveBillingPolicyHotConfig(), allowUnpricedPureLaborAuto: false },
+      } } } });
+    expect(await preflightPureLaborEligibility({ projectDir: repoDir, dataDir, checkSandbox: okSandbox, checkProviderPool: true }))
+      .toMatchObject({ ok: false, code: PURE_LABOR_ERROR_CODES.PROVIDER_UNAVAILABLE });
+    await expect(handleApiKeyProviderAdminRoute({ req: nonDeskIo.req, res: nonDeskIo.res, path: "/api/api-key-providers/mystery-labor/verify",
+      dataDir, readBody: async () => verifyBody, sendJson: nonDeskIo.sendJson, fetchImpl: verifyFetch }))
+      .rejects.toMatchObject({ statusCode: 403, code: API_KEY_PAID_CONSENT_REQUIRED });
+    expect(verifyFetch).toHaveBeenCalledTimes(2);
+    forwardFetch.mockClear().mockImplementation(async () => Response.json({ error: { message: "502" } }, { status: 502 }));
+    expect(await runFwd("apikey/mystery-labor/m1", {}, "closed1")).toBe(403);
+    await runFwd("apikey/mystery-labor/m1", { "x-syn-desktop-ui": "1", "x-syn-manual-target": manualHdr }, "closed2");
+    // [虚拟池逐项拒绝 403 → 无可用候选 503 → V1 纯苦力耗尽不得转付费]
+    expect(await runFwd("apikey/pure-labor/auto", { "x-syn-pure-labor-only": "1", "x-syn-desktop-ui": "1", "x-syn-manual-target": manualHdr }, "closed3")).toBe(503);
+    expect(forwardFetch).toHaveBeenCalledTimes(1);
 
     await fetchApiKeyProviderModels(dataDir, "mystery-labor", { fetchImpl: (async () => new Response(JSON.stringify({ data: [{ id: "m1", pricing: { prompt: "0", completion: "0" } }] }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch });
     expect(await preflightPureLaborEligibility({ projectDir: repoDir, dataDir, checkSandbox: okSandbox, checkProviderPool: true })).toMatchObject({ ok: true });

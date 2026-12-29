@@ -1,3 +1,4 @@
+import path from "node:path";
 import fs from "node:fs";
 import {
   BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE,
@@ -14,8 +15,7 @@ import type { BotRecord, CreateBotRequest, ProjectRecord, ThreadRecord } from ".
 import type { IndexDb } from "../db";
 import type { EventBus } from "../eventBus";
 import {
-  PROJECT_ASSISTANT_ENTRY_ID,
-  PROJECT_ASSISTANT_MODEL_ID,
+  resolveProjectAssistantDefaults,
   invalidateProjectAssistantCache,
   isDedicatedProjectAssistantBot,
 } from "../memory/projectAssistantFleet";
@@ -71,6 +71,7 @@ export interface ReconcileOrphanedBotsLike {
 }
 
 export interface ReconcileOrphanedProjectAssistantOptions {
+  dataDir?: string;
   entryId?: string;
   modelId?: string | null;
   publish?: boolean;
@@ -403,9 +404,10 @@ function createRestoredProjectAssistant(
   preferredEntryId: string | undefined,
   preferredModelId: string | null | undefined,
   explicitEntryOverride: boolean,
+  defaults: ReturnType<typeof resolveProjectAssistantDefaults>,
 ): BotRecord {
-  const entryId = preferredEntryId ?? PROJECT_ASSISTANT_ENTRY_ID;
-  const modelId = preferredModelId !== undefined ? preferredModelId : PROJECT_ASSISTANT_MODEL_ID;
+  const entryId = preferredEntryId ?? defaults.entryId;
+  const modelId = preferredModelId !== undefined ? preferredModelId : defaults.modelId;
   if (bots.ensureProjectAssistant) {
     return bots.ensureProjectAssistant(project, { entryId, modelId });
   }
@@ -428,8 +430,8 @@ function createRestoredProjectAssistant(
     return createWith(entryId, modelId);
   } catch (error) {
     const status = (error as { status?: number })?.status;
-    if (!explicitEntryOverride && (status === 400 || status === 404) && entryId !== PROJECT_ASSISTANT_ENTRY_ID) {
-      return createWith(PROJECT_ASSISTANT_ENTRY_ID, PROJECT_ASSISTANT_MODEL_ID);
+    if (!explicitEntryOverride && (status === 400 || status === 404) && entryId !== defaults.entryId) {
+      return createWith(defaults.entryId, defaults.modelId);
     }
     throw error;
   }
@@ -454,9 +456,11 @@ export function reconcileOrphanedProjectAssistant(
   const emitBus = opts.bus ?? (bots as unknown as { bus?: Pick<EventBus, "emit"> })?.bus;
   const hydrateThread = opts.hydrateThread;
 
+  const file = db.sql?.location?.() ?? db.sql?.prepare("PRAGMA database_list").get()?.file;
+  const defaults = resolveProjectAssistantDefaults(opts.dataDir ?? (typeof file === "string" && file ? path.dirname(file) : undefined));
   const allBots = bots.list();
   const existingAssistant = allBots.find(
-    (b) => !b.archived && b.projectId === projectId && isDedicatedProjectAssistantBot(b, project),
+    (b) => !b.archived && b.projectId === projectId && isDedicatedProjectAssistantBot(b, project, defaults),
   );
   const otherLiveBotIds = new Set(
     allBots.filter((b) => !b.archived && b.botId !== existingAssistant?.botId).map((b) => b.botId),
@@ -572,6 +576,7 @@ export function reconcileOrphanedProjectAssistant(
       opts.entryId,
       opts.modelId,
       opts.entryId !== undefined,
+      defaults,
     );
     const refreshedBot = bots.get(createdBot.botId);
     if (publish && emitBus) {
@@ -606,6 +611,7 @@ export function reconcileOrphanedProjectAssistant(
       opts.entryId ?? latestThread.entryId,
       opts.modelId !== undefined ? opts.modelId : latestThread.modelId,
       opts.entryId !== undefined,
+      defaults,
     );
 
   let attachedLatest!: ThreadRecord;

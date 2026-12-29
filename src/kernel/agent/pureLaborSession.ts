@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import {
-  DEFAULT_PURE_LABOR_PRIMARY_MODEL,
   PURE_LABOR_AUTO_MODEL_ID,
   PURE_LABOR_POOL_PROVIDER_ID,
   parseApiKeyModelId,
@@ -16,7 +15,7 @@ import type { Rpc, RpcData } from "../acpRpc";
 import { httpError } from "../db";
 import { isPureLaborCatalogModel } from "../gateway/modelEnablementGuard";
 import { startLennySessionProxy, type ActiveTurnTrace, type LennySessionProxy } from "./lennySessionProxy";
-import { newIsolatedCodexSession, startIsolatedCodex } from "./pureLaborIsolation";
+import { newIsolatedCodexSession, resolvePureLaborContainerDefaults, startIsolatedCodex } from "./pureLaborIsolation";
 import { runPureLaborPreflightForProject } from "./pureLaborPreflight";
 import { reservePureLaborWorkspace } from "./pureLaborReviewStore";
 export { closeAndReviewPureLaborWorkspace, finishPureLaborReview, hasPureLaborWorkspace } from "./pureLaborReviewStore";
@@ -134,6 +133,7 @@ export class PureLaborSession {
     );
     try {
       if (this.closed || this.blocked()) throw httpError(403, "当前对话未授权苦力 Codex");
+      const primary = resolvePureLaborContainerDefaults(host.dir);
       this.worker = await startIsolatedCodex({
         workspaceDir: workspace.dir,
         containerName: workspace.containerName,
@@ -142,8 +142,8 @@ export class PureLaborSession {
         dataDir: host.dir,
         relayOrigin: this.relay.origin,
         token: this.token,
-        model: policy.cliModel === PURE_LABOR_AUTO_MODEL_ID ? DEFAULT_PURE_LABOR_PRIMARY_MODEL.modelId : policy.cliModel,
-        effort: policy.effort ?? "",
+        model: policy.cliModel === PURE_LABOR_AUTO_MODEL_ID ? primary.modelId : policy.cliModel,
+        effort: policy.effort ?? (policy.cliModel === PURE_LABOR_AUTO_MODEL_ID ? primary.effort : ""),
         readOnly,
         receive: message => {
           const update = message.params?.update?.sessionUpdate;

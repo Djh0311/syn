@@ -20,14 +20,14 @@ export interface UnifiedInboxItem extends InboxItem { nodeLabel?: string; unifie
 export interface NodeInboxSlice { inbox?: InboxResponse; sourceErrors?: Record<string, string>; offline?: boolean; readOnly?: boolean; }
 export interface MultiNodeUnifiedInboxInput {
   primaryNodeId?: string; nodes: NodeEntry[]; slicesByNode: Record<string, NodeInboxSlice>;
-  pinnedEvolutionBriefId?: string; now?: number;
+  now?: number;
 }
 
 const SEVERITY_RANK: Record<InboxSeverity, number> = { critical: 0, warn: 1, info: 2 };
 const SOURCE_KIND_LABELS: Record<InboxSourceKind, string> = {
   unified_alert: "告警", approval: "审批", gavel: "落槌", thread_error: "报错",
   notification: "通知", renewal: "续费", quota: "额度", kb_sync: "知识库",
-  whoami_proposal: "画像", distill_candidate: "沉淀", evolution_brief: "演进简报",
+  whoami_proposal: "画像", distill_candidate: "沉淀",
   overview_decision: "总览", overview_acceptance: "验收", morning_decision: "晨报",
   ops_alert: "运维", missed_job: "运维", failed_schedule: "定时", health_issue: "体检",
 };

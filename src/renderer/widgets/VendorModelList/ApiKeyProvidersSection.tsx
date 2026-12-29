@@ -26,6 +26,9 @@ import {
   type ApiKeyProviderTestResult,
   type ApiKeyProviderUpsertInput,
 } from "../../../shared/contracts/apiKeyProviders";
+import {
+  PermissionsDomainSchema, RolesAndPreferencesDomainSchema, resolveBillingPolicyHotConfig, resolvePureLaborDefaultsHotConfig,
+} from "../../../shared/contracts/unifiedConfig";
 import * as api from "../../store/workbenchStore";
 import { saveApiKeyProvider, saveProviderSettings } from "../../store/apiKeyProviderClient";
 import { AccountGridCard } from "../AccountCard/AccountGridCard";
@@ -138,6 +141,10 @@ function ProviderPanel({
   nodeSwitcher?: ReactNode;
   onProvidersChange?: (providers: ApiKeyProviderPublic[] | null) => void;
 }) {
+  const settings = api.useWorkbench(state => state.nodes[nodeId]?.snapshot?.settings);
+  const [billingPolicy, setBillingPolicy] = useState(() => resolveBillingPolicyHotConfig());
+  const [pureLaborDefaults, setPureLaborDefaults] = useState(() => resolvePureLaborDefaultsHotConfig());
+  const loadRequest = useRef(0);
   const [providers, setProviders] = useState<ApiKeyProviderPublic[]>([]);
   const [groupPolicies, setGroupPolicies] = useState<Record<string, ApiKeyGroupPolicy>>({});
   const providersRef = useRef<ApiKeyProviderPublic[]>([]);
@@ -177,9 +184,18 @@ function ProviderPanel({
     async (notifyParent = false) => {
       setLoading(true);
       setLoadError(null);
+      const request = ++loadRequest.current;
+      void Promise.resolve().then(() =>
+        api.governanceClient(nodeId).getUnifiedConfig({ includeRevisions: false, includeGlobalRules: false }),
+      ).catch(() => undefined).then(view => {
+        if (!mounted.current || request !== loadRequest.current) return;
+        const domains = view?.domains as Record<string, unknown> | undefined;
+        setBillingPolicy(resolveBillingPolicyHotConfig(PermissionsDomainSchema.safeParse(domains?.permissions).data));
+        setPureLaborDefaults(resolvePureLaborDefaultsHotConfig(RolesAndPreferencesDomainSchema.safeParse(domains?.["roles-and-preferences"]).data));
+      });
       try {
         const res = await api.invokeCapability(nodeId, "gateway_apikey_providers_list", {});
-        if (!mounted.current) return;
+        if (!mounted.current || request !== loadRequest.current) return;
         const rawRes = res as { unavailable?: boolean; result?: unknown } | undefined;
         const data = rawRes?.result as
           | (ApiKeyProviderListResponse & { unavailable?: boolean; error?: string })
@@ -198,16 +214,14 @@ function ProviderPanel({
           onProvidersChangeRef.current?.(null);
           return;
         }
-        if (data.groupPolicies && typeof data.groupPolicies === "object") {
-          setGroupPolicies(data.groupPolicies);
-        }
+        setGroupPolicies(data.groupPolicies ?? {});
         updateProviders(() => data.providers, notifyParent);
       } catch (err) {
-        if (!mounted.current) return;
+        if (!mounted.current || request !== loadRequest.current) return;
         setLoadError(api.errorLabel(err));
         onProvidersChangeRef.current?.(null);
       } finally {
-        if (mounted.current) setLoading(false);
+        if (mounted.current && request === loadRequest.current) setLoading(false);
       }
     },
     [nodeId, updateProviders],
@@ -219,7 +233,7 @@ function ProviderPanel({
     return () => {
       mounted.current = false;
     };
-  }, [loadProviders]);
+  }, [loadProviders, settings]);
 
   const visibleProviders = groupFilter
     ? providers.filter((p) => (p.group ?? "standard") === groupFilter)
@@ -590,6 +604,8 @@ function ProviderPanel({
             <PureLaborModelOrderBar
               nodeId={nodeId}
               providers={visibleProviders}
+              billingPolicy={billingPolicy}
+              pureLaborDefaults={pureLaborDefaults}
               policy={groupPolicies.pure_labor}
               disabled={loading || busyKey !== null}
               onPolicyUpdated={(nextPolicy) =>
@@ -920,6 +936,7 @@ function ProviderPanel({
             providerId={activeModelsProvider.providerId}
             providerDisplayName={activeModelsProvider.displayName}
             provider={activeModelsProvider}
+            billingPolicy={billingPolicy}
             models={activeModelsProvider.models}
             busy={loading || busyKey !== null}
             onToggleModel={(modelId, enabled) => void handleToggleModel(activeModelsProvider, modelId, enabled)}

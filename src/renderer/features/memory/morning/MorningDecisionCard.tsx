@@ -21,6 +21,7 @@ import {
 } from "../../../store/morningSessionStore";
 import * as wb from "../../../store/workbenchStore";
 import { Btn, Tag, cn } from "../../../ui";
+import { correctionSourceRef, OwnerCorrectionControl } from "../../../widgets/OwnerCorrectionControl";
 import { MorningCardDetails } from "./MorningCardDetails";
 import {
   COMPANION_DECISION_CATEGORY_LABELS,
@@ -1163,6 +1164,11 @@ export function MorningDecisionCard({
             就该项问 AI
           </Btn>
         )}
+      </div>
+      <div className="mt-2">
+        <OwnerCorrectionControl compact nodeId={reportNodeId} disabled={submitting}
+          sourceRef={correctionSourceRef(decision.decisionId, locator, receipt)}
+          onCorrected={() => { window.dispatchEvent(new Event("syn:morning-sync")); }} />
       </div>
     </article>
   );

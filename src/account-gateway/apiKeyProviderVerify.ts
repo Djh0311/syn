@@ -1,6 +1,7 @@
 import { readApiKeyProviderStoreSnapshot } from "../infra/gateway/credentialBundleOwner";
 import { isRow, type Row } from "../infra/gateway/storage";
 import {
+  API_KEY_PAID_CONSENT_REQUIRED,
   ApiKeyProviderVerifyInput,
   ApiKeyProviderVerifyResult,
   PURE_LABOR_POOL_PROVIDER_ID,
@@ -22,7 +23,7 @@ import {
   normalizeAndValidateProviderBaseUrl,
 } from "./apiKeyProviderProxy";
 import {
-  assertCandidatePaidAllowed,
+  assertCandidatePaidAllowed, readGatewayBillingPolicy,
   type ManualSelectedApiKeyTarget,
 } from "./paidBillingGate";
 import { registerAccountSecrets } from "./mcpVault";
@@ -266,7 +267,7 @@ export async function verifyApiKeyProviderModels(
           ...(chosenKeyId ? { keyId: chosenKeyId } : {}),
         }
       : undefined);
-  assertCandidatePaidAllowed({
+  const checkBilling = () => assertCandidatePaidAllowed({
     provider,
     upstreamModelId: modelId,
     apiKey: chosenSecret,
@@ -275,8 +276,9 @@ export async function verifyApiKeyProviderModels(
     ...(effectiveManualSelectedTarget ? { manualSelectedTarget: effectiveManualSelectedTarget } : {}),
     isFallbackCandidate: false,
     isAutoRouted: !effectiveManualSelectedTarget,
-  });
+  }, { billingPolicy: readGatewayBillingPolicy(dataDir) });
 
+  checkBilling();
   const mergedProbes = mergeModelBlindProbes(input.customProbes);
   const selectedProbes = input.probeIds?.length
     ? input.probeIds
@@ -297,6 +299,7 @@ export async function verifyApiKeyProviderModels(
   const evalResults: ModelBlindProbeEval[] = [];
 
   for (const probe of selectedProbes) {
+    if (evalResults.length) checkBilling();
     const probeStarted = Date.now();
     try {
       let res = await executeSingleBlindProbe({
@@ -313,6 +316,7 @@ export async function verifyApiKeyProviderModels(
         const alternate: "responses" | "chat_completions" =
           activeProtocol === "responses" ? "chat_completions" : "responses";
         allowProtocolFallback = false;
+        checkBilling();
         const altRes = await executeSingleBlindProbe({
           baseUrl,
           modelId,
@@ -357,6 +361,7 @@ export async function verifyApiKeyProviderModels(
         latencyMs,
       });
     } catch (err) {
+      if (isRow(err) && err.code === API_KEY_PAID_CONSENT_REQUIRED) throw err;
       const latencyMs = Math.max(0, Date.now() - probeStarted);
       const safeErr =
         maskProviderText(err instanceof Error ? err.message : String(err ?? "探针请求异常"), chosenSecret) ||

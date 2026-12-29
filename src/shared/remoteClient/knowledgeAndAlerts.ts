@@ -8,13 +8,8 @@ import {
   EvolutionAlertInputSchema,
   EvolutionAlertRecordSchema,
   EvolutionAlertsResponseSchema,
-  EvolutionBriefSchema,
-  EvolutionBriefsResponseSchema,
-  EvolutionDiscussRequestSchema,
-  EvolutionDiscussResponseSchema,
   type EvolutionAlertDiscussRequest,
   type EvolutionAlertInput,
-  type EvolutionDiscussRequest,
 } from "../evolutionProtocol";
 import * as M3 from "../protocol";
 import { CreateNotificationRequest, NotificationRecord } from "../protocol";
@@ -68,30 +63,6 @@ export class RemoteKernelKnowledgeClient extends RemoteKernelSessionClient {
     });
   }
 
-  listEvolutionBriefs(signal?: AbortSignal) {
-    return this.request("/api/evolution/briefs", EvolutionBriefsResponseSchema, { signal });
-  }
-
-  discussEvolutionBrief(briefId: string, body: EvolutionDiscussRequest = {}, signal?: AbortSignal) {
-    return this.request(
-      `/api/evolution/briefs/${encodeURIComponent(briefId)}/discuss`,
-      EvolutionDiscussResponseSchema,
-      {
-        method: "POST",
-        body: JSON.stringify(EvolutionDiscussRequestSchema.parse(body)),
-        signal,
-      },
-    );
-  }
-
-  archiveEvolutionBrief(briefId: string, signal?: AbortSignal) {
-    return this.request(
-      `/api/evolution/briefs/${encodeURIComponent(briefId)}/archive`,
-      EvolutionBriefSchema,
-      { method: "POST", body: "{}", signal },
-    );
-  }
-
   discussEvolutionAlert(body: EvolutionAlertDiscussRequest, signal?: AbortSignal) {
     return this.request(
       "/api/evolution/alerts/discuss",
@@ -127,109 +98,6 @@ export class RemoteKernelKnowledgeClient extends RemoteKernelSessionClient {
         body: JSON.stringify(EvolutionAlertInputSchema.parse(body)),
         signal,
       },
-    );
-  }
-
-  recordFrictionMark(
-    body: {
-      view?: string;
-      trigger?: "hotkey" | "button";
-      note?: string | null;
-      testId?: string | null;
-      componentPath?: string[];
-      ts_iso?: string;
-    },
-    signal?: AbortSignal,
-  ) {
-    return this.request(
-      "/api/friction/marks",
-      z.object({
-        ok: z.literal(true),
-        ts_iso: z.string(),
-        view: z.string(),
-        note: z.string().nullable(),
-        analyzed: z
-          .object({
-            emitted: z.boolean(),
-            throttled: z.boolean(),
-            reason: z.enum(["emitted", "cadence_limit_3d", "insufficient_evidence"]),
-            nextAllowedAt: z.string().nullable(),
-            suggestion: z
-              .object({
-                suggestionId: z.string(),
-                createdAt: z.string(),
-                title: z.string(),
-                summary: z.string(),
-              })
-              .nullable(),
-          })
-          .optional(),
-      }),
-      { method: "POST", body: JSON.stringify(body), signal },
-    );
-  }
-
-  listFrictionSuggestions(signal?: AbortSignal) {
-    return this.request(
-      "/api/friction/suggestions",
-      z.object({
-        suggestions: z.array(
-          z.object({
-            suggestionId: z.string(),
-            createdAt: z.string(),
-            title: z.string(),
-            summary: z.string(),
-            evidence: z.object({
-              view: z.string(),
-              target: z.string(),
-              totalEvents: z.number().int(),
-              markCount: z.number().int(),
-              passiveCount: z.number().int(),
-              firstSeenAt: z.string(),
-              lastSeenAt: z.string(),
-              sampleNotes: z.array(z.string()),
-              eventKinds: z.array(z.string()),
-            }),
-          }),
-        ),
-        lastSuggestedAt: z.string().nullable(),
-        nextAllowedAt: z.string().nullable(),
-        cadenceDays: z.number().int(),
-        maxPerWindow: z.literal(1),
-      }),
-      { signal },
-    );
-  }
-
-  analyzeFriction(signal?: AbortSignal) {
-    return this.request(
-      "/api/friction/analyze",
-      z.object({
-        emitted: z.boolean(),
-        throttled: z.boolean(),
-        reason: z.enum(["emitted", "cadence_limit_3d", "insufficient_evidence"]),
-        nextAllowedAt: z.string().nullable(),
-        suggestion: z
-          .object({
-            suggestionId: z.string(),
-            createdAt: z.string(),
-            title: z.string(),
-            summary: z.string(),
-            evidence: z.object({
-              view: z.string(),
-              target: z.string(),
-              totalEvents: z.number().int(),
-              markCount: z.number().int(),
-              passiveCount: z.number().int(),
-              firstSeenAt: z.string(),
-              lastSeenAt: z.string(),
-              sampleNotes: z.array(z.string()),
-              eventKinds: z.array(z.string()),
-            }),
-          })
-          .nullable(),
-      }),
-      { method: "POST", body: "{}", signal },
     );
   }
 
@@ -296,7 +164,7 @@ export class RemoteKernelKnowledgeClient extends RemoteKernelSessionClient {
   }
 
   evolutionOwnerCorrection(body: Record<string, unknown>, signal?: AbortSignal) {
-    return this.request("/api/evolution/recheck", z.object({
+    return this.request("/api/evolution/owner-correction", z.object({
       affectedEvolutionIds: z.array(z.string()), affectedFactIds: z.array(z.string()),
       sourceRef: z.string(), reason: z.string(), restoredNotificationIds: z.array(z.string()),
       notificationIdsToRestore: z.array(z.string()), recheckLines: z.array(z.string()),

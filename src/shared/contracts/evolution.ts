@@ -86,12 +86,39 @@ export const EvolutionEntrySchema = z.object({
   needsRecheckReason: z.string().max(600).optional(),
   recheckTriggeredAt: z.string().trim().min(1).max(64).optional(),
   archivedReason: z.string().max(400).optional(),
+  lastAppliedArtifactPath: z.string().min(1).optional(),
+  lastAppliedReceipt: z.string().min(1).optional(),
   proposedMondayDay: z.string().trim().min(1).max(32).optional(),
   expiresAt: z.string().trim().min(1).max(64).optional(),
   createdAt: z.string().trim().min(1).max(64),
   updatedAt: z.string().trim().min(1).max(64),
 });
 export type EvolutionEntry = z.infer<typeof EvolutionEntrySchema>;
+
+export const EvolutionAppliedArtifactSchema = z.object({
+  schemaVersion: z.literal(1),
+  appliedId: z.string().min(1),
+  issueKey: EvolutionEntrySchema.shape.issueKey,
+  entryId: EvolutionEntrySchema.shape.id,
+  title: EvolutionEntrySchema.shape.title,
+  summary: EvolutionEntrySchema.shape.summary,
+  riskLevel: EvolutionRiskLevelSchema,
+  highRiskDomain: HighRiskEvolutionDomainSchema.optional(),
+  temporalKind: EvolutionTemporalKindSchema,
+  projectId: EvolutionEntrySchema.shape.projectId,
+  projectName: EvolutionEntrySchema.shape.projectName,
+  decisionText: z.string().optional(),
+  gavelApproved: z.boolean(),
+  actionMode: z.enum(["low_risk_patch_plan", "high_risk_gavel_applied"]),
+  targetScope: z.string().min(1),
+  suggestedSteps: z.array(z.string().min(1)).min(1),
+  artifactRelPath: z.string().regex(/^applied\/[a-zA-Z0-9_-]+\.json$/),
+  markdownRelPath: z.string().regex(/^applied\/[a-zA-Z0-9_-]+\.md$/),
+  receiptMessage: z.string().min(1),
+  appliedAt: z.string().min(1),
+  sourceQuotes: z.array(z.string()),
+});
+export type EvolutionAppliedArtifact = z.infer<typeof EvolutionAppliedArtifactSchema>;
 
 export const EvolutionLedgerDocSchema = z.object({
   schemaVersion: z.literal(1).default(1),

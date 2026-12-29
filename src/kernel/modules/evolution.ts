@@ -1,7 +1,7 @@
 import { z, ZodError } from "zod";
 import { defineDomain, OperationFailure } from "./domain";
 import type { DomainRequest, KernelContext } from "./context";
-import { isOwnerPersonalActionAuthorized } from "../agent/userOriginPolicy";
+import { hasDesktopUiHeader, isOwnerPersonalActionAuthorized } from "../agent/userOriginPolicy";
 import { httpError } from "../db";
 import { isReadOnlyMachine } from "../config";
 import { redactSecrets } from "../../shared/redaction";
@@ -123,17 +123,21 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       if (!action) {
         const callerIsOwner = (id === "decide" && Boolean(req.consumedGavel)) ||
           isOwnerPersonalActionAuthorized({ caller: req.auth?.caller, headers: req.headers });
-        if (!callerIsOwner && (id === "decide" || id === "recheck" || id === "retire-scan" || id === "opportunities")) {
+        const isCorrectionRoute = id === "recheck" || id === "owner-correction";
+        const correctionDesktopDirect = !isCorrectionRoute ||
+          req.auth?.caller === "desktop" || (req.auth?.caller === "remote" && hasDesktopUiHeader(req.headers));
+        if ((!callerIsOwner || !correctionDesktopDirect) && (id === "decide" || isCorrectionRoute || id === "retire-scan" || id === "opportunities")) {
           throw httpError(403, "仅本人可执行此自进化裁决/纠偏操作");
         }
         switch (id) {
           case "rework": return recordReworkOccurrence(ctx.dir, data, { db: ctx.db, store: ctx.store, callerIsOwner });
+          case "owner-correction":
           case "recheck": {
             const result = cascadeOwnerCorrection(ctx.dir, data, ctx.db);
             for (const key of result.restoredNotificationIds) {
               ctx.bus?.emit?.({ type: "notification-resolved", notification: ctx.db.notification(key) });
             }
-            if (result.restoredNotificationIds.length) {
+            if (result.affectedEvolutionIds.length || result.affectedFactIds.length || result.restoredNotificationIds.length) {
               ctx.bus?.emit?.({ type: "alerts-updated", at: new Date().toISOString() });
               emitOverviewUpdated(ctx);
             }

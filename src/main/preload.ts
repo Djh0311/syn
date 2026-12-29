@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import type { HttpProxyRequest, HttpProxyResponse, MachineNodeConfig } from "../shared/protocol";
 
-import type { TelemetryConfig } from "../shared/uxSensorSchema";
+import type { TelemetryConfig } from "../shared/telemetrySchema";
 
 type NotificationTarget = { nodeId?: string; threadId?: string };
 type ClickListener = (target: NotificationTarget) => void;

@@ -1,3 +1,5 @@
+import { resolveProjectAssistantRoleConfig } from "../../shared/contracts/unifiedConfig";
+import { isUnifiedConfigInitialized, readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
 import { screenMorningProject, type DailyScreen } from "./morningActivity";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -59,8 +61,17 @@ export {
 
 const execFileAsync = promisify(execFile);
 
-export const PROJECT_ASSISTANT_ENTRY_ID = "agy";
-export const PROJECT_ASSISTANT_MODEL_ID = "gemini-4-neon-high";
+export function resolveProjectAssistantDefaults(dataDir?: string): { entryId: string; modelId: string } {
+  try {
+    if (!dataDir || !isUnifiedConfigInitialized(dataDir)) return resolveProjectAssistantRoleConfig();
+    return resolveProjectAssistantRoleConfig(readCommittedUnifiedConfig(dataDir).domains["roles-and-preferences"]);
+  } catch {
+    return resolveProjectAssistantRoleConfig();
+  }
+}
+
+type AssistantDefaults = ReturnType<typeof resolveProjectAssistantDefaults>;
+export const { entryId: PROJECT_ASSISTANT_ENTRY_ID, modelId: PROJECT_ASSISTANT_MODEL_ID } = resolveProjectAssistantDefaults();
 export const PROJECT_ASSISTANT_MODE = "persistent" as const;
 export const ACTIVE_PROJECT_WINDOW_DAYS = 14;
 export const DAY_MS = 86_400_000;
@@ -488,6 +499,7 @@ function readBotRecipeHasMarkerSafe(bot: Pick<BotRecord, "recipeFile">): boolean
 export function isDedicatedProjectAssistantBot(
   bot: BotRecord & { recipeContent?: string },
   project?: ProjectRecord,
+  defaults: AssistantDefaults = resolveProjectAssistantDefaults(),
 ): boolean {
   if (bot.mode !== PROJECT_ASSISTANT_MODE) return false;
   if (isMasterControlBot(bot) || isMorningEditorBot(bot)) return false;
@@ -500,12 +512,9 @@ export function isDedicatedProjectAssistantBot(
   if (hasMarker !== null) {
     return hasMarker;
   }
-  return Boolean(
-    bot.entryId === PROJECT_ASSISTANT_ENTRY_ID &&
-      project?.assistantBotId &&
-      bot.botId === project.assistantBotId &&
-      (!bot.modelId || bot.modelId === PROJECT_ASSISTANT_MODEL_ID),
-  );
+  if (!project?.assistantBotId || bot.botId !== project.assistantBotId) return false;
+  return (bot.entryId === defaults.entryId && (!bot.modelId || bot.modelId === defaults.modelId)) ||
+    (bot.entryId === PROJECT_ASSISTANT_ENTRY_ID && (!bot.modelId || bot.modelId === PROJECT_ASSISTANT_MODEL_ID));
 }
 
 /**
@@ -516,15 +525,13 @@ export function findCachedProjectAssistantBot(
   bots: readonly BotRecord[],
   projectId: string,
   projects?: readonly ProjectRecord[] | ReadonlyMap<string, ProjectRecord>,
+  dataDir?: string,
 ): BotRecord | undefined {
   if (!bots.length) return undefined;
-  if (projects) {
-    const targetProject =
-      projects instanceof Map
-        ? projects.get(projectId)
-        : (projects as readonly ProjectRecord[]).find((p) => p.projectId === projectId);
-    if (isProjectRecordArchived(targetProject)) return undefined;
-  }
+  const targetProject = projects instanceof Map
+    ? projects.get(projectId)
+    : (projects as readonly ProjectRecord[] | undefined)?.find(p => p.projectId === projectId);
+  if (targetProject && isProjectRecordArchived(targetProject)) return undefined;
   const sig = bots
     .map(
       (b) =>
@@ -541,7 +548,11 @@ export function findCachedProjectAssistantBot(
     }
     cachedProjectAssistantIndex = { sig, byProject };
   }
-  return cachedProjectAssistantIndex.byProject.get(projectId);
+  const indexed = cachedProjectAssistantIndex.byProject.get(projectId);
+  if (indexed || !targetProject?.assistantBotId) return indexed;
+  // Legacy bindings without a readable recipe depend on the current role, outside the marker cache.
+  const bound = bots.find(b => b.botId === targetProject.assistantBotId && b.projectId === projectId && b.enabled !== false && !b.archived);
+  return bound && isDedicatedProjectAssistantBot(bound, targetProject, resolveProjectAssistantDefaults(dataDir)) ? bound : undefined;
 }
 
 function formatBotDisplayName(projectName: string): string {
@@ -561,6 +572,7 @@ export async function selectActiveBusinessProjects(
     nodeId: string;
     machineLabel: string;
     isLocal: boolean;
+    defaults?: AssistantDefaults;
     projects: readonly ProjectRecord[];
     threads: readonly ThreadRecord[];
     bots: readonly BotRecord[];
@@ -598,12 +610,12 @@ export async function selectActiveBusinessProjects(
 
     const dedicatedAssistantBotIds = new Set(
       input.bots
-        .filter((b) => b.projectId === project.projectId && isDedicatedProjectAssistantBot(b, project))
+        .filter((b) => b.projectId === project.projectId && isDedicatedProjectAssistantBot(b, project, input.defaults))
         .map((b) => b.botId),
     );
     if (project.assistantBotId) {
       const boundBot = input.bots.find((b) => b.botId === project.assistantBotId);
-      if (!boundBot || isDedicatedProjectAssistantBot(boundBot, project)) {
+      if (!boundBot || isDedicatedProjectAssistantBot(boundBot, project, input.defaults)) {
         dedicatedAssistantBotIds.add(project.assistantBotId);
       }
     }
@@ -864,10 +876,11 @@ function makeRemoteClientWrapper(client: RemoteKernelClient): FleetClientLike {
 function findReusableProjectAssistant(
   project: ProjectRecord,
   bots: readonly (BotRecord & { recipeContent?: string })[],
+  defaults: AssistantDefaults,
 ): BotRecord | undefined {
   if (isProjectRecordArchived(project)) return undefined;
   const eligible = bots.filter(
-    (bot) => !bot.archived && bot.projectId === project.projectId && isDedicatedProjectAssistantBot(bot, project),
+    (bot) => !bot.archived && bot.projectId === project.projectId && isDedicatedProjectAssistantBot(bot, project, defaults),
   );
   if (project.assistantBotId) {
     const bound = eligible.find((b) => b.botId === project.assistantBotId);
@@ -895,11 +908,12 @@ async function buildRemoteDirectUserTurnChecker(
   threads: readonly ThreadRecord[],
   bots: readonly BotRecord[],
   cutoffMs: number,
+  defaults: AssistantDefaults,
 ): Promise<((threadId: string) => boolean) | undefined> {
   if (!client.getThreadDetail) return undefined;
   const dedicatedBotIds = new Set(
     bots
-      .filter((b) => isDedicatedProjectAssistantBot(b, projects.find((p) => p.projectId === b.projectId)))
+      .filter((b) => isDedicatedProjectAssistantBot(b, projects.find((p) => p.projectId === b.projectId), defaults))
       .map((b) => b.botId),
   );
   const candidates = threads.filter((t) => {
@@ -927,6 +941,7 @@ async function provisionAssistantsForNode(params: {
   nodeId: string;
   machineLabel: string;
   isLocal: boolean;
+  defaults: AssistantDefaults;
   activities: readonly ActiveBusinessProject[];
   refreshOnly?: readonly ProjectRecord[];
   bots: BotRecord[];
@@ -943,11 +958,11 @@ async function provisionAssistantsForNode(params: {
     }
   };
   for (const project of params.refreshOnly ?? []) {
-    const existing = findReusableProjectAssistant(project, bots);
+    const existing = findReusableProjectAssistant(project, bots, params.defaults);
     if (existing) await refresh(project, existing);
   }
   for (const activity of activities) {
-    const existing = findReusableProjectAssistant(activity.project, bots);
+    const existing = findReusableProjectAssistant(activity.project, bots, params.defaults);
     if (existing) {
       await refresh(activity.project, existing);
       assistants.push({ nodeId, machineLabel, isLocal, project: activity.project, bot: existing, created: false, reused: true, activity });
@@ -956,8 +971,7 @@ async function provisionAssistantsForNode(params: {
     const createdBot = await createBot({
       name: formatBotDisplayName(activity.project.name),
       mode: PROJECT_ASSISTANT_MODE,
-      entryId: PROJECT_ASSISTANT_ENTRY_ID,
-      modelId: PROJECT_ASSISTANT_MODEL_ID,
+      ...params.defaults,
       projectId: activity.project.projectId,
       enabled: true,
       recipeContent: buildProjectAssistantRecipe(activity.project),
@@ -969,7 +983,7 @@ async function provisionAssistantsForNode(params: {
 
 /**
  * Dynamically select 14-day active business projects across local + online paired remote nodes,
- * exclude system/sandbox/master-control bots, and idempotently provision persistent `agy` (`gemini-4-neon-high`) assistants.
+ * exclude system/sandbox/master-control bots, and idempotently provision persistent assistants using the shared role configuration.
  */
 export async function ensureActiveProjectAssistants(
   ctx: ProjectFleetContext,
@@ -997,6 +1011,7 @@ export async function ensureActiveProjectAssistants(
       excluded.some(e => e.projectId === p.projectId && e.reason === "inactive_over_14d"));
   };
   // 1. Local node
+  const defaults = resolveProjectAssistantDefaults(ctx.dir);
   const localBots = ctx.bots.list();
   for (const bot of localBots) {
     if (isMasterControlBot(bot)) excludedMasterControlBots.push({ nodeId: localNodeId, botId: bot.botId, name: bot.name });
@@ -1016,7 +1031,7 @@ export async function ensureActiveProjectAssistants(
         }
       : undefined);
   const localSelection = await selectActiveBusinessProjects(
-    { nodeId: localNodeId, machineLabel: localLabel, isLocal: true, projects: localProjects, threads: ctx.db.threads(), bots: localBots, rooms: localRooms },
+    { nodeId: localNodeId, machineLabel: localLabel, isLocal: true, defaults, projects: localProjects, threads: ctx.db.threads(), bots: localBots, rooms: localRooms },
     { ...options, nowMs, windowDays, hasDirectUserTurn: localHasDirectUserTurn },
   );
   activeProjects.push(...localSelection.activeProjects);
@@ -1025,6 +1040,7 @@ export async function ensureActiveProjectAssistants(
     nodeId: localNodeId,
     machineLabel: localLabel,
     isLocal: true,
+    defaults,
     activities: localSelection.activeProjects,
     refreshOnly: refreshOnly(localProjects, ctx.db.threads(), localSelection.excludedProjects),
     bots: localBots,
@@ -1067,10 +1083,10 @@ export async function ensureActiveProjectAssistants(
         }
         const remoteHasDirectUserTurn = options.dailyScreen ? undefined :
           options.hasDirectUserTurn ??
-          (await buildRemoteDirectUserTurnChecker(client, snap.projects, snap.threads, remoteBots, cutoffMs));
+          (await buildRemoteDirectUserTurnChecker(client, snap.projects, snap.threads, remoteBots, cutoffMs, defaults));
 
         const remoteSelection = await selectActiveBusinessProjects(
-          { nodeId: remoteCfg.nodeId, machineLabel: remoteCfg.label, isLocal: false, projects: snap.projects, threads: snap.threads, bots: remoteBots, rooms: remoteRooms },
+          { nodeId: remoteCfg.nodeId, machineLabel: remoteCfg.label, isLocal: false, defaults, projects: snap.projects, threads: snap.threads, bots: remoteBots, rooms: remoteRooms },
           {
             ...options,
             nowMs,
@@ -1086,6 +1102,7 @@ export async function ensureActiveProjectAssistants(
           nodeId: remoteCfg.nodeId,
           machineLabel: remoteCfg.label,
           isLocal: false,
+          defaults,
           activities: remoteSelection.activeProjects,
           refreshOnly: refreshOnly(snap.projects, snap.threads, remoteSelection.excludedProjects),
           bots: remoteBots,

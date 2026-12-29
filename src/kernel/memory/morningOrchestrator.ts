@@ -22,7 +22,7 @@ import { openProjectFile } from "../filePreview";
 import { resolveArtifactWorkspaceRoots } from "./decisionHelpers";
 import { collectMondayEvolutionPromptLines, markMondayEvolutionProposalsDelivered } from "../evolution/reworkEvolution";
 import { auditSharedFactSyncForProjects } from "../harness/sharedFactSync";
-import { wrapUntrustedReferenceBlock } from "./kbRecallPolicy";
+import { KB_RECALL_CITE_HINT, wrapUntrustedReferenceBlock } from "./kbRecallPolicy";
 import { sendFeishuText } from "../ops/feishuAlert";
 import { getPeerBridge } from "../peerBridge";
 import type { TranscriptStore } from "../transcriptStore";
@@ -52,7 +52,7 @@ import {
   runRemoteTempBriefTurn,
 } from "./morningWindowHelpers";
 import {
-  ensureActiveProjectAssistants, hasDirectUserTurnInItems, isMasterControlBot,
+  ensureActiveProjectAssistants, hasDirectUserTurnInItems, isMasterControlBot, resolveProjectAssistantDefaults,
   type EnsureProjectAssistantsOptions, type FleetClientLike,
   type FleetNodeStatus, type ProvisionedProjectAssistant,
 } from "./projectAssistantFleet";
@@ -434,12 +434,13 @@ export class MorningBriefingOrchestrator {
   ) {}
 
   getScheduleDescriptor() {
+    const assistant = resolveProjectAssistantDefaults(this.ctx.dir);
     return {
       cron: MORNING_ORCHESTRATE_CRON,
       timeZone: MORNING_ORCHESTRATE_TIMEZONE,
       label: "每日 08:00（Asia/Shanghai）双端无超时并行取材并自动触发独立晨报主编定稿",
-      projectAssistantEntryId: "agy",
-      projectAssistantModelId: "gemini-4-neon-high",
+      projectAssistantEntryId: assistant.entryId,
+      projectAssistantModelId: assistant.modelId,
       editorEntryId: MORNING_EDITOR_ENTRY_ID,
       editorModelId: MORNING_EDITOR_MODEL_ID,
     };
@@ -1039,7 +1040,7 @@ export class MorningBriefingOrchestrator {
     if (deps.readPersonalClipsDigest && !kbRadarClips.clipProactiveDisabled) {
       try {
         const ext = await deps.readPersonalClipsDigest(day);
-        if (ext.ok && ext.summary.trim()) clipsSummary = wrapUntrustedReferenceBlock("external-clips-digest", ext.summary.trim());
+        if (ext.ok && ext.summary.trim()) clipsSummary = wrapUntrustedReferenceBlock("external-clips-digest", ext.summary.trim()) + "\n" + KB_RECALL_CITE_HINT;
         else if (!ext.ok) missingSources.push({ sourceKind: "clips", label: "个人典藏与剪藏", reason: ext.reason || "个人剪藏暂不可用" });
       } catch (err) {
         missingSources.push({ sourceKind: "clips", label: "个人典藏与剪藏", reason: err instanceof Error ? err.message : String(err) });

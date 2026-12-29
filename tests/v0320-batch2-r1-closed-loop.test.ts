@@ -332,7 +332,13 @@ it("N4 误判完成核销待办，HTTP 纠偏恢复原通知并清除旧核销�
   const result = await fact("bad", "done", "字幕已全部修好");
   expect(result.clearedNotificationIds).toEqual([target]);
   expect(db.notification(target).resolved).toBe(true);
-  const correct = () => post(f.client, "recheck", { sourceRef: "thread:" + threadId + "#bad", correctionReason: "串单" });
+  // [旧预期：旧配对凭据 legacy 可直接调 /api/evolution/recheck → 新预期：旧配对凭据由 evolution.ts 403 拦截，须由真实 desktop 身份直连纠偏 → 依据：v0.3.22 独立测试与 R1 复审加固桌面直连门禁]
+  const { token } = await f.client.issueToken({ caller: "desktop", label: "r1-desktop" });
+  const desktop = new RemoteKernelClient(f.url, { token });
+  const correct = () => desktop.request("/api/evolution/recheck", z.any(), {
+    method: "POST", body: JSON.stringify({ sourceRef: "thread:" + threadId + "#bad", correctionReason: "串单" }),
+    headers: { "x-syn-desktop-ui": "1" },
+  });
   expect(await correct()).toMatchObject({ affectedFactIds: [result.fact.id], restoredNotificationIds: [target] });
   expect(db.notification(target).resolved).toBe(false);
   expect(db.notification(other).resolved).toBe(true);

@@ -8,7 +8,6 @@ import {
   maxIsoTimestamp,
   nextMonotonicIso,
   normalizeProviderBaseUrlOrigin,
-  readApiKeyGroupPoliciesUnlocked,
   readApiKeyProviderMetadataUnlocked,
   readApiKeyProviderSecretEntriesUnlocked,
   readApiKeyProviderSecretsUnlocked,
@@ -66,13 +65,14 @@ import {
 } from "./apiKeyProviderProxy";
 import { verifyApiKeyProviderModels } from "./apiKeyProviderVerify";
 import {
-  assertGatewayPaidMutationAuthorized,
+  assertGatewayPaidMutationAuthorized, isEligibleAutoPureLaborModel, isEligibleAutoPureLaborProvider,
+  readGatewayBillingPolicy, readGatewayPureLaborDefaults,
   bodyExpandsPaidConsent,
   hasDesktopOwnerConfirmHeader,
   parseManualApiKeySelectionHeader,
   type ManualSelectedApiKeyTarget,
 } from "./paidBillingGate";
-import { isFakeFreeSuperBalanceProvider } from "./welfareLaborPool";
+import { parseStoredApiKeyGroupPolicies, resolveEffectiveApiKeyGroupPolicies } from "../infra/gateway/apiKeyBundleHelpers";
 
 const DEFAULT_AUTO_FETCH_TIMEOUT_MS = 6_000;
 
@@ -732,8 +732,20 @@ const storeOps: ApiKeyProviderStoreOps = {
   recordFetchState: recordProviderFetchState,
 };
 
+// Read the stored order before the legacy resolver inserts its built-in defaults.
+function storedGroupPolicies(dataDir: string) {
+  const { apiMetaFile } = resolveCredentialStorePaths(dataDir);
+  const raw = fs.existsSync(apiMetaFile) ? fs.readFileSync(apiMetaFile, "utf8").trim() : "";
+  return parseStoredApiKeyGroupPolicies(raw ? JSON.parse(raw) : {});
+}
+
 export function getApiKeyGroupPolicies(dataDir: string): Record<string, ApiKeyGroupPolicy> {
-  return readApiKeyGroupPoliciesUnlocked(dataDir);
+  const stored = storedGroupPolicies(dataDir);
+  const effective = resolveEffectiveApiKeyGroupPolicies(stored);
+  if (!stored.pure_labor?.modelOrder.length) {
+    effective.pure_labor.modelOrder = readGatewayPureLaborDefaults(dataDir).modelOrder.map(entry => ({ ...entry }));
+  }
+  return effective;
 }
 
 export function updateApiKeyGroupPolicy(
@@ -742,13 +754,13 @@ export function updateApiKeyGroupPolicy(
 ): ApiKeyGroupPolicyUpdateResult {
   const { groupId, policy } = normalizeGroupPolicyUpdate(rawInput);
   return withProviderLock(dataDir, () => {
-    const current = readApiKeyGroupPoliciesUnlocked(dataDir);
+    const current = storedGroupPolicies(dataDir);
     const nextPolicies: Record<string, ApiKeyGroupPolicy> = {
       ...current,
       [groupId]: policy,
     };
     writeApiKeyGroupPoliciesUnlocked(dataDir, nextPolicies);
-    const refreshed = readApiKeyGroupPoliciesUnlocked(dataDir);
+    const refreshed = getApiKeyGroupPolicies(dataDir);
     return ApiKeyGroupPolicyUpdateResult.parse({
       groupId,
       policy: refreshed[groupId] ?? policy,
@@ -797,21 +809,15 @@ export async function forwardApiKeyChatCompletion(params: {
   return forwardApiKeyChatCompletionWithStore(storeOps, { ...params, parsedModel });
 }
 
-function collectEligiblePureLaborPoolModels(providers: readonly ApiKeyProviderPublic[]): Array<{
+function collectEligiblePureLaborPoolModels(dataDir: string, providers: readonly ApiKeyProviderPublic[]): Array<{
   id: string;
   baseName: string;
   vendor: string;
   contextWindow?: number;
   requiresNonUsNode: boolean;
 }> {
-  const eligibleProviders = providers.filter(
-    (p) =>
-      p.enabled &&
-      p.group === "pure_labor" &&
-      p.autoRotate === true &&
-      !isFakeFreeSuperBalanceProvider(p) &&
-      p.skipReason !== "manual_disabled",
-  );
+  const billingPolicy = readGatewayBillingPolicy(dataDir);
+  const eligibleProviders = providers.filter(p => isEligibleAutoPureLaborProvider(p, billingPolicy));
   if (!eligibleProviders.length) return [];
 
   const byModelId = new Map<
@@ -827,7 +833,7 @@ function collectEligiblePureLaborPoolModels(providers: readonly ApiKeyProviderPu
 
   for (const provider of eligibleProviders) {
     for (const model of provider.models) {
-      if (!isApiKeyModelEnabled(model)) continue;
+      if (!isEligibleAutoPureLaborModel(provider, model, billingPolicy)) continue;
       const key = model.id.trim().toLowerCase();
       const baseName = model.displayName?.trim() || model.id;
       const vendor =
@@ -869,7 +875,7 @@ function collectEligiblePureLaborPoolModels(providers: readonly ApiKeyProviderPu
 export function listEnabledApiKeyCatalogModels(dataDir: string): AcpModelDescriptor[] {
   const providers = listApiKeyProviders(dataDir);
   const groupPolicies = getApiKeyGroupPolicies(dataDir);
-  const poolModels = collectEligiblePureLaborPoolModels(providers);
+  const poolModels = collectEligiblePureLaborPoolModels(dataDir, providers);
   const out: AcpModelDescriptor[] = [];
 
   const autoEntry = buildPureLaborAutoCatalogEntry({
@@ -935,7 +941,7 @@ export function listEnabledApiKeyCatalogModels(dataDir: string): AcpModelDescrip
   return out;
 }
 
-export function listEnabledApiKeyOpenAiModels(dataDir: string): Array<{
+type OpenAiCatalogModel = {
   id: string;
   object: "model";
   created: number;
@@ -949,25 +955,13 @@ export function listEnabledApiKeyOpenAiModels(dataDir: string): Array<{
   default_effort?: string;
   protocol?: ReturnType<typeof inferLennyModelProtocol>;
   context_window?: number;
-}> {
+};
+
+export function listEnabledApiKeyOpenAiModels(dataDir: string): OpenAiCatalogModel[] {
   const providers = listApiKeyProviders(dataDir);
   const groupPolicies = getApiKeyGroupPolicies(dataDir);
-  const poolModels = collectEligiblePureLaborPoolModels(providers);
-  const out: Array<{
-    id: string;
-    object: "model";
-    created: number;
-    owned_by: string;
-    vendor: string;
-    display_name: string;
-    provider_display_name: string;
-    api_key_group: "standard" | "pure_labor";
-    reasoning: boolean;
-    reasoning_levels: string[];
-    default_effort?: string;
-    protocol?: ReturnType<typeof inferLennyModelProtocol>;
-    context_window?: number;
-  }> = [];
+  const poolModels = collectEligiblePureLaborPoolModels(dataDir, providers);
+  const out: OpenAiCatalogModel[] = [];
 
   const autoOpenAi = buildPureLaborAutoOpenAiEntry({
     poolModels,

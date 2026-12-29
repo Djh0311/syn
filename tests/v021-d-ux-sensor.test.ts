@@ -2,8 +2,9 @@
 import fs from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { createTelemetryStore } from "../src/main/uxSensorStore";
-import { DEFAULT_TELEMETRY_CONFIG as defaults } from "../src/shared/uxSensorSchema";
+// [UX 传感器字段 → 仅保留 Sentry 开关和 DSN → v0.3.22 V4 遥测契约]
+import { createTelemetryStore } from "../src/infra/telemetryStore";
+import { DEFAULT_TELEMETRY_CONFIG as defaults } from "../src/shared/telemetrySchema";
 import { decodePercentRuns, stripUserPath } from "../src/shared/pathPrivacy";
 
 const cleanup: Array<() => void> = [];
@@ -33,7 +34,15 @@ it("D-04 repairs a corrupt file by atomically saving a complete configuration", 
   expect(store.loadTelemetryConfig()).toEqual(defaults);
   fs.writeFileSync(join(dir, "telemetry-config.json"), "{");
   expect(() => store.loadTelemetryConfig()).toThrow();
-  store.saveTelemetryConfig({ ...defaults, sensorEnabled: true });
-  expect(createTelemetryStore({ dataDir: dir }).loadTelemetryConfig()).toEqual({ ...defaults, sensorEnabled: true });
+  // [UX 传感器字段 → 仅保留 Sentry 开关和 DSN → v0.3.22 V4 遥测契约]
+  store.saveTelemetryConfig({ ...defaults, sentryEnabled: true });
+  expect(createTelemetryStore({ dataDir: dir }).loadTelemetryConfig()).toEqual({ ...defaults, sentryEnabled: true });
   if (process.platform !== "win32") expect(fs.statSync(join(dir, "telemetry-config.json")).mode & 0o777).toBe(0o600);
+});
+
+it("strips retired disk fields without losing consent or DSN", () => {
+  const dir = tempDir();
+  const live = { sentryEnabled: true, sentryDsn: "https://public@example.test/1" };
+  fs.writeFileSync(join(dir, "telemetry-config.json"), JSON.stringify({ ...live, sensorEnabled: true, recordingMode: true }));
+  expect(createTelemetryStore({ dataDir: dir }).loadTelemetryConfig()).toStrictEqual(live);
 });

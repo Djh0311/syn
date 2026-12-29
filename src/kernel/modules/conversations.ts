@@ -40,7 +40,7 @@ import { SwitchThreadAccountRequest } from "../../shared/contracts/threadAccount
 import { cleanupThreadSelectorOverride } from "../agent/accountSwitch";
 import { filesRoot } from "../projectFilesRoot";
 import { readProjectFile } from "../filePreview";
-import { PROJECT_ASSISTANT_ENTRY_ID, PROJECT_ASSISTANT_MODEL_ID, buildProjectAssistantRecipe, findCachedProjectAssistantBot, invalidateProjectAssistantCache, syncProjectAssistantRecipeIfNeeded } from "../memory/projectAssistantFleet";
+import { resolveProjectAssistantDefaults, buildProjectAssistantRecipe, findCachedProjectAssistantBot, invalidateProjectAssistantCache, syncProjectAssistantRecipeIfNeeded } from "../memory/projectAssistantFleet";
 import { EXTERNAL_FORBIDDEN_CREATED_BY } from "../../shared/protocol/core";
 import { assertOwnerPersonalAction, resolveTrustedInboundSource } from "../agent/userOriginPolicy";
 import { buildMessageSourceOrigin, installMessageOriginStamping, stampAttachmentsSourceOrigin } from "../fileLinkCrossResolve";
@@ -63,10 +63,10 @@ type ValidateParentThreadLinkWithMode = (
   parentThreadId: string,
   childPermissionMode?: P.PermissionMode | null,
 ) => void;
-function findProjectAssistantBot(ctx: KernelContext, projectId: string): P.BotRecord | undefined {
-  if (isProjectArchived(ctx.db, projectId)) return undefined;
+function findProjectAssistantBot(ctx: KernelContext, project: P.ProjectRecord): P.BotRecord | undefined {
+  if (isProjectArchived(ctx.db, project.projectId)) return undefined;
   const bots = ctx.bots?.list?.();
-  return bots ? findCachedProjectAssistantBot(bots, projectId) : undefined;
+  return bots ? findCachedProjectAssistantBot(bots, project.projectId, [project], ctx.dir) : undefined;
 }
 function projectWithAssistantBot<T extends P.ProjectRecord>(
   ctx: KernelContext,
@@ -74,18 +74,18 @@ function projectWithAssistantBot<T extends P.ProjectRecord>(
 ): T & { assistantBotId: string | null } {
   const bot = project.isSystem || isProjectRecordArchived(project)
     ? undefined
-    : findProjectAssistantBot(ctx, project.projectId);
+    : findProjectAssistantBot(ctx, project);
   return { ...project, assistantBotId: bot ? bot.botId : null };
 }
 function ensureProjectAssistantBot(ctx: KernelContext, project: P.ProjectRecord): void {
   if (project.isSystem || !ctx.bots || isProjectArchived(ctx.db, project.projectId)) return;
-  const existing = findProjectAssistantBot(ctx, project.projectId);
+  const existing = findProjectAssistantBot(ctx, project);
   if (existing) {
     syncProjectAssistantRecipeIfNeeded({ project, botId: existing.botId, getRecipe: (botId) => ctx.bots.getRecipe(botId), saveRecipe: (botId, content) => ctx.bots.saveRecipe(botId, content) });
     return;
   }
   const recipe = buildProjectAssistantRecipe(project);
-  const created = ctx.bots.create({ name: `${project.name} · 项目助手`, projectId: project.projectId, entryId: PROJECT_ASSISTANT_ENTRY_ID, modelId: PROJECT_ASSISTANT_MODEL_ID, mode: "persistent", enabled: true, recipeContent: recipe });
+  const created = ctx.bots.create({ name: `${project.name} · 项目助手`, projectId: project.projectId, ...resolveProjectAssistantDefaults(ctx.dir), mode: "persistent", enabled: true, recipeContent: recipe });
   ctx.bots.saveRecipe(created.botId, recipe);
   invalidateProjectAssistantCache();
 }

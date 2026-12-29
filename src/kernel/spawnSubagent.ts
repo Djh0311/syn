@@ -1,11 +1,13 @@
 import { SendMessageResponse } from "../shared/protocol";
 import {
-  DEFAULT_PURE_LABOR_PRIMARY_MODEL,
   parseApiKeyModelId,
   PURE_LABOR_AUTO_FULL_MODEL_ID,
   PURE_LABOR_ERROR_CODES,
   PURE_LABOR_POOL_PROVIDER_ID,
 } from "../shared/contracts/apiKeyProviders";
+import { resolvePureLaborDefaultsHotConfig, RolesAndPreferencesDomainSchema } from "../shared/contracts/unifiedConfig";
+import { readCommittedUnifiedConfig } from "../infra/config/unifiedConfigStore";
+import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { creationSource, SpawnSubagentRequest } from "../shared/protocol/core";
@@ -39,20 +41,47 @@ function extractStructuredPureLaborCode(error: unknown): string | undefined {
   return undefined;
 }
 
+type SpawnContext = {
+  client: RemoteKernelClient;
+  source: z.infer<typeof creationSource>;
+  dir?: string;
+  dataDir?: string;
+  getUnifiedConfig?: RemoteKernelClient["getUnifiedConfig"];
+};
+
+async function defaultLaborEffort(ctx: SpawnContext) {
+  const fallback = resolvePureLaborDefaultsHotConfig().primaryModel.effort;
+  try {
+    const dir = ctx.dir ?? ctx.dataDir;
+    if (dir) return resolvePureLaborDefaultsHotConfig(readCommittedUnifiedConfig(dir).domains["roles-and-preferences"]).primaryModel.effort;
+    const read = ctx.getUnifiedConfig?.bind(ctx) ?? ctx.client.getUnifiedConfig?.bind(ctx.client);
+    if (!read) return fallback;
+    const view = await Promise.race([
+      read({ includeRevisions: false, includeGlobalRules: false }),
+      delay(150, undefined, { ref: false }),
+    ]);
+    const domains = view?.domains as Record<string, unknown> | undefined;
+    const domain = RolesAndPreferencesDomainSchema.safeParse(domains?.["roles-and-preferences"]);
+    return resolvePureLaborDefaultsHotConfig(domain.data).primaryModel.effort;
+  } catch {
+    return fallback;
+  }
+}
+
 export async function executeSpawnSubagent(
-  ctx: { client: RemoteKernelClient; source: z.infer<typeof creationSource> },
+  ctx: SpawnContext,
   req: SpawnSubagentRequest,
 ) {
   const { task, requestId = randomUUID(), createdBy, ...creation } = req;
-  if (creation.entryId === "lenny" && !creation.modelId) {
-    creation.modelId = PURE_LABOR_AUTO_FULL_MODEL_ID;
-    creation.effort ??= DEFAULT_PURE_LABOR_PRIMARY_MODEL.effort;
-  }
+  const useLaborDefaults = creation.entryId === "lenny" && !creation.modelId;
+  const effort = useLaborDefaults && creation.effort == null ? defaultLaborEffort(ctx) : undefined;
   let projectId = creation.projectId;
   if (!projectId && creation.parentThreadId) {
     projectId = (await ctx.client.getThreadDetail(creation.parentThreadId)).thread.projectId;
   }
   if (!projectId) throw new Error("派工需要 projectId 或有效的 parentThreadId，请明确子代理所属项目");
+  if (useLaborDefaults) creation.modelId = PURE_LABOR_AUTO_FULL_MODEL_ID;
+  if (effort) creation.effort = await effort;
   // Keep creation + first send inside one kernel rollback scope. External DELETE/discard
   // are separately gated destructive actions and cannot serve as compensation.
   let result: z.infer<typeof SendMessageResponse> & { pureLabor: boolean };

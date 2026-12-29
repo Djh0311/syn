@@ -1,10 +1,17 @@
 import {
+  normalizeBillingHost, resolveBillingPolicyHotConfig,
+  type BillingPolicyHotConfigInput, type ResolvedBillingPolicyHotConfig,
+} from "./unifiedConfig";
+import {
   APIKEY_PROVIDER_ID_RE,
   isApiKeyModelEnabled,
   PURE_LABOR_POOL_PROVIDER_ID,
   type ApiKeyProviderModel,
   type ApiKeyProviderPublic,
 } from "./apiKeyProviders";
+
+export type BillingPolicy = BillingPolicyHotConfigInput | ResolvedBillingPolicyHotConfig;
+const defaults = resolveBillingPolicyHotConfig();
 
 export const MANUAL_SELECTED_TARGET_HEADER = "x-syn-manual-target" as const;
 
@@ -19,6 +26,7 @@ export interface ManualSelectedApiKeyTarget {
 
 export interface CandidateBillingPolicyInput {
   provider: Pick<ApiKeyProviderPublic, "providerId" | "displayName" | "baseUrl" | "group" | "allowPaid" | "models"> & {
+    skipReason?: ApiKeyProviderPublic["skipReason"];
     hasApiKey?: boolean;
     defaultHeaders?: ApiKeyProviderPublic["defaultHeaders"];
     keys?: ApiKeyProviderPublic["keys"];
@@ -35,6 +43,7 @@ export interface CandidateBillingPolicyInput {
 }
 
 export interface EvaluateCandidateBillingPolicyOpts {
+  billingPolicy?: BillingPolicy;
   explicitPaidConsent?: boolean;
   manualSelectedTarget?: ManualSelectedApiKeyTarget;
   isFallbackCandidate?: boolean;
@@ -54,19 +63,13 @@ export interface CandidateBillingPolicyResult {
   keyId?: string;
 }
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-const FAKE_FREE_SUPER_BALANCE_RE = /\bsuper[-_ ]?balance\b/i;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"]);
+const LOOPBACK_IPV4_RE = /^127\.(?:\d{1,3}\.){2}\d{1,3}$/;
+const LOOPBACK_MAPPED_IPV6_RE = /^\[?::ffff:(?:7f[0-9a-f]{2}:[0-9a-f]{1,4}|127\.(?:\d{1,3}\.){2}\d{1,3})\]?$/i;
 const AUTH_HEADER_NAME_RE =
   /(?:^|[-_])(?:auth|authorization|api[-_]?key|apikey|token|secret|cookie|session|credential|access[-_]?key|private[-_]?key|pass(?:word|wd)?)(?:$|[-_])|^x-key$/i;
 const AUTH_HEADER_VALUE_RE =
   /^(?:Bearer\s+|Basic\s+|sk-(?:proj-)?[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{12,}\.)/i;
-const KNOWN_METERED_HOSTS: readonly string[] = [
-  "openrouter.ai", "api.openai.com", "openai.com", "api.anthropic.com", "anthropic.com",
-  "api.deepseek.com", "deepseek.com", "generativelanguage.googleapis.com", "api.x.ai",
-  "api.groq.com", "api.together.xyz", "api.fireworks.ai", "api.mistral.ai", "api.cohere.com",
-  "api.perplexity.ai", "api.siliconflow.cn", "dashscope.aliyuncs.com", "ark.cn-beijing.volces.com",
-  "api.moonshot.cn", "api.minimax.chat", "open.bigmodel.cn", "api.stepfun.com", "api.aimlapi.com",
-];
 
 function parseNumericPrice(raw: string | number | null | undefined): number | null {
   if (raw === null || raw === undefined) return null;
@@ -80,17 +83,36 @@ function parseNumericPrice(raw: string | number | null | undefined): number | nu
 function parseBaseUrlHostAndPort(baseUrl: string): { host?: string; port?: string } {
   try {
     const parsed = new URL(baseUrl.trim());
-    return { host: parsed.hostname.toLowerCase(), port: parsed.port || undefined };
+    return { host: normalizeBillingHost(parsed.hostname), port: parsed.port || undefined };
   } catch {
     return {};
   }
 }
 
-export const isLoopbackBillingHost = (host: string | undefined): boolean =>
-  Boolean(host && LOOPBACK_HOSTS.has(host));
+export const isLoopbackBillingHost = (host: string | undefined): boolean => {
+  if (!host) return false;
+  const normalized = normalizeBillingHost(host);
+  return LOOPBACK_HOSTS.has(normalized) || LOOPBACK_IPV4_RE.test(normalized) || LOOPBACK_MAPPED_IPV6_RE.test(normalized);
+};
 
-export const isKnownMeteredCommercialHost = (host: string | undefined): boolean =>
-  Boolean(host && KNOWN_METERED_HOSTS.some((d) => host === d || host.endsWith("." + d)));
+function matchesHost(host: string | undefined, domains?: readonly string[]): boolean {
+  if (!host || !domains?.length) return false;
+  const normalized = normalizeBillingHost(host);
+  return domains.some(raw => {
+    const domain = normalizeBillingHost(raw);
+    return Boolean(domain && (normalized === domain || normalized.endsWith("." + domain)));
+  });
+}
+
+export const isBlockedWelfareHost = (host: string | undefined, policy: BillingPolicy = defaults): boolean =>
+  matchesHost(host, policy.blockedWelfareHosts);
+
+export const isTrustedFreeWelfareHost = (host: string | undefined, policy: BillingPolicy = defaults): boolean =>
+  matchesHost(host, policy.trustedFreeWelfareHosts);
+
+export const isKnownMeteredCommercialHost = (host: string | undefined, policy: BillingPolicy = defaults): boolean =>
+  matchesHost(host, policy.knownMeteredHosts?.length ? policy.knownMeteredHosts : defaults.knownMeteredHosts) ||
+  matchesHost(host, policy.extraMeteredHosts);
 
 export function hasAuthLikeDefaultHeaders(defaultHeaders?: Readonly<Record<string, string>> | null): boolean {
   if (!defaultHeaders) return false;
@@ -102,22 +124,52 @@ export function hasAuthLikeDefaultHeaders(defaultHeaders?: Readonly<Record<strin
   return false;
 }
 
-export function isFakeFreeSuperBalanceProvider(
-  provider: Pick<ApiKeyProviderPublic, "skipReason" | "baseUrl" | "displayName">,
-): boolean {
-  return provider.skipReason === "fake_free_super_balance" || FAKE_FREE_SUPER_BALANCE_RE.test(`${provider.displayName} ${provider.baseUrl}`);
+const compiledFakeFreePatterns = new WeakMap<readonly string[], RegExp[]>();
+function compileFakeFreePatterns(patterns: readonly string[]): RegExp[] {
+  const cached = compiledFakeFreePatterns.get(patterns);
+  if (cached) return cached;
+  const compiled: RegExp[] = [];
+  for (const pattern of patterns) {
+    try { compiled.push(new RegExp(pattern.trim(), "i")); } catch { /* skip malformed pattern */ }
+  }
+  compiledFakeFreePatterns.set(patterns, compiled);
+  return compiled;
 }
 
-export function isEligibleAutoPureLaborProvider(provider: ApiKeyProviderPublic): boolean {
+export function isFakeFreeSuperBalanceProvider(
+  provider: Pick<ApiKeyProviderPublic, "skipReason" | "baseUrl" | "displayName"> & { providerId?: string },
+  policy: BillingPolicy = defaults,
+): boolean {
+  if (provider.skipReason === "fake_free_super_balance") return true;
+  const identity = `${provider.providerId ?? ""} ${provider.displayName} ${provider.baseUrl}`;
+  const patterns = policy.fakeFreePatterns ?? defaults.fakeFreePatterns;
+  return compileFakeFreePatterns(patterns).some(re => re.test(identity));
+}
+
+export function isBlockedWelfareProvider(provider: Pick<ApiKeyProviderPublic, "baseUrl">, policy?: BillingPolicy): boolean {
+  return isBlockedWelfareHost(parseBaseUrlHostAndPort(provider.baseUrl).host, policy);
+}
+
+export function isExcludedWelfareProvider(provider: CandidateBillingPolicyInput["provider"], policy?: BillingPolicy): boolean {
+  return isBlockedWelfareProvider(provider, policy) ||
+    isFakeFreeSuperBalanceProvider(provider, policy) || provider.skipReason === "manual_disabled";
+}
+
+export function isEligibleAutoPureLaborModel(
+  provider: ApiKeyProviderPublic, model: ApiKeyProviderModel, billingPolicy?: BillingPolicy, explicitPaidConsent?: boolean,
+): boolean {
+  return isApiKeyModelEnabled(model) && evaluateCandidateBillingPolicy(
+    { provider, upstreamModelId: model.id, model, isAutoRouted: true }, { billingPolicy, explicitPaidConsent },
+  ).allowed;
+}
+
+export function isEligibleAutoPureLaborProvider(provider: ApiKeyProviderPublic, policy?: BillingPolicy, explicitPaidConsent?: boolean): boolean {
   if (
     provider.group !== "pure_labor" || !provider.enabled || provider.autoRotate !== true ||
-    isFakeFreeSuperBalanceProvider(provider) || provider.skipReason === "manual_disabled"
+    isExcludedWelfareProvider(provider, policy)
   ) return false;
   if (provider.keys?.length && !provider.keys.some((k) => k.enabled && !k.skipReason)) return false;
-  return provider.models.some((model) =>
-    isApiKeyModelEnabled(model) &&
-    evaluateCandidateBillingPolicy({ provider, upstreamModelId: model.id, model, isAutoRouted: true }).allowed,
-  );
+  return provider.models.some(model => isEligibleAutoPureLaborModel(provider, model, policy, explicitPaidConsent));
 }
 
 const isOpenRouterHost = (host: string | undefined): boolean =>
@@ -209,7 +261,15 @@ export function evaluateCandidateBillingPolicy(
     hasExplicitApiKey ||
     hasAuthLikeDefaultHeaders(input.provider.defaultHeaders) ||
     (input.apiKey === undefined && input.keyId !== "keyless" && input.provider.hasApiKey === true);
-  // Only genuinely keyless loopback endpoints are auto-free; authenticated local proxies (even on 11434) remain unknown.
+  const policy = opts?.billingPolicy ?? defaults;
+  // A block also vetoes explicit consent and manual selection, even for a priced model.
+  if (isBlockedWelfareHost(host, policy)) {
+    return {
+      ...identity, billingMode: "metered", executionMode: "auto_routed", allowed: false,
+      requiresPaidConsent: false, hasPaidConsent, host, reason: `目标主机 ${host} 已被 blockedWelfareHosts 禁止访问`,
+    };
+  }
+  const unpricedLabor = host && input.provider.group === "pure_labor" && (policy.allowUnpricedPureLaborAuto ?? true) === true;
   const isVerifiedLocalFree = isLoopbackBillingHost(host) && !hasKey;
 
   let billingMode: CandidateBillingMode;
@@ -220,7 +280,7 @@ export function evaluateCandidateBillingPolicy(
   } else if (isVerifiedLocalFree) {
     billingMode = "free";
     billingReason = "本机无密钥免费推理端点";
-  } else if (isKnownMeteredCommercialHost(host)) {
+  } else if (isKnownMeteredCommercialHost(host, policy)) {
     if ((isOpenRouterHost(host) && hasOfficialFreeIdSuffix) || hasVerifiedZeroPricing) {
       billingMode = "free";
       billingReason = "已知商业平台上的已核实免费模型";
@@ -231,9 +291,16 @@ export function evaluateCandidateBillingPolicy(
   } else if (hasVerifiedZeroPricing) {
     billingMode = "free";
     billingReason = "模型已核实为免费";
-  } else if (isLoopbackBillingHost(host)) {
+  } else if (isFakeFreeSuperBalanceProvider(input.provider, policy)) {
+    billingMode = "unknown";
+    billingReason = "渠道命中假免费规则，未核实为免费";
+  } else if (isLoopbackBillingHost(host) && !isTrustedFreeWelfareHost(host, policy)) {
+    // Only genuinely keyless loopback endpoints (or explicitly whitelisted hosts) are auto-free; authenticated local proxies stay unknown even under pure_labor.
     billingMode = "unknown";
     billingReason = `本机代理地址 ${host}${port ? `:${port}` : ""} 附带密钥或认证头且单价未知，未核实为免费`;
+  } else if (unpricedLabor || isTrustedFreeWelfareHost(host, policy)) {
+    billingMode = "free";
+    billingReason = unpricedLabor ? "允许未标价纯苦力渠道自动轮换" : "已信任的免费公益渠道";
   } else {
     billingMode = "unknown";
     billingReason = `渠道 ${host ?? input.provider.providerId} 模型 ${input.upstreamModelId} 单价未知，未核实为免费`;

@@ -1,6 +1,6 @@
 import { toast } from "sonner";
 import { RENEWAL_CONTRADICTION_ANOMALY_KINDS } from "../../../../shared/alertRules";
-import type { EvolutionAlertRecord, EvolutionBrief } from "../../../../shared/evolutionProtocol";
+import type { EvolutionAlertRecord } from "../../../../shared/evolutionProtocol";
 import { formatTime } from "../../../../shared/format";
 import type {
   DistillMaterialItem,
@@ -214,7 +214,6 @@ export function validExternalUrl(value: string | null | undefined) {
 
 export type TodoInboxTarget = {
   seq: number;
-  briefId?: string;
   alertKey?: string;
   itemId?: string;
 };
@@ -252,7 +251,6 @@ export type InboxPayloadView =
   | { kind: "health_issue"; healthEntry: { heading: string; entry: string; index: number } }
   | { kind: "kb_sync"; kbSyncStatus: KbSyncStatus }
   | { kind: "distill_candidate"; distillItem: DistillMaterialItem }
-  | { kind: "evolution_brief"; brief: EvolutionBrief }
   | { kind: "quota"; quotaSource: QuotaSource }
   | { kind: "unified_alert"; alert: UnifiedAlertLike }
   | { kind: "unknown_payload" };
@@ -275,7 +273,6 @@ export function resolveInboxDestination(item: UnifiedInboxItem): InboxDestinatio
   if (payload.kind === "approval") return { destination: "chat", label: "前往对话", shortLabel: "对话", threadId: payload.approval.threadId };
   if (payload.kind === "thread_error") return { destination: "chat", label: "前往对话", shortLabel: "对话", threadId: payload.thread.threadId };
   if (payload.kind === "notification" && payload.notification.threadId) return { destination: "chat", label: "前往对话", shortLabel: "对话", threadId: payload.notification.threadId };
-  if (payload.kind === "evolution_brief" && payload.brief.discussionThreadId) return { destination: "chat", label: "前往对话", shortLabel: "对话", threadId: payload.brief.discussionThreadId };
   if (payload.kind === "renewal") return { destination: "renewals", label: "前往续费", shortLabel: "续费" };
   if (payload.kind === "quota") return { destination: "usage", label: "前往算力与账号", shortLabel: "用量" };
   if (payload.kind === "kb_sync" || payload.kind === "health_issue" || payload.kind === "morning_decision") return { destination: "memory", label: "前往知识库", shortLabel: "知识库" };
@@ -337,11 +334,6 @@ export function collectEvidenceBullets(item: UnifiedInboxItem): string[] {
     out.push(`体检项：${payload.healthEntry.heading}`, payload.healthEntry.entry);
   } else if (payload.kind === "notification") {
     if (payload.notification.message && payload.notification.message !== item.summary) out.push(payload.notification.message);
-  } else if (payload.kind === "evolution_brief") {
-    if (payload.brief.triggerReason) out.push(`触发原因：${payload.brief.triggerReason}`);
-    for (const entry of payload.brief.items.slice(0, 3)) {
-      out.push(`${entry.title}${entry.suggestedAction ? ` — ${entry.suggestedAction}` : ""}`);
-    }
   }
   return out.filter(Boolean);
 }
@@ -359,13 +351,6 @@ export async function startInboxDiscussion(opts: {
   const dest = resolveInboxDestination(item);
   if (dest.threadId) {
     onOpenThread(item.nodeId, dest.threadId);
-    return;
-  }
-  const payload = readPayload(item);
-  if (payload.kind === "evolution_brief") {
-    const res = await wb.governanceClient(item.nodeId).discussEvolutionBrief(payload.brief.briefId);
-    wb.applyWorkbenchEvent(item.nodeId, { type: "thread-updated", thread: res.thread });
-    onOpenThread(item.nodeId, res.thread.threadId);
     return;
   }
   const titleText = humanizeAlertText(item.title);

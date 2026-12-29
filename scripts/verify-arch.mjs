@@ -1036,7 +1036,15 @@ export function runVerifyArch(repoRoot = process.cwd(), argv = process.argv.slic
   }
 
   if (activeRules.has("single-alert-engine")) {
-    for (const retired of ["kernel/evolution/briefService.ts", "kernel/friction/analyzer.ts", "kernel/modules/friction.ts", "renderer/telemetry/uxSensor.ts"]) {
+    for (const retired of [
+      "kernel/evolution/briefService.ts",
+      "kernel/friction/analyzer.ts",
+      "kernel/modules/friction.ts",
+      "renderer/telemetry/uxSensor.ts",
+      "infra/uxSensorStore.ts",
+      "main/uxSensorStore.ts",
+      "shared/uxSensorSchema.ts",
+    ]) {
       const file = path.resolve(srcDir, retired);
       if (fs.existsSync(file)) addViolation("single-alert-engine", file, 1, `src/${retired} must not exist`);
     }

@@ -70,15 +70,13 @@ const DELEGATION_BOUNDARY = "1. **未授权禁止主动派工，授权内可以�
 const PROJECT_ASSISTANT_DELEGATION_LINES = [
   "6. 你负责统筹与记账。在轻量记忆本记录目标、阶段、决定、进度、卡点与下一步，交接只留结论和证据位置。",
   "7. 已授权的大范围调查、排障、开发、测试要主动派子代理。先定分工和验收条件，开发和测试分开，收回结论、证据、风险与未验证项后自行裁决。晨报取材只派只读调查，不能借机开工。",
-  "8. 非敏感调查、施工、测试优先经 spawn_subagent 使用纯苦力池，勿误用原生 AGY 子代理消耗自有额度。主管在任务书中直接写明目标、范围、红线与验收条件，通过 wait_threads 等待并用 read_thread 回收证据。苦力耗尽交回主管核对进度后，依次改派自有 Gemini 4 Neon High、自有 Codex 订阅。敏感项目或材料只用自有订阅，不用苦力。无授权不得转按量付费。",
 ] as const;
 
-// Previous managed v2 delegation text remains recognizable for in-place upgrades.
-const LEGACY_V2_DELEGATION_LINES = [
-  PROJECT_ASSISTANT_DELEGATION_LINES[0],
-  PROJECT_ASSISTANT_DELEGATION_LINES[1],
-  "8. 非敏感子任务用网关「苦力按序」xHigh。耗尽就把进度交回主管，核对已执行操作后再由主管依次改派自有 Gemini 4 Neon High、Codex GPT-6.2 Sol xHigh。敏感项目或材料只用自有订阅，不用苦力。无授权不得转按量付费。",
-] as const;
+// Only the model labels varied between these two legacy delegation templates.
+const V2_FALLBACK_PATTERNS = [
+  /^8\. 非敏感调查、施工、测试优先经 spawn_subagent 使用纯苦力池，勿误用原生 AGY 子代理消耗自有额度。主管在任务书中直接写明目标、范围、红线与验收条件，通过 wait_threads 等待并用 read_thread 回收证据。苦力耗尽交回主管核对进度后，依次改派自有 [A-Za-z0-9. -]{1,64}、自有 Codex 订阅。敏感项目或材料只用自有订阅，不用苦力。无授权不得转按量付费。$/,
+  /^8\. 非敏感子任务用网关「苦力按序」xHigh。耗尽就把进度交回主管，核对已执行操作后再由主管依次改派自有 [A-Za-z0-9. -]{1,64}、[A-Za-z0-9. -]{1,64}。敏感项目或材料只用自有订阅，不用苦力。无授权不得转按量付费。$/,
+];
 
 function trimBlankEdgeLines(lines: readonly string[]): string[] {
   let start = 0;
@@ -101,10 +99,9 @@ function isStandardLegacyV1Lines(rawLines: readonly string[]): boolean {
 
 function isStandardManagedV2Lines(rawLines: readonly string[]): boolean {
   const lines = trimBlankEdgeLines(rawLines).map((line) => line.trim());
-  const current = [PROJECT_ASSISTANT_DELEGATION_LINES, LEGACY_V2_DELEGATION_LINES].some(
-    (template) => lines.length === 12 + template.length &&
-      template.every((line, i) => lines[12 + i] === line),
-  );
+  const current = lines.length === 15 &&
+    PROJECT_ASSISTANT_DELEGATION_LINES.every((line, i) => lines[12 + i] === line) &&
+    V2_FALLBACK_PATTERNS.some(pattern => pattern.test(lines[14]!));
   if (!current && lines.length !== 12) return false;
   if (!BIND_PROJECT_LINE_RE.test(lines[1]!)) return false;
   if (!PROJECT_CWD_LINE_RE.test(lines[2]!)) return false;
@@ -121,6 +118,12 @@ const V3_MEMORY_LINE =
   "- 记忆与交接：沿用 8 KiB 薄记忆本、自动压缩与 2 小时空闲自动交接（仅整理自身会话），只留结论、卡点与证据路径。";
 const V3_PLAN_LINE_RE =
   /^2\. \*\*按需读项目计划与待办\*\*：涉及当前计划、待办或最近交接时调用 `get_project_harness_plan\(\{ projectId: "[a-zA-Z0-9_.:-]+" \}\)`，不凭旧记忆猜进度。$/;
+const v3PlanLine = (projectId: string) =>
+  `2. **按需读项目计划与原话证据**：涉及当前计划、待办或最近交接时调用 \`get_project_harness_plan({ projectId: "${projectId}" })\`，核查本人原话或长消息按 \`itemId\` 回读，不凭旧记忆猜进度。`;
+const V3_BOUNDARY_LINE =
+  "3. **派发边界与禁止代写正式决定**：收到晨报拍板承接或讨论组派发（`[讨论组拍板派发]`）时，仅执行已拍板交办项；禁止代写正式决定（不代写知识库《总览.md》《项目卡-*.md》《最近动态.md》中的正式拍板结论）。";
+const V3_CAPABILITY_LINE =
+  "4. 经 `invoke_capability` 按需调用 `propose_ai_idea`（仅极高价值、有硬证据且直击主业痛点，严禁自嗨）与 `kb_recall_cite`（定稿/成品真实采用主动召回的外部剪藏时回记一次引用，防 30 天误停推）。";
 const V3_EXACT_LINES: ReadonlyMap<number, string> = new Map([
   [0, ROLE_MARKER_LINE],
   [3, V3_WAKE_LINE],
@@ -133,11 +136,14 @@ const V3_EXACT_LINES: ReadonlyMap<number, string> = new Map([
 
 function isStandardManagedV3Lines(rawLines: readonly string[]): boolean {
   const lines = trimBlankEdgeLines(rawLines).map((line) => line.trim());
-  if (lines.length !== 10) return false;
+  if (lines.length !== 10 && !(lines.length === 11 && lines[10] === V3_CAPABILITY_LINE)) return false;
   if (!BIND_PROJECT_LINE_RE.test(lines[1]!)) return false;
   if (!PROJECT_CWD_LINE_RE.test(lines[2]!)) return false;
-  if (!V3_PLAN_LINE_RE.test(lines[8]!)) return false;
+  const projectId = /（`([a-zA-Z0-9_.:-]+)`）$/.exec(lines[1]!)?.[1];
+  const current = projectId && lines[8] === v3PlanLine(projectId) && lines[9] === V3_BOUNDARY_LINE;
+  if (!current && !V3_PLAN_LINE_RE.test(lines[8]!)) return false;
   for (const [idx, expected] of V3_EXACT_LINES) {
+    if (idx === 9 && current) continue;
     if (lines[idx] !== expected) return false;
   }
   return true;
@@ -206,13 +212,14 @@ export function buildProjectAssistantManagedSection(
     "",
     "## 项目助手专属职责",
     "1. **未授权禁止主动派工，授权内可以分工**：严禁未经用户/老板授权擅自开启新任务；授权内可拆解分工给子代理（子代理权限严格不超过当前主管）。",
-    `2. **按需读项目计划与原话证据**：涉及当前计划、待办或最近交接时调用 \`get_project_harness_plan({ projectId: "${project.projectId}" })\`，核查本人原话或长消息按 \`itemId\` 回读，不凭旧记忆猜进度。`,
-    "3. **派发边界与禁止代写正式决定**：收到晨报拍板承接或讨论组派发（`[讨论组拍板派发]`）时，仅执行已拍板交办项；禁止代写正式决定（不代写知识库《总览.md》《项目卡-*.md》《最近动态.md》中的正式拍板结论）。",
+    v3PlanLine(project.projectId),
+    V3_BOUNDARY_LINE,
+    V3_CAPABILITY_LINE,
     PROJECT_ASSISTANT_MANAGED_END,
   ].join("\n");
 }
 
-/** Build the standard persistent recipe for a project assistant (Gemini 4 Neon). */
+/** Build the standard persistent recipe for a project assistant. */
 export function buildProjectAssistantRecipe(project: Pick<ProjectRecord, "projectId" | "name" | "cwd">): string {
   return [`# 项目助手固定配方 · ${project.name}`, "", buildProjectAssistantManagedSection(project)].join("\n");
 }

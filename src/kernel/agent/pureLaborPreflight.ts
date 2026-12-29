@@ -1,3 +1,5 @@
+import { readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
+import { resolveBillingPolicyHotConfig } from "../../shared/contracts/unifiedConfig";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -13,7 +15,7 @@ import {
 } from "../../shared/contracts/apiKeyProviders";
 import {
   isEligibleAutoPureLaborProvider,
-  isFakeFreeSuperBalanceProvider,
+  isExcludedWelfareProvider,
 } from "../../shared/contracts/paidBillingPolicy";
 import { evaluateProjectSensitivity } from "../../shared/projectSensitivity";
 import { httpError } from "../db";
@@ -240,6 +242,12 @@ export async function preflightPureLaborEligibility(
     const { apiMetaFile } = resolveCredentialStorePaths(opts.dataDir);
     if (fs.existsSync(apiMetaFile)) {
       const providers = readApiKeyProviderMetadataUnlocked(opts.dataDir);
+      let billingPolicy;
+      try {
+        billingPolicy = resolveBillingPolicyHotConfig(readCommittedUnifiedConfig(opts.dataDir).domains.permissions);
+      } catch {
+        billingPolicy = resolveBillingPolicyHotConfig();
+      }
       const normTargetProviderId = opts.targetProviderId?.trim().toLowerCase();
       if (
         opts.isManualTarget === true &&
@@ -257,7 +265,7 @@ export async function preflightPureLaborEligibility(
             message: `未找到所选纯苦力渠道：${normTargetProviderId}`,
           };
         }
-        if (!target.enabled || isFakeFreeSuperBalanceProvider(target) || target.skipReason === "manual_disabled") {
+        if (!target.enabled || isExcludedWelfareProvider(target, billingPolicy)) {
           return {
             ok: false,
             category: "provider_unavailable",
@@ -295,7 +303,7 @@ export async function preflightPureLaborEligibility(
           }
         }
       } else {
-        const hasUsable = providers.some(isEligibleAutoPureLaborProvider);
+        const hasUsable = providers.some(p => isEligibleAutoPureLaborProvider(p, billingPolicy));
         if (!hasUsable) {
           return {
             ok: false,

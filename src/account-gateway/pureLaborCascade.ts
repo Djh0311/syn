@@ -1,9 +1,9 @@
+import { readGatewayPureLaborDefaults } from "./paidBillingGate";
 import { isRow, type Row } from "../infra/gateway/storage";
 import {
   ApiKeyGroupPolicy,
   ApiKeyGroupPolicyUpdateInput,
   ApiKeyProviderPublic,
-  DEFAULT_PURE_LABOR_MODEL_ORDER,
   PURE_LABOR_AUTO_FULL_MODEL_ID,
   PURE_LABOR_AUTO_MODEL_ID,
   PURE_LABOR_POOL_PROVIDER_ID,
@@ -52,22 +52,24 @@ export function isPureLaborAutoModel(parsedModel: { providerId: string; modelId:
 
 /**
  * Resolves the effective ordered list of enabled models in the `pure_labor` pool.
- * Configured `groupPolicies["pure_labor"].modelOrder` (or `DEFAULT_PURE_LABOR_MODEL_ORDER`)
+ * Configured `groupPolicies["pure_labor"].modelOrder` (or the unified configuration defaults)
  * comes first; any remaining enabled pool models follow in deterministic order.
  */
 export function resolveOrderedPureLaborModels(params: {
   providers: readonly ApiKeyProviderPublic[];
+  dataDir?: string;
   policy?: ApiKeyGroupPolicy;
   isProviderEligible: (provider: ApiKeyProviderPublic) => boolean;
+  isModelEligible?: (provider: ApiKeyProviderPublic, model: ApiKeyProviderPublic["models"][number]) => boolean;
 }): OrderedPureLaborModel[] {
-  const { providers, policy, isProviderEligible } = params;
+  const { providers, policy, isProviderEligible, dataDir } = params;
   const enabledByLower = new Map<string, string>();
   const discoveryOrder: string[] = [];
 
   for (const provider of providers) {
     if (!isProviderEligible(provider)) continue;
     for (const model of provider.models) {
-      if (!isApiKeyModelEnabled(model)) continue;
+      if (!isApiKeyModelEnabled(model) || params.isModelEligible?.(provider, model) === false) continue;
       const key = model.id.trim().toLowerCase();
       if (!key || enabledByLower.has(key)) continue;
       enabledByLower.set(key, model.id);
@@ -80,7 +82,7 @@ export function resolveOrderedPureLaborModels(params: {
   const configured =
     policy?.modelOrder && policy.modelOrder.length > 0
       ? policy.modelOrder
-      : DEFAULT_PURE_LABOR_MODEL_ORDER;
+      : readGatewayPureLaborDefaults(dataDir).modelOrder;
 
   const out: OrderedPureLaborModel[] = [];
   const seen = new Set<string>();
@@ -361,6 +363,7 @@ export function formatPureLaborExhaustedError(params: {
 export function resolvePureLaborAutoEfforts(
   poolModels: readonly { id: string }[],
   policy?: ApiKeyGroupPolicy,
+  dataDir?: string,
 ): { efforts: string[]; defaultEffort?: string; topActiveModelId?: string } {
   const merged = new Set<string>();
   const poolByLower = new Map<string, string>();
@@ -377,7 +380,7 @@ export function resolvePureLaborAutoEfforts(
   const configuredOrder =
     policy?.modelOrder && policy.modelOrder.length > 0
       ? policy.modelOrder
-      : DEFAULT_PURE_LABOR_MODEL_ORDER;
+      : readGatewayPureLaborDefaults(dataDir).modelOrder;
 
   // Match defaultEffort & protocol to the highest-priority enabled model in the pool.
   let topMatchedModelId: string | undefined;
@@ -411,11 +414,12 @@ export function resolvePureLaborAutoEfforts(
 
 export function buildPureLaborAutoCatalogEntry(params: {
   poolModels: readonly { id: string; contextWindow?: number; requiresNonUsNode: boolean }[];
+  dataDir?: string;
   policy?: ApiKeyGroupPolicy;
 }): AcpModelDescriptor | null {
   const { poolModels, policy } = params;
   if (!poolModels.length) return null;
-  const { efforts, defaultEffort, topActiveModelId } = resolvePureLaborAutoEfforts(poolModels, policy);
+  const { efforts, defaultEffort, topActiveModelId } = resolvePureLaborAutoEfforts(poolModels, policy, params.dataDir);
   const topModelId = topActiveModelId ?? poolModels[0].id;
   const inferredProto = inferLennyModelProtocol(formatApiKeyModelId(PURE_LABOR_POOL_PROVIDER_ID, topModelId));
   let maxContext: number | undefined;
@@ -443,11 +447,12 @@ export function buildPureLaborAutoCatalogEntry(params: {
 
 export function buildPureLaborAutoOpenAiEntry(params: {
   poolModels: readonly { id: string; contextWindow?: number }[];
+  dataDir?: string;
   policy?: ApiKeyGroupPolicy;
 }) {
   const { poolModels, policy } = params;
   if (!poolModels.length) return null;
-  const { efforts, defaultEffort, topActiveModelId } = resolvePureLaborAutoEfforts(poolModels, policy);
+  const { efforts, defaultEffort, topActiveModelId } = resolvePureLaborAutoEfforts(poolModels, policy, params.dataDir);
   const topModelId = topActiveModelId ?? poolModels[0].id;
   const inferredProto = inferLennyModelProtocol(formatApiKeyModelId(PURE_LABOR_POOL_PROVIDER_ID, topModelId));
   let maxContext: number | undefined;

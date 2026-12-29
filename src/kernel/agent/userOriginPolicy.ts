@@ -68,12 +68,26 @@ function resolveChannel(creationSource: string | undefined, fallback: string): s
   return fallback;
 }
 
-function hasDesktopUiHeader(headers?: Record<string, string | string[] | undefined>): boolean {
+export function hasDesktopUiHeader(headers?: Record<string, string | string[] | undefined>): boolean {
   if (!headers) return false;
   for (const [key, value] of Object.entries(headers)) {
     if (key.toLowerCase() !== "x-syn-desktop-ui") continue;
     if (Array.isArray(value)) return value.some((entry) => entry.trim() === "1");
     return typeof value === "string" && value.trim() === "1";
+  }
+  return false;
+}
+
+function hasNonMainCallerRoleHeader(headers?: Record<string, string | string[] | undefined>): boolean {
+  if (!headers) return false;
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== "x-syn-caller-role") continue;
+    const values = Array.isArray(value) ? value : [value];
+    for (const raw of values) {
+      if (typeof raw !== "string") continue;
+      const clean = raw.trim().toLowerCase();
+      if (clean && clean !== "main") return true;
+    }
   }
   return false;
 }
@@ -295,7 +309,7 @@ export interface OwnerPersonalActionInput {
 export function isOwnerPersonalActionAuthorized(input: OwnerPersonalActionInput): boolean {
   const caller = input.caller?.trim() || "";
   const viaCapability = Boolean(input.viaCapability || hasInternalCapabilityHeader(input.headers));
-  if (viaCapability) return false;
+  if (viaCapability || hasNonMainCallerRoleHeader(input.headers)) return false;
   if (!caller) return input.allowUnauthenticatedInProcess === true;
   if (caller === "mcp" || caller === "cli" || caller === "bot" || caller === "feishu") return false;
   return (
