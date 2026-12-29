@@ -1,6 +1,6 @@
 import path from "node:path";
 import { isOwnerPersonalActionAuthorized } from "../agent/userOriginPolicy";
-import { listReworkEvolution } from "../evolution/reworkEvolution";
+import { listReworkEvolution, morningEvolutionAction } from "../evolution/reworkEvolution";
 import { hashContent } from "../memory/markdownStore";
 import { fixedCapabilityGavelCategory } from "../../shared/capabilitySummaries";
 import * as P from "../../shared/protocol";
@@ -401,20 +401,25 @@ export async function resolveRouterGavelDecision(
       summary: "新建通用工作流（写入 工作流/*.md），需人工落槌确认",
     };
   }
-  if (id === "evolution.post" && input.action === "approve" && typeof input.issueKey === "string") {
+  const decisionId = (id === "decide_morning_item" || id === "overview.decide.post") &&
+    typeof input.decisionId === "string" && input.decisionId.startsWith("evo:") && !input.decisionId.startsWith("evo:retire:") &&
+    input.kind !== "revoke" && !input.retryDeliveryOf && input.resolution !== "deferred" ? input.decisionId : undefined;
+  const issueKey = decisionId ? decisionId.slice(4).trim() :
+    id === "evolution.post" && input.action === "approve" && typeof input.issueKey === "string" ? input.issueKey.trim() : undefined;
+  if (issueKey) {
     const call = getCallState();
     if (!isOwnerPersonalActionAuthorized({ caller: call?.auth?.caller, headers: call?.headers })) {
       throw httpError(403, "仅本人可执行此自进化裁决/纠偏操作");
     }
-    const issueKey = input.issueKey.trim();
-    const entry = issueKey
-      ? listReworkEvolution(ctx.dir, Date.now(), true).entries.find((item) => item.issueKey === issueKey)
-      : undefined;
+    const entry = listReworkEvolution(ctx.dir, Date.now(), true).entries.find(item => item.issueKey === issueKey);
     if (entry && (entry.requiresOwnerGavel || entry.riskLevel === "high" || entry.highRiskDomain)) {
+      if (decisionId && (entry.status !== "candidate" || morningEvolutionAction(
+        String(input.decision ?? ""), String(input.resolution ?? ""), input.intent === "rework" || input.kind === "reject_artifact",
+      ) !== "approve")) return;
       return {
         category: entry.highRiskDomain === "spend_permission" ? "spend_or_billing" : "identity_or_rules",
         summary: `批准高风险自进化提案（${entry.title}），须本人落槌确认`,
-        bind: { issueKey: entry.issueKey, action: "approve" },
+        bind: { ...(decisionId ? { decisionId } : {}), issueKey: entry.issueKey, action: "approve" },
       };
     }
   }

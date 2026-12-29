@@ -41,8 +41,7 @@ export function retiredDigest(n: Pick<P.NotificationRecord, "title" | "dedupKey"
 }
 
 export function staleNotification(n: P.NotificationRecord, policy: NotificationsHotConfig, now: number) {
-  // Even a misconfigured TTL must never dismiss a human decision.
-  if (ownerDecision(n)) return false;
+  if (ownerDecision(n) && policy.ownerDecisionNeverExpire !== false) return false;
   if (retiredDigest(n)) return true;
   if (n.level !== "info" || /^(?:fault|status|ops|missed|kb_sync|schedule-err|renewal):/.test(n.dedupKey ?? "")) return false;
   return now - Date.parse(n.createdAt) > policy.infoTtlDays * 86_400_000;

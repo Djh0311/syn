@@ -12,7 +12,7 @@ import {
   localDay, locateOverviewMatch, oneLineDecisionText, readMorningDecisionsLedgerDoc,
   removeBulletFromLines, resolveDecisionMeta, resolveReportDecisionReceipts, splitAwaiting,
 } from "./decisionCoordinator";
-import { applyMorningDecisionToEvolution, isEvoRetireStageOverride } from "../evolution/reworkEvolution";
+import { applyMorningDecisionToEvolution, isEvoDecisionStateOverride, revertMorningDecisionOnEvolution } from "../evolution/reworkEvolution";
 import { materialReceipt } from "./distillReceiptParser";
 import { LedgerStore } from "./ledger";
 import { DEPRECATED_LEDGER_MESSAGE, MarkdownStore, diff, hashContent } from "./markdownStore";
@@ -818,7 +818,7 @@ export class MorningService {
   decide(
     input: z.infer<typeof P.MorningDecideRequest>,
     threadDelivery?: P.MorningThreadDeliveryReceipt,
-    opts?: { fromThreadSync?: boolean; callerCanAuthorize?: boolean },
+    opts?: { fromThreadSync?: boolean; callerCanAuthorize?: boolean; gavelApproved?: boolean },
   ): Omit<P.MorningDecideResult, "auditId" | "receipt"> {
     if (input.source === "ledger") throw httpError(410, DEPRECATED_LEDGER_MESSAGE);
     const meta = resolveDecisionMeta(this.store, input, { ...opts, resolveWorkspaceDir: this.resolveWorkspaceDir });
@@ -830,17 +830,17 @@ export class MorningService {
         throw httpError(409, "回执或版本已变化，请刷新后查看原决定");
       }
     }
-    const isEvoRetireStage =
-      Boolean(meta.idempotentHit) &&
-      isEvoRetireStageOverride(
-        meta.decisionId,
-        oneLineDecisionText(input.decision),
-        meta.idempotentHit?.decisionReceipt?.decisionText,
-        meta.effectiveResolution ?? input.resolution,
-        input.intent === "rework",
-      );
-    if (meta.idempotentHit && !isEvoRetireStage) return meta.idempotentHit;
-    if (meta.effectiveKind === "revoke") return executeRevokeDecision(this.store, meta, input);
+    const reopened = Boolean(meta.idempotentHit) && !input.retryDeliveryOf &&
+      isEvoDecisionStateOverride(this.store.snapshotDataDir, meta.decisionId, oneLineDecisionText(input.decision));
+    if (meta.idempotentHit && !reopened) return meta.idempotentHit;
+    if (meta.effectiveKind === "revoke") {
+      if (meta.decisionId.startsWith("evo:") && opts?.callerCanAuthorize === false) throw httpError(403, "仅本人可撤回自进化裁决");
+      const result = executeRevokeDecision(this.store, meta, input);
+      if (!result.alreadyDecided && meta.decisionId.startsWith("evo:")) {
+        revertMorningDecisionOnEvolution(this.store.snapshotDataDir, meta.decisionId);
+      }
+      return result;
+    }
 
     const { decisionId, targetDecisionId, nowIso, day, allReceipts, matchedCompanion, effectiveKind, isAuthorizeOnce } = meta;
     const receiptDecisionId =
@@ -1155,7 +1155,7 @@ export class MorningService {
 
     const removeDeferredIds = [decisionId, targetDecisionId, ...(meta.overviewDecisionId && !meta.subQuestionClause ? [meta.overviewDecisionId] : [])];
     const ledgerWrite = buildLedgerEdit(this.store, allReceipts, receiptDecisionId, nextReceipt, nowIso, removeDeferredIds, {
-      isAmend: effectiveKind === "amend" || isEvoRetireStage, isNewInstance: Boolean(meta.isNewInstance),
+      isAmend: effectiveKind === "amend" || reopened, isNewInstance: Boolean(meta.isNewInstance),
     });
     files.push(ledgerWrite.edit);
     const deferredRemoval = buildDeferredLedgerRemovalEdit(this.store, removeDeferredIds, nowIso);
@@ -1170,6 +1170,7 @@ export class MorningService {
       isRework: initIntent === "rework" || effectiveKind === "reject_artifact" || meta.effectiveResolution === "rejected" || input.resolution === "rejected",
       isCleanAccept: effectiveKind === "accept_artifact" || initIntent === "record",
       isAuthorizeOnce, effectiveResolution: meta.effectiveResolution, callerCanAuthorize: opts?.callerCanAuthorize,
+      gavelApproved: opts?.gavelApproved,
       sourceThreadId: meta.sourceThreadId, sourceItemId: meta.sourceItemId, artifactVersion: meta.artifactVersion,
       projectId: matchedCompanion?.locator.projectId, projectName: resolvedProjectName, persist,
     });

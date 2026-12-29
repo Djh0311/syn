@@ -1063,6 +1063,10 @@ export class MorningBriefingOrchestrator {
     try {
       evolutionPrompt = collectMondayEvolutionPromptLines(this.ctx.configDataDir ?? this.ctx.dir, { day, nowMs, readOnly });
       for (const key of evolutionPrompt.deliveredIssueKeys) answeredIds.delete(`evo:${key}`);
+      for (const line of evolutionPrompt.pendingRetireLines) {
+        const match = /\[decisionId=(evo:retire:[^\]]+)\]/.exec(line);
+        if (match) answeredIds.delete(match[1]);
+      }
       recurringIssues.push(...evolutionPrompt.candidateLines, ...evolutionPrompt.pendingRetireLines);
     } catch {
       missingSources.push({ sourceKind: "ops", label: "自进化台账", reason: "返工候选与待重核条目读取失败" });

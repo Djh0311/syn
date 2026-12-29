@@ -11,7 +11,7 @@ import { resolveEvolutionHotConfig } from "../../shared/contracts/unifiedConfig"
 import { redactSecrets } from "../../shared/redaction";
 import { shanghaiDayString } from "../alerts/alertStateStore";
 import { httpError, type IndexDb } from "../db";
-import { listProjectFacts, markProjectFactsNeedsRecheck, verifyDirectQuoteItem, type TranscriptReader } from "../memory/projectFactStore";
+import { listProjectFacts, markProjectFactsNeedsRecheck, verifiedReceiptText, verifyDirectQuoteItem, type TranscriptReader } from "../memory/projectFactStore";
 
 const file = "rework-evolution.json";
 const dayMs = 24 * 60 * 60 * 1000;
@@ -64,6 +64,7 @@ function findEntry(doc: Ledger, issueKey: string) {
 }
 
 function changeStatus(entry: EvolutionEntry, status: EvolutionEntry["status"], now: string) {
+  delete entry.keptActive;
   entry.status = status;
   entry.updatedAt = now;
   if (status !== "candidate" && status !== "expired") {
@@ -95,21 +96,18 @@ function expire(doc: Ledger, now: string) {
   return expired;
 }
 
-export function archiveStaleAiInferences(dir: string, nowMs = Date.now()) {
-  const { aiInferenceArchiveDays } = readEvolutionHotConfig(dir);
-  return transact(dir, nowMs, (doc, now) => archive(doc, now, aiInferenceArchiveDays));
-}
-
-export function expireUnansweredMondayProposals(dir: string, nowMs = Date.now()) {
-  return transact(dir, nowMs, expire);
-}
-
 function highRisk(entry: EvolutionEntry) {
   return entry.requiresOwnerGavel || entry.riskLevel === "high" || !!entry.highRiskDomain;
 }
 
+function linkedIssue(doc: Ledger, projectId?: string, decisionIds: readonly string[] = []) {
+  if (!projectId || !decisionIds.length) return;
+  return doc.entries.find(e => e.projectId === projectId && !["archived", "expired", "retired"].includes(e.status) &&
+    decisionIds.some(id => e.issueKey === id || e.issueKey === projectId + ":" + id || e.sourceRefs.includes("decision:" + id)));
+}
+
 export function recordReworkOccurrence(dir: string, input: RecordReworkInput, deps?: {
-  db?: IndexDb; store?: TranscriptReader; callerIsOwner?: boolean;
+  db?: IndexDb; store?: TranscriptReader; callerIsOwner?: boolean; decisionIds?: string[];
 }) {
   const body = RecordReworkInputSchema.parse(input);
   if (deps?.callerIsOwner === false) body.sourceKind = "ai_inference";
@@ -118,10 +116,12 @@ export function recordReworkOccurrence(dir: string, input: RecordReworkInput, de
     if (item?.type !== "user" || !item.text?.trim()) body.sourceKind = "ai_inference";
     else {
       if (item.createdAt && Number.isFinite(Date.parse(item.createdAt))) body.at = item.createdAt;
-      if (!item.text.includes(body.ownerQuote)) {
-        body.ownerQuote = item.text.trim().slice(0, 1200);
-      }
+      body.ownerQuote = item.text.trim().slice(0, 1200);
     }
+  } else if (body.sourceKind === "verified_receipt" && deps?.store) {
+    const text = verifiedReceiptText(deps.store, body.threadId, body.itemId, deps.db, body.projectId);
+    if (!text) body.sourceKind = "ai_inference";
+    else body.ownerQuote = text.slice(0, 1200);
   }
   const effectiveSourceKind = body.sourceKind;
   const inference = effectiveSourceKind === "ai_inference";
@@ -131,12 +131,25 @@ export function recordReworkOccurrence(dir: string, input: RecordReworkInput, de
   const config = readEvolutionHotConfig(dir);
   const minCount = Math.max(2, config.reworkMinCount);
   return transact(dir, nowMs, (doc, now) => {
-    let entry = doc.entries.find(e => e.issueKey === body.issueKey);
+    const ids = deps?.decisionIds ?? [];
+    const linked = linkedIssue(doc, body.projectId, ids);
+    if (linked) body.issueKey = linked.issueKey;
+    let entry = linked ?? doc.entries.find(e => e.issueKey === body.issueKey);
+    if (entry?.projectId && body.projectId && entry.projectId !== body.projectId) {
+      if (!ids.includes(body.issueKey)) throw httpError(409, "返工事项属于其他项目");
+      body.issueKey = body.projectId + ":" + body.issueKey;
+      entry = doc.entries.find(e => e.issueKey === body.issueKey);
+      if (entry && entry.projectId !== body.projectId) throw httpError(409, "返工事项属于其他项目");
+    }
+    const decisionRefs = ids.map(id => "decision:" + id);
     const permanent = entry?.temporalKind === "permanent_rule" || body.temporalKind === "permanent_rule";
     if (inference && permanent) throw httpError(400, "AI 推断不得直接晋升为永久规则 permanent_rule");
     const duplicate = entry?.occurrences.some(o => o.threadId === body.threadId && o.itemId === body.itemId);
     const upgrade = entry?.sourceKind === "ai_inference" && !inference;
-    if (entry && duplicate && !upgrade) return entry;
+    if (entry && duplicate && !upgrade) {
+      if (!inference && decisionRefs.length) entry.sourceRefs = [...new Set([...entry.sourceRefs, ...decisionRefs])].slice(0, 64);
+      return entry;
+    }
     const reopen = entry?.status === "archived" || entry?.status === "expired";
     if (entry?.status === "retired" || (reopen && inference)) throw httpError(409, "条目已关闭，请另建返工事项");
     if (!entry) {
@@ -160,13 +173,15 @@ export function recordReworkOccurrence(dir: string, input: RecordReworkInput, de
     } else if (inference && entry.sourceKind !== "ai_inference") {
       throw httpError(409, "推断不能覆盖已核实的返工证据");
     }
+    // Mixed evidence must never label a receipt as the owner's words.
+    if (effectiveSourceKind === "verified_receipt") entry.sourceKind = effectiveSourceKind;
     if (body.highRiskDomain) entry.highRiskDomain = body.highRiskDomain;
     if (highRisk(entry) || body.riskLevel === "high") {
       entry.riskLevel = "high";
       entry.requiresOwnerGavel = true;
     }
     if (permanent) entry.temporalKind = "permanent_rule";
-    entry.sourceRefs = [...new Set([...entry.sourceRefs, ...body.sourceRefs])];
+    entry.sourceRefs = [...new Set([...entry.sourceRefs, ...body.sourceRefs, ...decisionRefs])];
     if (entry.sourceRefs.length > 64 || entry.occurrences.length >= 64) throw httpError(409, "返工证据已达契约容量上限");
     entry.occurrences.push({
       id: randomUUID(), threadId: body.threadId, itemId: body.itemId, at,
@@ -290,13 +305,14 @@ export function collectMondayEvolutionPromptLines(dir: string, options: {
   return transact(dir, nowMs, (doc, now) => {
     archive(doc, now, config.aiInferenceArchiveDays);
     expire(doc, now);
+    if (isMonday && !options.readOnly) advanceRetirablePatches(doc, now);
     const minCount = Math.max(2, config.reworkMinCount);
     const deliveredIssueKeys: string[] = [];
     const candidateLines: string[] = [];
     const pendingRetireLines: string[] = [];
     for (const entry of isMonday ? doc.entries : []) {
       if (entry.status === "pending_retire" && entry.temporalKind === "temporary_patch") {
-        pendingRetireLines.push(`- 临时补丁待退役 [decisionId=evo:retire:${entry.issueKey}] [${entry.issueKey}] ${entry.title} ｜ ${entry.retireWhen}`);
+        pendingRetireLines.push(`- 临时补丁待退役 [decisionId=evo:retire:${entry.issueKey}] [${entry.issueKey}] ${entry.title} ｜ ${entry.retireWhen} ｜ 固定选项：确认退役 / 继续保留`);
       }
       if (entry.status !== "candidate" || entry.occurrences.length < minCount || entry.sourceKind === "ai_inference") continue;
       deliveredIssueKeys.push(entry.issueKey);
@@ -305,7 +321,8 @@ export function collectMondayEvolutionPromptLines(dir: string, options: {
         `${o.at} ${o.threadId}#${o.itemId}「${o.ownerQuote.replace(/\s+/g, " ")}」`);
       candidateLines.push([
         `- [decisionId=evo:${entry.issueKey}] ${highRisk(entry) ? "【高风险·须本人落槌确认】" : ""}[${entry.issueKey}] ${entry.title} — ${entry.summary}（${entry.sourceKind}）`,
-        `  本人原话：${quotes.join(" ｜ ")}`,
+        `  ${entry.sourceKind === "owner_quote" ? "本人原话：" : "实测记录（非本人原话）："}${quotes.join(" ｜ ")}`,
+        "  固定选项：批准 / 驳回",
         `  未回复即 ${proposalDays} 天后自然过期，不算同意${entry.expiresAt ? "（" + entry.expiresAt + "）" : ""}`,
       ].join("\n"));
     }
@@ -323,6 +340,7 @@ export function recordTaskOpportunity(dir: string, input: RecordOpportunityInput
     const entry = findEntry(doc, body.issueKey);
     if (["archived", "retired", "expired"].includes(entry.status)) throw httpError(409, "条目已关闭");
     entry.opportunityCount++;
+    if (body.reworkOccurred) delete entry.keptActive;
     entry.reworkFreeCount = body.reworkOccurred ? 0 : entry.reworkFreeCount + 1;
     if (body.reworkOccurred && entry.status === "pending_retire") changeStatus(entry, "active", now);
     entry.updatedAt = now;
@@ -330,37 +348,39 @@ export function recordTaskOpportunity(dir: string, input: RecordOpportunityInput
   });
 }
 
-export function recordCleanOpportunityIfTracked(dir: string, issueKey: string, at?: string) {
-  const tracked = transact(dir, Date.now(), doc => doc.entries.some(e =>
-    e.issueKey === issueKey && !["archived", "retired", "expired"].includes(e.status)), true);
-  return tracked ? recordTaskOpportunity(dir, { issueKey, reworkOccurred: false, at }) : null;
+export function recordCleanOpportunityIfTracked(dir: string, issueKey: string, at?: string, projectId?: string, decisionIds?: string[]) {
+  const tracked = transact(dir, Date.now(), doc => linkedIssue(doc, projectId, decisionIds)?.issueKey ??
+    doc.entries.find(e => e.issueKey === issueKey && (!projectId || !e.projectId || e.projectId === projectId) &&
+      !["archived", "retired", "expired"].includes(e.status))?.issueKey, true);
+  return tracked ? recordTaskOpportunity(dir, { issueKey: tracked, reworkOccurred: false, at }) : null;
+}
+
+function advanceRetirablePatches(doc: Ledger, now: string) {
+  return doc.entries.filter(entry =>
+    entry.temporalKind === "temporary_patch" && entry.retireWhen?.trim() &&
+    entry.reworkFreeCount >= entry.requiredCleanOpportunities &&
+    (entry.status === "approved" || entry.status === "active")
+  ).map(entry => changeStatus(entry, "pending_retire", now));
 }
 
 export function scanRetirablePatches(dir: string, nowMs = Date.now()) {
-  return transact(dir, nowMs, (doc, now) => {
-    const pending: EvolutionEntry[] = [];
-    for (const entry of doc.entries) {
-      if (entry.temporalKind === "permanent_rule") continue;
-      if (entry.temporalKind !== "temporary_patch" || !entry.retireWhen?.trim() ||
-          entry.reworkFreeCount < entry.requiredCleanOpportunities ||
-          (entry.status !== "approved" && entry.status !== "active")) continue;
-      assertNotPermanentRuleDeletion(entry);
-      pending.push(changeStatus(entry, "pending_retire", now));
-    }
-    return pending;
-  });
+  return transact(dir, nowMs, advanceRetirablePatches);
 }
 
 export const EvolutionDecisionSchema = z.object({
   issueKey: RecordReworkInputSchema.shape.issueKey,
-  action: z.enum(["approve", "reject", "retire", "recheck_passed"]),
+  action: z.enum(["approve", "reject", "retire", "keep_active", "recheck_passed"]),
 });
 
-export function morningEvolutionAction(text: string, resolution?: string, rework = false) {
-  if (rework || resolution === "rejected" || /^(?:确认\s*)?(?:驳回|拒绝|否决|不同意|不批准|reject\b)/i.test(text)) return "reject";
+export function morningEvolutionAction(text: string, resolution?: string, rework = false, isRetireCard = false) {
+  text = text.trim();
+  const rejected = rework || resolution === "rejected" || /^(?:确认\s*)?(?:驳回|拒绝|否决|不同意|不批准|reject\b)/i.test(text);
+  if (isRetireCard && (rejected || /^(?:确认\s*)?(?:继续保留|保留|不退役|暂不退役|keep\b)/i.test(text))) return "keep_active";
+  if (rejected) return "reject";
   if (/^(?:确认|同意|批准)?\s*(?:退役|清理(?:临时)?补丁|retire\b)/i.test(text)) return "retire";
-  if (resolution === "confirmed" || /^(?:确认|批准|同意|approve\b)/i.test(text)) return "approve";
-  throw httpError(400, "请明确批准、驳回或退役自进化提案");
+  if (resolution === "confirmed" || /^(?:确认|批准|同意|approve\b)/i.test(text)) return isRetireCard ? "retire" : "approve";
+  if (!isRetireCard && /^采纳/.test(text)) return "approve";
+  throw httpError(400, isRetireCard ? "请明确确认退役或继续保留" : "请明确批准或驳回自进化提案");
 }
 
 export function resolveEvolutionDecision(dir: string, input: z.infer<typeof EvolutionDecisionSchema> & {
@@ -391,6 +411,13 @@ export function resolveEvolutionDecision(dir: string, input: z.infer<typeof Evol
         if (entry.temporalKind !== "temporary_patch" || entry.status !== "pending_retire") throw httpError(409, "仅可确认待退役临时补丁");
         changeStatus(entry, "retired", now);
         break;
+      case "keep_active":
+        if (entry.temporalKind !== "temporary_patch" || entry.status !== "pending_retire") throw httpError(409, "仅可保留待退役临时补丁");
+        entry.reworkFreeCount = 0;
+        entry.lastVerified = now;
+        changeStatus(entry, "active", now);
+        entry.keptActive = true;
+        break;
       case "recheck_passed":
         if (entry.status !== "needs_recheck") throw httpError(409, "条目未处于待重核状态");
         delete entry.needsRecheckReason;
@@ -404,19 +431,34 @@ export function resolveEvolutionDecision(dir: string, input: z.infer<typeof Evol
   });
 }
 
-export function isEvoRetireStageOverride(
-  decisionId: string,
-  requestedDecisionText: string,
-  existingDecisionText: string | undefined,
-  resolution?: string,
-  isReworkIntent = false,
-): boolean {
+export function isEvoDecisionStateOverride(dir: string, decisionId: string, text = "") {
   if (!decisionId.startsWith("evo:")) return false;
-  if (decisionId.startsWith("evo:retire:")) return morningEvolutionAction(existingDecisionText ?? "") !== "retire";
-  return (
-    morningEvolutionAction(requestedDecisionText, resolution, isReworkIntent) === "retire" &&
-    morningEvolutionAction(existingDecisionText ?? "") !== "retire"
-  );
+  const retire = decisionId.startsWith("evo:retire:");
+  const key = decisionId.slice(retire ? "evo:retire:".length : 4);
+  return transact(dir, Date.now(), doc => {
+    const status = doc.entries.find(e => e.issueKey === key)?.status;
+    if (retire) return status === "pending_retire";
+    // Older cards used the candidate id for explicit retirement as well.
+    return status === "candidate" || (status === "pending_retire" && morningEvolutionAction(text) === "retire");
+  }, true);
+}
+
+export function revertMorningDecisionOnEvolution(dir: string, decisionId: string) {
+  if (!decisionId.startsWith("evo:")) return;
+  const retire = decisionId.startsWith("evo:retire:");
+  const key = decisionId.slice(retire ? "evo:retire:".length : 4);
+  transact(dir, Date.now(), (doc, now) => {
+    const entry = doc.entries.find(e => e.issueKey === key);
+    if (!entry) return;
+    if (retire) {
+      if (entry.temporalKind === "temporary_patch" && entry.status === "active" && entry.keptActive) {
+        changeStatus(entry, "pending_retire", now);
+      }
+    } else if (entry.status === "approved" || (entry.status === "archived" && entry.archivedReason === "本人驳回")) {
+      delete entry.archivedReason;
+      changeStatus(entry, "candidate", now);
+    }
+  });
 }
 
 export function applyMorningDecisionToEvolution<T extends { changeId: string }>(params: {
@@ -433,6 +475,7 @@ export function applyMorningDecisionToEvolution<T extends { changeId: string }>(
   isAuthorizeOnce: boolean;
   effectiveResolution?: string;
   callerCanAuthorize?: boolean;
+  gavelApproved?: boolean;
   sourceThreadId?: string;
   sourceItemId?: string;
   artifactVersion?: string;
@@ -445,8 +488,8 @@ export function applyMorningDecisionToEvolution<T extends { changeId: string }>(
     if (params.callerCanAuthorize === false) throw httpError(403, "仅本人可执行此自进化裁决/纠偏操作");
     const isRetireCard = decisionId.startsWith("evo:retire:");
     const issueKey = isRetireCard ? decisionId.slice("evo:retire:".length) : decisionId.slice(4);
-    const action = isRetireCard ? "retire" : morningEvolutionAction(params.decisionText, params.resolution, params.isRework);
-    const gavelApproved = params.isAuthorizeOnce && params.effectiveResolution === "confirmed";
+    const action = morningEvolutionAction(params.decisionText, params.resolution, params.isRework, isRetireCard);
+    const gavelApproved = Boolean(params.gavelApproved) || (params.isAuthorizeOnce && params.effectiveResolution === "confirmed");
     let change!: T;
     resolveEvolutionDecision(dir, { issueKey, action, gavelApproved }, () => { change = persist(); });
     return change;
@@ -460,10 +503,10 @@ export function applyMorningDecisionToEvolution<T extends { changeId: string }>(
           threadId: params.sourceThreadId || "morning-decision",
           itemId: params.sourceItemId || `${params.receiptDecisionId}:${params.artifactVersion || change.changeId}`,
           ownerQuote: params.verbatim.slice(0, 1200), at: params.nowIso, projectId: params.projectId,
-          projectName: params.projectName, sourceKind: "owner_quote", sourceRefs: [`decision:${params.receiptDecisionId}`],
-        });
+          projectName: params.projectName, sourceKind: "owner_quote",
+        }, { decisionIds: [params.receiptDecisionId] });
       } else if (params.isCleanAccept) {
-        recordCleanOpportunityIfTracked(dir, params.receiptDecisionId, params.nowIso);
+        recordCleanOpportunityIfTracked(dir, params.receiptDecisionId, params.nowIso, params.projectId, [params.receiptDecisionId]);
       }
     } catch {
       console.warn("[morning] 拍板已保存，返工台账更新失败");

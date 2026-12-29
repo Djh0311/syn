@@ -851,6 +851,7 @@ bindHandler<Omit<KbProactiveRecallEvent, "at">>("kb_recall_proactive", ({ client
   client.recordKbProactiveRecall(input));
 bindHandler<Omit<KbArtifactCitationEvent, "at">>("kb_recall_cite", ({ client }, input) =>
   client.recordKbArtifactCitation(input));
+bindHandler("evolution_owner_correction", ({ client }, input) => client.evolutionOwnerCorrection(input));
 bindHandler("propose_ai_idea", ({ client }, input) => client.proposeAiIdea(input));
 bindHandler<{ query: string }>("kb_search", ({ client }, { query }) => client.searchKb(query));
 bindHandler<{ path: string }>("kb_read", ({ client }, { path }) => client.readDoc(path));

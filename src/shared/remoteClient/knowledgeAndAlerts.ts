@@ -1,4 +1,4 @@
-import { AiIdeaGateDecisionSchema } from "../contracts/evolution";
+import { AiIdeaGateDecisionSchema, CascadeCorrectionInputSchema } from "../contracts/evolution";
 import { KbRecallStatusViewSchema, type KbArtifactCitationEvent, type KbProactiveRecallEvent } from "../contracts/kbRecall";
 import { RecordProjectFactInputSchema, RecordProjectFactResultSchema, type RecordProjectFactInput } from "../contracts/projectFact";
 import { z } from "zod";
@@ -8,14 +8,12 @@ import {
   EvolutionAlertInputSchema,
   EvolutionAlertRecordSchema,
   EvolutionAlertsResponseSchema,
-  EvolutionBriefGenerateRequestSchema,
   EvolutionBriefSchema,
   EvolutionBriefsResponseSchema,
   EvolutionDiscussRequestSchema,
   EvolutionDiscussResponseSchema,
   type EvolutionAlertDiscussRequest,
   type EvolutionAlertInput,
-  type EvolutionBriefGenerateRequest,
   type EvolutionDiscussRequest,
 } from "../evolutionProtocol";
 import * as M3 from "../protocol";
@@ -72,18 +70,6 @@ export class RemoteKernelKnowledgeClient extends RemoteKernelSessionClient {
 
   listEvolutionBriefs(signal?: AbortSignal) {
     return this.request("/api/evolution/briefs", EvolutionBriefsResponseSchema, { signal });
-  }
-
-  getEvolutionBrief(briefId: string, signal?: AbortSignal) {
-    return this.request(`/api/evolution/briefs/${encodeURIComponent(briefId)}`, EvolutionBriefSchema, { signal });
-  }
-
-  generateEvolutionBrief(body: Partial<EvolutionBriefGenerateRequest> = {}, signal?: AbortSignal) {
-    return this.request("/api/evolution/briefs/generate", EvolutionBriefSchema, {
-      method: "POST",
-      body: JSON.stringify(EvolutionBriefGenerateRequestSchema.parse(body)),
-      signal,
-    });
   }
 
   discussEvolutionBrief(briefId: string, body: EvolutionDiscussRequest = {}, signal?: AbortSignal) {
@@ -309,6 +295,13 @@ export class RemoteKernelKnowledgeClient extends RemoteKernelSessionClient {
     });
   }
 
+  evolutionOwnerCorrection(body: Record<string, unknown>, signal?: AbortSignal) {
+    return this.request("/api/evolution/recheck", z.object({
+      affectedEvolutionIds: z.array(z.string()), affectedFactIds: z.array(z.string()),
+      sourceRef: z.string(), reason: z.string(), restoredNotificationIds: z.array(z.string()),
+      notificationIdsToRestore: z.array(z.string()), recheckLines: z.array(z.string()),
+    }), { method: "POST", body: JSON.stringify(CascadeCorrectionInputSchema.parse(body)), signal });
+  }
   proposeAiIdea(body: Record<string, unknown>, signal?: AbortSignal) {
     return this.request("/api/evolution/ideas/propose", AiIdeaGateDecisionSchema.extend({ written: z.boolean() }), {
       method: "POST", body: JSON.stringify(body), signal,
@@ -321,7 +314,9 @@ export class RemoteKernelKnowledgeClient extends RemoteKernelSessionClient {
     options?: { fresh?: boolean },
   ) {
     const { signal, freshSuffix } = resolveKbRequestOptions(signalOrOptions, options);
-    return this.request(`/api/kb/doc?path=${encodeURIComponent(path)}${freshSuffix}`, M3.KbDoc, { signal });
+    return this.request(`/api/kb/doc?path=${encodeURIComponent(path)}${freshSuffix}`, M3.KbDoc.extend({
+      untrustedReference: M3.KbSearchHit.shape.untrustedReference, recallTier: M3.KbSearchHit.shape.recallTier,
+    }), { signal });
   }
 
   getWorkflows(signal?: AbortSignal) {

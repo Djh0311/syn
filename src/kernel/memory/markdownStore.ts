@@ -869,8 +869,8 @@ export class MarkdownStore {
     setTimeout(() => {
       try {
         warmKbSearchIndex(this.queryHost());
-      } catch {
-        // A manual search will retry the incremental sync and can fall back to walking the KB.
+      } catch (err) {
+        console.warn("[MarkdownStore] search index warmup failed:", err instanceof Error ? err.message : String(err));
         this.searchWarmupScheduled = false;
       }
     }, 1500).unref?.();

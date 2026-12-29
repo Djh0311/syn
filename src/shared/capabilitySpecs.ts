@@ -1,4 +1,4 @@
-import { AiIdeaProposalInputSchema } from "./contracts/evolution";
+import { AiIdeaProposalInputSchema, CascadeCorrectionInputSchema } from "./contracts/evolution";
 import { KbArtifactCitationEventSchema, KbProactiveRecallEventSchema } from "./contracts/kbRecall";
 import { RecordProjectFactInputSchema } from "./contracts/projectFact";
 import { randomUUID } from "node:crypto";
@@ -130,6 +130,10 @@ defineSpec("kb_recall_proactive", KbProactiveRecallEventSchema.omit({ at: true }
 defineSpec("kb_recall_cite", KbArtifactCitationEventSchema.omit({ at: true }), {
   moduleId: "memory", mutating: true,
   description: "记录成品实际引用的剪藏及成品位置，更新 30 天引用指标并恢复主动召回",
+});
+defineSpec("evolution_owner_correction", CascadeCorrectionInputSchema, {
+  moduleId: "evolution", mutating: true,
+  description: "仅限本人按来源纠偏，标记关联返工条目与项目事实待重核，恢复相关通知",
 });
 defineSpec("propose_ai_idea", AiIdeaProposalInputSchema.extend({ dryRun: z.boolean().optional() }), {
   moduleId: "evolution", mutating: true,

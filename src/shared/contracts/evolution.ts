@@ -77,7 +77,7 @@ export const EvolutionEntrySchema = z.object({
   status: EvolutionEntryStatusSchema.default("active"),
   lastVerified: z.string().trim().min(1).max(64),
   sourceRefs: z.array(z.string().trim().min(1).max(320)).max(64).default([]),
-  recheckAfter: z.string().trim().min(1).max(64).optional(),
+  keptActive: z.boolean().optional(),
   retireWhen: z.string().trim().min(1).max(400).optional(),
   occurrences: z.array(ReworkOccurrenceSchema).max(64).default([]),
   opportunityCount: z.number().int().nonnegative().default(0),

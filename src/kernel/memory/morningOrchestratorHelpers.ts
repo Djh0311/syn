@@ -704,7 +704,7 @@ export function buildMorningEditorPrompt(input: {
     "### 运维/续费/凭证异常",
     opsLines.join("\n") || "（无未处理告警）",
     recurring.length
-      ? `### 重复毛病台账与周一自进化候选（写清次数、原因与建议。候选并排展示两段原话，沿用标注的 decisionId 写入 featuredDecisions，由本人拍板，未回自然过期不算同意，高风险须落槌确认）\n${recurring.join("\n")}`
+      ? `### 重复毛病台账与周一自进化候选（写清次数、原因与建议。候选并排展示两段证据并保留来源标签，实测记录不得标为本人原话。沿用标注的 decisionId 写入 featuredDecisions，必须原样保留固定选项，evo: 候选卡用「批准」/「驳回」，evo:retire: 待退役卡用「确认退役」/「继续保留」，由本人拍板，未回自然过期不算同意，高风险须落槌确认）\n${recurring.join("\n")}`
       : "",
     input.recheckAlerts?.length
       ? `### 待重核条目（已被本人纠偏级联标记，禁止直接当作既定结论引用）\n${input.recheckAlerts.join("\n")}`

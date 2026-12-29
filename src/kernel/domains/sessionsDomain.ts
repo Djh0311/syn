@@ -1,4 +1,4 @@
-import { getKbRecallStatus, recordProactiveClipRecall } from "../memory/kbRecallPolicy";
+import { getKbRecallStatus, OPENING_NOTE_MIN_SCORE, recordProactiveClipRecall } from "../memory/kbRecallPolicy";
 import { reconcileInterruptedQueues } from "../agent/queueJournal";
 import { isReadOnlyToolKind } from "../agent/types";
 import { hasPureLaborWorkspace } from "../agent/pureLaborReviewStore";
@@ -316,7 +316,7 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
       if (!process.env.VITEST && process.env.NODE_ENV !== "test") memory.scheduleSearchIndexWarmup?.();
       const status = getKbRecallStatus(dir);
       const hits = memory.searchKb(query.trim().slice(0, 160), status.maxTotalHits, {
-        minScore: 25, opening: { projectName: projectName?.trim().slice(0, 48) }, skipIfIndexCold: true,
+        minScore: OPENING_NOTE_MIN_SCORE, opening: { projectName: projectName?.trim().slice(0, 48) }, skipIfIndexCold: true,
       }).filter(hit => status.proactiveEnabled || (!hit.untrustedReference && hit.recallTier === "personal_note"));
       if (!hits.length) return null;
       const clips = hits.filter(h => h.untrustedReference).map(h => h.relPath);

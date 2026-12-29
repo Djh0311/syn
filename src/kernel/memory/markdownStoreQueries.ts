@@ -1,15 +1,13 @@
 import {
   classifyKbDocumentTier, isKbShell, loadKnowledgeRecallConfig, rankAndFilterKbHits,
+  hanText, isOpeningBackground, kbFtsExpression, kbQueryTerms, kbSearchExcerpt, scoreOpeningKbMatch, topicPrefix,
   scoreKbMatch, wrapUntrustedReferenceBlock, sanitizeUntrustedReferenceSnippet, type KbSearchOptions,
 } from "./kbRecallPolicy";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import {
-  mergeManagedGlobalRulesContent,
-  stripRetiredGlobalRuleBlocks,
-} from "../../infra/config/globalRulesDistribute";
+import { mergeManagedGlobalRulesContent, stripRetiredGlobalRuleBlocks } from "../../infra/config/globalRulesDistribute";
 import type { KbMirrorCoordinator } from "./kbMirror";
 import {
   DEPRECATED_LEDGER_DOC,
@@ -78,9 +76,6 @@ export type DistillDocCache = Map<
 
 export type GitHistoryCache = Map<string, { stamp: string; items: MemoryChange[] }>;
 
-const hanText = (text: string) =>
-  (text.match(/\p{Script=Han}+/gu) ?? []).map((word) => Array.from(word).join(" ")).join("\n");
-
 export type KbDocumentSearchOptions = KbSearchOptions & { skipIfIndexCold?: boolean };
 
 // Apply the same private-directory and file checks to both the reader and the writer.
@@ -135,23 +130,46 @@ function readHotIndex(host: KbQueryHost, read: (index: DatabaseSync) => void): b
   }
 }
 
+function removeIndexFiles(file: string) {
+  for (const suffix of ["-wal", "-shm", ""]) {
+    try { fs.unlinkSync(file + suffix); }
+    catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+  }
+}
+
 function syncSearchIndex(host: KbQueryHost, cfg: ReturnType<typeof loadKnowledgeRecallConfig>,
   read?: (index: DatabaseSync) => void, rebuild = false) {
-  let indexedCount = 0, topicClipCount = 0, filteredShellCount = 0;
-  let index: DatabaseSync | undefined;
+  const file = searchIndexFile(host, false);
+  const build = (target: string, reset: boolean) => {
+    if (reset || !fs.statSync(target).size) {
+      for (const version of [1, 2]) {
+        try { removeIndexFiles(target.replace(/-v3\.sqlite$/, "-v" + version + ".sqlite")); }
+        catch (err) { console.warn("[kb-search] failed to clean legacy index:", err); }
+      }
+    }
+    return updateSearchIndex(host, target, cfg, read, reset);
+  };
   try {
-    const file = searchIndexFile(host, false);
-    index = new DatabaseSync(file);
+    return build(file, rebuild);
+  } catch (err) {
+    if (!(err instanceof Error) || !/malformed|corrupt|not a database/i.test(err.message)) throw err;
+    console.warn("[kb-search] rebuilding corrupt index:", file, err.message);
+    removeIndexFiles(file);
+    return build(searchIndexFile(host, false), true);
+  }
+}
+
+function updateSearchIndex(host: KbQueryHost, file: string, cfg: ReturnType<typeof loadKnowledgeRecallConfig>,
+  read: ((index: DatabaseSync) => void) | undefined, rebuild: boolean) {
+  let indexedCount = 0, topicClipCount = 0, filteredShellCount = 0;
+  const index = new DatabaseSync(file);
+  try {
     index.exec(
       "CREATE TABLE IF NOT EXISTS stamps (key TEXT PRIMARY KEY, stamp TEXT); CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(key UNINDEXED,title,content,han,tokenize='trigram'); BEGIN IMMEDIATE",
     );
     if (rebuild) index.exec("DELETE FROM docs; DELETE FROM stamps");
-    const stamps = new Map(
-      index
-        .prepare("SELECT key,stamp FROM stamps")
-        .all()
-        .map((row) => [String(row.key), String(row.stamp)]),
-    );
+    const stamps = new Map(index.prepare("SELECT key,stamp FROM stamps").all()
+      .map(row => [String(row.key), String(row.stamp)]));
     const remove = index.prepare("DELETE FROM docs WHERE key=?");
     const record = index.prepare("INSERT OR REPLACE INTO stamps VALUES (?,?)");
     const insert = index.prepare("INSERT INTO docs VALUES (?,?,?,?)");
@@ -160,14 +178,20 @@ function syncSearchIndex(host: KbQueryHost, cfg: ReturnType<typeof loadKnowledge
         if (key.toLowerCase() === DEPRECATED_LEDGER_DOC.toLowerCase()) return;
         const stamp = [stat.dev, stat.ino, stat.mtimeMs, stat.size].join("/");
         const previous = stamps.get(key);
-        const unchanged = previous === stamp;
+        if (previous === stamp) { stamps.delete(key); return; }
+        let doc: KbQueryDoc;
+        try {
+          if (key.includes("\\")) throw Error("Invalid KB path");
+          doc = host.readDoc(key);
+        } catch (err) {
+          console.warn("[kb-search] skip unreadable/invalid doc:", key, err instanceof Error ? err.message : String(err));
+          return;
+        }
         stamps.delete(key);
-        if (unchanged) return;
-        const doc = host.readDoc(key);
         if (previous) remove.run(key);
         if (rebuild) {
           indexedCount++;
-          if (key.startsWith("主题剪藏收件箱/")) {
+          if (topicPrefix.test(key)) {
             topicClipCount++;
             if (isKbShell(classifyKbDocumentTier(key, doc.content), cfg)) filteredShellCount++;
           }
@@ -186,7 +210,7 @@ function syncSearchIndex(host: KbQueryHost, cfg: ReturnType<typeof loadKnowledge
     index.exec("COMMIT");
     return { indexedCount, topicClipCount, filteredShellCount, indexFile: file };
   } finally {
-    index?.close();
+    index.close();
   }
 }
 
@@ -201,19 +225,11 @@ export function warmKbSearchIndex(host: KbQueryHost) {
 /** Search KB documents via SQLite FTS5 trigram index with safe full-walk fallback and committed-overlay merge. */
 export function searchKbDocuments(host: KbQueryHost, query: string, limit?: number, opts?: KbDocumentSearchOptions): KbSearchHit[] {
   const cfg = loadKnowledgeRecallConfig(host.snapshotDataDir);
-  const words = query.toLowerCase().match(/\p{Script=Han}+|(?:(?!\p{Script=Han})[\p{L}\p{N}_-])+/gu) ?? [];
-  const terms = [
-    ...new Set(
-      words.flatMap((word) => {
-        if (!/^\p{Script=Han}/u.test(word) || word.length <= 2) return [word];
-        const chars = Array.from(word);
-        return [word, ...chars.slice(1).map((char, i) => chars[i] + char)];
-      }),
-    ),
-  ];
-  if (!terms.length) return [];
-
   const phrase = query.trim().toLowerCase();
+  const candidates = kbQueryTerms(phrase, !!opts?.opening);
+  if (!candidates.length) return [];
+  let terms = candidates, totalDocs = 0;
+  const docFreq = new Map<string, number>();
   const project = opts?.opening?.projectName?.toLowerCase();
   const hits: KbSearchHit[] = [];
   const match = (relPath: string, title: string, content: string) => {
@@ -226,32 +242,15 @@ export function searchKbDocuments(host: KbQueryHost, query: string, limit?: numb
     if (isKbShell(doc, cfg)) return;
     const projectBonus = project && (relPath.toLowerCase().includes(project) || heading.includes(project)
       || body.includes(project)) ? 5 : 0;
-    const score = scoreKbMatch(heading, body, terms, phrase, doc.recallTier) + projectBonus;
-    if (score < (opts?.minScore ?? 0)) return;
-    const lines = content.split("\n");
-    const exactLineIdx = phrase
-      ? lines.findIndex((line) => line.toLowerCase().includes(phrase))
-      : -1;
-    let bestIdx = exactLineIdx;
-    if (bestIdx < 0) {
-      let bestHits = 0;
-      for (let idx = 0; idx < lines.length; idx++) {
-        const lower = lines[idx].toLowerCase();
-        let lineHits = 0;
-        for (const term of found) {
-          if (lower.includes(term)) lineHits++;
-        }
-        if (lineHits > bestHits) {
-          bestHits = lineHits;
-          bestIdx = idx;
-        }
-      }
-    }
-    const i = Math.max(0, bestIdx);
-    const snippet = lines[i].slice(0, opts?.opening ? 120 : 320);
+    const base = opts?.opening
+      ? scoreOpeningKbMatch({ heading, body: doc.body.toLowerCase(), terms: found, phrase, tier: doc.recallTier, totalDocs, docFreq })
+      : scoreKbMatch(heading, body, terms, phrase, doc.recallTier);
+    const score = base + projectBonus;
+    if ((opts?.opening && !base) || score < (opts?.minScore ?? 0)) return;
+    const { line, snippet } = kbSearchExcerpt(content, phrase, found, !!opts?.opening);
     const reference = opts?.opening ? title.slice(0, 80) + "\n" + snippet : snippet;
     hits.push({
-      relPath, shelf, score, line: i + 1,
+      relPath, shelf, score, line,
       title: doc.untrustedReference ? sanitizeUntrustedReferenceSnippet(title).slice(2).replace(/\s+/g, " ") : title,
       recallTier: doc.recallTier, untrustedReference: doc.untrustedReference, hasOwnerAnnotation: doc.hasOwnerAnnotation,
       snippet: doc.untrustedReference ? wrapUntrustedReferenceBlock(relPath, reference) : snippet,
@@ -259,17 +258,18 @@ export function searchKbDocuments(host: KbQueryHost, query: string, limit?: numb
   };
   try {
     const read = (index: DatabaseSync) => {
-      const queries = terms.map((term) => {
-        const han = /^\p{Script=Han}+$/u.test(term);
-        const text = han ? hanText(term) : term;
-        return Array.from(text).length < 3
-          ? null
-          : (han ? "han : " : "") + '"' + text.replaceAll('"', '""') + '"';
-      });
-      // Never fall back to scanning every document for short tokens in an opening prompt.
-      const searchable = queries.filter(term => term !== null);
-      if (opts?.skipIfIndexCold && !searchable.length) return;
-      const indexed = opts?.skipIfIndexCold || searchable.length === queries.length;
+      hits.length = 0;
+      const queries = candidates.map(kbFtsExpression);
+      if (opts?.opening) {
+        totalDocs = Number(index.prepare("SELECT COUNT(*) AS n FROM stamps").get()?.n);
+        const count = index.prepare("SELECT COUNT(*) AS n FROM docs WHERE docs MATCH ?");
+        for (const [i, sql] of queries.entries()) if (sql) docFreq.set(candidates[i], Number(count.get(sql)?.n));
+        terms = candidates.filter(term => !isOpeningBackground(totalDocs, docFreq.get(term) ?? 0));
+      }
+      const searchable = queries.filter((sql, i) => sql && (!opts?.opening || terms.includes(candidates[i])));
+      // Never scan the whole index for short tokens or an opening with no specific terms.
+      if ((opts?.opening || opts?.skipIfIndexCold) && !searchable.length) return;
+      const indexed = opts?.opening || opts?.skipIfIndexCold || searchable.length === queries.length;
       // Bound full-text materialization for broad prompts before applying tier and project scoring.
       const select = "SELECT key,title,content FROM docs WHERE docs MATCH ?";
       const expression = searchable.join(" OR ");

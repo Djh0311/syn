@@ -7,7 +7,7 @@ import {
 import { redactSecrets } from "../../shared/redaction";
 import type { TranscriptItem } from "../../shared/protocol";
 import { isHumanDirectTranscriptItem } from "../agent/userOriginPolicy";
-import type { IndexDb } from "../db";
+import { httpError, type IndexDb } from "../db";
 
 const file = "project-facts.json";
 
@@ -85,6 +85,28 @@ export function verifyDirectQuoteItem(threadId?: string, itemId?: string, db?: I
   }
 }
 
+export function verifiedReceiptText(store: TranscriptReader, threadId?: string, itemId?: string, db?: IndexDb, projectId?: string) {
+  if (!threadId || !itemId) return;
+  try {
+    if (db) {
+      const thread = db.thread(threadId);
+      if (!thread || (projectId && thread.projectId !== projectId)) return;
+    }
+    const item = store.read(threadId).find(i => i.itemId === itemId);
+    if (!item || (item.threadId && item.threadId !== threadId)) return;
+    if ("text" in item && item.text?.trim()) return item.text.trim();
+    if (item.type === "system_error") return item.message.trim();
+    if (item.type === "assistant") return item.contentBlocks?.map(b => b.type === "text" ? b.text : "").join("").trim();
+    if (item.type === "tool_call" && item.rawOutput != null) {
+      const output = item.rawOutput;
+      if (typeof output === "object" && !Object.keys(output).length) return;
+      return typeof output === "string" ? output.trim() : JSON.stringify(output);
+    }
+  } catch {
+    return;
+  }
+}
+
 export function recordProjectFact(dir: string, input: RecordProjectFactInput, db?: IndexDb, store?: TranscriptReader): RecordProjectFactResult {
   const { decisionIds = [], ...body } = RecordProjectFactInputSchema.parse(input);
   if (!body.sourceThreadId) delete body.sourceThreadId;
@@ -97,6 +119,10 @@ export function recordProjectFact(dir: string, input: RecordProjectFactInput, db
       body.ownerQuoteAt = verifiedItem.createdAt;
     }
   }
+  if (db && store && body.sourceKind === "verified_receipt" &&
+      !verifiedReceiptText(store, body.sourceThreadId, body.sourceItemId, db, body.projectId)) {
+    body.sourceKind = "ai_inference";
+  }
   body.summary = redactSecrets(body.summary);
   if (body.ownerQuoteExcerpt) body.ownerQuoteExcerpt = redactSecrets(body.ownerQuoteExcerpt);
   const storage = createModuleStorage(dir, "memory");
@@ -107,11 +133,11 @@ export function recordProjectFact(dir: string, input: RecordProjectFactInput, db
     const index = facts.findIndex(f => f.projectId === body.projectId && f.topicKey === body.topicKey);
     const prior = facts[index];
     const updatedAt = new Date().toISOString();
-    if (body.ownerQuoteAt && !Number.isFinite(Date.parse(body.ownerQuoteAt))) throw Error("原话时间无效");
+    if (body.ownerQuoteAt && !Number.isFinite(Date.parse(body.ownerQuoteAt))) throw httpError(400, "原话时间无效");
     if (prior?.ownerQuoteAt && body.ownerQuoteAt && Date.parse(prior.ownerQuoteAt) > Date.parse(body.ownerQuoteAt))
-      throw Error("项目已有更新的本人原话，请重新核对");
+      throw httpError(409, "项目已有更新的本人原话，请重新核对");
     if (prior && prior.sourceKind !== "ai_inference" && body.sourceKind === "ai_inference")
-      throw Error("推断不能覆盖已核实的项目事实");
+      throw httpError(409, "推断不能覆盖已核实的项目事实");
     const clear = body.status !== "awaiting_owner" && body.sourceKind !== "ai_inference";
     const clearedDecisionIds = clear
       ? [...new Set([...decisionIds, ...(prior?.clearedDecisionIds ?? [])])].slice(0, 64)

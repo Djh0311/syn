@@ -185,16 +185,27 @@ async function frozen(f: Fixture, exit = 0, delay = 0, targetOnly = false) {
   return { id: error.ticket.id, threadId, projectId };
 }
 
+function receiptSource(db: IndexDb, store: TranscriptStore, projectId: string) {
+  const { threadId } = db.createThread(projectId, "mock", "验收记录");
+  return (status: string) => {
+    const itemId = randomUUID();
+    store.append({ type: "assistant", threadId, itemId, createdAt: now(), status: "completed", text: "sku 核验结果 " + status });
+    return { sourceKind: "verified_receipt", sourceThreadId: threadId, sourceItemId: itemId };
+  };
+}
+
 it("V2 record_project_fact 五态持久化，按项目和事项联动，保留 428", async () => {
   const f = await fixture();
   const { id, projectId } = await frozen(f);
   const db = database(f.dataDir);
+  const receipt = receiptSource(db, new TranscriptStore(f.dataDir), projectId);
   const keys = ["todo:sku", "morning-decision:d1", "todo:sku2", "gavel:" + id, "todo:sku"];
   const ids = keys.map((dedupKey, i) => db.createNotification({ title: "核验", message: "pending", dedupKey,
     projectId: i === 4 ? "elsewhere" : projectId, level: "info", resolved: false }).notificationId);
   for (const status of ["awaiting_owner", "in_progress", "rework", "paused", "done"]) {
     const result = await post(f, "/api/memory/project-facts", { projectId, topicKey: "sku", status, summary: status,
-      sourceKind: "verified_receipt", decisionIds: ["d1",id] });
+      ...receipt(status), decisionIds: ["d1",id] });
+    expect(result.fact.sourceKind).toBe("verified_receipt");
     expect(result.fact.status).toBe(status);
     expect(listProjectFacts(f.dataDir, projectId).map(r => r.status)).toEqual([status]);
     const pending = status === "awaiting_owner";
@@ -210,6 +221,7 @@ it("V2 record_project_fact 五态持久化，按项目和事项联动，保留 4
 it("V2 核销过程中发生 SQLite 错误，通知和事实共同回滚", async () => {
   const f = await fixture(), { projectId } = await f.project();
   const db = database(f.dataDir);
+  const receipt = receiptSource(db, new TranscriptStore(f.dataDir), projectId);
   const ids = ["todo:sku","morning:sku"].map(dedupKey => db.createNotification({
     projectId, dedupKey, title: "验收", message: "旧", resolved: false, level: "info",
   }).notificationId);
@@ -217,7 +229,7 @@ it("V2 核销过程中发生 SQLite 错误，通知和事实共同回滚", async
     WHEN NEW.resolved=1 AND EXISTS (SELECT 1 FROM notifications WHERE resolved=1 AND project_id=NEW.project_id)
     BEGIN SELECT RAISE(ABORT,'injected fault'); END`);
   await expect(post(f,"/api/memory/project-facts",{ projectId, topicKey: "sku", status: "done", summary: "已完成",
-    sourceKind: "verified_receipt" })).rejects.toMatchObject({ status: 503 });
+    ...receipt("done") })).rejects.toMatchObject({ status: 503 });
   expect(ids.map(key => db.notification(key).resolved)).toEqual([false,false]);
   expect(listProjectFacts(f.dataDir, projectId)).toEqual([]);
 });

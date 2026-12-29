@@ -219,6 +219,7 @@ export const CAPABILITY_SUMMARIES: Readonly<Record<string, string>> = {
   kb_recall_status: "查看 02-Topics 剪藏主动召回开关、30 天零引用计数与预算配置",
   kb_recall_proactive: "记录外层技能主动选用外部剪藏路径，用于 30 天零引用自动停推计数",
   kb_recall_cite: "记录外部剪藏在真实成品中的引用，自动维持或恢复主动召回开关",
+  evolution_owner_correction: "本人按来源纠偏并恢复关联待决通知",
   propose_ai_idea: "经高门槛权重与元工程自嗨过滤向项目想法箱提交 AI 高权提案",
 };
 
@@ -246,7 +247,7 @@ export function resolveCapabilityModuleId(id: string): string {
   if (/bot|schedule/.test(id)) return "automation";
   if (/workflow|renewal/.test(id)) return "workflows";
   if (/terminal/.test(id)) return "terminal";
-  if (id === "propose_ai_idea") return "evolution";
+  if (id === "propose_ai_idea" || id === "evolution_owner_correction") return "evolution";
   if (/record_project_fact|morning|overview|distill|kb_|startup_context|whoami/.test(id)) return "memory";
   if (id === "spawn_subagent" || id === "cancel_auto_resume" || /project|thread|file_preview|message/.test(id)) return "conversations";
   if (/notification|notify/.test(id)) return "notifications";

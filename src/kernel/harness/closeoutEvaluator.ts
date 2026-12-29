@@ -1,3 +1,5 @@
+import { isUnifiedConfigInitialized, readCommittedUnifiedConfig, readUnifiedPromptFile } from "../../infra/config/unifiedConfigStore";
+import { resolvePromptsHotConfig } from "../../shared/contracts/unifiedConfig";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -514,12 +516,20 @@ export function evaluateHarnessCloseout(
   };
 }
 
-function buildCloseoutReminderPrompt(businessFiles: readonly string[], ambiguousPaths: readonly string[]): string {
+function buildCloseoutReminderPrompt(dir: string, businessFiles: readonly string[], ambiguousPaths: readonly string[]): string {
+  let guidance: string | undefined;
+  try {
+    const domains = isUnifiedConfigInitialized(dir) ? readCommittedUnifiedConfig(dir).domains : undefined;
+    const prompts = resolvePromptsHotConfig(domains?.["runtime-and-automation"]);
+    guidance = prompts.closeoutPromptOverride?.trim() || readUnifiedPromptFile(dir, prompts.closeoutPromptFile ?? "closeout");
+  } catch (error) {
+    console.warn("[closeout] 无法读取收尾配置，使用默认提醒", error);
+  }
   const shownBusiness = businessFiles.slice(0, 12).join("、") + (businessFiles.length > 12 ? ` 等 ${businessFiles.length} 个文件` : "");
   const lines = [
     "[Syn 自动收尾核对（受限单次续轮）]",
     `本对话最近修改了业务文件（${shownBusiness}），且晚于 docs/harness/ 的最近更新时间。`,
-    "请仅核对并按需同步 docs/harness/ 下的项目计划、阶段进度或错题本；若本次改动无需更新文档，请简短说明原因后结束。",
+    guidance || "请仅核对并按需同步 docs/harness/ 下的项目计划、阶段进度或错题本；若本次改动无需更新文档，请简短说明原因后结束。",
     "安全限制：本轮已由内核锁定为只读核查 + 仅允许写入 docs/harness/**，严禁修改任何业务代码或执行命令行工具。",
   ];
   if (ambiguousPaths.length > 0) {
@@ -592,7 +602,7 @@ export function maybeTriggerHarnessCloseout(
     return false;
   }
 
-  const prompt = buildCloseoutReminderPrompt(evaluation.businessFiles, evaluation.ambiguousPaths);
+  const prompt = buildCloseoutReminderPrompt(host.dir, evaluation.businessFiles, evaluation.ambiguousPaths);
   try {
     const sent = engine.sendMessage(
       threadId,

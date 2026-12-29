@@ -24,6 +24,7 @@ import {
 import { invalidateKbSyncStatusCache } from "../memory/kbGitSync";
 import { KbMirrorCoordinator } from "../memory/kbMirror";
 import { kbVersions } from "../memory/markdownStore";
+import { classifyKbDocumentTier, wrapUntrustedReferenceBlock } from "../memory/kbRecallPolicy";
 import { docPath as renewalPath, hasHealthyRenewalBalance, RenewalStore } from "../memory/renewals";
 import { WorkflowStore } from "../memory/workflows";
 import type { ModuleHost } from "../moduleHost";
@@ -413,7 +414,11 @@ export function createKnowledgeDomain(deps: KnowledgeDomainDeps): KnowledgeDomai
       description: "按相对路径读取文档",
       handler: async (input) => {
         await ensureKbMirrorFresh({ waitBudgetMs: 2500 });
-        return memory.readDoc(z.string().parse(input.path));
+        const doc = memory.readDoc(z.string().parse(input.path));
+        const tier = classifyKbDocumentTier(doc.relPath, doc.content, doc.shelf);
+        return tier.untrustedReference
+          ? { ...doc, content: wrapUntrustedReferenceBlock(doc.relPath, doc.content), untrustedReference: true, recallTier: tier.recallTier }
+          : doc;
       },
     },
     {

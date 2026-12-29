@@ -1,5 +1,5 @@
-import { listReworkEvolution, recordReworkOccurrence, recordTaskOpportunity } from "../evolution/reworkEvolution";
-import { getKbRecallStatus, recordKbArtifactCitation, recordProactiveClipRecall } from "../memory/kbRecallPolicy";
+import { recordCleanOpportunityIfTracked, recordReworkOccurrence } from "../evolution/reworkEvolution";
+import { classifyKbDocumentTier, wrapUntrustedReferenceBlock, getKbRecallStatus, recordKbArtifactCitation, recordProactiveClipRecall } from "../memory/kbRecallPolicy";
 import { KbArtifactCitationEventSchema, KbProactiveRecallEventSchema } from "../../shared/contracts/kbRecall";
 import { recordProjectFact, clearedByFact, listProjectFacts } from "../memory/projectFactStore";
 import { isLocalNodeRef } from "../../shared/nodeIdentity";
@@ -160,15 +160,13 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
           recordReworkOccurrence(ctx.dir, {
             issueKey, title: `${fact.topicKey} 返工`, summary: fact.summary,
             threadId: fact.sourceThreadId ?? "project-fact", itemId: fact.sourceItemId ?? fact.id,
-            ownerQuote: fact.ownerQuoteExcerpt || fact.summary, at: fact.ownerQuoteAt ?? fact.updatedAt,
+            ownerQuote: fact.ownerQuoteExcerpt?.trim() || fact.sourceItemId || fact.id, at: fact.ownerQuoteAt ?? fact.updatedAt,
             projectId: fact.projectId, sourceKind: fact.sourceKind,
             sourceRefs: fact.sourceThreadId && fact.sourceItemId
               ? [`thread:${fact.sourceThreadId}#${fact.sourceItemId}`] : [`fact:${fact.id}`],
-          });
-        } else if (fact.status === "done" && listReworkEvolution(ctx.dir, Date.now(), true).entries.some(
-          entry => entry.issueKey === issueKey && !["archived", "retired", "expired"].includes(entry.status),
-        )) {
-          recordTaskOpportunity(ctx.dir, { issueKey, reworkOccurred: false, at: fact.updatedAt });
+          }, { db, store: ctx.store, decisionIds: result.clearedDecisionIds });
+        } else if (fact.status === "done") {
+          recordCleanOpportunityIfTracked(ctx.dir, issueKey, fact.updatedAt, fact.projectId, result.clearedDecisionIds);
         }
       } catch (error) {
         console.warn("[memory] 项目事实已保存，返工记录联动失败", error);
@@ -295,11 +293,13 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     }
     if (action === "decide" && method === "POST") {
       const parsed = P.MorningDecideRequest.parse(data);
-      const callerCanAuthorize = isOwnerPersonalActionAuthorized({
-        caller: req.auth?.caller,
-        headers: req.headers,
-      });
-      const out = morning.decide(parsed, undefined, { callerCanAuthorize });
+      const callerCanAuthorize =
+        Boolean(req.consumedGavel) ||
+        isOwnerPersonalActionAuthorized({
+          caller: req.auth?.caller,
+          headers: req.headers,
+        });
+      const out = morning.decide(parsed, undefined, { callerCanAuthorize, gavelApproved: Boolean(req.consumedGavel) });
       const safeFlushPending = async (opts?: { postDispatch?: boolean }): Promise<{
         status: "ok" | "skipped" | "pending" | "failed" | "unknown";
         detail?: string;
@@ -862,9 +862,15 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       }
       if (id === "search") return memory.searchKb(url.searchParams.get("q") ?? "");
       const doc = memory.readDoc(z.string().min(1).parse(url.searchParams.get("path")));
+      const fileHash = hashContent(doc.content);
+      const tier = isAiToolRead && classifyKbDocumentTier(doc.relPath, doc.content, doc.shelf);
       return {
         ...doc,
-        fileHash: hashContent(doc.content),
+        fileHash,
+        ...(tier && tier.untrustedReference ? {
+          content: wrapUntrustedReferenceBlock(doc.relPath, doc.content),
+          untrustedReference: true, recallTier: tier.recallTier,
+        } : {}),
         ...(stale ? { stale: true, ...(syncError ? { syncError } : {}) } : {}),
       };
     }

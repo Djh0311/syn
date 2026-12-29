@@ -22,10 +22,12 @@ export function loadKnowledgeRecallConfig(dataDir: string): KnowledgeRecallHotCo
 const frontmatter = /^\uFEFF?---[ \t]*(?=\r?\n)([\s\S]*?)\n---[ \t]*(?:\r?\n|$)/;
 const ownerMark = /^(?:#{1,6}\s*(?:我的批注|老板批注|个人批注|我的思考|我的点评)|>\s*【批注】)|<!--\s*owner-note\s*-->/im;
 
+export const topicPrefix = /^(?:主题剪藏收件箱|剪藏收件箱|02-Topics)\//i;
+
 export function classifyKbDocumentTier(relPath: string, content: string, shelf?: string) {
   const path = relPath.replaceAll("\\", "/");
-  const topic = /^(?:主题剪藏收件箱|02-Topics)\//i.test(path) || shelf === "主题剪藏";
-  const relative = path.replace(/^(?:主题剪藏收件箱|02-Topics)\//i, "");
+  const topic = topicPrefix.test(path) || shelf === "主题剪藏";
+  const relative = path.replace(topicPrefix, "");
   const match = topic && content.match(frontmatter);
   const header = match ? match[1] : "";
   const body = match ? content.slice(match[0].length).trim() : content.trim();
@@ -39,7 +41,7 @@ export function classifyKbDocumentTier(relPath: string, content: string, shelf?:
     const sourced = /(?:原文(?:链接)?|原链接|转自|来源|source(?:_url)?|url|link)[^\n]{0,50}https?:\/\//i.test(content)
       || /^\s*https?:\/\//im.test(body);
     if (annotated) recallTier = "annotated_clip";
-    else if (relative.includes("/") || /^剪藏/.test(relative) || imported || (!personal && sourced))
+    else if (path.startsWith("剪藏收件箱/") || relative.includes("/") || /^剪藏/.test(relative) || imported || (!personal && sourced))
       recallTier = "external_clip";
   }
   return { recallTier, hasOwnerAnnotation: recallTier === "annotated_clip",
@@ -68,6 +70,157 @@ export function wrapUntrustedReferenceBlock(relPath: string, text: string): stri
 
 export type KbSearchOptions = { ignoreRecallCap?: boolean; minScore?: number; opening?: { projectName?: string } };
 const priority = { personal_note: 2, annotated_clip: 1, external_clip: 0 };
+
+export const OPENING_NOTE_MIN_SCORE = 26;
+const OPENING_CLIP_MIN_SCORE = 32;
+const OPENING_EXCERPT_LENGTH = 120;
+const MAX_OPENING_TERMS = 18;
+
+// Separate conversational glue and routine actions before splitting the remaining subjects.
+const openingFillers = new RegExp([
+  "为什么 怎么样 怎么回事 能不能 有没有 要不要 帮我 帮忙 给我 我们 你们 他们 你好 谢谢 请问 麻烦 可以 一下 这个 那个 这些 那些",
+  "怎么 什么 如何 是否 需要 没有 不是 就是 还是 一直 现在 今天 明天 昨天 上午 晚上 时间 上次 然后 继续 工作 问题 看看 看下",
+  "整理 检查 润色 讲讲 改成 处理 打开 返回 发布 合并 修复 调研 翻译 改名 登录 排查 占用 失败 完成 做完 使用 最新 批量 升到",
+  "一张 一段 一个 一份 一封 一期 两个 才能 这段话 [的了吗呢吧把给被]",
+].join(" ").replaceAll(" ", "|"), "gu");
+const openingStopWords = new Set((
+  "the and for from with into this that what when where why how are can could would have please help me write make give about you your our use " +
+  "项目 状态 原因 公司 客户 文章 方法 内容 文件 文件夹 图片 代码 数据 版本 版本号 测试 运行 过去 不对 很慢 技巧 天气 " +
+  "红色 蓝色 绿色 黑色 白色 黄色 灰色 " +
+  "首页 页面 按钮 接口 仓库 目录 结构 分支 报错 构建 连接 超时 邮件 会议 纪要"
+).split(" "));
+
+const queryWords = (text: string): string[] => text.match(/\p{Script=Han}+|(?:(?!\p{Script=Han})[\p{L}\p{N}_-])+/gu) ?? [];
+const hanWord = /^\p{Script=Han}+$/u;
+
+export const hanText = (text: string) =>
+  (text.match(/\p{Script=Han}+/gu) ?? []).map((word) => Array.from(word).join(" ")).join("\n");
+
+export function kbFtsExpression(term: string) {
+  const han = hanWord.test(term);
+  const text = han ? hanText(term) : term;
+  if (Array.from(text).length < 3) return null;
+  return (han ? "han : " : "") + '"' + text.replaceAll('"', '""') + '"';
+}
+
+function bigrams(word: string) {
+  const chars = Array.from(word);
+  return chars.slice(1).map((char, i) => chars[i] + char);
+}
+
+function openingWords(phrase: string) {
+  // Treat the destination of a travel request as context, without maintaining a city list.
+  const text = phrase.replace(/(?:前往|去|到)\p{Script=Han}{2,5}(?=的?(?:机票|车票|航班|火车|高铁|酒店|出差|旅游))/gu, " ");
+  return queryWords(text.replace(openingFillers, " ")).map(raw => raw.replace(/^[写做]|[里后是]$/gu, ""));
+}
+
+export function kbQueryTerms(phrase: string, opening: boolean): string[] {
+  if (!opening) return [...new Set(queryWords(phrase).flatMap(word =>
+    !hanWord.test(word) || word.length <= 2 ? [word] : [word, ...bigrams(word)]))];
+
+  // Split before generating grams so a filler cannot create two accidental matches at its edges.
+  const terms = new Set<string>(), grams = new Set<string>();
+  for (const word of openingWords(phrase)) {
+    if (openingStopWords.has(word) || !/\p{L}/u.test(word)) continue;
+    if (!hanWord.test(word)) {
+      if (word.length >= 3) terms.add(word);
+      continue;
+    }
+    const chars = Array.from(word);
+    if (chars.length < 2 || word.match(/.{1,2}/gu)?.every(part => openingStopWords.has(part))) continue;
+    terms.add(word);
+    if (chars.length > 3) grams.add(chars.slice(0, 3).join(""));
+    for (const pair of bigrams(word)) grams.add(pair);
+  }
+  // A brand pair can be specific even when each word alone is too common.
+  for (const [, pair] of phrase.matchAll(/\b(?=([a-z][\w-]{2,} [a-z][\w-]{2,}\b))/g)) {
+    if (pair.split(" ").every(word => !openingStopWords.has(word))) terms.add(pair);
+  }
+  return [...new Set([...terms, ...grams])].filter(t => !openingStopWords.has(t)).slice(0, MAX_OPENING_TERMS);
+}
+
+export function isOpeningBackground(totalDocs: number, df: number) {
+  return totalDocs >= 20 && df > totalDocs * 0.12;
+}
+
+// Trigram MATCH is a substring search. Do not treat "storage" as a mention of "RAG".
+function mentions(text: string, term: string) {
+  if (!/^[a-z][a-z0-9_ -]*$/.test(term)) return text.includes(term);
+  return new RegExp("\\b" + term + "\\b").test(text);
+}
+
+function hasNearbyPair(body: string, terms: string[]) {
+  if (terms.length < 2) return false;
+  // The two independent mentions should fit in one opening excerpt, even in a very long article.
+  return terms.some((term, i) => {
+    for (let pos = body.indexOf(term); pos >= 0; pos = body.indexOf(term, pos + term.length)) {
+      const context = body.slice(pos + term.length, pos + OPENING_EXCERPT_LENGTH);
+      if (terms.some((other, j) => i !== j && context.includes(other))) return true;
+    }
+    return false;
+  });
+}
+
+export function scoreOpeningKbMatch(params: {
+  totalDocs: number; docFreq: ReadonlyMap<string, number>;
+  heading: string; body: string; terms: string[]; phrase: string; tier: KbRecallTier;
+}) {
+  const { heading, body, terms, phrase, tier, totalDocs, docFreq } = params;
+  const personal = tier === "personal_note";
+  let score = 0, titleHit = false, exact = false;
+  const spans: [number, number][] = [];
+  const matched: string[] = [];
+  for (const term of [...terms].sort((a, b) => b.length - a.length)) {
+    const df = docFreq.get(term) ?? 0;
+    if (isOpeningBackground(totalDocs, df)) continue;
+    const title = mentions(heading, term);
+    if (!title && !mentions(body, term)) continue;
+    // Prefer separate evidence for two independently distinctive English words in the body.
+    if (!title && !personal && term.includes(" ") && term.split(" ").every(word => terms.includes(word))) continue;
+    // One query span is one piece of evidence, independent of repeated text or overlapping grams.
+    const start = phrase.indexOf(term), end = start + term.length;
+    if (start < 0 || spans.some(([a, b]) => start < b && a < end)) continue;
+    spans.push([start, end]);
+    matched.push(term);
+    const idf = Math.log((totalDocs + 1) / (df + 1)) + 1;
+    // Small libraries lack stable frequencies. Two distinct body hits still reach the clip threshold.
+    const weight = totalDocs < 20 ? Math.max(OPENING_CLIP_MIN_SCORE / 10, idf) : idf;
+    titleHit ||= title;
+    exact ||= term.length >= 3 && (!hanWord.test(term) || openingWords(phrase).includes(term));
+    score += weight * (title ? 11 : personal && term.length >= 3 ? 9 : 5);
+  }
+  if (!titleHit && !(personal && exact) && !hasNearbyPair(body, matched)) return 0;
+  const points = Math.round(score);
+  return points >= (personal ? OPENING_NOTE_MIN_SCORE : OPENING_CLIP_MIN_SCORE) ? points : 0;
+}
+
+function kbSnippetLine(lines: string[], phrase: string, found: string[]) {
+  const exact = phrase ? lines.findIndex(line => line.toLowerCase().includes(phrase)) : -1;
+  if (exact >= 0) return exact;
+  let bestHits = 0, bestIdx = 0;
+  for (let idx = 0; idx < lines.length; idx++) {
+    const lower = lines[idx].toLowerCase();
+    let lineHits = 0;
+    for (const term of found) if (lower.includes(term)) lineHits++;
+    if (lineHits > bestHits) {
+      bestHits = lineHits;
+      bestIdx = idx;
+    }
+  }
+  return bestIdx;
+}
+
+export function kbSearchExcerpt(content: string, phrase: string, found: string[], opening: boolean) {
+  const lines = content.split("\n");
+  const i = kbSnippetLine(lines, phrase, found);
+  const line = lines[i];
+  if (!opening) return { line: i + 1, snippet: line.slice(0, 320) };
+  // Long paragraphs often put the actual mention well past the first 120 characters.
+  const lower = line.toLowerCase();
+  const pos = Math.min(...found.map(term => lower.indexOf(term)).filter(index => index >= 0));
+  const start = Number.isFinite(pos) ? Math.max(0, Math.min(pos - 32, line.length - OPENING_EXCERPT_LENGTH)) : 0;
+  return { line: i + 1, snippet: line.slice(start, start + OPENING_EXCERPT_LENGTH) };
+}
 
 // Score within each tier. A repeated term saturates after three occurrences.
 export function scoreKbMatch(heading: string, body: string, terms: string[], phrase: string, tier: KbRecallTier) {

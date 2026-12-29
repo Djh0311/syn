@@ -13,14 +13,6 @@ export const KbRecallTierSchema = z.enum([
 ]);
 export type KbRecallTier = z.infer<typeof KbRecallTierSchema>;
 
-export const KbRecallTriggerSchema = z.enum([
-  "morning",
-  "opening",
-  "video_skill",
-  "manual",
-]);
-export type KbRecallTrigger = z.infer<typeof KbRecallTriggerSchema>;
-
 export const KbProactiveRecallEventSchema = z.object({
   at: z.string().trim().min(1).max(64),
   trigger: z.enum(["morning", "opening", "video_skill"]),
