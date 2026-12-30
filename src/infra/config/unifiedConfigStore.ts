@@ -315,7 +315,9 @@ export function readUnifiedPromptFile(dataDir: string, name: string): string | u
     for (const item of [path.resolve(dataDir), path.dirname(root), root, dir]) assertNotSymlink(item);
     const st = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!st?.isFile() || st.nlink !== 1 || st.size > 512_000) return undefined;
-    return readTextIfExists(file)?.trim() || undefined;
+    const rawBytes = fs.readFileSync(file);
+    if (rawBytes.includes(0)) throw Error("提示词文件包含非法空字节");
+    return new TextDecoder("utf-8", { fatal: true }).decode(rawBytes).trim() || undefined;
   } catch {
     console.warn("[unifiedConfigStore] 提示词文件不可安全读取，采用默认提示词", name);
     return undefined;

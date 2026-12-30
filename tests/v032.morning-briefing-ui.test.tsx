@@ -249,7 +249,7 @@ describe("v0.3.2 MorningBriefingView & morningAdapter", () => {
     expect(adapted.projects.map((p) => p.name)).toContain("项目乙");
   });
 
-  it("renders 42%/58% overview with Syn-first delivery pill, humanized changes, and no default diff wall", async () => {
+  it("renders 69%/31% overview with Syn-first delivery pill, humanized changes, and no default diff wall", async () => {
     vi.spyOn(wb, "getRenewals").mockRejectedValue(new Error("offline"));
     vi.spyOn(wb, "loadUsageSummary").mockRejectedValue(new Error("offline"));
 
@@ -257,7 +257,7 @@ describe("v0.3.2 MorningBriefingView & morningAdapter", () => {
 
     const overview = document.querySelector('[data-testid="morning-view-overview"]');
     expect(overview).toBeTruthy();
-    expect(overview?.className).toContain("lg:grid-cols-[42fr_58fr]");
+    expect(overview?.className).toContain("lg:grid-cols-[minmax(0,69fr)_minmax(280px,31fr)]");
     expect(document.querySelector('[data-testid="morning-delivery-pill"]')?.textContent).toContain(
       "优先推送 Syn · 同步飞书",
     );

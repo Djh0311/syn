@@ -103,6 +103,7 @@ const api = {
     callbackPath?: string;
     hostLabel?: "127.0.0.1" | "localhost";
     preferredPort?: number;
+    strictPort?: boolean;
     listenPort?: number;
     machineId?: string;
     nodeBaseUrl?: string;

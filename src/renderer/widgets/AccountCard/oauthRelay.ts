@@ -1,3 +1,4 @@
+import { resolveOAuthLoopbackPolicy } from "../../../shared/oauthProviderPolicy";
 import { toast } from "sonner";
 import { normalizeBrandId } from "../../../shared/brandCatalog";
 import { getNodeActiveOrigin } from "../../store/nodeConnectionStore";
@@ -12,6 +13,7 @@ export type OAuthRelayDesktopApi = {
     callbackPath?: string;
     hostLabel?: "127.0.0.1" | "localhost";
     preferredPort?: number;
+    strictPort?: boolean;
     nodeBaseUrl?: string;
     completePath?: string;
     authToken?: string;
@@ -71,13 +73,13 @@ export async function startAccountLoginWithRelay(params: {
   }
 
   const relayProvider = brand === "codex" ? "codex" : "antigravity";
+  const policy = resolveOAuthLoopbackPolicy(relayProvider);
   const resolveOrigin = () => getNodeActiveOrigin(nodeId) ?? nodeConfig?.baseUrl;
   const startedRelay = await desktop!.oauthRelayStart!({
     kind: "account",
     provider: relayProvider,
-    callbackPath: relayProvider === "codex" ? "/auth/callback" : "/oauth2callback",
-    hostLabel: relayProvider === "codex" ? "localhost" : "127.0.0.1",
-    ...(relayProvider === "codex" ? { preferredPort: 1455 } : {}),
+    callbackPath: policy.callbackPath, hostLabel: policy.hostLabel,
+    preferredPort: policy.defaultPort, strictPort: policy.strictPort,
     nodeBaseUrl: resolveOrigin(),
     completePath: "/api/gateway/accounts/login/pending/complete",
     ...(nodeConfig?.token ? { authToken: nodeConfig.token } : {}),

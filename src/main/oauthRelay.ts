@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import http from "node:http";
+import { formatStrictOAuthPortBusyMessage, resolveOAuthLoopbackPolicy } from "../shared/oauthProviderPolicy";
 import { redactSecrets } from "../shared/redaction";
 
 export type OAuthRelayKind = "account" | "mcp" | "terminal";
@@ -10,6 +11,7 @@ export interface OAuthRelayStartOptions {
   callbackPath?: string;
   hostLabel?: "127.0.0.1" | "localhost";
   preferredPort?: number;
+  strictPort?: boolean;
   listenPort?: number;
   machineId?: string;
   nodeBaseUrl: string;
@@ -47,6 +49,9 @@ export interface OAuthRelayResult {
 }
 
 interface ActiveRelay {
+  listenPort?: number;
+  provider?: string;
+  fixedPort?: boolean;
   relayId: string;
   kind: OAuthRelayKind;
   callbackUrl: string;
@@ -130,6 +135,10 @@ function renderRelayHtml(ok: boolean, detail?: string, mode: "completed" | "forw
   return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>${title}</title><body style="font-family:system-ui,sans-serif;padding:32px;max-width:540px;margin:0 auto"><h2>${title}</h2><p>${body}</p></body></html>`;
 }
 
+// Different manager instances in this process can own the same provider's previous login.
+const listeners = new Map<ActiveRelay, () => Promise<void>>();
+let binding = Promise.resolve();
+
 export function createOAuthRelayManager() {
   const relays = new Map<string, ActiveRelay>();
   const completedResults = new Map<string, OAuthRelayResult>();
@@ -145,15 +154,20 @@ export function createOAuthRelayManager() {
     }, 5 * 60_000).unref();
   }
 
-  function closeRelay(relay: ActiveRelay) {
+  function closeRelayAndWait(relay: ActiveRelay): Promise<void> {
     clearTimeout(relay.timer);
     relays.delete(relay.relayId);
-    try {
-      relay.server.close();
-      relay.server.closeAllConnections?.();
-    } catch {
-      // ignore close races
-    }
+    listeners.delete(relay);
+    return new Promise(resolve => {
+      const timeout = setTimeout(resolve, 500);
+      const done = () => { clearTimeout(timeout); resolve(); };
+      try {
+        relay.server.close(done);
+        relay.server.closeAllConnections?.();
+      } catch {
+        done();
+      }
+    });
   }
 
   function settleRelay(relay: ActiveRelay, result: OAuthRelayResult) {
@@ -163,30 +177,28 @@ export function createOAuthRelayManager() {
     rememberCompleted(relay.relayId, result);
     const resolvers = relay.onCompleteResolvers.splice(0);
     for (const resolve of resolvers) resolve(result);
-    closeRelay(relay);
+    return closeRelayAndWait(relay);
   }
 
-  async function start(options: OAuthRelayStartOptions): Promise<OAuthRelayStartResult> {
+  async function startListener(options: OAuthRelayStartOptions): Promise<OAuthRelayStartResult> {
     const safeCompletePath = validateOAuthRelayCompletePath(options.completePath);
     const relayId = randomUUID();
     const normalizedProvider = options.provider?.trim().toLowerCase();
-    const rawCallbackPath =
-      options.callbackPath ??
-      (options.kind === "mcp"
-        ? "/oauth/callback"
-        : normalizedProvider === "codex"
-          ? "/auth/callback"
-          : "/oauth2callback");
+    const policy = resolveOAuthLoopbackPolicy(normalizedProvider);
+    const listenPort = options.preferredPort ?? options.listenPort ?? (options.kind === "account" ? policy.defaultPort : 0);
+    const strictPort = options.strictPort ?? (options.kind === "account" && policy.strictPort);
+    const rawCallbackPath = options.callbackPath ?? (options.kind === "mcp" ? "/oauth/callback" : policy.callbackPath);
     if (!rawCallbackPath.startsWith("/") || /[\s?#]/.test(rawCallbackPath)) {
       throw Error("Invalid OAuth relay callback path");
     }
     const callbackPath = rawCallbackPath;
-    const hostLabel = options.hostLabel ?? (normalizedProvider === "codex" ? "localhost" : "127.0.0.1");
+    const hostLabel = options.hostLabel ?? policy.hostLabel;
     const fetcher = options.fetchImpl ?? fetch;
 
     const relay: ActiveRelay = {
       relayId,
       kind: options.kind,
+      provider: normalizedProvider,
       callbackUrl: "",
       callbackPath,
       nodeBaseUrl: options.nodeBaseUrl,
@@ -386,6 +398,7 @@ export function createOAuthRelayManager() {
       }
     });
 
+    relay.server = server;
     const bindPort = async (p: number) =>
       new Promise<void>((resolve, reject) => {
         const onError = (err: Error) => reject(err);
@@ -421,11 +434,20 @@ export function createOAuthRelayManager() {
         throw error;
       }
     } else {
-      const listenPort = options.preferredPort ?? (options.kind === "account" && normalizedProvider === "codex" ? 1455 : 0);
+      if (!Number.isInteger(listenPort) || listenPort < 0 || listenPort > 65535) throw Error("Invalid OAuth relay port");
+      if (listenPort > 0) {
+        const old = [...listeners].filter(([r]) => r.listenPort === listenPort ||
+          (r.fixedPort && strictPort && normalizedProvider && r.provider === normalizedProvider && r.kind === options.kind));
+        await Promise.all(old.map(([, close]) => close()));
+      }
       try {
         await bindPort(listenPort);
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code === "EADDRINUSE" && listenPort > 0) {
+          if (strictPort) {
+            await closeRelayAndWait(relay);
+            throw Error(formatStrictOAuthPortBusyMessage(listenPort, normalizedProvider));
+          }
           await bindPort(0);
         } else {
           throw error;
@@ -438,14 +460,25 @@ export function createOAuthRelayManager() {
       server.close();
       throw Error("无法分配本地 OAuth 转接监听端口");
     }
-    relay.server = server;
+    relay.listenPort = addr.port;
+    relay.fixedPort = options.kind !== "terminal" && listenPort > 0 && addr.port === listenPort;
     relay.callbackUrl = `http://${hostLabel}:${addr.port}${callbackPath}`;
     relay.timer = setTimeout(() => {
       settleRelay(relay, { ok: false, status: 408, error: "OAuth 跨机回调等待超时" });
     }, options.timeoutMs ?? DEFAULT_RELAY_TIMEOUT_MS).unref();
 
     relays.set(relayId, relay);
+    listeners.set(relay, async () => {
+      await settleRelay(relay, { ok: false, status: 499, error: "已重新发起登录，旧授权回调已取消" });
+    });
     return { relayId, callbackUrl: relay.callbackUrl };
+  }
+
+  // Serialize just listener setup so two rapid clicks cannot race between cleanup and listen().
+  function start(options: OAuthRelayStartOptions) {
+    const task = binding.then(() => startListener(options));
+    binding = task.then(() => {}, () => {});
+    return task;
   }
 
   function bind(relayId: string, opts: OAuthRelayBindOptions): { ok: true; callbackUrl: string } {

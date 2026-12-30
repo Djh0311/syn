@@ -307,9 +307,11 @@ export const ClaudeThrottleConfigSchema = z
 export const PromptsHotConfigSchema = z.object({
   morningEditorPromptOverride: z.string().max(80_000).optional(),
   morningCardRulesOverride: z.string().max(80_000).optional(),
+  morningProjectBriefOverride: z.string().max(80_000).optional(),
   closeoutPromptOverride: z.string().max(80_000).optional(),
   morningPromptFile: z.string().trim().min(1).max(160).optional(),
   morningCardRulesFile: z.string().trim().min(1).max(160).optional(),
+  morningProjectBriefFile: z.string().trim().min(1).max(160).optional(),
   closeoutPromptFile: z.string().trim().min(1).max(160).optional(),
 });
 export type PromptsHotConfig = z.infer<typeof PromptsHotConfigSchema>;

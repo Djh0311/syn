@@ -3,12 +3,13 @@ import http from "node:http";
 import type { z } from "zod";
 import type { GatewayLoginSession } from "../shared/protocol";
 type GatewayLoginSessionPayload = z.infer<typeof GatewayLoginSession>;
-import { fail, isRow, type Row } from "../infra/gateway/storage";
+import { fail, isRow, serialize, type Row } from "../infra/gateway/storage";
 import { assertNotClaudeTeamSource, guardAccount } from "../infra/gateway/redlineGate";
 import { canonicalAgent } from "../infra/gateway/selector";
 import { isDeprecatedLennySource, LEGACY_PLUGIN_SOURCES, SYN_RENEWABLE_PROVIDERS } from "../shared/gatewayVaultProtocol";
 import { AGY_OAUTH_SCOPE_STRING, CODEX_OAUTH_CLIENT_ID } from "../shared/providerProfiles";
 import { setAccountRenewalOwner } from "../shared/renewalOwnership";
+import { formatStrictOAuthPortBusyMessage, resolveOAuthLoopbackPolicy } from "../shared/oauthProviderPolicy";
 import { redactSecrets } from "../shared/redaction";
 import {
   AccountVault,
@@ -28,7 +29,7 @@ import type { Source } from "./pluginHost";
 
 const SESSION_TTL_MS = 10 * 60_000;
 const MAX_ACTIVE_SESSIONS = 10;
-const DEFAULT_CODEX_CALLBACK_PORT = 1455;
+const loopbackSessions = new Set<InternalSession>();
 const CODEX_CLIENT_ID = CODEX_OAUTH_CLIENT_ID;
 const AGY_SCOPES = AGY_OAUTH_SCOPE_STRING;
 const CODEX_SCOPES = "openid profile email offline_access";
@@ -66,6 +67,7 @@ interface InternalSession {
   createdAt: number;
   controller: AbortController;
   server?: http.Server;
+  listenPort?: number;
 }
 
 export interface AccountLoginManagerOptions {
@@ -245,15 +247,36 @@ export class AccountLoginManager {
   }
 
   private closeServer(session: InternalSession) {
+    void this.closeServerAndWait(session);
+  }
+
+  private async closeServerAndWait(session: InternalSession) {
     const server = session.server;
     if (!server) return;
+    loopbackSessions.delete(session);
     session.server = undefined;
-    try {
-      server.close();
-      server.closeAllConnections?.();
-    } catch {
-      // ignore close races
-    }
+    session.listenPort = undefined;
+    await new Promise<void>(resolve => {
+      const timeout = setTimeout(resolve, 500);
+      const done = () => { clearTimeout(timeout); resolve(); };
+      try {
+        server.close(done);
+        server.closeAllConnections?.();
+      } catch {
+        done();
+      }
+    });
+  }
+
+  private async releaseOwnPortSessions(port: number) {
+    const previous = [...loopbackSessions].filter(s => s.listenPort === port);
+    await Promise.all(previous.map(session => {
+      if (session.state === "running") {
+        session.state = "cancelled";
+        session.controller.abort();
+      }
+      return this.closeServerAndWait(session);
+    }));
   }
 
   private getFetch() {
@@ -438,7 +461,7 @@ export class AccountLoginManager {
     callbackPath: string,
     expectedState: string,
     onCode: (code: string, redirectUri: string) => Promise<void>,
-    opts?: { port?: number; hostLabel?: string; allowEaddrinuseFallback?: boolean },
+    opts?: { port?: number; hostLabel?: string; strictPort?: boolean },
   ): Promise<string> {
     let redirectUri = "";
     const listenPort = opts?.port ?? 0;
@@ -491,34 +514,36 @@ export class AccountLoginManager {
       }
     });
 
-    try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(listenPort, "127.0.0.1", () => resolve());
-      });
-    } catch (error) {
-      const errCode = (error as NodeJS.ErrnoException)?.code;
-      if (errCode === "EADDRINUSE" && listenPort > 0) {
-        server.close();
-        if (opts?.allowEaddrinuseFallback) {
-          return this.startLoopbackServer(session, callbackPath, expectedState, onCode, {
-            ...opts,
-            port: 0,
-            allowEaddrinuseFallback: false,
+    const bind = async () => {
+      if (session.controller.signal.aborted) fail("登录会话已取消", 409);
+      if (listenPort > 0) await this.releaseOwnPortSessions(listenPort);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(listenPort, "127.0.0.1", () => {
+            server.off("error", reject);
+            resolve();
           });
-        }
-        fail(`本地回调端口 ${listenPort} 已被占用，请先关闭占用程序（如运行中的 codex login）后重试`, 409);
+        });
+      } catch (error) {
+        server.close();
+        if ((error as NodeJS.ErrnoException)?.code !== "EADDRINUSE" || listenPort <= 0) throw error;
+        if (opts?.strictPort) fail(formatStrictOAuthPortBusyMessage(listenPort, session.provider), 409);
+        return this.startLoopbackServer(session, callbackPath, expectedState, onCode, { ...opts, port: 0 });
       }
-      throw error;
-    }
-    const addr = server.address();
-    if (!addr || typeof addr === "string") {
-      server.close();
-      fail("无法分配本地 OAuth 回调端口", 500);
-    }
-    session.server = server;
-    redirectUri = `http://${hostLabel}:${addr.port}${callbackPath}`;
-    return redirectUri;
+      const addr = server.address();
+      if (!addr || typeof addr === "string" || session.controller.signal.aborted) {
+        server.close();
+        if (session.controller.signal.aborted) fail("登录会话已取消", 409);
+        fail("无法分配本地 OAuth 回调端口", 500);
+      }
+      session.server = server;
+      session.listenPort = addr.port;
+      loopbackSessions.add(session);
+      redirectUri = `http://${hostLabel}:${addr.port}${callbackPath}`;
+      return redirectUri;
+    };
+    return listenPort > 0 ? serialize(`oauth-loopback:${listenPort}`, bind) : bind();
   }
 
   private async startAgyOAuth(session: InternalSession, loginHint?: string, relayCallbackUrl?: string) {
@@ -599,7 +624,10 @@ export class AccountLoginManager {
       redirectUri = relayCallbackUrl;
     } else {
       session.callbackMode = "loopback";
-      redirectUri = await this.startLoopbackServer(session, "/oauth2callback", state, exchangeCode);
+      const policy = resolveOAuthLoopbackPolicy(session.provider);
+      redirectUri = await this.startLoopbackServer(session, policy.callbackPath, state, exchangeCode, {
+        port: policy.defaultPort, hostLabel: policy.hostLabel, strictPort: policy.strictPort,
+      });
       session.redirectUri = redirectUri;
     }
 
@@ -628,8 +656,11 @@ export class AccountLoginManager {
     const { verifier, challenge } = makePkce();
     const state = base64Url(randomBytes(24));
 
-    const parsedCodexPort = env.SYN_CODEX_CALLBACK_PORT !== undefined ? Number(env.SYN_CODEX_CALLBACK_PORT) : DEFAULT_CODEX_CALLBACK_PORT;
-    const codexPort = Number.isInteger(parsedCodexPort) && parsedCodexPort >= 0 && parsedCodexPort <= 65535 ? parsedCodexPort : DEFAULT_CODEX_CALLBACK_PORT;
+    const policy = resolveOAuthLoopbackPolicy("codex");
+    const configured = env.SYN_CODEX_CALLBACK_PORT?.trim();
+    const port = Number(configured);
+    const codexPort = configured === "0" ? 0
+      : Number.isInteger(port) && port > 0 && port <= 65535 ? port : policy.defaultPort;
 
     const exchangeCode = async (code: string, cbUri: string) => {
       const form = new URLSearchParams({
@@ -683,10 +714,10 @@ export class AccountLoginManager {
       redirectUri = relayCallbackUrl;
     } else {
       session.callbackMode = "loopback";
-      redirectUri = await this.startLoopbackServer(session, "/auth/callback", state, exchangeCode, {
+      redirectUri = await this.startLoopbackServer(session, policy.callbackPath, state, exchangeCode, {
         port: codexPort,
-        hostLabel: "localhost",
-        allowEaddrinuseFallback: env.SYN_CODEX_CALLBACK_PORT === undefined,
+        hostLabel: policy.hostLabel,
+        strictPort: codexPort > 0 && policy.strictPort,
       });
       session.redirectUri = redirectUri;
     }

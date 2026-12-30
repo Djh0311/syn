@@ -114,7 +114,8 @@ it("B1 普通晨报卡退回 v1 写入本人返工，验收真实 v2 文件累�
       locator: { ...locator, artifactRelPath, artifactSha256, artifactVersion } }, reportDate);
     const { kind, optionId, decisionText } = options[i];
     return f.client.decideMorningItem({ decisionId, reportDate, source: "companion", kind, optionId,
-      decision: decisionText, userVerbatim: decisionText, artifactVersion });
+      decision: decisionText, userVerbatim: decisionText, artifactVersion,
+      ...(i === 0 ? { reason: options[0].decisionText } : {}) });
   }
   expect((await vote(0)).decisionReceipt).toMatchObject({ status: "artifact_rejected", artifactVersion: "v1" });
   expect(entries(f)).toMatchObject([{ issueKey: decisionId, status: "active", sourceKind: "owner_quote",
@@ -123,6 +124,23 @@ it("B1 普通晨报卡退回 v1 写入本人返工，验收真实 v2 文件累�
   expect(readMorningDecisionReceipts(store)[decisionId].status).toBe("artifact_accepted");
   expect(entries(f)).toMatchObject([{ issueKey: decisionId, opportunityCount: 1, reworkFreeCount: 1 }]);
   expect(entries(f)[0].occurrences).toHaveLength(1);
+});
+
+it("B1 仅点击退回按钮，模板文案不作为本人原话入账", async () => {
+  const { f, locator, publish } = await newsroom();
+  const decisionId = "clip-no-comment", artifactRelPath = "out/样片.txt";
+  const content = "样片 v1";
+  write(f.root, artifactRelPath, content);
+  const artifactSha256 = createHash("sha256").update(content).digest("hex");
+  const option = { kind: "reject_artifact" as const, optionId: "redo", label: "还要改", decisionText: "退回重做样片" };
+  publish({ decisionId, title: "验收样片", summary: "视频交付", category: "accept_artifact", options: [option],
+    locator: { ...locator, artifactRelPath, artifactSha256, artifactVersion: "v1" } });
+  const result = await f.client.decideMorningItem({ decisionId, reportDate: monday, source: "companion",
+    kind: option.kind, optionId: option.optionId, decision: option.decisionText, userVerbatim: option.decisionText });
+  expect(result.decisionReceipt?.status).toBe("artifact_rejected");
+  expect(entries(f)).toMatchObject([{ issueKey: decisionId, sourceKind: "verified_receipt",
+    occurrences: [{ ownerQuote: expect.stringContaining("未附") }] }]);
+  expect(entries(f)[0].occurrences[0].ownerQuote).not.toContain(option.decisionText);
 });
 
 async function candidate(highRisk = false) {

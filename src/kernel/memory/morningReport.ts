@@ -8,7 +8,7 @@ import {
   DEFAULT_DEFER_SNOOZE_MS, MORNING_DECISIONS_DEFERRED_REL, MORNING_DECISIONS_LEDGER_REL, type ProjectWorkspaceResolver,
   buildDeferredLedgerEdit, buildDeferredLedgerRemovalEdit, buildLedgerEdit, buildOverviewClauseEdit,
   canonicalDecisionText, cleanDecisionClause, deferredNoteToRuntimeReceipt, detectArtifactMutation,
-  executeRevokeDecision, findCompanionDecisionContext, findDecisionBulletIndex, guardDecisionFiles,
+  executeRevokeDecision, extractAuthenticReworkNote, findCompanionDecisionContext, findDecisionBulletIndex, guardDecisionFiles,
   localDay, locateOverviewMatch, oneLineDecisionText, readMorningDecisionsLedgerDoc,
   removeBulletFromLines, resolveDecisionMeta, resolveReportDecisionReceipts, splitAwaiting,
 } from "./decisionCoordinator";
@@ -1106,19 +1106,23 @@ export class MorningService {
     const sourceTextSnapshot = oneLineDecisionText(
       meta.subQuestionClause ?? overviewMatch?.item.text ?? matchedCompanion?.title ?? prevReceipt?.sourceText ?? "",
     );
-    const isInitialRecordOnly =
-      input.intent === "record" || effectiveKind === "accept_artifact" || nextStatus === "artifact_accepted" ||
-      (!input.intent && !meta.sourceThreadId && !input.confirmFollowUp && !input.followUpAnswers?.length &&
-        effectiveKind !== "reject_artifact" && effectiveKind !== "authorize_once" && meta.effectiveResolution !== "rejected");
-    const initIntent: P.MorningDecisionIntent = isInitialRecordOnly ? "record"
-      : input.intent === "rework" || effectiveKind === "reject_artifact" || nextStatus === "artifact_rejected" || meta.effectiveResolution === "rejected" ? "rework" : "continue";
+    const hasTarget = meta.sourceThreadId?.trim() || matchedCompanion?.locator.projectId?.trim();
+    const rejected = meta.effectiveResolution === "rejected" || input.resolution === "rejected";
+    const isInitialRecordOnly = !isArtifactRejectedStatus && (
+      isEvolution || input.intent === "record" || nextStatus === "artifact_accepted" ||
+      (!input.intent && !hasTarget && !input.confirmFollowUp && !input.followUpAnswers?.length &&
+        effectiveKind !== "authorize_once" && !rejected));
+    const initIntent: P.MorningDecisionIntent = isArtifactRejectedStatus ? "rework" : isInitialRecordOnly ? "record"
+      : input.intent === "rework" || rejected ? "rework" : "continue";
+    const authenticNote = extractAuthenticReworkNote(input.reason, input.userVerbatim, input.decision, Boolean(input.optionId));
+    const reason = initIntent === "rework" ? authenticNote : input.reason?.trim();
     const initFollowUp: P.MorningDecisionFollowUp | undefined = isInitialRecordOnly
       ? { intent: "record", phase: "recorded", assessmentSummary: "仅记档收口，不唤醒执行。", questions: [] }
       : this.store.getStorageMode?.() === "primary" && !opts?.fromThreadSync && !threadDelivery?.delivered
         ? { intent: initIntent, phase: "pending_sync", questions: [], blockedReason: "主本写入同步结果未知或超时，标记为决定待同步，暂不派工" }
         : undefined;
     const nextReceipt: P.MorningPersistedDecisionReceipt = {
-      ...(initFollowUp ? { intent: initIntent, followUp: initFollowUp } : input.intent ? { intent: input.intent } : {}),
+      intent: initIntent, ...(initFollowUp ? { followUp: initFollowUp } : {}),
       decisionId: receiptDecisionId,
       ...(effectiveOverviewId ? { overviewDecisionId: effectiveOverviewId } : {}),
       ...(effectiveSubQId ? { subQuestionId: effectiveSubQId } : {}),
@@ -1128,11 +1132,7 @@ export class MorningService {
       ...(input.optionId ? { optionId: input.optionId } : {}),
       decisionText: oneLineDecisionText(input.decision),
       userVerbatim: verbatim,
-      ...(input.reason?.trim()
-        ? { reason: oneLineDecisionText(input.reason) }
-        : isArtifactRejectedStatus
-          ? { reason: verbatim }
-          : {}),
+      ...(reason ? { reason: oneLineDecisionText(reason) } : {}),
       ...(scopeNoteEff?.trim() ? { scopeNote: oneLineDecisionText(scopeNoteEff) } : {}),
       ...(effectiveCoveredIds?.length ? { coveredSubQuestionIds: effectiveCoveredIds } : {}),
       ...(meta.artifactRelPath ? { artifactRelPath: meta.artifactRelPath } : {}),
@@ -1162,8 +1162,8 @@ export class MorningService {
     const removeDeferredIds = isEvolution ? [decisionId] : [decisionId, targetDecisionId, ...(meta.overviewDecisionId && !meta.subQuestionClause ? [meta.overviewDecisionId] : [])];
     return applyMorningDecisionToEvolution({
       dir: this.store.snapshotDataDir, decisionId, receiptDecisionId, decisionText: nextReceipt.decisionText,
-      itemTitle, verbatim, nowIso, resolution: meta.effectiveResolution ?? input.resolution,
-      isRework: initIntent === "rework" || effectiveKind === "reject_artifact" || meta.effectiveResolution === "rejected" || input.resolution === "rejected",
+      itemTitle, verbatim, ownerFeedback: authenticNote, nowIso, resolution: meta.effectiveResolution ?? input.resolution,
+      isRework: initIntent === "rework" || rejected,
       isCleanAccept: effectiveKind === "accept_artifact" || initIntent === "record",
       isAuthorizeOnce, effectiveResolution: meta.effectiveResolution, callerCanAuthorize: opts?.callerCanAuthorize,
       gavelApproved: opts?.gavelApproved,

@@ -1,9 +1,8 @@
 import { readModuleJson } from "../../infra/gateway/moduleStorage";
 import { KbRecallMetricsDocSchema } from "../../shared/contracts/kbRecall";
 import { DEFAULT_RECOMMENDED_SCHEDULE_MODEL } from "../../shared/protocol";
-import { resolvePromptsHotConfig } from "../../shared/contracts/unifiedConfig";
+import { loadMorningPromptBundle } from "./morningPromptStore";
 import { PROJECT_FACT_STATUS_LABELS } from "../../shared/contracts/projectFact";
-import { isUnifiedConfigInitialized, readCommittedUnifiedConfig, readUnifiedPromptFile } from "../../infra/config/unifiedConfigStore";
 import { defaultDataDir } from "../config";
 import { projectToolBrief } from "../harness/projectHarnessTools";
 import { isHumanDirectTranscriptItem } from "../agent/userOriginPolicy";
@@ -982,16 +981,7 @@ export function morningEditorialInputs(input: {
 }) {
   const run = runs.get(input.answeredIds);
   const dir = input.dataDir ?? run?.readers.dir ?? defaultDataDir();
-  const config = (() => {
-    try {
-      return isUnifiedConfigInitialized(dir) ? readCommittedUnifiedConfig(dir).domains : undefined;
-    } catch (error) {
-      console.warn("[morning] 配置读取失败，使用默认主编", error);
-      return undefined;
-    }
-  })();
-  const prompts = resolvePromptsHotConfig(config?.["runtime-and-automation"]);
-  const prefs = config?.["roles-and-preferences"];
+  const { preferences: prefs, editor, cardRules: rules, globalRules } = loadMorningPromptBundle(dir);
   const role = prefs?.roles["morning-editor"];
   const entryId = role?.entryId ?? prefs?.defaultScheduleEntryId ?? prefs?.defaultEntryId ?? "codex";
   const model = role?.modelId ?? (prefs?.defaultScheduleEntryId === entryId ? prefs.defaultScheduleModelId : undefined)
@@ -1017,8 +1007,7 @@ export function morningEditorialInputs(input: {
   });
   return {
     entryId, modelId,
-    editor: prompts.morningEditorPromptOverride?.trim() || readUnifiedPromptFile(dir, prompts.morningPromptFile ?? "morning-editor"),
-    rules: prompts.morningCardRulesOverride?.trim() || readUnifiedPromptFile(dir, prompts.morningCardRulesFile ?? "morning-card-rules"),
+    editor, rules, globalRules,
     evidence: redactSecrets([...evidence, ...facts.map(f => JSON.stringify(f))].join("\n")),
   };
 }

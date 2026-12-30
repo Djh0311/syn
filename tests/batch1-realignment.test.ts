@@ -439,8 +439,13 @@ describe("Batch 1 Realignment Core Regressions", () => {
     await act(async () => mRoot.render(renderCard(artDec, { ...rcDispatched, status: "artifact_accepted", resolution: "confirmed" })));
     await act(async () => (mHost.querySelector('[data-testid="morning-decision-amend-btn"]') as HTMLButtonElement).click());
     await act(async () => ([...mHost.querySelectorAll('[data-testid="morning-companion-option-pill"]')].find((b) => b.textContent?.includes("退回修改")) as HTMLButtonElement).click());
+    expect(decideSpy).toHaveBeenCalledTimes(1);
+    const confirm = mHost.querySelector<HTMLButtonElement>('[data-testid="morning-rework-feedback-confirm"]')!;
+    expect(confirm.textContent).toContain("确认退回返工");
+    await act(async () => confirm.click());
     await flushUi();
-    expect(decideSpy).toHaveBeenLastCalledWith("local", expect.objectContaining({ decisionId: "dec-card", kind: "amend", resolution: "rejected" }));
+    expect(decideSpy).toHaveBeenCalledTimes(2);
+    expect(decideSpy).toHaveBeenLastCalledWith("local", expect.objectContaining({ decisionId: "dec-card", kind: "amend", intent: "rework", resolution: "rejected" }));
     await act(async () => mRoot.render(renderCard(dirDec, { ...rcDispatched, sourceThreadId: undefined, followUp: { intent: "continue", phase: "blocked", questions: [], blockedReason: "远端阻塞" } })));
     expect(mHost.querySelector('[data-testid="morning-decision-delivery-retry-btn"]')?.textContent).toContain("重试投递");
   });

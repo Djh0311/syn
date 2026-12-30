@@ -1,3 +1,4 @@
+import { resolveOAuthLoopbackPolicy } from "../../../../shared/oauthProviderPolicy";
 import { toast } from "sonner";
 import { RENEWAL_CONTRADICTION_ANOMALY_KINDS } from "../../../../shared/alertRules";
 import type { EvolutionAlertRecord } from "../../../../shared/evolutionProtocol";
@@ -540,14 +541,14 @@ export async function runAccountReloginFlow(opts: {
   };
   if (isRemote && isRelayProvider && desktop?.oauthRelayStart && desktop?.oauthRelayBind && desktop?.oauthRelayWait) {
     const provider = normAgent === "codex" ? "codex" : "antigravity";
+    const policy = resolveOAuthLoopbackPolicy(provider);
     const resolveOrigin = () => getNodeActiveOrigin(nodeId) ?? nodeConfig?.baseUrl;
     const initialOrigin = resolveOrigin();
     const started = await desktop.oauthRelayStart({
       kind: "account",
       provider,
-      callbackPath: provider === "codex" ? "/auth/callback" : "/oauth2callback",
-      hostLabel: provider === "codex" ? "localhost" : "127.0.0.1",
-      ...(provider === "codex" ? { preferredPort: 1455 } : {}),
+      callbackPath: policy.callbackPath, hostLabel: policy.hostLabel,
+      preferredPort: policy.defaultPort, strictPort: policy.strictPort,
       ...(initialOrigin ? { nodeBaseUrl: initialOrigin } : {}),
       completePath: "/api/gateway/accounts/login/pending/complete",
       ...(nodeConfig?.token ? { authToken: nodeConfig.token } : {}),

@@ -23,6 +23,7 @@ import * as wb from "../../../store/workbenchStore";
 import { Btn, Tag, cn } from "../../../ui";
 import { correctionSourceRef, OwnerCorrectionControl } from "../../../widgets/OwnerCorrectionControl";
 import { MorningCardDetails } from "./MorningCardDetails";
+import { MorningReworkFeedbackBar } from "./MorningReworkFeedbackBar";
 import {
   COMPANION_DECISION_CATEGORY_LABELS,
   MORNING_DECISION_INTENT_LABELS,
@@ -82,6 +83,7 @@ export function MorningDecisionCard({
   const setReceiptOverride = useMorningSessionStore((s) => s.setReceiptOverride);
   const [submitting, setSubmitting] = useState(false);
   const [amending, setAmending] = useState(false);
+  const [pendingReworkOpt, setPendingReworkOpt] = useState<MorningDecisionOption | null>(null);
   const [highRiskPendingOpt, setHighRiskPendingOpt] = useState<MorningDecisionOption | null>(null);
   const [evidenceBoxOpen, setEvidenceBoxOpen] = useState(false);
   const [evidenceReason, setEvidenceReason] = useState("");
@@ -92,11 +94,6 @@ export function MorningDecisionCard({
   const isDeferredReceipt = receipt?.status === "deferred";
   const hasActiveReceipt = Boolean(receipt && receipt.status !== "revoked" && receipt.status !== "deferred");
   const isArtifactCategory = decision.category === "accept_artifact" || Boolean(locator.artifactRelPath);
-  const defaultIntent: MorningDecisionIntent = isArtifactCategory
-    ? "record"
-    : decision.category === "authorize_once" || Boolean(locator.threadId)
-      ? "continue"
-      : "record";
   const [followUpAnswers, setFollowUpAnswers] = useState<Record<string, string>>({});
   const artifactMutation = artifactMutationProp ?? getDecisionArtifactMutation(decision);
   const isArtifactMutated = Boolean(isArtifactCategory && (artifactMutation?.mutated || artifactMutation?.status === "changed"));
@@ -220,6 +217,7 @@ export function MorningDecisionCard({
       }
       if (opts?.clearDraft) onDraftChange("");
       setAmending(false);
+      setPendingReworkOpt(null);
       setHighRiskPendingOpt(null);
       if (result.alreadyDecided && !payload.retryDeliveryOf && !payload.confirmFollowUp && !payload.followUpAnswers?.length) {
         toast.info("该项已在其他入口处理，已同步最新结果");
@@ -264,26 +262,29 @@ export function MorningDecisionCard({
     }
   };
 
-  const handleOptionClick = (opt: MorningDecisionOption) => {
-    const resolvedIntent: MorningDecisionIntent =
-      opt.intent ??
-      (opt.resolution === "deferred" || opt.kind === "accept_artifact" || opt.label.trim().startsWith("仅记档")
-        ? "record"
-        : opt.resolution === "rejected" || opt.kind === "reject_artifact"
-          ? "rework"
-          : opt.kind === "authorize_once"
-            ? "continue"
-            : defaultIntent);
+  const handleOptionClick = (opt: MorningDecisionOption, feedback?: string) => {
+    const isRework = opt.kind === "reject_artifact" || (isArtifactCategory && opt.resolution === "rejected");
+    if (isRework && feedback === undefined) {
+      setHighRiskPendingOpt(null);
+      setPendingReworkOpt(opt);
+      return;
+    }
+    if (!isRework) setPendingReworkOpt(null);
+    const trimmedNote = feedback?.trim();
+    const recordOnly = decision.decisionId.startsWith("evo:") || opt.intent === "record" || opt.resolution === "deferred" ||
+      opt.kind === "accept_artifact" || opt.label.trim().startsWith("仅记档");
+    const defaultIntent: MorningDecisionIntent = opt.resolution === "rejected" ? "rework" : "continue";
     void submitDecisionPayload({
       optionId: opt.optionId,
-      kind: amending ? "amend" : opt.kind,
-      intent: resolvedIntent,
-      decision: opt.decisionText,
-      userVerbatim: opt.decisionText,
+      kind: amending ? "amend" : isRework ? "reject_artifact" : opt.kind,
+      intent: isRework ? "rework" : recordOnly ? "record" : opt.intent ?? defaultIntent,
+      decision: trimmedNote ? `${opt.decisionText}：${trimmedNote}` : opt.decisionText,
+      userVerbatim: trimmedNote || opt.decisionText,
+      ...(trimmedNote ? { reason: trimmedNote } : {}),
       scopeNote: opt.scopeNote,
       coveredSubQuestionIds: opt.coveredSubQuestionIds,
       remainingOverviewClause: opt.remainingOverviewClause,
-      resolution: opt.resolution,
+      resolution: isRework ? "rejected" : opt.resolution,
       requiresHighRiskConfirm: opt.requiresHighRiskConfirm,
       artifactRelPath: locator.artifactRelPath,
       artifactVersion: locator.artifactVersion,
@@ -597,7 +598,8 @@ export function MorningDecisionCard({
               </span>
             </div>
             <div className="flex items-center gap-1.5">
-              <Btn size="xs" variant="outline" data-testid="morning-decision-amend-btn" disabled={submitting} onClick={() => setAmending((v) => !v)}>
+              <Btn size="xs" variant="outline" data-testid="morning-decision-amend-btn" disabled={submitting}
+                onClick={() => { setPendingReworkOpt(null); setAmending((v) => !v); }}>
                 {amending ? "收起改口" : "改口"}
               </Btn>
               <Btn
@@ -833,6 +835,15 @@ export function MorningDecisionCard({
             </div>
           )}
 
+          {pendingReworkOpt && (!hasActiveReceipt || amending) && (
+            <MorningReworkFeedbackBar
+              key={pendingReworkOpt.optionId}
+              optionLabel={pendingReworkOpt.label}
+              submitting={submitting}
+              onConfirm={(feedback) => handleOptionClick(pendingReworkOpt, feedback)}
+              onCancel={() => setPendingReworkOpt(null)}
+            />
+          )}
           {highRiskPendingOpt && (
             <div data-testid="morning-high-risk-confirm" className="space-y-2 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-xs">
               <div className="flex items-start gap-1.5 text-warn">
@@ -871,7 +882,7 @@ export function MorningDecisionCard({
           )}
 
           <form
-            className="flex flex-wrap items-center gap-1.5"
+            className={pendingReworkOpt && (!hasActiveReceipt || amending) ? "hidden" : "flex flex-wrap items-center gap-1.5"}
             onSubmit={(ev) => {
               ev.preventDefault();
               const text = draftValue.trim();
@@ -1024,6 +1035,7 @@ export function MorningDecisionCard({
                         resolution: "rejected",
                         decision: text,
                         userVerbatim: text,
+                        reason: text,
                       },
                       { clearDraft: true },
                     );
@@ -1085,6 +1097,7 @@ export function MorningDecisionCard({
                         resolution: "rejected",
                         decision: text,
                         userVerbatim: text,
+                        reason: text,
                       },
                       { clearDraft: true },
                     );

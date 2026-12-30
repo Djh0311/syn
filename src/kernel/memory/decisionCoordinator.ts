@@ -1,3 +1,4 @@
+import { splitOverviewSlot } from "./overviewClauseEdit";
 import { applyProjectFacts } from "./projectFactStore";
 import fs from "node:fs";
 import path from "node:path";
@@ -18,11 +19,11 @@ import {
   oneLineDecisionText, parseMorningDecisionsLedgerRaw, parseMorningDeferredLedgerRaw,
   removeBulletFromLines, resolveArtifactKindDecision, resolveArtifactWorkspaceRoots, resolveAuthoritativeTargetIdentity, resolveOverviewClauseScope,
   serializeMorningDecisionsLedger, serializeMorningDeferredLedger, splitAwaiting,
-  splitCompoundOverviewClauses, stripSubQuestionClause,
+  stripSubQuestionClause,
 } from "./decisionHelpers";
 
 import {
-  type OverviewRowLike, extractExplicitDecisionTag, findConservativeReceiptBySourceText,
+  type OverviewRowLike, findConservativeReceiptBySourceText,
   findPriorOverviewEntryFromHistory, findReceiptForOverviewLedgerItem, isExplicitPrimaryKeyReceiptMatch,
   locateOverviewMatch, parseOverviewAwaitingEntries, resolveExplicitOverviewRestoreId,
   restoreOverviewAwaitingClause,
@@ -563,9 +564,12 @@ function resolveOverviewScopeFromStore(
   if (!overviewText) return undefined;
   const matchedEntry = parseOverviewAwaitingEntries(overviewText).find((e) => e.decisionId === decisionId);
   if (matchedEntry) {
-    const splitClauses = splitCompoundOverviewClauses(matchedEntry.cleanText);
-    const mergedClauses = splitClauses.length >= 2 ? splitClauses : Array.from(new Set([...splitClauses, ...companionClauses]));
-    return evaluateClauses(mergedClauses, matchedEntry.cleanText);
+    const { clauses: splitClauses, retain } = splitOverviewSlot(matchedEntry.cleanText);
+    const mergedClauses = splitClauses.length >= 2 ? splitClauses : companionClauses;
+    const inferred = evaluateClauses(mergedClauses, matchedEntry.cleanText);
+    // Rebuild numbered lists from original spans in buildOverviewClauseEdit.
+    if (retain && inferred.mode === "partial") inferred.remainingText = undefined;
+    return inferred;
   }
   return undefined;
 }
@@ -876,7 +880,8 @@ export function resolveDecisionMeta(
   let remainingOverviewClause = input.remainingOverviewClause ?? matchedOption?.remainingOverviewClause;
 
   if (!isDeferred && !isAuthorizeOnce && !cardIsAcceptArtifact && !opts?.fromThreadSync && effectiveKind !== "revoke") {
-    if (!subQuestionClause && (input.source === "overview_md" || input.source === "overview") && effectiveKind !== "amend") {
+    const hasSubQuestion = subQuestionClause || subQuestionId || input.coveredSubQuestionIds?.length || matchedOption?.coveredSubQuestionIds?.length;
+    if (!hasSubQuestion && (input.source === "overview_md" || input.source === "overview") && effectiveKind !== "amend") {
       const inferred = resolveOverviewScopeFromStore(store, decisionId, input.decision, input.reportDate);
       if (inferred) {
         if (inferred.deferredOnly) {
@@ -1030,64 +1035,15 @@ export function executeRevokeDecision(
   };
 }
 
-export function buildOverviewClauseEdit(
-  overviewText: string,
-  overviewMatch: OverviewRowLike,
-  meta: ResolvedDecisionMeta,
-): { relPath: string; content: string; expectedFileHash: string } | null {
-  if (meta.overviewScopeMode === "unknown") return null;
-  const { index, parts, slot, prefix, ending } = overviewMatch;
-  const lines = overviewText.split("\n");
-  const clausesToStrip = (
-    meta.answeredSubQuestionClauses?.length
-      ? [...meta.answeredSubQuestionClauses]
-      : [meta.subQuestionClause]
-  ).filter((c): c is string => Boolean(c?.trim()));
-  if (meta.coveredSubQuestionIds?.length && meta.companionCtx?.companion) {
-    for (const s of meta.companionCtx.companion.featuredDecisions) {
-      const sameParent = Boolean(meta.overviewDecisionId && s.overviewDecisionId === meta.overviewDecisionId);
-      const sameProj = Boolean(meta.projectName) && s.locator.projectName === meta.projectName;
-      if ((sameParent || sameProj) && s.subQuestionId && meta.coveredSubQuestionIds.includes(s.subQuestionId)) {
-        clausesToStrip.push(s.subQuestionClause ?? s.title);
-      }
-    }
-  }
-  const hadPeriod = parts[slot].trim().endsWith("。") || parts.at(-1)?.trim().endsWith("。") === true;
-  const slotTag = extractExplicitDecisionTag(parts[slot]!);
-  const slotCleanText = slotTag.strippedText;
-  const isExplicitSlotMatch = Boolean(slotTag.explicitId && (slotTag.explicitId === meta.decisionId || slotTag.explicitId === meta.targetDecisionId));
-  let changed = false;
-  if (meta.remainingOverviewClause !== undefined) {
-    const rem = cleanDecisionClause(meta.remainingOverviewClause);
-    if (!rem || rem === "无") parts.splice(slot, 1);
-    else parts[slot] = rem + (hadPeriod && !rem.endsWith("。") ? "。" : "");
-    changed = true;
-  } else if (isExplicitSlotMatch) {
-    parts.splice(slot, 1);
-    changed = true;
-  } else if (clausesToStrip.length > 0 && canonicalDecisionText(slotCleanText) !== canonicalDecisionText(clausesToStrip[0])) {
-    const hasClause = clausesToStrip.some((c) => {
-      const cc = cleanDecisionClause(c);
-      return cc && (slotCleanText.includes(cc) || canonicalDecisionText(slotCleanText).includes(canonicalDecisionText(cc)));
-    });
-    if (hasClause) {
-      const nextSlot = stripSubQuestionClause(slotCleanText, clausesToStrip);
-      if (nextSlot) parts[slot] = nextSlot + (hadPeriod && !nextSlot.endsWith("。") ? "。" : "");
-      else parts.splice(slot, 1);
-      changed = true;
-    }
-  } else {
-    parts.splice(slot, 1);
-    changed = true;
-  }
-  if (!changed) return null;
-  const hasRemaining = parts.some((p) => cleanDecisionClause(extractExplicitDecisionTag(p).strippedText));
-  let nextBody = hasRemaining ? parts.join("；") : "无。";
-  if (hasRemaining && hadPeriod && !/[。.]$/.test(nextBody.trim())) nextBody = nextBody.trimEnd() + "。";
-  lines[index] = prefix + nextBody + ending;
-  const uIdx = lines.findIndex((line) => /^>\s*更新[：:]/.test(line));
-  if (uIdx >= 0) lines[uIdx] = lines[uIdx].replace(/^(\s*>\s*更新[：:]\s*).*$/, `$1${meta.day}`);
-  return { relPath: "总览.md", content: lines.join("\n"), expectedFileHash: hashContent(overviewText) };
+export { buildOverviewClauseEdit } from "./overviewClauseEdit";
+
+export function extractAuthenticReworkNote(
+  reason?: string, userVerbatim?: string, decision?: string, hasOptionId = false,
+): string | undefined {
+  const note = reason?.trim() || userVerbatim?.trim();
+  if (!note || (!reason?.trim() && hasOptionId && note === decision?.trim())) return undefined;
+  const label = note.normalize("NFKC").replace(/[\s。.!！]+/g, "");
+  return /^(?:退回修改|还要改|退回返工|退回|不通过|驳回|拒绝验收)(?:\(不通过\))?$/.test(label) ? undefined : note;
 }
 
 function isNonUserAuthorizedThreadEvent(p: { canAuthorize?: unknown; creationSource?: unknown; createdBy?: unknown }): boolean {

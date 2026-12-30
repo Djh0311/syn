@@ -247,7 +247,7 @@ it.each(["先事实", "先晨报"])("N10 %s，两个出口按决定编号归并�
   await second();
   expect(entries(f)).toMatchObject([{ id: originalId, projectId, status: "candidate",
     sourceRefs: expect.arrayContaining(["decision:" + decisionId]) }]);
-  expect(entries(f)[0].occurrences.map(o => o.ownerQuote).sort()).toEqual(["字幕遮挡价格", "驳回"].sort());
+  expect(entries(f)[0].occurrences.map(o => o.ownerQuote).sort()).toEqual(["字幕遮挡价格", "（老板点击退回返工，未附具体文字说明）"].sort());
   expect(section(f).candidateLines).toHaveLength(1);
 });
 

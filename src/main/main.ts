@@ -694,12 +694,13 @@ ipcMain.handle("syn:oauth-relay-start", async (event, rawInput: unknown) => {
   const provider = typeof input.provider === "string" ? input.provider.trim() : undefined;
   const hostLabel = input.hostLabel === "localhost" || input.hostLabel === "127.0.0.1" ? input.hostLabel : undefined;
   const preferredPort = typeof input.preferredPort === "number" && Number.isInteger(input.preferredPort)
-    ? input.preferredPort : kind === "account" && provider?.toLowerCase() === "codex" ? 1455 : undefined;
+    ? input.preferredPort : undefined;
   const listenPort = typeof input.listenPort === "number" && Number.isInteger(input.listenPort) && input.listenPort >= 1 && input.listenPort <= 65535
     ? input.listenPort : undefined;
   const machineId = typeof input.machineId === "string" && input.machineId.trim() ? input.machineId.trim() : undefined;
   return await oauthRelay.start({
     kind, provider, hostLabel, preferredPort, listenPort, machineId,
+    strictPort: typeof input.strictPort === "boolean" ? input.strictPort : undefined,
     callbackPath: typeof input.callbackPath === "string" ? input.callbackPath : undefined,
     nodeBaseUrl: nodeOrigin, completePath, authToken,
     expectedState: typeof input.expectedState === "string" ? input.expectedState : undefined,

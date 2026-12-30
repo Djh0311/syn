@@ -1,12 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import {
-  BookOpen,
-  ChevronDown,
-  ChevronUp,
-  FileText,
-  MessageSquare,
-  Sparkles,
-} from "lucide-react";
+import { BookOpen, ChevronDown, ChevronUp, FileText, MessageSquare, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import type {
   KbDoc,
@@ -31,6 +24,7 @@ import {
   buildGeneralAskContext,
   buildProjectAskContext,
   resolveAskContextByKey,
+  type AdaptedMorningReport,
   type MorningAskContext,
   type MorningPendingFollowUpItem,
   type MorningViewId,
@@ -91,6 +85,41 @@ export function stripBriefMarkdown(raw: string): string {
     .trim();
 }
 
+export function extractMorningLeadParagraph(
+  adapted: Pick<AdaptedMorningReport, "markdownContent" | "summaryLines" | "highlights">,
+  stripBriefMarkdown: (raw: string) => string,
+): string {
+  const shorten = (text: string) => {
+    const chars = Array.from(text);
+    return chars.length > 180 ? chars.slice(0, 179).join("") + "…" : text;
+  };
+  for (const source of [adapted.markdownContent, adapted.summaryLines.join("\n"), adapted.highlights[0]?.text]) {
+    if (!source?.trim()) continue;
+    const lines = source.trim().split(/\r?\n/).map((line) => line.trim());
+    const frontmatterEnd = lines[0] === "---" ? lines.findIndex((line, i) => i > 0 && /^(---|\.\.\.)$/.test(line)) : -1;
+    let section = "";
+    let firstBody = "";
+    let fence = "";
+    for (const line of lines.slice(frontmatterEnd + 1)) {
+      if (fence) {
+        if (line.startsWith(fence)) fence = "";
+        continue;
+      }
+      fence = /^(`{3,}|~{3,})/.exec(line)?.[0] ?? "";
+      if (fence || !line || /^(?:>|[-*_]{3,}$|\||<!--)/.test(line)) continue;
+      if (/^##(?:\s|$)/.test(line)) section = line;
+      if (/^#{1,6}(?:\s|$)/.test(line)) continue;
+      if (!section && /^(?:日期|时间|来源|版本|更新|生成时间|覆盖窗口|模式说明)\s*[:：]/.test(line)) continue;
+      const text = stripBriefMarkdown(line);
+      if (!text) continue;
+      if (!section || section.includes("今日真需出面")) return shorten(text);
+      firstBody ||= text;
+    }
+    if (firstBody) return shorten(firstBody);
+  }
+  return "";
+}
+
 /** Recovers untruncated diff line text when backend summary was sliced, and strips inline Markdown. */
 export function resolveChangeDisplayText(change: MorningMemoryChange): string {
   const sourceLines = change.afterLines.length > 0 ? change.afterLines : change.beforeLines;
@@ -117,6 +146,7 @@ export function MorningBriefingView({
     date: string;
     report: MorningReport;
   } | null>(null);
+  const [rightPaneCollapsed, setRightPaneCollapsed] = useState(false);
   const [switchingDate, setSwitchingDate] = useState(false);
   const [pendingFollowUpsExpanded, setPendingFollowUpsExpanded] = useState(false);
   const [focusDecisionRequest, setFocusDecisionRequest] = useState<{
@@ -266,27 +296,34 @@ export function MorningBriefingView({
   }, [adapted.date, focusDecisionRequest, view]);
 
   const overviewScrollRef = useRef<HTMLDivElement>(null);
+  const overviewGridRef = useRef<HTMLDivElement>(null);
+  const getOverviewScroller = useCallback(() => {
+    const grid = overviewGridRef.current;
+    return grid && grid.scrollHeight > grid.clientHeight ? grid : overviewScrollRef.current;
+  }, []);
   const projectsScrollRef = useRef<HTMLDivElement>(null);
   const intelScrollRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
     const snap = getMorningSessionSnapshot(reportKey);
-    if (view === "overview" && overviewScrollRef.current) {
-      overviewScrollRef.current.scrollTop = snap.scrollTop;
+    const overview = getOverviewScroller();
+    if (view === "overview" && overview) {
+      overview.scrollTop = snap.scrollTop;
     } else if (view === "projects" && projectsScrollRef.current) {
       projectsScrollRef.current.scrollTop = snap.projectScrollTop ?? 0;
     } else if (view === "intel" && intelScrollRef.current) {
       intelScrollRef.current.scrollTop = snap.intelScrollTop ?? 0;
     }
-  }, [reportKey, view]);
+  }, [getOverviewScroller, reportKey, view]);
 
   const saveBeforeJump = useCallback(() => {
     const patch: { scrollTop?: number; projectScrollTop?: number; intelScrollTop?: number } = {};
-    if (overviewScrollRef.current) patch.scrollTop = overviewScrollRef.current.scrollTop;
+    const overview = getOverviewScroller();
+    if (overview) patch.scrollTop = overview.scrollTop;
     if (projectsScrollRef.current) patch.projectScrollTop = projectsScrollRef.current.scrollTop;
     if (intelScrollRef.current) patch.intelScrollTop = intelScrollRef.current.scrollTop;
     if (Object.keys(patch).length > 0) updateSession(reportKey, patch);
-  }, [reportKey, updateSession]);
+  }, [getOverviewScroller, reportKey, updateSession]);
   const [appliedState, setAppliedState] = useState<{ report: MorningReport; decisions: string[]; entries: string[] }>({
     report: effectiveReport,
     decisions: [],
@@ -487,28 +524,33 @@ export function MorningBriefingView({
     [sendToChat],
   );
 
-  const leadParagraph = adapted.companionHighlights[0]
-    ? stripBriefMarkdown(`${adapted.companionHighlights[0].title}：${adapted.companionHighlights[0].summary}`)
-    : adapted.highlights[0]?.text
-      ? stripBriefMarkdown(adapted.highlights[0].text)
-      : adapted.decisionSourceMode === "companion"
-        ? adapted.featuredDecisions.length > 0
-          ? `今早有 ${adapted.featuredDecisions.length} 项精选待你拍板，长期记忆变动 ${activeChangesCount} 处。`
-          : activeChangesCount > 0
-            ? `今早没有精选待拍板事项，长期记忆共有 ${activeChangesCount} 处变动可供核对。`
-            : "今早一切平稳，没有精选待拍板事项，长期记忆也没有变动。"
-        : adapted.decisionSourceMode === "markdown_only"
-          ? activeChangesCount > 0
-            ? `已读取 ${adapted.date} 晨报原稿，长期记忆共有 ${activeChangesCount} 处变动。`
-            : `已读取 ${adapted.date} 晨报原稿定稿。`
-          : visibleDecisions.length > 0
-            ? `今早有 ${visibleDecisions.length} 项待你拍板，长期记忆变动 ${activeChangesCount} 处。`
-            : activeChangesCount > 0
-              ? `今早没有待拍板事项，长期记忆共有 ${activeChangesCount} 处变动可供核对。`
-              : "今早一切平稳，没有待拍板事项，长期记忆也没有变动。";
+  const opening = useMemo(() => extractMorningLeadParagraph(adapted, stripBriefMarkdown), [adapted]);
+  const isCompanion = adapted.decisionSourceMode === "companion";
+  const decisionCount = isCompanion ? adapted.featuredDecisions.length : visibleDecisions.length;
+  const featured = isCompanion ? "精选" : "";
+  const leadParagraph = opening || (adapted.decisionSourceMode === "markdown_only"
+    ? activeChangesCount > 0
+      ? `已读取 ${adapted.date} 晨报原稿，长期记忆共有 ${activeChangesCount} 处变动。`
+      : `已读取 ${adapted.date} 晨报原稿定稿。`
+    : decisionCount > 0
+      ? `今早有 ${decisionCount} 项${featured}待你拍板，长期记忆变动 ${activeChangesCount} 处。`
+      : activeChangesCount > 0
+        ? `今早没有${featured}待拍板事项，长期记忆共有 ${activeChangesCount} 处变动可供核对。`
+        : `今早一切平稳，没有${featured}待拍板事项，长期记忆也没有变动。`);
+  const rightPaneToggle = (
+    <Btn
+      size="xs"
+      variant="outline"
+      data-testid="morning-right-pane-toggle"
+      aria-expanded={!rightPaneCollapsed}
+      onClick={() => setRightPaneCollapsed((collapsed) => !collapsed)}
+    >
+      {rightPaneCollapsed ? `展开记忆变动 (${activeChangesCount})` : "收起"}
+    </Btn>
+  );
 
   return (
-    <div data-testid="morning-briefing-view" className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background">
+    <div data-testid="morning-briefing-view" className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
       {/* Clean Top Sub-view Switcher (今日总览 | 项目 | 情报) */}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-5 py-2.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2.5">
@@ -637,17 +679,25 @@ export function MorningBriefingView({
       {view === "overview" && (
         <div
           data-testid="morning-view-overview"
+          ref={overviewGridRef}
+          onScroll={(e) => updateSession(reportKey, { scrollTop: e.currentTarget.scrollTop })}
           className={cn(
-            "grid min-h-0 flex-1 grid-cols-1 overflow-hidden",
-            adapted.changes.length === 0 ? "lg:grid-cols-[minmax(0,1fr)_260px]" : "lg:grid-cols-[42fr_58fr]",
+            "grid min-h-0 min-w-0 flex-1 grid-cols-1 overflow-y-auto [overflow-wrap:anywhere] lg:overflow-hidden",
+            rightPaneCollapsed ? "lg:grid-cols-1" : adapted.changes.length === 0
+              ? "lg:grid-cols-[minmax(0,1fr)_280px]"
+              : "lg:grid-cols-[minmax(0,69fr)_minmax(280px,31fr)]",
           )}
         >
-          {/* Left Pane: Independent Scroll */}
+          {/* On narrow screens both panes scroll together in the grid. */}
           <div
             ref={overviewScrollRef}
             onScroll={(e) => updateSession(reportKey, { scrollTop: e.currentTarget.scrollTop })}
             data-testid="morning-overview-left"
-            className="min-h-0 space-y-3.5 overflow-y-auto border-b px-5 py-4 lg:border-b-0 lg:border-r"
+            className={cn(
+              "min-w-0 space-y-3.5 px-5 py-4 lg:min-h-0 lg:overflow-y-auto",
+              "[&_article_span.inline-flex]:max-w-full [&_article_span.inline-flex]:whitespace-normal",
+              !rightPaneCollapsed && "border-b lg:border-b-0 lg:border-r",
+            )}
           >
             <Card className="space-y-3.5 rounded-2xl hairline p-4">
               <div className="flex flex-wrap items-start justify-between gap-2">
@@ -671,6 +721,7 @@ export function MorningBriefingView({
                     )}
                   </h3>
                 </div>
+                {rightPaneCollapsed && rightPaneToggle}
                 {adapted.hasDetails && (
                   <Btn
                     size="xs"
@@ -785,61 +836,68 @@ export function MorningBriefingView({
           </div>
 
           {/* Right Pane: Pinned Filter/Search Header + Independent Scroll List */}
-          <div data-testid="morning-overview-right" className="flex min-h-0 flex-col overflow-hidden">
-            <div className="shrink-0 space-y-2.5 border-b px-5 py-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold text-foreground">
-                  昨晚长期记忆变动（{activeChangesCount} 处，可逐条撤销）
-                </h3>
+          {!rightPaneCollapsed && (
+            <div data-testid="morning-overview-right" className="flex min-w-0 flex-col lg:min-h-0 lg:overflow-y-auto">
+              <div className="shrink-0 space-y-2.5 border-b px-3 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-foreground">
+                    昨晚长期记忆变动（{activeChangesCount} 处）
+                  </h3>
+                  {rightPaneToggle}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-muted-foreground">
+                  {activeChangesCount > 0 && <span>可逐条撤销</span>}
+                  {adapted.changes.length > 0 && (
+                    <Btn size="xs" variant="ghost" onClick={() => setView("projects")}>
+                      按项目查看 ›
+                    </Btn>
+                  )}
+                </div>
                 {adapted.changes.length > 0 && (
-                  <Btn size="xs" variant="ghost" onClick={() => setView("projects")}>
-                    按项目查看 ›
-                  </Btn>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Seg
+                      className="w-full flex-wrap [&>button]:flex-1 [&>button]:basis-1/2"
+                      value={changeFilter}
+                      onChange={setChangeFilter}
+                      options={[
+                        { v: "all", l: `全部 (${filterCounts.all})` },
+                        { v: "whoami", l: `我是谁 (${filterCounts.whoami})` },
+                        { v: "ideas", l: `我的想法 (${filterCounts.ideas})` },
+                        { v: "projects", l: `项目卡 (${filterCounts.projects})` },
+                      ]}
+                    />
+                    <SearchInput
+                      size="xs"
+                      value={changeQuery}
+                      onChange={setChangeQuery}
+                      placeholder="搜索变动内容或文件名…"
+                      aria-label="搜索昨晚记忆变动"
+                      className="w-full"
+                    />
+                  </div>
                 )}
               </div>
-              {adapted.changes.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <Seg
-                    value={changeFilter}
-                    onChange={setChangeFilter}
-                    options={[
-                      { v: "all", l: `全部 (${filterCounts.all})` },
-                      { v: "whoami", l: `我是谁 (${filterCounts.whoami})` },
-                      { v: "ideas", l: `我的想法 (${filterCounts.ideas})` },
-                      { v: "projects", l: `项目卡 (${filterCounts.projects})` },
-                    ]}
-                  />
-                  <SearchInput
-                    size="xs"
-                    value={changeQuery}
-                    onChange={setChangeQuery}
-                    placeholder="搜索变动内容或文件名…"
-                    aria-label="搜索昨晚记忆变动"
-                    className="w-52"
-                  />
-                </div>
-              )}
+              <div className="flex-1 space-y-2.5 px-3 py-4 lg:min-h-32 lg:overflow-y-auto">
+                {filteredChanges.length === 0 ? (
+                  <p className="py-8 text-center text-xs text-muted-foreground">
+                    {adapted.changes.length === 0 ? "昨晚长期记忆没有变动。" : "没有匹配的记忆变动记录。"}
+                  </p>
+                ) : (
+                  filteredChanges.map((ch) => (
+                    <MorningChangeRow
+                      key={ch.entryId}
+                      change={ch}
+                      reverted={isChangeReverted(ch)}
+                      busy={busy}
+                      onUndo={undoChange}
+                      onOpenDoc={openKbDoc}
+                      displaySummary={resolveChangeDisplayText(ch)}
+                    />
+                  ))
+                )}
+              </div>
             </div>
-            <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-5 py-4">
-              {filteredChanges.length === 0 ? (
-                <p className="py-8 text-center text-xs text-muted-foreground">
-                  {adapted.changes.length === 0 ? "昨晚长期记忆没有变动。" : "没有匹配的记忆变动记录。"}
-                </p>
-              ) : (
-                filteredChanges.map((ch) => (
-                  <MorningChangeRow
-                    key={ch.entryId}
-                    change={ch}
-                    reverted={isChangeReverted(ch)}
-                    busy={busy}
-                    onUndo={undoChange}
-                    onOpenDoc={openKbDoc}
-                    displaySummary={resolveChangeDisplayText(ch)}
-                  />
-                ))
-              )}
-            </div>
-          </div>
+          )}
         </div>
       )}
 

@@ -125,6 +125,10 @@ export function recordReworkOccurrence(dir: string, input: RecordReworkInput, de
     if (!text) body.sourceKind = "ai_inference";
     else body.ownerQuote = text.slice(0, 1200);
   }
+  return appendReworkOccurrence(dir, body, deps?.decisionIds);
+}
+
+function appendReworkOccurrence(dir: string, body: z.output<typeof RecordReworkInputSchema>, ids: string[] = []) {
   const effectiveSourceKind = body.sourceKind;
   const inference = effectiveSourceKind === "ai_inference";
   const nowMs = Date.now();
@@ -133,7 +137,6 @@ export function recordReworkOccurrence(dir: string, input: RecordReworkInput, de
   const config = readEvolutionHotConfig(dir);
   const minCount = Math.max(2, config.reworkMinCount);
   return transact(dir, nowMs, (doc, now) => {
-    const ids = deps?.decisionIds ?? [];
     const linked = linkedIssue(doc, body.projectId, ids);
     if (linked) body.issueKey = linked.issueKey;
     let entry = linked ?? doc.entries.find(e => e.issueKey === body.issueKey);
@@ -644,6 +647,7 @@ export function applyMorningDecisionToEvolution<T extends { changeId: string }>(
   decisionText: string;
   itemTitle: string;
   verbatim: string;
+  ownerFeedback?: string;
   nowIso: string;
   resolution?: string;
   isRework: boolean;
@@ -676,13 +680,15 @@ export function applyMorningDecisionToEvolution<T extends { changeId: string }>(
   if (dir && params.callerCanAuthorize !== false) {
     try {
       if (params.isRework) {
-        recordReworkOccurrence(dir, {
+        const feedback = params.ownerFeedback?.trim();
+        appendReworkOccurrence(dir, RecordReworkInputSchema.parse({
           issueKey: params.receiptDecisionId, title: params.itemTitle.slice(0, 240), summary: params.decisionText.slice(0, 1200),
           threadId: params.sourceThreadId || "morning-decision",
           itemId: params.sourceItemId || `${params.receiptDecisionId}:${params.artifactVersion || change.changeId}`,
-          ownerQuote: params.verbatim.slice(0, 1200), at: params.nowIso, projectId: params.projectId,
-          projectName: params.projectName, sourceKind: "owner_quote",
-        }, { decisionIds: [params.receiptDecisionId] });
+          ownerQuote: feedback ? feedback.slice(0, 1200) : "（老板点击退回返工，未附具体文字说明）",
+          at: params.nowIso, projectId: params.projectId,
+          projectName: params.projectName, sourceKind: feedback ? "owner_quote" : "verified_receipt",
+        }), [params.receiptDecisionId]);
       } else if (params.isCleanAccept) {
         recordCleanOpportunityIfTracked(dir, params.receiptDecisionId, params.nowIso, params.projectId, [params.receiptDecisionId]);
       }

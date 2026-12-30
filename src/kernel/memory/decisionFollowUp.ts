@@ -11,6 +11,7 @@ import {
   type DecisionDeliveryContext,
   type DecisionDeliveryHints,
 } from "./decisionHelpers";
+import { extractAuthenticReworkNote } from "./decisionCoordinator";
 import { isDedicatedProjectAssistantBot, isMasterControlBot, isMorningEditorBot } from "./projectAssistantFleet";
 
 const CLAIM_SENTINEL = "__claiming__";
@@ -60,27 +61,32 @@ let testAssessorOverride: MorningFollowUpAssessor | null = null;
 export function setMorningFollowUpAssessorForTest(assessor: MorningFollowUpAssessor | null): void { testAssessorOverride = assessor; }
 
 export function resolveMorningDecisionIntent(
-  req: Pick<DecideReq, "intent" | "kind" | "resolution" | "targetThreadId" | "confirmFollowUp" | "followUpAnswers">,
-  receipt?: Pick<P.MorningDecisionReceipt, "intent" | "status" | "resolution" | "sourceThreadId" | "followUp">,
+  req: Pick<DecideReq, "intent" | "kind" | "resolution" | "targetThreadId" | "confirmFollowUp" | "followUpAnswers"> & { decisionId?: string },
+  receipt?: Pick<P.MorningDecisionReceipt, "intent" | "status" | "resolution" | "sourceThreadId" | "sourceProjectId" | "followUp"> & { decisionId?: string },
 ): P.MorningDecisionIntent {
-  if (req.kind !== "amend" && (receipt?.intent === "record" || receipt?.followUp?.phase === "recorded")) return "record";
+  if ((req.decisionId ?? receipt?.decisionId ?? "").startsWith("evo:")) return "record";
   if (
     req.kind === "revoke" || req.resolution === "deferred" || req.kind === "accept_artifact" ||
     receipt?.status === "revoked" || receipt?.status === "deferred" || receipt?.status === "artifact_accepted"
   ) return "record";
-  if (req.intent === "record" || req.intent === "continue" || req.intent === "rework") return req.intent;
   if (req.kind === "reject_artifact" || receipt?.status === "artifact_rejected") return "rework";
-  if (req.kind === "authorize_once" || receipt?.status === "authorized_once") return "continue";
+  if (req.kind !== "amend" && (receipt?.intent === "record" || receipt?.followUp?.phase === "recorded")) return "record";
+  if (req.intent === "record" || req.intent === "continue" || req.intent === "rework") return req.intent;
   if (req.resolution === "rejected" || receipt?.resolution === "rejected") return "rework";
-  return req.targetThreadId?.trim() || receipt?.sourceThreadId?.trim() || req.confirmFollowUp || req.followUpAnswers?.length ? "continue" : "record";
+  if (req.kind === "authorize_once" || receipt?.status === "authorized_once") return "continue";
+  const hasTarget = req.targetThreadId?.trim() || receipt?.sourceThreadId?.trim() || receipt?.sourceProjectId?.trim();
+  return hasTarget || req.confirmFollowUp || req.followUpAnswers?.length ? "continue" : "record";
 }
 
 export function defaultAssessMorningDecisionFollowUp(_input: MorningFollowUpAssessmentInput): MorningFollowUpAssessmentOutput {
   return { summary: "", questions: [] };
 }
 
-const isRecordLocked = (req: Pick<DecideReq, "kind">, rc: Pick<P.MorningDecisionReceipt, "intent" | "followUp">, intent?: P.MorningDecisionIntent) =>
-  intent === "record" || (req.kind !== "amend" && (rc.intent === "record" || rc.followUp?.phase === "recorded"));
+function isRecordLocked(req: DecideReq, receipt: P.MorningDecisionReceipt, intent: P.MorningDecisionIntent) {
+  if (intent === "record") return true;
+  if (req.kind === "amend" || req.kind === "reject_artifact" || receipt.status === "artifact_rejected") return false;
+  return receipt.intent === "record" || receipt.followUp?.phase === "recorded";
+}
 const makeRecorded = (assessedAt: string): HandleMorningFollowUpResult => ({
   followUp: { intent: "record", phase: "recorded", assessmentSummary: "仅记档收口，不唤醒执行。", assessedAt, questions: [] },
 });
@@ -220,8 +226,14 @@ function buildHandoffPrompt(p: DispatchBase): string {
     `拍板编号：${receipt.decisionId} (rev ${receipt.decisionRev ?? 1})`,
     `老板决定：${receipt.decisionText}`,
   ];
-  if (receipt.userVerbatim && receipt.userVerbatim !== receipt.decisionText) lines.push(`老板原话：${receipt.userVerbatim}`);
-  if (request.reason?.trim() || receipt.reason?.trim()) lines.push(`说明/理由：${(request.reason ?? receipt.reason ?? "").trim()}`);
+  const reason = request.reason?.trim() || receipt.reason?.trim();
+  if (intent === "rework") {
+    const note = extractAuthenticReworkNote(reason);
+    lines.push(`老板返工要求：${note || "（老板直接退回返工，未附具体文字说明，请先自查问题或给出修改方案）"}`);
+  } else {
+    if (receipt.userVerbatim && receipt.userVerbatim !== receipt.decisionText) lines.push(`老板原话：${receipt.userVerbatim}`);
+    if (reason) lines.push(`说明/理由：${reason}`);
+  }
   if (receipt.scopeNote?.trim()) lines.push(`范围约束：${receipt.scopeNote.trim()}`);
   if (receipt.sourceThreadId) {
     lines.push(
@@ -405,10 +417,16 @@ export async function dispatchDecisionFollowUp(
     try {
       if (target.mode === "waiting_thread") {
         const answered = questions.filter((q) => q.answer?.trim());
-        const deliveryReq = answered.length && !hints.isAuthorizeOnce
-          ? { ...request, userVerbatim: `${(request.userVerbatim?.trim() || request.decision).trim()}\n\n【开工前确认】${answered.map((q) => `${q.question}：${q.answer!.trim()}`).join("；")}` }
-          : request;
-        const delivery = await deliverDecisionToWaitingThread(ctx, deliveryReq, receipt, hints, { callerCanAuthorize });
+        const rework = intent === "rework" && !hints.isAuthorizeOnce;
+        const note = rework && extractAuthenticReworkNote(request.reason?.trim() || receipt.reason);
+        const text = note || request.userVerbatim?.trim() || request.decision;
+        const deliveryReq = rework ? { ...request, intent, userVerbatim: text } : { ...request };
+        if (answered.length && !hints.isAuthorizeOnce) {
+          deliveryReq.userVerbatim = `${text.trim()}\n\n【开工前确认】${answered.map((q) => `${q.question}：${q.answer!.trim()}`).join("；")}`;
+        }
+        const deliveryReceipt = rework && (request.kind === "reject_artifact" || receipt.status === "artifact_rejected")
+          ? { ...receipt, intent, followUp: receipt.followUp?.phase === "recorded" ? undefined : receipt.followUp } : receipt;
+        const delivery = await deliverDecisionToWaitingThread(ctx, deliveryReq, deliveryReceipt, hints, { callerCanAuthorize });
         if (delivery.delivered) {
           const runId = (delivery as P.MorningThreadDeliveryReceipt & { runId?: string }).runId;
           const followUp = makeDispatched({ ...params, dispatchId }, { ...target, ...(delivery.nodeId ? { nodeId: delivery.nodeId } : {}), ...(delivery.threadId ? { threadId: delivery.threadId } : {}) }, runId);

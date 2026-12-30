@@ -1,6 +1,7 @@
 import { collectMorningScheduleRisks, filterPreviouslyDeliveredMorningScheduleRisks, mergeMorningScheduleRisks } from "./morningScheduleRisks";
 import { isLocalNodeRef } from "../../shared/nodeIdentity";
 import { readMorningDecisionsLedgerDoc } from "./decisionCoordinator";
+import { isMondayInShanghai, readDailyUrgentReceiptForMorning } from "./morningPromptStore";
 import { morningActivityWindow } from "./morningActivity";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -40,16 +41,13 @@ import {
   readAnsweredAndSnoozedSets, readCheckpointedBriefs, readFinalizedMorningBriefing,
   readJsonSafe, readRecentFinalizedCompanions, sanitizeAndBuildCompanion, sanitizeAndVerifyMorningArtifacts, writeJsonAtomic,
   type AssistantReplyAnchor, type MorningOrchestrateStatusRecord,
-  type ProjectBriefCheckpoint, type RemoteNodeRoomAndThreadSource,
-  type SilentProjectTodoSummary,
+  type ProjectBriefCheckpoint, type RemoteNodeRoomAndThreadSource, type SilentProjectTodoSummary,
 } from "./morningOrchestratorHelpers";
 import {
-  collectRecentPendingDecisionStreaks,
-  gatherBusinessBotsAndScheduleSummaries,
+  collectRecentPendingDecisionStreaks, gatherBusinessBotsAndScheduleSummaries,
   readProjectPlanTodosSafe,
   resolveMorningWindowCursor,
-  runLocalTempBriefTurn,
-  runRemoteTempBriefTurn,
+  runLocalTempBriefTurn, runRemoteTempBriefTurn,
 } from "./morningWindowHelpers";
 import {
   ensureActiveProjectAssistants, hasDirectUserTurnInItems, isMasterControlBot, resolveProjectAssistantDefaults,
@@ -664,6 +662,7 @@ export class MorningBriefingOrchestrator {
       isNonSoftwareMissingPlanOnly,
     });
     const prompt = buildProjectBriefPrompt({
+      dataDir: this.ctx.configDataDir ?? this.ctx.dir,
       day, cutoffIso, nowIso: untilIso, activity: assistant.activity, threads: projectThreads, longUserMessages,
       planTodos: planRes.pendingTodos, planCurrentStage: planRes.currentStage, planReadError: planRes.ok ? null : planRes.error,
     });
@@ -1058,7 +1057,8 @@ export class MorningBriefingOrchestrator {
     for (const [nodeId, snapshot] of remoteSnapshots) {
       if (!offlineNodeIds.has(nodeId)) risks.push(...collectMorningScheduleRisks(snapshot, nodeId, machineLabels.get(nodeId) ?? nodeId, day, nowMs));
     }
-    const recurringIssues = extractRecurringIssuesFromKb(this.ctx.memory);
+    const recurringIssues = isMondayInShanghai(day) ? extractRecurringIssuesFromKb(this.ctx.memory) : [];
+    const dailyUrgentReceipt = readDailyUrgentReceiptForMorning(this.ctx.memory, day);
     const readOnly = Boolean(deps.runMorningEditor && this.ctx.configDataDir && this.ctx.configDataDir !== this.ctx.dir);
     let evolutionPrompt: ReturnType<typeof collectMondayEvolutionPromptLines> | undefined;
     try {
@@ -1082,9 +1082,8 @@ export class MorningBriefingOrchestrator {
     const editorPrompt = buildMorningEditorPrompt({
       dataDir: this.ctx.configDataDir ?? this.ctx.dir,
       day, briefs: allBriefs, silentProjectTodos, missingSources, roomsSummary, orphanThreads, botAndScheduleSummaries,
-      radarSummary, clipsSummary, opsAnomalies, recurringIssues,
-      recheckAlerts: evolutionPrompt?.recheckLines,
-      sharedFactAlerts, recentActivityText, answeredIds,
+      radarSummary, clipsSummary, opsAnomalies, recurringIssues, dailyUrgentReceipt,
+      recheckAlerts: evolutionPrompt?.recheckLines, sharedFactAlerts, recentActivityText, answeredIds,
       snoozedIds, answeredArtifactVersions, overviewPendingText: this.ctx.memory.readOptional("总览.md") ?? "",
       pendingDecisionStreaks,
     });
