@@ -38,6 +38,42 @@ const VERDICT_META: Record<
   fail: { label: "验真未通过 · 高度疑似掺假/降级", badgeClass: "bg-destructive/15 text-destructive" },
 };
 
+const REQUEST_ERROR_BADGE_CLASS = "bg-warn/15 text-warn";
+
+function hasProbeError(probe: { error?: string }): boolean {
+  return probe.error !== undefined;
+}
+
+export function resolveVerifyOverallDisplay(result: ApiKeyProviderVerifyResult): {
+  label: string;
+  badgeClass: string;
+  tone: "ok" | "warn" | "destructive";
+} {
+  if (result.overallVerdict === "pass") {
+    return { ...VERDICT_META.pass, tone: "ok" };
+  }
+  if (result.overallVerdict === "suspect") {
+    return { ...VERDICT_META.suspect, tone: "warn" };
+  }
+  const hasErrorProbes = result.probes.some((p) => hasProbeError(p));
+  const hasOutputFailProbes = result.probes.some((p) => p.verdict === "fail" && !hasProbeError(p));
+  if (hasErrorProbes && !hasOutputFailProbes) {
+    return {
+      label: "请求异常/中断 · 未完成验真",
+      badgeClass: REQUEST_ERROR_BADGE_CLASS,
+      tone: "warn",
+    };
+  }
+  if (hasErrorProbes && hasOutputFailProbes) {
+    return {
+      label: "部分未达标 · 部分请求异常",
+      badgeClass: VERDICT_META.fail.badgeClass,
+      tone: "destructive",
+    };
+  }
+  return { ...VERDICT_META.fail, tone: "destructive" };
+}
+
 export function ApiKeyProviderVerifyBox({
   nodeId,
   provider,
@@ -61,6 +97,8 @@ export function ApiKeyProviderVerifyBox({
       toast.error("请先选择或输入需要盲测验真的模型 ID");
       return;
     }
+    setResult(null);
+    setPreviewSvgProbeId(null);
     setRunning(true);
     try {
       const verifyRes = await verifyApiKeyProvider(nodeId, {
@@ -69,8 +107,9 @@ export function ApiKeyProviderVerifyBox({
         ...(keyId ? { keyId } : {}),
       });
       setResult(verifyRes);
-      if (verifyRes.overallVerdict === "pass") toast.success(verifyRes.summary);
-      else if (verifyRes.overallVerdict === "suspect") toast.warning(verifyRes.summary);
+      const overallDisplay = resolveVerifyOverallDisplay(verifyRes);
+      if (overallDisplay.tone === "ok") toast.success(verifyRes.summary);
+      else if (overallDisplay.tone === "warn") toast.warning(verifyRes.summary);
       else toast.error(verifyRes.summary);
     } catch (err) {
       toast.error(api.errorLabel(err));
@@ -155,28 +194,30 @@ export function ApiKeyProviderVerifyBox({
         </Btn>
       </div>
 
-      {result && (
+      {result && (() => {
+        const overallDisplay = resolveVerifyOverallDisplay(result);
+        return (
         <div
           data-testid={`apikey-verify-result-${provider.providerId}`}
           className="space-y-2 rounded-lg border bg-card p-2.5"
         >
           <div className="flex flex-wrap items-center gap-2">
-            {result.overallVerdict === "pass" ? (
+            {overallDisplay.tone === "ok" ? (
               <ShieldCheck size={14} className="text-ok" aria-hidden />
             ) : (
               <ShieldAlert
                 size={14}
-                className={result.overallVerdict === "suspect" ? "text-warn" : "text-destructive"}
+                className={overallDisplay.tone === "warn" ? "text-warn" : "text-destructive"}
                 aria-hidden
               />
             )}
             <span
               className={cn(
                 "rounded px-2 py-0.5 text-[11px] font-medium",
-                VERDICT_META[result.overallVerdict].badgeClass,
+                overallDisplay.badgeClass,
               )}
             >
-              {VERDICT_META[result.overallVerdict].label}
+              {overallDisplay.label}
             </span>
             <Tag>
               协议 {result.protocolUsed === "responses" ? "/v1/responses" : "/v1/chat/completions"}
@@ -188,6 +229,7 @@ export function ApiKeyProviderVerifyBox({
 
           <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
             {result.probes.map((probe) => {
+              const isProbeError = hasProbeError(probe);
               const svgMarkup =
                 extractSafeSvgMarkup(probe.svgMarkup) ?? extractSafeSvgMarkup(probe.outputPreview);
               const showSvg = previewSvgProbeId === probe.probeId && Boolean(svgMarkup);
@@ -203,10 +245,12 @@ export function ApiKeyProviderVerifyBox({
                       <span
                         className={cn(
                           "rounded px-1.5 py-0.5 text-[10.5px] font-medium",
-                          VERDICT_META[probe.verdict].badgeClass,
+                          isProbeError
+                            ? REQUEST_ERROR_BADGE_CLASS
+                            : VERDICT_META[probe.verdict].badgeClass,
                         )}
                       >
-                        {probe.score} 分
+                        {isProbeError ? "未完成验真" : `${probe.score} 分`}
                       </span>
                       {probe.latencyMs !== undefined && (
                         <span className="text-[10.5px] text-muted-foreground">{probe.latencyMs}ms</span>
@@ -264,7 +308,8 @@ export function ApiKeyProviderVerifyBox({
             })}
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

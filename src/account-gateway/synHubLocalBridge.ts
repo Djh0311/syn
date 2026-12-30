@@ -12,6 +12,12 @@ import {
 } from "../shared/contracts/synHubAuthz";
 import { describeMcpService } from "../shared/mcpServiceSummaries";
 import { CapabilityDescriptor, MachineNodeConfig } from "../shared/protocol";
+import {
+  LONG_TIMEOUT_TRANSPORT_THRESHOLD_MS,
+  isNodeHttpRuntime,
+  nodeLongTimeoutFetch,
+} from "../shared/remoteClient/nodeLongTimeoutFetch";
+import { resolveRequestTimeoutMs } from "../shared/remoteClientTimeout";
 
 export const SYN_LOCAL_SERVICE_ID = "syn-local";
 export const SYN_LOCAL_SERVICE_NAME = "Syn 本机能力";
@@ -330,21 +336,29 @@ export class SynHubLocalBridge {
       headers["x-idempotency-key"] = parsedIdem.data;
     }
 
+    const invokePath = `/api/capabilities/${encodeURIComponent(bareCapabilityId)}/invoke`;
+    const timeoutMs = resolveRequestTimeoutMs(invokePath, undefined, CALL_TIMEOUT_MS);
+    const url = `${target.origin}${invokePath}`;
+    const reqInit: RequestInit = {
+      method: "POST",
+      headers,
+      redirect: "error",
+      body: JSON.stringify({
+        input: inputArgs,
+        ...(parsedIdem.success ? { idempotencyKey: parsedIdem.data } : {}),
+        ...(parsedTicket.success ? { gavelTicketId: parsedTicket.data } : {}),
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    };
+    const useNodeLongTransport =
+      !this.opts.fetch &&
+      timeoutMs > LONG_TIMEOUT_TRANSPORT_THRESHOLD_MS &&
+      isNodeHttpRuntime();
+
     try {
-      const res = await fetchImpl(
-        `${target.origin}/api/capabilities/${encodeURIComponent(bareCapabilityId)}/invoke`,
-        {
-          method: "POST",
-          headers,
-          redirect: "error",
-          body: JSON.stringify({
-            input: inputArgs,
-            ...(parsedIdem.success ? { idempotencyKey: parsedIdem.data } : {}),
-            ...(parsedTicket.success ? { gavelTicketId: parsedTicket.data } : {}),
-          }),
-          signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
-        },
-      );
+      const res = useNodeLongTransport
+        ? await nodeLongTimeoutFetch(url, reqInit, timeoutMs)
+        : await fetchImpl(url, reqInit);
       const rawText = await res.text();
       let payload: Record<string, unknown> | undefined;
       try {

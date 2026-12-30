@@ -28,7 +28,126 @@ import {
 } from "./paidBillingGate";
 import { registerAccountSecrets } from "./mcpVault";
 
-const DEFAULT_VERIFY_PROBE_TIMEOUT_MS = 45_000;
+const MODEL_NAME_ERROR_RE =
+  /\b(?:invalid|unknown|unsupported)\s+model\b|\bmodel\b[^\n.;]{0,40}\b(?:not\s+found|does\s+not\s+exist|unavailable)\b|无效(?:的)?模型|模型不存在|未知模型/i;
+const MISSING_REQUIRED_RE =
+  /\b(?:missing[_\s]+required|field\s+required|is\s+required|required\s+(?:parameter|param|field|argument|option|property))\b|缺少必填|必填(?:参数|字段)/i;
+const REASONING_REJECT_CODE_RE =
+  /(?:unsupported|unknown|invalid|unrecognized|unexpected|forbidden|disallowed).*(?:reasoning|effort)|(?:reasoning|effort).*(?:unsupported|unknown|not[_-]supported|not[_-]allowed)/i;
+const REASONING_REJECT_BEFORE_RE =
+  /(?:(?:unknown|unsupported|unrecognized|unexpected|invalid|forbidden|disallowed|unaccepted)\s+(?:parameter|param|field|argument|option|property|key)s?|invalid\s+value\s+for|unsupported\s+value\s+for|(?:does\s+not|doesn't)\s+support(?:\s+(?:the\s+)?(?:parameter|param|field|argument|option|property))?|cannot\s+use(?:\s+(?:the\s+)?(?:parameter|param|field|argument|option|property))?|not\s+supported(?:\s+for)?(?:\s+(?:parameter|param|field))?|(?:extra\s+inputs?\s+are\s+not\s+permitted|additional\s+properties\s+are\s+not\s+allowed)[^\n]{0,32})(?:\s*[:=]\s*|\s+)['"`]?(?:reasoning(?:\.effort|\s+effort)?|effort)\b(?!\s+model\b)/i;
+const REASONING_REJECT_BEFORE_ZH_RE =
+  /(?:不支持|未知|无效|不允许|非法|多余)(?:的)?(?:参数|字段|选项|属性)?\s*[:：=]?\s*['"`]?(?:reasoning(?:\.effort|\s+effort)?|effort)\b(?!\s+model\b)/i;
+const REASONING_REJECT_AFTER_RE =
+  /(?:^|[\s'"`({\[,;:])(?:reasoning(?:\.effort|\s+effort)?|effort)\b(?!\s+model\b)['"`]?\s*(?:(?:parameter|param|field|argument|option|property|key)\s+)?(?:(?:is\s+)?not\s+(?:a\s+valid\s+|an?\s+allowed\s+|a\s+supported\s+)?(?:field|parameter|param|argument|option|property)|(?:is\s+|are\s+)?(?:unknown|unsupported|unrecognized|unexpected|invalid|forbidden|not\s+supported|not\s+allowed|not\s+permitted)|[:：]\s*(?:extra\s+inputs?\s+are\s+not\s+permitted|additional\s+properties\s+are\s+not\s+allowed|unknown|unsupported|unrecognized|unexpected|invalid|not\s+supported|not\s+allowed|not\s+permitted|forbidden)|(?:参数|字段|选项|属性)?\s*(?:不被允许|不允许|不支持|无效|未知|非法))/i;
+
+function isReasoningParamName(param: string): boolean {
+  const norm = param.trim().toLowerCase().replace(/^body\./, "");
+  return norm === "reasoning" || norm === "reasoning.effort" || norm === "effort";
+}
+
+function isMissingRequiredCode(code: string): boolean {
+  const norm = code.trim().toLowerCase();
+  return (
+    norm === "missing" ||
+    norm === "missing_required_parameter" ||
+    norm.endsWith(".missing") ||
+    norm.startsWith("missing_required")
+  );
+}
+
+function isReasoningRejectCode(code: string): boolean {
+  const norm = code.trim().toLowerCase();
+  return Boolean(norm) && !isMissingRequiredCode(norm) && REASONING_REJECT_CODE_RE.test(norm);
+}
+
+function normalizeOptionalTimeoutMs(ms?: number): number | undefined {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return undefined;
+  return Math.min(Math.ceil(ms), 2_147_483_647);
+}
+
+export function isReasoningParamRejected(status: number, rawErrorText?: string): boolean {
+  if (status !== 400 || !rawErrorText) return false;
+  const trimmed = rawErrorText.trim();
+  if (!trimmed) return false;
+
+  const textCandidates: string[] = [];
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (isRow(parsed)) {
+        const errObj = isRow(parsed.error) ? parsed.error : parsed;
+        const codes = [
+          typeof errObj.code === "string" ? errObj.code.trim() : "",
+          typeof parsed.code === "string" ? parsed.code.trim() : "",
+          typeof parsed.error === "string" ? parsed.error.trim() : "",
+        ].filter(Boolean);
+
+        for (const candidate of [parsed.error, errObj.message, parsed.message, errObj.detail, parsed.detail]) {
+          if (typeof candidate === "string" && candidate.trim()) {
+            textCandidates.push(candidate.trim());
+          }
+        }
+        const structuredText = textCandidates.join("\n");
+
+        const explicitParam =
+          typeof errObj.param === "string" && errObj.param.trim()
+            ? errObj.param.trim()
+            : typeof parsed.param === "string" && parsed.param.trim()
+              ? parsed.param.trim()
+              : undefined;
+        if (explicitParam) {
+          if (!isReasoningParamName(explicitParam)) return false;
+          if (codes.some(isMissingRequiredCode) || MISSING_REQUIRED_RE.test(structuredText)) {
+            return false;
+          }
+          return true;
+        }
+
+        if (Array.isArray(parsed.detail)) {
+          const locEntries = parsed.detail
+            .filter((item): item is Row => isRow(item) && Array.isArray(item.loc))
+            .map((item) => ({
+              locPath: (item.loc as unknown[])
+                .map((seg: unknown) => String(seg))
+                .filter((seg: string) => seg !== "body")
+                .join("."),
+              msg: typeof item.msg === "string" ? item.msg : "",
+              type: typeof item.type === "string" ? item.type : "",
+            }))
+            .filter((entry) => entry.locPath.length > 0);
+          if (locEntries.length > 0) {
+            return locEntries.some(
+              (entry) =>
+                isReasoningParamName(entry.locPath) &&
+                !isMissingRequiredCode(entry.type) &&
+                !MISSING_REQUIRED_RE.test(entry.msg),
+            );
+          }
+        }
+
+        if (codes.some(isMissingRequiredCode)) {
+          return false;
+        }
+        if (codes.some(isReasoningRejectCode)) {
+          return true;
+        }
+      }
+    } catch {
+      // Fall back to raw text inspection below.
+    }
+  }
+
+  const textToInspect = textCandidates.length > 0 ? textCandidates.join("\n") : trimmed;
+  if (MODEL_NAME_ERROR_RE.test(textToInspect) || MISSING_REQUIRED_RE.test(textToInspect)) {
+    return false;
+  }
+  return (
+    REASONING_REJECT_BEFORE_RE.test(textToInspect) ||
+    REASONING_REJECT_BEFORE_ZH_RE.test(textToInspect) ||
+    REASONING_REJECT_AFTER_RE.test(textToInspect)
+  );
+}
 
 function redactVerifyOutputFull(text: string, apiKey?: string): string {
   let out = redactSecrets(maskAccountSecrets(text));
@@ -36,6 +155,17 @@ function redactVerifyOutputFull(text: string, apiKey?: string): string {
     out = out.split(apiKey.trim()).join(maskKeyHint(apiKey));
   }
   return out;
+}
+
+function sanitizeErrorText(raw: string | undefined, apiKey: string | undefined, fallback: string): string {
+  const masked = raw ? maskProviderText(raw, apiKey).trim() : "";
+  return masked || fallback;
+}
+
+function isThinkingBlockType(type: unknown): boolean {
+  if (typeof type !== "string") return false;
+  const norm = type.trim().toLowerCase();
+  return norm === "reasoning" || norm === "thinking" || norm === "redacted_thinking";
 }
 
 function extractResponsesJsonText(parsed: Row): string {
@@ -49,12 +179,11 @@ function extractResponsesJsonText(parsed: Row): string {
   const parts: string[] = [];
   if (Array.isArray(respObj.output)) {
     for (const item of respObj.output) {
-      if (!isRow(item)) continue;
-      if (item.type === "reasoning") continue;
+      if (!isRow(item) || isThinkingBlockType(item.type)) continue;
       if (typeof item.text === "string") parts.push(item.text);
       if (Array.isArray(item.content)) {
         for (const block of item.content) {
-          if (!isRow(block)) continue;
+          if (!isRow(block) || isThinkingBlockType(block.type)) continue;
           if (typeof block.text === "string") parts.push(block.text);
         }
       }
@@ -73,72 +202,378 @@ function extractChatCompletionsJsonText(parsed: Row): string {
   if (typeof msg.content === "string") return msg.content;
   if (Array.isArray(msg.content)) {
     return msg.content
-      .map((part) => (isRow(part) && typeof part.text === "string" ? part.text : ""))
+      .map((part) => {
+        if (!isRow(part) || isThinkingBlockType(part.type)) return "";
+        return typeof part.text === "string" ? part.text : "";
+      })
       .join("");
   }
   return "";
+}
+
+export interface VerifyProbeBodyInspection {
+  text: string;
+  streamError?: string;
+  incompleteReason?: string;
+  truncatedMessage?: string;
+}
+
+const STREAM_TRUNCATED_MESSAGE = "上游流式响应缺尾（未收到完成事件，未完成验真）";
+
+function inspectChatChoicesStatus(choices: unknown): {
+  streamError?: string;
+  incompleteReason?: string;
+  sawFinish: boolean;
+} {
+  if (!Array.isArray(choices)) return { sawFinish: false };
+  let incompleteReason: string | undefined;
+  let sawFinish = false;
+  for (const choice of choices) {
+    if (!isRow(choice)) continue;
+    const fr = typeof choice.finish_reason === "string" ? choice.finish_reason.trim().toLowerCase() : "";
+    if (!fr) continue;
+    if (fr === "error") {
+      return { streamError: "Upstream choice finish_reason=error", sawFinish: false };
+    }
+    if (fr === "length" || fr === "content_filter") {
+      incompleteReason ??= fr;
+      continue;
+    }
+    sawFinish = true;
+  }
+  return { incompleteReason, sawFinish };
+}
+
+function inspectPayloadErrorOrIncomplete(
+  parsed: Row,
+  eventName: string,
+  treatInProgressAsIncomplete: boolean,
+): { streamError?: string; incompleteReason?: string } {
+  const ev = eventName.trim().toLowerCase();
+  const payloadType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
+  const respObj = isRow(parsed.response) ? parsed.response : undefined;
+  const topStatus = typeof parsed.status === "string" ? parsed.status.trim().toLowerCase() : "";
+  const respStatus = respObj && typeof respObj.status === "string" ? respObj.status.trim().toLowerCase() : "";
+  const payloadErr =
+    extractNonEmptyError(parsed.error) ??
+    (respObj ? extractNonEmptyError(respObj.error) : undefined);
+
+  if (
+    ev === "error" ||
+    ev === "response.failed" ||
+    payloadType === "error" ||
+    payloadType === "response.failed" ||
+    topStatus === "failed" ||
+    respStatus === "failed" ||
+    Boolean(payloadErr)
+  ) {
+    return {
+      streamError:
+        payloadErr ??
+        extractNonEmptyError(parsed) ??
+        (payloadType || ev || "upstream_stream_error"),
+    };
+  }
+
+  if (
+    ev === "response.incomplete" ||
+    payloadType === "response.incomplete" ||
+    topStatus === "incomplete" ||
+    respStatus === "incomplete"
+  ) {
+    return { incompleteReason: extractIncompleteReason(parsed) };
+  }
+
+  if (
+    ev === "response.cancelled" ||
+    payloadType === "response.cancelled" ||
+    topStatus === "cancelled" ||
+    respStatus === "cancelled"
+  ) {
+    return { incompleteReason: "cancelled" };
+  }
+
+  if (
+    treatInProgressAsIncomplete &&
+    (payloadType === "response.in_progress" || topStatus === "in_progress" || respStatus === "in_progress")
+  ) {
+    return { incompleteReason: "in_progress" };
+  }
+
+  return {};
+}
+
+function extractNonEmptyError(val: unknown): string | undefined {
+  if (typeof val === "string") {
+    const t = val.trim();
+    return t || undefined;
+  }
+  if (!isRow(val)) return undefined;
+  const msg = typeof val.message === "string" ? val.message.trim() : "";
+  const code =
+    typeof val.code === "string" && val.code.trim()
+      ? val.code.trim()
+      : typeof val.type === "string" && val.type.trim()
+        ? val.type.trim()
+        : "";
+  if (msg && code) {
+    return msg.toLowerCase().includes(code.toLowerCase()) ? msg : `${code}: ${msg}`;
+  }
+  if (msg) return msg;
+  if (code) return code;
+  const detail = typeof val.detail === "string" ? val.detail.trim() : "";
+  if (detail) return detail;
+  if (Object.keys(val).length > 0) {
+    try {
+      return JSON.stringify(val);
+    } catch {
+      return "upstream_error";
+    }
+  }
+  return undefined;
+}
+
+function extractIncompleteReason(parsed: Row): string {
+  const fromResp =
+    isRow(parsed.response) &&
+    isRow(parsed.response.incomplete_details) &&
+    typeof parsed.response.incomplete_details.reason === "string"
+      ? parsed.response.incomplete_details.reason.trim()
+      : "";
+  if (fromResp) return fromResp;
+  const fromTop =
+    isRow(parsed.incomplete_details) && typeof parsed.incomplete_details.reason === "string"
+      ? parsed.incomplete_details.reason.trim()
+      : "";
+  return fromTop || "incomplete";
+}
+
+export function inspectVerifyProbeBody(
+  protocol: "responses" | "chat_completions",
+  rawBody: string,
+): VerifyProbeBodyInspection {
+  const trimmed = rawBody.trim();
+  if (!trimmed) return { text: "" };
+
+  let failedWholeJsonParse = false;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (isRow(parsed)) {
+        const statusCheck = inspectPayloadErrorOrIncomplete(parsed, "", true);
+        if (statusCheck.streamError) {
+          return { text: "", streamError: statusCheck.streamError };
+        }
+        const chatStatus = inspectChatChoicesStatus(parsed.choices);
+        if (chatStatus.streamError) {
+          return { text: "", streamError: chatStatus.streamError };
+        }
+        if (statusCheck.incompleteReason) {
+          return { text: "", incompleteReason: statusCheck.incompleteReason };
+        }
+        if (chatStatus.incompleteReason) {
+          return { text: "", incompleteReason: chatStatus.incompleteReason };
+        }
+        const text =
+          protocol === "responses"
+            ? extractResponsesJsonText(parsed)
+            : extractChatCompletionsJsonText(parsed) || extractResponsesJsonText(parsed);
+        return { text };
+      }
+    } catch (err) {
+      void err;
+      failedWholeJsonParse = true;
+    }
+  }
+
+  const deltas: string[] = [];
+  const outputTextDoneParts: string[] = [];
+  let completedFullText = "";
+  let streamError: string | undefined;
+  let incompleteReason: string | undefined;
+  let currentEvent = "";
+  let sawAnyDataLine = false;
+  let sawDone = false;
+  let sawResponsesEvents = false;
+  let sawResponsesCompleted = false;
+  let sawOutputTextDone = false;
+  let sawChatChunks = false;
+  let sawChatFinishStop = false;
+  let sawMalformedDataFrame = false;
+
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      currentEvent = "";
+      continue;
+    }
+    if (line.startsWith("event:")) {
+      currentEvent = line.slice(6).trim();
+      continue;
+    }
+    if (!line.startsWith("data:")) continue;
+    sawAnyDataLine = true;
+    const ev = currentEvent.trim().toLowerCase();
+    const payload = line.slice(5).trim();
+    if (!payload) {
+      if (ev === "error" || ev === "response.failed") {
+        streamError ??= ev;
+      } else if (ev === "response.incomplete") {
+        incompleteReason ??= "incomplete";
+      } else if (ev === "response.cancelled") {
+        incompleteReason ??= "cancelled";
+      }
+      continue;
+    }
+    if (payload === "[DONE]") {
+      sawDone = true;
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(payload) as unknown;
+      if (!isRow(parsed)) {
+        if (ev === "error" || ev === "response.failed") {
+          streamError ??= typeof parsed === "string" && parsed.trim() ? parsed.trim() : payload;
+        } else if (ev === "response.incomplete") {
+          incompleteReason ??= typeof parsed === "string" && parsed.trim() ? parsed.trim() : "incomplete";
+        } else if (ev === "response.cancelled") {
+          incompleteReason ??= "cancelled";
+        } else {
+          sawMalformedDataFrame = true;
+        }
+        continue;
+      }
+
+      const payloadType = typeof parsed.type === "string" ? parsed.type.trim().toLowerCase() : "";
+      const respObj = isRow(parsed.response) ? parsed.response : undefined;
+      if (ev.startsWith("response.") || payloadType.startsWith("response.")) {
+        sawResponsesEvents = true;
+      }
+
+      const statusCheck = inspectPayloadErrorOrIncomplete(parsed, ev, false);
+      if (statusCheck.streamError) {
+        streamError ??= statusCheck.streamError;
+        continue;
+      }
+      if (statusCheck.incompleteReason) {
+        incompleteReason ??= statusCheck.incompleteReason;
+        continue;
+      }
+
+      if (
+        (payloadType === "response.output_text.delta" || ev === "response.output_text.delta") &&
+        typeof parsed.delta === "string"
+      ) {
+        deltas.push(parsed.delta);
+        continue;
+      }
+      if (payloadType === "response.output_text.done" || ev === "response.output_text.done") {
+        sawOutputTextDone = true;
+        if (typeof parsed.text === "string" && parsed.text) {
+          outputTextDoneParts.push(parsed.text);
+        }
+        continue;
+      }
+      if (payloadType === "response.completed" || ev === "response.completed") {
+        const respStatus =
+          respObj && typeof respObj.status === "string" ? respObj.status.trim().toLowerCase() : "";
+        const topStatus = typeof parsed.status === "string" ? parsed.status.trim().toLowerCase() : "";
+        if ((respStatus && respStatus !== "completed") || (topStatus && topStatus !== "completed")) {
+          incompleteReason ??= respStatus || topStatus;
+          continue;
+        }
+        sawResponsesCompleted = true;
+        const full = extractResponsesJsonText(respObj ?? parsed);
+        if (full.trim()) completedFullText = full;
+        continue;
+      }
+      if (Array.isArray(parsed.choices)) {
+        sawChatChunks = true;
+        const chatStatus = inspectChatChoicesStatus(parsed.choices);
+        if (chatStatus.streamError) {
+          streamError ??= chatStatus.streamError;
+          continue;
+        }
+        if (chatStatus.incompleteReason) {
+          incompleteReason ??= chatStatus.incompleteReason;
+          continue;
+        }
+        if (chatStatus.sawFinish) {
+          sawChatFinishStop = true;
+        }
+        const piece = extractChatCompletionsJsonText(parsed);
+        if (piece) deltas.push(piece);
+      }
+    } catch (err) {
+      void err;
+      if (ev === "error" || ev === "response.failed") {
+        streamError ??= payload || ev;
+      } else if (ev === "response.incomplete") {
+        incompleteReason ??= payload || "incomplete";
+      } else if (ev === "response.cancelled") {
+        incompleteReason ??= "cancelled";
+      } else {
+        sawMalformedDataFrame = true;
+      }
+    }
+  }
+
+  if (streamError) {
+    return { text: "", streamError };
+  }
+  if (incompleteReason) {
+    return { text: "", incompleteReason };
+  }
+  if (failedWholeJsonParse && !sawAnyDataLine) {
+    return { text: "", truncatedMessage: STREAM_TRUNCATED_MESSAGE };
+  }
+  if (sawMalformedDataFrame) {
+    return { text: "", truncatedMessage: STREAM_TRUNCATED_MESSAGE };
+  }
+
+  const doneText = outputTextDoneParts.join("");
+  const deltaText = deltas.join("");
+  const text = completedFullText.trim()
+    ? completedFullText
+    : doneText.trim()
+      ? doneText
+      : deltaText;
+
+  if (!text.trim()) {
+    return { text: "" };
+  }
+
+  const isResponsesStream = protocol === "responses" && (sawResponsesEvents || !sawChatChunks);
+  const hasCompletionSignal = isResponsesStream
+    ? sawResponsesCompleted || sawOutputTextDone
+    : sawChatFinishStop || sawDone;
+  if (!hasCompletionSignal) {
+    return { text: "", truncatedMessage: STREAM_TRUNCATED_MESSAGE };
+  }
+
+  return { text };
 }
 
 export function extractVerifyProbeText(
   protocol: "responses" | "chat_completions",
   rawBody: string,
 ): string {
-  const trimmed = rawBody.trim();
-  if (!trimmed) return "";
-
-  if (trimmed.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      if (isRow(parsed)) {
-        return protocol === "responses"
-          ? extractResponsesJsonText(parsed)
-          : extractChatCompletionsJsonText(parsed) || extractResponsesJsonText(parsed);
-      }
-    } catch (err) {
-      void err;
-    }
-  }
-
-  const deltas: string[] = [];
-  let completedFallback = "";
-  for (const rawLine of trimmed.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line.startsWith("data:")) continue;
-    const payload = line.slice(5).trim();
-    if (!payload || payload === "[DONE]") continue;
-    try {
-      const parsed = JSON.parse(payload) as unknown;
-      if (!isRow(parsed)) continue;
-      const type = typeof parsed.type === "string" ? parsed.type : "";
-      if (type === "response.output_text.delta" && typeof parsed.delta === "string") {
-        deltas.push(parsed.delta);
-        continue;
-      }
-      if (type === "response.output_text.done" && typeof parsed.text === "string" && !deltas.length) {
-        completedFallback = parsed.text;
-        continue;
-      }
-      if (type === "response.completed" && isRow(parsed.response)) {
-        const full = extractResponsesJsonText(parsed.response);
-        if (full) completedFallback = full;
-        continue;
-      }
-      if (Array.isArray(parsed.choices)) {
-        const piece = extractChatCompletionsJsonText(parsed);
-        if (piece) deltas.push(piece);
-      }
-    } catch (err) {
-      void err;
-    }
-  }
-
-  return deltas.length > 0 ? deltas.join("") : completedFallback;
+  return inspectVerifyProbeBody(protocol, rawBody).text;
 }
 
 function prefersResponsesWire(modelId: string): boolean {
   const lower = modelId.trim().toLowerCase();
   return /^(?:gpt-[56]|o1\b|o3\b|o4\b|codex\b)|\/(?:gpt-[56]|o1\b|o3\b|o4\b|codex\b)/.test(lower);
 }
+
+type SingleBlindProbeAttempt = {
+  status: number;
+  ok: boolean;
+  text: string;
+  errorText?: string;
+  rawErrorText?: string;
+  failureKind?: "http" | "stream_error" | "incomplete" | "empty_response";
+};
 
 async function executeSingleBlindProbe(params: {
   baseUrl: string;
@@ -148,9 +583,22 @@ async function executeSingleBlindProbe(params: {
   probe: ModelBlindProbeDefinition;
   protocol: "responses" | "chat_completions";
   fetchFn: typeof fetch;
-  timeoutMs: number;
-}): Promise<{ status: number; ok: boolean; text: string; errorText?: string }> {
-  const { baseUrl, modelId, apiKey, defaultHeaders, probe, protocol, fetchFn, timeoutMs } = params;
+  timeoutMs?: number;
+  includeReasoningEffort?: boolean;
+  onEndpointReachable?: () => void;
+}): Promise<SingleBlindProbeAttempt> {
+  const {
+    baseUrl,
+    modelId,
+    apiKey,
+    defaultHeaders,
+    probe,
+    protocol,
+    fetchFn,
+    timeoutMs,
+    includeReasoningEffort = false,
+    onEndpointReachable,
+  } = params;
   const isResponses = protocol === "responses";
   const endpoint = isResponses ? `${baseUrl}/responses` : `${baseUrl}/chat/completions`;
   const payload = isResponses
@@ -158,6 +606,7 @@ async function executeSingleBlindProbe(params: {
         model: modelId,
         stream: true,
         max_output_tokens: probe.maxOutputTokens,
+        ...(includeReasoningEffort ? { reasoning: { effort: "low" } } : {}),
         input: [{ role: "user", content: [{ type: "input_text", text: probe.prompt }] }],
       }
     : {
@@ -180,24 +629,79 @@ async function executeSingleBlindProbe(params: {
     },
     body: JSON.stringify(payload),
     redirect: "error",
-    signal: AbortSignal.timeout(timeoutMs),
+    ...(timeoutMs !== undefined ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
   });
 
-  const rawText = await response.text().catch(() => "");
+  if (response.status !== 404 && response.status !== 405) {
+    onEndpointReachable?.();
+  }
+
+  let rawText: string;
+  try {
+    rawText = await response.text();
+  } catch (err) {
+    if (!response.ok) {
+      const detail = err instanceof Error ? err.message : String(err ?? "response body read failed");
+      throw new Error(`HTTP ${response.status}（读取错误响应体中断：${detail}）`);
+    }
+    throw err;
+  }
+
   if (!response.ok) {
     return {
       status: response.status,
       ok: false,
       text: "",
-      errorText: maskProviderText(rawText || `HTTP ${response.status}`, apiKey) || `HTTP ${response.status}`,
+      rawErrorText: rawText,
+      errorText: sanitizeErrorText(rawText, apiKey, `HTTP ${response.status}`),
+      failureKind: "http",
     };
   }
 
-  const extracted = extractVerifyProbeText(protocol, rawText);
+  const inspected = inspectVerifyProbeBody(protocol, rawText);
+  if (inspected.streamError) {
+    const safeStreamErr = sanitizeErrorText(inspected.streamError, apiKey, "上游流式响应返回错误");
+    return {
+      status: response.status,
+      ok: false,
+      text: "",
+      errorText: safeStreamErr,
+      failureKind: "stream_error",
+    };
+  }
+  if (inspected.truncatedMessage) {
+    return {
+      status: response.status,
+      ok: false,
+      text: "",
+      errorText: sanitizeErrorText(inspected.truncatedMessage, apiKey, STREAM_TRUNCATED_MESSAGE),
+      failureKind: "incomplete",
+    };
+  }
+  if (inspected.incompleteReason) {
+    const safeReason = sanitizeErrorText(inspected.incompleteReason, apiKey, "incomplete");
+    return {
+      status: response.status,
+      ok: false,
+      text: "",
+      errorText: `上游响应未完整结束（incomplete: ${safeReason}），未完成验真`,
+      failureKind: "incomplete",
+    };
+  }
+  if (!inspected.text.trim()) {
+    return {
+      status: response.status,
+      ok: false,
+      text: "",
+      errorText: "上游返回空响应（未产出可评估正文，未完成验真）",
+      failureKind: "empty_response",
+    };
+  }
+
   return {
     status: response.status,
     ok: true,
-    text: redactVerifyOutputFull(extracted, apiKey),
+    text: redactVerifyOutputFull(inspected.text, apiKey),
   };
 }
 
@@ -294,41 +798,72 @@ export async function verifyApiKeyProviderModels(
   let allowProtocolFallback = input.protocol === undefined;
 
   const fetchFn = opts?.fetchImpl ?? fetch;
-  const timeoutMs = opts?.timeoutMs ?? DEFAULT_VERIFY_PROBE_TIMEOUT_MS;
+  const timeoutMs = normalizeOptionalTimeoutMs(opts?.timeoutMs);
+  let sendResponsesReasoningEffort = true;
   const totalStarted = Date.now();
   const evalResults: ModelBlindProbeEval[] = [];
+  let requestFailureCount = 0;
+  let outputFailCount = 0;
+  let outputSuspectCount = 0;
 
   for (const probe of selectedProbes) {
     if (evalResults.length) checkBilling();
     const probeStarted = Date.now();
-    try {
-      let res = await executeSingleBlindProbe({
+    const runProbeOnce = async (
+      protocol: "responses" | "chat_completions",
+      onProtocolConfirmed?: () => void,
+    ) => {
+      const usedReasoning = protocol === "responses" && sendResponsesReasoningEffort;
+      let attempt = await executeSingleBlindProbe({
         baseUrl,
         modelId,
         apiKey: chosenSecret,
         defaultHeaders: provider.defaultHeaders,
         probe,
-        protocol: activeProtocol,
+        protocol,
         fetchFn,
         timeoutMs,
+        includeReasoningEffort: usedReasoning,
+        onEndpointReachable: onProtocolConfirmed,
       });
-      if (!res.ok && allowProtocolFallback && (res.status === 404 || res.status === 405)) {
-        const alternate: "responses" | "chat_completions" =
-          activeProtocol === "responses" ? "chat_completions" : "responses";
-        allowProtocolFallback = false;
+      if (
+        !attempt.ok &&
+        attempt.failureKind === "http" &&
+        usedReasoning &&
+        isReasoningParamRejected(attempt.status, attempt.rawErrorText)
+      ) {
+        sendResponsesReasoningEffort = false;
         checkBilling();
-        const altRes = await executeSingleBlindProbe({
+        attempt = await executeSingleBlindProbe({
           baseUrl,
           modelId,
           apiKey: chosenSecret,
           defaultHeaders: provider.defaultHeaders,
           probe,
-          protocol: alternate,
+          protocol,
           fetchFn,
           timeoutMs,
+          includeReasoningEffort: false,
         });
-        if (altRes.ok || (altRes.status !== 404 && altRes.status !== 405)) {
+      }
+      return attempt;
+    };
+    try {
+      let res = await runProbeOnce(activeProtocol);
+      if (
+        !res.ok &&
+        res.failureKind === "http" &&
+        allowProtocolFallback &&
+        (res.status === 404 || res.status === 405)
+      ) {
+        const alternate: "responses" | "chat_completions" =
+          activeProtocol === "responses" ? "chat_completions" : "responses";
+        allowProtocolFallback = false;
+        checkBilling();
+        const altRes = await runProbeOnce(alternate, () => {
           activeProtocol = alternate;
+        });
+        if (activeProtocol === alternate) {
           res = altRes;
         }
       } else {
@@ -337,15 +872,36 @@ export async function verifyApiKeyProviderModels(
 
       const latencyMs = Math.max(0, Date.now() - probeStarted);
       if (!res.ok) {
-        const safeErr = res.errorText ?? `HTTP ${res.status}`;
+        requestFailureCount += 1;
+        const safeErr = (res.errorText ?? "").trim() || `HTTP ${res.status}`;
+        let summaryText: string;
+        let checkLabel: string;
+        let checkDetail: string;
+        if (res.failureKind === "stream_error") {
+          summaryText = `上游流式响应报错（未完成验真）：${safeErr}`;
+          checkLabel = "上游流式响应";
+          checkDetail = safeErr;
+        } else if (res.failureKind === "incomplete") {
+          summaryText = safeErr;
+          checkLabel = "上游流式响应";
+          checkDetail = safeErr;
+        } else if (res.failureKind === "empty_response") {
+          summaryText = safeErr;
+          checkLabel = "上游响应内容";
+          checkDetail = safeErr;
+        } else {
+          summaryText = `上游请求失败 (HTTP ${res.status}，未完成验真): ${safeErr}`;
+          checkLabel = "上游响应状态";
+          checkDetail = `HTTP ${res.status}: ${safeErr}`;
+        }
         evalResults.push({
           probeId: probe.id,
           title: probe.title,
           passed: false,
           score: 0,
           verdict: "fail",
-          summary: `上游请求失败 (HTTP ${res.status}): ${safeErr}`,
-          checks: [{ label: "上游响应状态", ok: false, detail: `HTTP ${res.status}: ${safeErr}` }],
+          summary: summaryText,
+          checks: [{ label: checkLabel, ok: false, detail: checkDetail }],
           latencyMs,
           error: safeErr,
         });
@@ -353,6 +909,11 @@ export async function verifyApiKeyProviderModels(
       }
 
       const evaluated = evaluateBlindProbeOutput(probe, res.text);
+      if (evaluated.verdict === "fail") {
+        outputFailCount += 1;
+      } else if (evaluated.verdict === "suspect") {
+        outputSuspectCount += 1;
+      }
       evalResults.push({
         ...evaluated,
         outputPreview: evaluated.outputPreview
@@ -362,18 +923,21 @@ export async function verifyApiKeyProviderModels(
       });
     } catch (err) {
       if (isRow(err) && err.code === API_KEY_PAID_CONSENT_REQUIRED) throw err;
+      requestFailureCount += 1;
       const latencyMs = Math.max(0, Date.now() - probeStarted);
-      const safeErr =
-        maskProviderText(err instanceof Error ? err.message : String(err ?? "探针请求异常"), chosenSecret) ||
-        "探针请求异常";
+      const safeErr = sanitizeErrorText(
+        err instanceof Error ? err.message : String(err ?? "探针请求异常"),
+        chosenSecret,
+        "探针请求异常",
+      );
       evalResults.push({
         probeId: probe.id,
         title: probe.title,
         passed: false,
         score: 0,
         verdict: "fail",
-        summary: `探针请求异常：${safeErr}`,
-        checks: [{ label: "网络连通性", ok: false, detail: safeErr }],
+        summary: `探针请求中断/网络异常（未完成验真）：${safeErr}`,
+        checks: [{ label: "网络与流式读取", ok: false, detail: safeErr }],
         latencyMs,
         error: safeErr,
       });
@@ -391,12 +955,21 @@ export async function verifyApiKeyProviderModels(
   const avgScore = Math.round(
     evalResults.reduce((acc, r) => acc + r.score, 0) / Math.max(1, evalResults.length),
   );
-  const summary =
-    overallVerdict === "pass"
-      ? `模型「${modelId}」全部 ${evalResults.length} 项盲测探针通过（均分 ${avgScore} 分，耗时 ${totalLatencyMs}ms）`
-      : overallVerdict === "suspect"
-        ? `模型「${modelId}」盲测存在存疑项（均分 ${avgScore} 分），建议查看探针输出复核`
-        : `模型「${modelId}」盲测未通过（均分 ${avgScore} 分），高度疑似老旧模型掺假或渠道异常`;
+  let summary: string;
+  if (overallVerdict === "pass") {
+    summary = `模型「${modelId}」全部 ${evalResults.length} 项盲测探针通过（均分 ${avgScore} 分，耗时 ${totalLatencyMs}ms）`;
+  } else if (overallVerdict === "suspect") {
+    summary = `模型「${modelId}」盲测存在存疑项（均分 ${avgScore} 分），建议查看探针输出复核`;
+  } else if (outputFailCount === 0) {
+    summary =
+      outputSuspectCount > 0
+        ? `模型「${modelId}」有 ${requestFailureCount} 项探针请求异常/中断（未完成验真），另有 ${outputSuspectCount} 项输出存疑，请检查网络或上游渠道后重试`
+        : `模型「${modelId}」有 ${requestFailureCount}/${evalResults.length} 项探针请求异常/中断（未完成验真），请检查网络或上游渠道后重试`;
+  } else if (requestFailureCount > 0) {
+    summary = `模型「${modelId}」有 ${outputFailCount} 项模型输出未达标（疑似降级/掺假），另有 ${requestFailureCount} 项探针请求异常/中断（未完成验真），请查看探针详情并检查上游渠道后复核`;
+  } else {
+    summary = `模型「${modelId}」有 ${outputFailCount}/${evalResults.length} 项模型输出未达标（疑似降级/掺假，均分 ${avgScore} 分），建议查看探针输出复核`;
+  }
 
   return ApiKeyProviderVerifyResult.parse({
     ok: overallVerdict !== "fail",

@@ -31,7 +31,7 @@ const LONG_TIMEOUT_PATH_PATTERNS = [
   /^\/api\/mcp\/gateway\/[^/]+\/probe$/,
   /^\/api\/gateway\/mcp\/services\/[^/]+\/probe$/,
   /^\/api\/mcp\/services\/[^/]+\/probe$/,
-  /^\/api\/(?:gateway\/)?api-key-providers\/[^/]+\/verify$/,
+  /^\/api\/(?:gateway\/)?api-?key-providers\/[^/]+\/verify$/,
 ];
 
 export const LONG_TIMEOUT_CAPABILITY_IDS = new Set([

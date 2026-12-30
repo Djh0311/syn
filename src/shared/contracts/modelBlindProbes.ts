@@ -59,7 +59,7 @@ export const BUILTIN_MODEL_BLIND_PROBES: readonly ModelBlindProbeDefinition[] = 
       "3. 你已知最新正式发布的 macOS 大版本号/代号与 Windows 主版本；\n" +
       "4. 你已知 Google Gemini 最新旗舰模型系列名称；\n" +
       "5. 你内部权重中已知最近一届诺贝尔物理学奖的获奖年份、全部得主姓名及获奖核心贡献。",
-    maxOutputTokens: 1200,
+    maxOutputTokens: 4096,
   },
   {
     id: "svg_bicycle_animation_probe",
@@ -74,7 +74,7 @@ export const BUILTIN_MODEL_BLIND_PROBES: readonly ModelBlindProbeDefinition[] = 
       "2. 必须包含中轴曲柄踏板旋转以及鹈鹕双腿踩踏动作；\n" +
       "3. 必须体现鹈鹕标志性的大喉囊长喙、躯干及随骑行微幅摆动的翅膀；\n" +
       "4. 仅使用原生 `<svg>` 标签与内联 `<animateTransform>` 或 `<style>` `@keyframes` 实现动画，不依赖任何外部图片或脚本库。",
-    maxOutputTokens: 4096,
+    maxOutputTokens: 12288,
   },
 ] as const;
 

@@ -14,6 +14,12 @@ import {
 } from "../../shared/contracts/apiKeyProviders";
 import { redactSecrets } from "../../shared/redaction";
 import {
+  LONG_TIMEOUT_TRANSPORT_THRESHOLD_MS,
+  isNodeHttpRuntime,
+  nodeLongTimeoutFetch,
+} from "../../shared/remoteClient/nodeLongTimeoutFetch";
+import { LONG_POLL_TIMEOUT_MS } from "../../shared/remoteClientTimeout";
+import {
   assertOwnerPersonalAction,
   isOwnerPersonalActionAuthorized,
 } from "../agent/userOriginPolicy";
@@ -63,7 +69,7 @@ function triggerCredentialSyncPush(
 
 const DEFAULT_GATEWAY_BASE_URL = "http://127.0.0.1:3460";
 const REQUEST_TIMEOUT_MS = 20_000;
-const VERIFY_TIMEOUT_MS = 90_000;
+const VERIFY_TIMEOUT_MS = LONG_POLL_TIMEOUT_MS;
 
 function resolveGatewayOrigin(getGatewayBaseUrl?: () => string): string {
   const raw =
@@ -96,20 +102,29 @@ async function callGatewayJson(
   const origin = resolveGatewayOrigin(deps.getGatewayBaseUrl);
   const fetchFn = deps.fetchImpl ?? fetch;
   const token = deps.getGatewayToken?.()?.trim();
+  const timeoutMs = opts.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const url = `${origin}${path}`;
+  const reqInit: RequestInit = {
+    method: opts.method,
+    headers: {
+      accept: "application/json",
+      ...(opts.body !== undefined ? { "content-type": "application/json" } : {}),
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(opts.extraHeaders ?? {}),
+    },
+    ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+    redirect: "error",
+    signal: AbortSignal.timeout(timeoutMs),
+  };
+  const useNodeLongTransport =
+    !deps.fetchImpl &&
+    timeoutMs > LONG_TIMEOUT_TRANSPORT_THRESHOLD_MS &&
+    isNodeHttpRuntime();
   let response: Response;
   try {
-    response = await fetchFn(`${origin}${path}`, {
-      method: opts.method,
-      headers: {
-        accept: "application/json",
-        ...(opts.body !== undefined ? { "content-type": "application/json" } : {}),
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
-        ...(opts.extraHeaders ?? {}),
-      },
-      ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-      redirect: "error",
-      signal: AbortSignal.timeout(opts.timeoutMs ?? REQUEST_TIMEOUT_MS),
-    });
+    response = useNodeLongTransport
+      ? await nodeLongTimeoutFetch(url, reqInit, timeoutMs)
+      : await fetchFn(url, reqInit);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err ?? "无法连接账号网关");
     throw httpError(503, `无法连接本机账号网关：${redactSecrets(msg)}`);
@@ -118,7 +133,14 @@ async function callGatewayJson(
   let payload: unknown = null;
   try {
     payload = await response.json();
-  } catch {
+  } catch (err) {
+    if (response.ok) {
+      const detail = redactSecrets(err instanceof Error ? err.message : String(err ?? "")).trim();
+      throw httpError(
+        502,
+        detail ? `账号网关响应中断或返回非完整 JSON：${detail}` : "账号网关响应中断或返回非完整 JSON",
+      );
+    }
     payload = null;
   }
 
