@@ -1115,10 +1115,11 @@ describe("Wave 2A/2B · A1 混乱目录找对主计划四项盲区补洞（本�
     // 实跑主仓 syn-v2 真实 docs/harness/：校验命中当前现役总纲且盲区 ③（未挂入 next/ 方案）零误报
     // （注：当前 plan.md 首段使用「本波执行方案正本」且未带 #anchor，正文中提及 `AGENTS.md`，
     // 解析器按规则报 ambiguous_stage 提醒属预期，但不应误报 missing_target 或「未挂入 plan.md」）
-    // 旧预期：docs/harness/next/plan-v0322-decouple-and-closed-loop-patch-2026-12-29.md（已在 v0.3.24 总纲升级后替换）
-    // 新预期：docs/harness/next/plan-v0324-morning-overhaul-and-codex-oauth-2026-12-30.md（当前挂入 docs/harness/plan.md 的现役总纲）
+    // [旧预期 → 新预期 → 依据：v0.3.25 晨报重构]
+    // 旧预期：docs/harness/next/plan-v0324-morning-overhaul-and-codex-oauth-2026-12-30.md（已在 v0.3.25 总纲升级后替换）
+    // 新预期：docs/harness/next/plan-v0325-morning-redesign-and-session-fix-2026-12-30.md（当前挂入 docs/harness/plan.md 的现役总纲）
     const selfResolved = ProjectHarnessPlanResolutionSchema.parse(resolveProjectHarnessPlan(process.cwd()));
-    expect(selfResolved.masterPlan?.relPath).toBe("docs/harness/next/plan-v0324-morning-overhaul-and-codex-oauth-2026-12-30.md");
+    expect(selfResolved.masterPlan?.relPath).toBe("docs/harness/next/plan-v0325-morning-redesign-and-session-fix-2026-12-30.md");
     expect(selfResolved.conflicts.some((c) => c.message.includes("未挂入 plan.md"))).toBe(false);
     expect(selfResolved.conflicts.some((c) => c.code !== "ambiguous_stage")).toBe(false);
   });

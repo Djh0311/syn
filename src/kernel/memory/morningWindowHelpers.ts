@@ -597,9 +597,10 @@ export function foldStaleInventoryWithReskin(
   const hlTracks = buildTracks((c) =>
     c.highlights.map((h) => ({ key: h.id, titleKey: canonicalDecisionTitleKey(h.locator?.projectName, h.title), sig: itemVersionSignature(h), updatedMs: extractItemUpdatedMs(h) })),
   );
-  const evaluate = <T extends { updatedAt?: string; versionTag?: string; staleArchived?: boolean; locator?: { artifactVersion?: string; artifactSha256?: string; artifactMtimeMs?: number } }>(
+  const evaluate = <T extends { updatedAt?: string; versionTag?: string; staleArchived?: boolean; priorityTier?: string; locator?: { artifactVersion?: string; artifactSha256?: string; artifactMtimeMs?: number } }>(
     item: T, key: string, titleKey: string, tracks: ReturnType<typeof buildTracks>,
   ): T => {
+    if (key.startsWith("evo:") && item.priorityTier === "p5_shelved") return item;
     const sig = itemVersionSignature(item);
     const baseKey = stripDecisionDateSuffix(key);
     const basePrior = (baseKey ? tracks.baseMap.get(baseKey) : undefined) ?? tracks.exactMap.get(key);
@@ -1032,7 +1033,7 @@ export function verifyMorningCandidates(companion: MorningCompanion, key: Readon
     const node = loc.nodeId ?? brief?.nodeId;
     if (missing.some(m => (!node || !m.nodeId || m.nodeId === node) &&
       ((m.sourceKind === "project_assistant" && ((m.projectId && m.projectId === projectId) || (!projectId && m.label === loc.projectName)))
-        || (m.sourceKind === "remote_node" && m.nodeId === node)))) return false;
+        || (m.sourceKind === "remote_node" && Boolean(m.nodeId) && m.nodeId === node)))) return false;
     const original = card.decisionId;
     const messageAnchor = projectId && loc.threadId && loc.itemId
       ? computeStableLedgerId("morning", projectId, card.title, {
@@ -1074,4 +1075,9 @@ export function verifyMorningCandidates(companion: MorningCompanion, key: Readon
   });
   companion.highlights = companion.highlights.filter(h => !missing.some(m => m.sourceKind === "project_assistant"
     && (m.projectId && m.projectId === h.locator?.projectId || m.label === h.locator?.projectName)));
+  if (companion.shelvedItems?.length) {
+    companion.shelvedItems = companion.shelvedItems.filter(s => !missing.some(m => (!s.locator?.nodeId || !m.nodeId || m.nodeId === s.locator.nodeId) &&
+      ((m.sourceKind === "project_assistant" && ((m.projectId && m.projectId === (s.projectId ?? s.locator?.projectId)) || m.label === (s.projectName ?? s.locator?.projectName)))
+        || (m.sourceKind === "remote_node" && Boolean(m.nodeId) && m.nodeId === s.locator?.nodeId))));
+  }
 }

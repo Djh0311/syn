@@ -15,7 +15,8 @@ import { LedgerStore } from "../src/kernel/memory/ledger";
 import { MarkdownStore } from "../src/kernel/memory/markdownStore";
 import { MorningService } from "../src/kernel/memory/morningReport";
 import { handle as handleMemoryModule } from "../src/kernel/modules/memory";
-import { MorningDecisionCard } from "../src/renderer/features/memory/morning/MorningDecisionCard";
+import { MorningStageItem } from "../src/renderer/features/memory/morning/MorningStageItem";
+import type { MorningStageEntry } from "../src/renderer/features/memory/morning/morningAdapter";
 import * as workbenchStore from "../src/renderer/store/workbenchStore";
 import { MorningThreadDeliveryReceipt } from "../src/shared/contracts/morningCompanion";
 import * as P from "../src/shared/protocol";
@@ -478,7 +479,8 @@ describe("Astra R2 Final Regressions · Item 2 Reply Judgment, Legacy 28-Field C
     expect(reportAfterLate.decisionReceipts?.["dec-shared-slot"]?.threadDelivery).toBeUndefined();
   });
 
-  it("polish: high-risk MorningDecisionCard sends conditional '同意推送听主管命令' directly to backend without confirm dialog, and opens confirm dialog once only on 409 HIGH_RISK_CONFIRM_REQUIRED for clean allow", async () => {
+  it("polish: high-risk MorningStageItem sends conditional instruction directly without pre-opening confirm dialog, and opens confirm dialog once only on 428/409 HIGH_RISK_CONFIRM_REQUIRED", async () => {
+    // [旧预期：MorningDecisionCard 点击条件高危选项不预弹确认框、仅在后端返回 409 HIGH_RISK_CONFIRM_REQUIRED 时弹确认框并带 highRiskConfirmed=true 重提 → 新预期：v0.3.25 升级为 MorningStageItem + 行内预测批注走 instructMorningItem，同样不预弹高危确认框，仅在后端返回 428/409 HIGH_RISK_CONFIRM_REQUIRED 时原地弹出一次确认条并带 highRiskConfirmed=true 重提 → 依据：v0.3.25 晨报重构]
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     const host = document.createElement("div");
     document.body.appendChild(host);
@@ -489,25 +491,27 @@ describe("Astra R2 Final Regressions · Item 2 Reply Judgment, Legacy 28-Field C
       vi.unstubAllGlobals();
     });
 
-    const decideSpy = vi
-      .spyOn(workbenchStore, "decideMorningItem")
+    const instructSpy = vi
+      .spyOn(workbenchStore, "instructMorningItem")
       .mockResolvedValueOnce({
         decisionId: "dec-hr-polish",
         changeId: "c1",
         auditId: "a1",
-        receipt: { auditId: "a1", action: "decide_morning_item", summary: "ok", undoable: false },
+        routedAction: "defer",
+        routedSummary: "已暂缓",
+        receipt: { auditId: "a1", action: "instruct_morning_item", summary: "ok", undoable: false },
         decisionReceipt: {
           decisionId: "dec-hr-polish",
           status: "deferred",
           resolution: "deferred",
           decisionText: "同意推送听主管命令",
-          userVerbatim: "同意推送听主管命令",
+          ownerVerbatim: "同意推送听主管命令",
           decidedAt: STAMP,
         },
       } as never)
       .mockRejectedValueOnce(
         Object.assign(new Error("该单次授权涉及费用或高风险操作，需先明确确认风险后再提交"), {
-          status: 409,
+          status: 428,
           code: "HIGH_RISK_CONFIRM_REQUIRED",
         }),
       )
@@ -515,74 +519,86 @@ describe("Astra R2 Final Regressions · Item 2 Reply Judgment, Legacy 28-Field C
         decisionId: "dec-hr-polish",
         changeId: "c2",
         auditId: "a2",
-        receipt: { auditId: "a2", action: "decide_morning_item", summary: "ok", undoable: false },
+        routedAction: "authorize_once",
+        routedSummary: "已批准本次授权",
+        receipt: { auditId: "a2", action: "instruct_morning_item", summary: "ok", undoable: false },
         decisionReceipt: {
           decisionId: "dec-hr-polish",
           status: "authorized_once",
           resolution: "confirmed",
           decisionText: "仅允许本次推送",
+          ownerVerbatim: "仅允许本次推送",
           decidedAt: STAMP,
         },
       } as never);
-    onTestFinished(() => decideSpy.mockRestore());
+    onTestFinished(() => instructSpy.mockRestore());
 
     const decision = P.MorningCompanionDecision.parse({
       decisionId: "dec-hr-polish",
       category: "authorize_once",
       title: "高风险推送",
-      summary: "测试按钮直通与 409 二次确认",
-      options: [
-        {
-          optionId: "opt-cond",
-          label: "同意推送听主管命令",
-          decisionText: "同意推送听主管命令",
-          kind: "authorize_once",
-          requiresHighRiskConfirm: true,
-        },
-        {
-          optionId: "opt-clean",
-          label: "仅允许本次推送",
-          decisionText: "仅允许本次推送",
-          kind: "authorize_once",
-          resolution: "confirmed",
-          requiresHighRiskConfirm: true,
-        },
-      ],
+      summary: "测试行内批注直通与 428 二次确认",
+      options: [],
       locator: { projectName: "社交棋", threadId: "t-hr", approvalId: "APP-HR" },
     });
+    const entry: MorningStageEntry = {
+      num: 1,
+      decisionId: decision.decisionId,
+      tier: "p2",
+      source: "companion",
+      projectName: "社交棋",
+      projectCardPath: null,
+      tagText: "社交棋 · 单次授权",
+      title: decision.title,
+      body: decision.summary,
+      advice: "建议确认影响范围后放行",
+      predictedInstruction: "同意推送听主管命令",
+      extraLink: null,
+      evidence: [],
+      decision,
+    };
+
+    const renderItem = (predicted = "同意推送听主管命令") =>
+      h(MorningStageItem, {
+        reportNodeId: "local",
+        reportDate: DAY,
+        entry: { ...entry, predictedInstruction: predicted },
+        isAnnotating: true,
+        onToggleAnnotator: vi.fn(),
+        onCloseAnnotator: vi.fn(),
+        onSettled: vi.fn(),
+      });
 
     await act(async () => {
-      root.render(
-        h(MorningDecisionCard, {
-          reportNodeId: "local",
-          reportDate: DAY,
-          decision,
-          stripBriefMarkdown: (s) => s,
-          draftValue: "",
-          onDraftChange: vi.fn(),
-        }),
-      );
+      root.render(renderItem("同意推送听主管命令"));
     });
 
-    // 1) Conditional button hits backend directly, returns deferred, NEVER shows confirm box
-    const condBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("同意推送听主管命令"))!;
-    await act(async () => { condBtn.click(); });
-    expect(decideSpy).toHaveBeenCalledTimes(1);
+    // 1) Conditional text hits backend directly, returns deferred, NEVER shows confirm box
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="morning-predict-submit-btn"]')!.click();
+    });
+    expect(instructSpy).toHaveBeenCalledTimes(1);
     expect(host.querySelector('[data-testid="morning-high-risk-confirm"]')).toBeNull();
 
-    // 2) Clean high-risk allow button hits 409 HIGH_RISK_CONFIRM_REQUIRED -> opens confirm box once -> confirm submits highRiskConfirmed=true
-    const cleanBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("仅允许本次推送"))!;
-    await act(async () => { cleanBtn.click(); });
-    expect(decideSpy).toHaveBeenCalledTimes(2);
+    // 2) Clean high-risk allow hits 428 HIGH_RISK_CONFIRM_REQUIRED -> opens confirm box once -> confirm submits highRiskConfirmed=true
+    const textarea = host.querySelector<HTMLTextAreaElement>('[data-testid="morning-predict-textarea"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "仅允许本次推送");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="morning-predict-submit-btn"]')!.click();
+    });
+    expect(instructSpy).toHaveBeenCalledTimes(2);
     expect(host.querySelector('[data-testid="morning-high-risk-confirm"]')).toBeTruthy();
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-testid="morning-high-risk-confirm-btn"]')!.click();
     });
-    expect(decideSpy).toHaveBeenCalledTimes(3);
-    expect(decideSpy).toHaveBeenLastCalledWith(
+    expect(instructSpy).toHaveBeenCalledTimes(3);
+    expect(instructSpy).toHaveBeenLastCalledWith(
       "local",
-      expect.objectContaining({ optionId: "opt-clean", highRiskConfirmed: true }),
+      expect.objectContaining({ instructionText: "仅允许本次推送", highRiskConfirmed: true }),
     );
   });
 });

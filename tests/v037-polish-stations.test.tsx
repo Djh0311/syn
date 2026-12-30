@@ -762,15 +762,22 @@ describe("v0.3.7 Station Polish — Real-Data Visual & Architectural Fixes", () 
     );
     expect(morningHeaderBtns).not.toContain("长期记忆");
 
-    // Urgent decision & change card strip markdown and use line-clamp
-    const decisionCard = host.querySelector('[data-testid="morning-overview-decision-card"]')!;
+    // [旧预期 → 新预期 → 依据：v0.3.25 晨报重构]
+    // 旧预期：直接渲染 morning-overview-decision-card 与常驻 morning-briefing-change-row（line-clamp-3）
+    // 新预期：主舞台渲染去 Markdown 的 morning-stage-item，记忆变动由报头「记忆变动 (1)」胶囊打开 MorningMemoryDrawer 展示完整无截断内容
+    const decisionCard = host.querySelector('[data-testid="morning-stage-item"]')!;
     expect(decisionCard.textContent).toContain("【P0】 是否启用 fast-mode 策略");
     expect(decisionCard.textContent).not.toContain("**");
     expect(decisionCard.textContent).not.toContain("`");
 
-    const changeCard = host.querySelector('[data-testid="morning-briefing-change-row"]')!;
+    const memPill = host.querySelector<HTMLButtonElement>('[data-testid="morning-memory-changes-pill"]')!;
+    expect(memPill?.textContent).toContain("记忆变动 (1)");
+    await act(async () => memPill.click());
+    await flush();
+    const changeCard = document.querySelector('[data-testid="morning-memory-diff-card"]')!;
     expect(changeCard.textContent).toContain("（11-24 已实测通过，确保不会截断括号内容）");
-    expect(changeCard.querySelector("p")?.className).toContain("line-clamp-3");
+    expect(changeCard.textContent).not.toContain("**");
+    expect(changeCard.textContent).not.toContain("`");
 
     // 7b. MemoryPanel: scrollable 我是谁 card without bottom 展开全文 button + bordered history cards
     const memState = {

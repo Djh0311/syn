@@ -388,7 +388,7 @@ export function computeNextDecisionRev(
   if (next.decisionRev !== undefined) return next.decisionRev;
   if (!prev) return 1;
   const artifactChanged = Boolean((next.artifactVersion?.trim() && next.artifactVersion.trim() !== prev.artifactVersion?.trim()) || (next.artifactSha256?.trim() && next.artifactSha256.trim() !== prev.artifactSha256?.trim()));
-  const isNewRev = Boolean(opts?.isAmend || opts?.isNewInstance || (next.amendedAt && next.amendedAt !== prev.amendedAt) || (prev.status === "revoked" && next.status !== "revoked") || artifactChanged);
+  const isNewRev = Boolean(opts?.isAmend || opts?.isNewInstance || (next.amendedAt && next.amendedAt !== prev.amendedAt) || (prev.status === "revoked" && next.status !== "revoked") || (prev.status !== "revoked" && next.status === "revoked") || artifactChanged);
   return isNewRev ? (prev.decisionRev ?? 1) + 1 : (prev.decisionRev ?? 1);
 }
 
@@ -474,7 +474,7 @@ function patchPersistedReceipt(
   const prevRaw = store.readOptional(MORNING_DECISIONS_LEDGER_REL);
   const doc = readMorningDecisionsLedgerDoc(store);
   const current = doc.receipts[decisionId];
-  if (!current || (changeId && current.changeId && current.changeId !== changeId) || (expectedDecidedAt && current.decidedAt !== expectedDecidedAt) || (expectedDecisionRev !== undefined && (current.decisionRev ?? 1) !== expectedDecisionRev)) return undefined;
+  if (!current || current.status === "revoked" || (changeId && current.changeId && current.changeId !== changeId) || (expectedDecidedAt && current.decidedAt !== expectedDecidedAt) || (expectedDecisionRev !== undefined && (current.decisionRev ?? 1) !== expectedDecisionRev)) return undefined;
   const newerDeferred = doc.deferredNotes?.[decisionId];
   if (newerDeferred && Date.parse(newerDeferred.decidedAt) > Date.parse(current.amendedAt ?? current.decidedAt)) return undefined;
   const updated: P.MorningPersistedDecisionReceipt = { ...current, ...(changeId && changeId !== "already-decided" && !current.changeId ? { changeId } : {}), ...patch, decisionRev: current.decisionRev ?? expectedDecisionRev ?? 1 };
@@ -488,14 +488,25 @@ export function updateReceiptThreadDelivery(store: MarkdownStore, decisionId: st
   return patchPersistedReceipt(store, decisionId, { threadDelivery: delivery }, `记录原对话投递状态 ${decisionId}`, changeId, expectedDecidedAt, expectedDecisionRev);
 }
 
-/** Persist lightweight follow-up assessment & dispatch state onto an existing `MorningDecisionReceipt`. */
-export function updateReceiptFollowUp(store: MarkdownStore, decisionId: string, followUp: P.MorningDecisionFollowUp, changeId?: string, expectedDecidedAt?: string, delivery?: P.MorningThreadDeliveryReceipt, expectedDecisionRev?: number): P.MorningDecisionReceipt | undefined {
-  return patchPersistedReceipt(store, decisionId, { followUp, intent: followUp.intent, ...(delivery ? { threadDelivery: delivery } : {}) }, `更新晨报后续衔接状态 ${decisionId}`, changeId, expectedDecidedAt, expectedDecisionRev);
+/** Persist lightweight follow-up assessment, dispatch state, and optional instruction metadata atomically with decisionRev check. */
+export function updateReceiptFollowUp(
+  store: MarkdownStore, decisionId: string, followUp: P.MorningDecisionFollowUp, changeId?: string,
+  expectedDecidedAt?: string, delivery?: P.MorningThreadDeliveryReceipt, expectedDecisionRev?: number,
+  extraMeta?: { ownerVerbatim?: string; routedAction?: P.MorningInstructionAction; routedSummary?: string; sourceProjectId?: string },
+): P.MorningDecisionReceipt | undefined {
+  return patchPersistedReceipt(store, decisionId, {
+    followUp, intent: followUp.intent, ...(delivery ? { threadDelivery: delivery } : {}),
+    ...(extraMeta?.ownerVerbatim ? { ownerVerbatim: extraMeta.ownerVerbatim } : {}),
+    ...(extraMeta?.routedAction ? { routedAction: extraMeta.routedAction } : {}),
+    ...(extraMeta?.routedSummary ? { routedSummary: extraMeta.routedSummary } : {}),
+    ...(extraMeta?.sourceProjectId ? { sourceProjectId: extraMeta.sourceProjectId } : {}),
+  }, `更新晨报后续衔接状态 ${decisionId}`, changeId, expectedDecidedAt, expectedDecisionRev);
 }
 
 export interface ResolvedDecisionMeta {
   decisionId: string;
   targetDecisionId: string;
+  decisionText?: string;
   nowIso: string;
   day: string;
   allReceipts: Record<string, P.MorningDecisionReceipt>;
@@ -537,11 +548,13 @@ function resolveOverviewScopeFromStore(
   decisionId: string,
   decisionText: string,
   reportDate?: string,
+  extra?: { overviewDecisionId?: string; projectName?: string; companionTitle?: string },
 ): { mode: "all" | "partial" | "unknown"; deferredOnly?: boolean; clauses: string[]; remainingText?: string; companionMatches: P.MorningCompanionDecision[] } | undefined {
+  const targetOverviewId = extra?.overviewDecisionId ?? decisionId;
   const companions = listFinalizedCompanions(store, reportDate);
   const companionDecisions = companions
     .flatMap((c) => c.companion.featuredDecisions)
-    .filter((d) => d.overviewDecisionId === decisionId && d.subQuestionClause?.trim());
+    .filter((d) => (d.overviewDecisionId === targetOverviewId || d.overviewDecisionId === decisionId) && d.subQuestionClause?.trim());
   const companionClauses = Array.from(
     new Set(companionDecisions.map((d) => cleanDecisionClause(d.subQuestionClause!)).filter(Boolean)),
   );
@@ -562,7 +575,17 @@ function resolveOverviewScopeFromStore(
 
   const overviewText = store.readOptional("总览.md");
   if (!overviewText) return undefined;
-  const matchedEntry = parseOverviewAwaitingEntries(overviewText).find((e) => e.decisionId === decisionId);
+  const entries = parseOverviewAwaitingEntries(overviewText);
+  let matchedEntry = entries.find((e) => e.decisionId === decisionId || e.decisionId === targetOverviewId);
+  if (!matchedEntry && extra?.projectName) {
+    const byProject = entries.filter((e) => e.projectName === extra.projectName);
+    if (byProject.length === 1) matchedEntry = byProject[0];
+    else if (byProject.length > 1 && extra.companionTitle) {
+      const cleanTitle = canonicalDecisionText(extra.companionTitle);
+      const titleHits = byProject.filter((e) => canonicalDecisionText(e.cleanText).includes(cleanTitle) || cleanTitle.includes(canonicalDecisionText(e.cleanText)));
+      if (titleHits.length === 1) matchedEntry = titleHits[0];
+    }
+  }
   if (matchedEntry) {
     const { clauses: splitClauses, retain } = splitOverviewSlot(matchedEntry.cleanText);
     const mergedClauses = splitClauses.length >= 2 ? splitClauses : companionClauses;
@@ -625,7 +648,7 @@ function findCrossEntryReceipt(
 export function resolveDecisionMeta(
   store: Pick<MarkdownStore, "readOptional" | "listShelves" | "kbDir"> & Partial<Pick<MarkdownStore, "morningState">>,
   input: z.infer<typeof P.MorningDecideRequest>,
-  opts?: { fromThreadSync?: boolean; callerCanAuthorize?: boolean; resolveWorkspaceDir?: ProjectWorkspaceResolver },
+  opts?: { fromThreadSync?: boolean; callerCanAuthorize?: boolean; gavelApproved?: boolean; resolveWorkspaceDir?: ProjectWorkspaceResolver },
 ): ResolvedDecisionMeta {
   guardDecisionFiles([
     { content: input.decision },
@@ -850,13 +873,15 @@ export function resolveDecisionMeta(
   const requiresHighRiskConfirm = Boolean(
     input.requiresHighRiskConfirm ||
       matchedOption?.requiresHighRiskConfirm ||
-      matchedCompanion?.options.some((o) => o.requiresHighRiskConfirm && o.resolution !== "rejected" && o.resolution !== "deferred"),
+      (!matchedOption && matchedCompanion?.options.some((o) => o.requiresHighRiskConfirm && o.resolution !== "rejected" && o.resolution !== "deferred")),
   );
   const changesApproval = isAuthorizeOnce && (effectiveResolution === "confirmed" || effectiveResolution === "rejected");
   if (!idempotentHit && !isDeferred && changesApproval && opts?.callerCanAuthorize !== undefined && opts.callerCanAuthorize !== true) throw httpError(403, "请由本人在桌面端审批");
-  if (!idempotentHit && !isDeferred && isAuthorizeOnce && requiresHighRiskConfirm && input.highRiskConfirmed !== true && effectiveResolution === "confirmed") {
-    throw Object.assign(httpError(409, "该单次授权涉及费用或高风险操作，需先明确确认风险后再提交"), {
+  const highRiskApproved = opts?.gavelApproved !== undefined ? opts.gavelApproved === true : input.highRiskConfirmed === true;
+  if (!idempotentHit && !isDeferred && !opts?.fromThreadSync && effectiveKind !== "revoke" && effectiveKind !== "reject_artifact" && effectiveResolution !== "rejected" && requiresHighRiskConfirm && (!isAuthorizeOnce || effectiveResolution === "confirmed") && !highRiskApproved) {
+    throw Object.assign(httpError(opts?.gavelApproved !== undefined ? 428 : 409, "该单次授权涉及费用或高风险操作，需本人落槌确认后再提交"), {
       code: "HIGH_RISK_CONFIRM_REQUIRED",
+      ...(opts?.gavelApproved !== undefined ? { highRiskRequired: true } : {}),
     });
   }
 
@@ -881,8 +906,12 @@ export function resolveDecisionMeta(
 
   if (!isDeferred && !isAuthorizeOnce && !cardIsAcceptArtifact && !opts?.fromThreadSync && effectiveKind !== "revoke") {
     const hasSubQuestion = subQuestionClause || subQuestionId || input.coveredSubQuestionIds?.length || matchedOption?.coveredSubQuestionIds?.length;
-    if (!hasSubQuestion && (input.source === "overview_md" || input.source === "overview") && effectiveKind !== "amend") {
-      const inferred = resolveOverviewScopeFromStore(store, decisionId, input.decision, input.reportDate);
+    if (!hasSubQuestion && effectiveKind !== "amend") {
+      const inferred = resolveOverviewScopeFromStore(store, decisionId, input.decision, input.reportDate, {
+        overviewDecisionId,
+        projectName: input.projectName ?? matchedCompanion?.locator.projectName,
+        companionTitle: matchedCompanion?.title,
+      });
       if (inferred) {
         if (inferred.deferredOnly) {
           isDeferred = true;
@@ -909,42 +938,18 @@ export function resolveDecisionMeta(
   }
 
   return {
-    decisionId,
-    targetDecisionId,
-    nowIso,
-    day,
-    allReceipts,
-    companionCtx,
-    matchedCompanion,
-    effectiveKind,
-    isAuthorizeOnce,
-    isDeferred,
-    isAcceptArtifact: cardIsAcceptArtifact,
-    isArtifactRejectIntent,
-    effectiveResolution,
+    decisionId, targetDecisionId, decisionText: input.decision, nowIso, day, allReceipts, companionCtx, matchedCompanion,
+    effectiveKind, isAuthorizeOnce, isDeferred, isAcceptArtifact: cardIsAcceptArtifact, isArtifactRejectIntent, effectiveResolution,
     projectName: input.projectName ?? matchedCompanion?.locator.projectName,
     projectCardPathInput: input.projectCardPath !== undefined ? input.projectCardPath : matchedCompanion?.locator.projectCardPath,
-    overviewDecisionId,
-    overviewScopeMode,
-    subQuestionId,
-    subQuestionClause,
-    answeredSubQuestionClauses,
+    overviewDecisionId, overviewScopeMode, subQuestionId, subQuestionClause, answeredSubQuestionClauses,
     coveredSubQuestionIds: input.coveredSubQuestionIds ?? matchedOption?.coveredSubQuestionIds ?? inferredCoveredSubIds,
     remainingOverviewClause,
     scopeNote: input.scopeNote ?? matchedOption?.scopeNote ?? (isAuthorizeOnce && !isDeferred ? "仅限本次请求，不写入长期规则" : undefined),
-    artifactRelPath,
-    artifactVersion,
-    artifactSha256,
-    artifactMtimeMs,
-    sourceNodeId: boundIdentity.sourceNodeId,
-    sourceThreadId: boundIdentity.sourceThreadId,
-    sourceItemId: boundIdentity.sourceItemId,
-    targetToolCallId: boundIdentity.targetToolCallId,
-    targetApprovalId: boundIdentity.targetApprovalId,
-    existingDirect,
-    existingDeferred,
-    isNewInstance,
-    idempotentHit,
+    artifactRelPath, artifactVersion, artifactSha256, artifactMtimeMs,
+    sourceNodeId: boundIdentity.sourceNodeId, sourceThreadId: boundIdentity.sourceThreadId, sourceItemId: boundIdentity.sourceItemId,
+    targetToolCallId: boundIdentity.targetToolCallId, targetApprovalId: boundIdentity.targetApprovalId,
+    existingDirect, existingDeferred, isNewInstance, idempotentHit,
   };
 }
 
@@ -953,7 +958,35 @@ export function executeRevokeDecision(
   meta: ResolvedDecisionMeta,
   input: z.infer<typeof P.MorningDecideRequest>,
 ): Omit<P.MorningDecideResult, "auditId" | "receipt"> {
-  const { targetDecisionId, existingDirect, allReceipts, matchedCompanion, projectName, subQuestionClause, nowIso, day } = meta;
+  const { targetDecisionId, existingDirect, existingDeferred, allReceipts, matchedCompanion, projectName, subQuestionClause, nowIso, day } = meta;
+  if ((!existingDirect || existingDirect.status === "revoked") && existingDeferred) {
+    const defId = existingDeferred.decisionId || targetDecisionId;
+    const files: Array<{ relPath: string; content: string; expectedFileHash?: string }> = [];
+    const recentRaw = store.readOptional("最近动态.md");
+    if (recentRaw !== null) {
+      const nl = recentRaw.includes("\r\n") ? "\r\n" : "\n", lines = recentRaw.split(/\r?\n/);
+      const title = oneLineDecisionText(existingDeferred.subQuestionClause ?? existingDeferred.sourceText ?? matchedCompanion?.title ?? "");
+      if (removeBulletFromLines(lines, defId, title, { allowUntagged: false }).changed) {
+        const uIdx = lines.findIndex((line) => /^>\s*更新[：:]/.test(line));
+        if (uIdx >= 0) lines[uIdx] = lines[uIdx].replace(/^(\s*>\s*更新[：:]\s*).*$/, `$1${day}`);
+        files.push({ relPath: "最近动态.md", content: lines.join(nl), expectedFileHash: hashContent(recentRaw) });
+      }
+    }
+    const removeIds = [targetDecisionId, defId, meta.decisionId];
+    const deferredRemoval = buildDeferredLedgerRemovalEdit(store, removeIds, nowIso);
+    if (deferredRemoval) files.push(deferredRemoval);
+    const { snoozeUntil: _su, ...defBase } = existingDeferred;
+    const revokedDeferredReceipt: P.MorningPersistedDecisionReceipt = {
+      ...defBase, decisionId: defId, decisionRev: (existingDirect?.decisionRev ?? 0) + 1, status: "revoked", decisionText: oneLineDecisionText(input.decision),
+      ...(input.reason?.trim() ? { reason: oneLineDecisionText(input.reason) } : {}),
+      projectName: existingDeferred.projectName ?? projectName, revokedAt: nowIso,
+    };
+    const ledgerWrite = buildLedgerEdit(store, allReceipts, defId, revokedDeferredReceipt, nowIso, removeIds);
+    files.push(ledgerWrite.edit);
+    guardDecisionFiles(files);
+    const change = store.applyBatchChanges(files, { by: "user", summary: `撤回晨间暂缓 ${defId}` });
+    return { decisionId: defId, changeId: change.changeId, ...(existingDeferred.writtenTo ? { writtenTo: existingDeferred.writtenTo } : {}), ...(change.kbSync ? { kbSync: change.kbSync } : {}), decisionReceipt: { ...ledgerWrite.receipt, changeId: change.changeId } };
+  }
   if (!existingDirect) throw httpError(409, "未找到可撤回的决定回执");
   if (existingDirect.status === "revoked") {
     return {
@@ -1016,14 +1049,18 @@ export function executeRevokeDecision(
   const { followUp: _clearedFollowUp, ...existingWithoutFollowUp } = existingDirect;
   const revokedReceipt: P.MorningPersistedDecisionReceipt = {
     ...existingWithoutFollowUp,
+    decisionRev: (existingDirect.decisionRev ?? 0) + 1,
     status: "revoked",
     resolution: existingDirect.resolution === "deferred" ? undefined : existingDirect.resolution,
     decisionText: oneLineDecisionText(input.decision),
     ...(input.reason?.trim() ? { reason: oneLineDecisionText(input.reason) } : {}),
     revokedAt: nowIso,
   };
-  const ledgerWrite = buildLedgerEdit(store, allReceipts, targetDecisionId, revokedReceipt, nowIso);
+  const removeDeferredIds = [targetDecisionId, meta.decisionId, ...(existingDeferred?.decisionId ? [existingDeferred.decisionId] : [])];
+  const ledgerWrite = buildLedgerEdit(store, allReceipts, targetDecisionId, revokedReceipt, nowIso, removeDeferredIds);
   files.push(ledgerWrite.edit);
+  const deferredRemoval = buildDeferredLedgerRemovalEdit(store, removeDeferredIds, nowIso);
+  if (deferredRemoval) files.push(deferredRemoval);
   guardDecisionFiles(files);
   const change = store.applyBatchChanges(files, { by: "user", summary: `撤回晨间决定 ${targetDecisionId}` });
   return {

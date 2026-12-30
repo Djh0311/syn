@@ -877,6 +877,8 @@ bindHandler<P.ResolveDistillItemRequest & { itemId: string }>(
 );
 bindHandler<z.infer<typeof P.MorningUndoRequest>>("undo_morning_change", ({ client }, q) => client.undoMorningChange(q));
 bindHandler<z.infer<typeof P.MorningDecideRequest>>("decide_morning_item", ({ client }, q) => client.decideMorningItem(q));
+bindHandler<z.input<typeof P.MorningInstructRequest>>("instruct_morning_item", ({ client }, q) => client.instructMorningItem(q));
+bindHandler<z.input<typeof P.MorningInstructBatchRequest>>("instruct_morning_batch", ({ client }, q) => client.instructMorningBatch(q));
 bindHandler<RecordProjectFactInput>("record_project_fact", ({ client }, input) => client.recordProjectFact(input));
 bindHandler("list_overview_items", ({ client }) => client.getOverview());
 bindHandler("refresh_overview", ({ client }) => client.refreshOverview());

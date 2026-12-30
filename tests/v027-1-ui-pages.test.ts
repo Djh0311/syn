@@ -20,6 +20,7 @@ import { BotEditorForm } from "../src/renderer/features/bots/BotsView";
 import { GatewayMcpLogin, McpPanel } from "../src/renderer/features/capabilities/McpPanel";
 import { MemoryView } from "../src/renderer/features/memory/MemoryView";
 import { MorningBriefingView } from "../src/renderer/features/memory/morning/MorningBriefingView";
+import { localTodayDate } from "../src/renderer/features/memory/morning/morningAdapter";
 import { OpsView, opsTabs } from "../src/renderer/features/ops/OpsView";
 import { moduleNames, jobNames } from "../src/renderer/features/ops/ModulesJobsPanel";
 import { UnifiedInboxPane, type UnifiedAlertLike } from "../src/renderer/features/todo/UnifiedInboxPane";
@@ -344,21 +345,35 @@ describe("v0.2.7 Wave 1 UI pages regressions & contracts", () => {
       }),
     );
 
-    // 2c. Restored 晨报 tab mounts MorningBriefingView & supports inline decision + receipt
+    // 2c. Restored 晨报 tab mounts MorningBriefingView & supports inline predict annotator + 1-line receipt
+    // [旧预期 → 新预期 → 依据：v0.3.25 晨报重构]
+    // 旧预期：点击「看明细」展原文，点击「直接拍板」提交 input[aria-label="你的决定"] 显示 morning-briefing-receipt（含「历史与撤销」）
+    // 新预期：安静日点击「查看晨报原文摘要」展原文；待批项通过「批一句」行内预测输入框走 instructMorningItem 塌缩为 1 行回执（含「撤回」），报头显示「记忆变动 (1)」胶囊
     await clickBtn("晨报");
-    await clickBtn("看明细");
+    await clickBtn("查看晨报原文摘要");
     expect(document.body.textContent).toContain("昨日总结：一切正常");
-    vi.spyOn(wb, "decideMorningItem").mockResolvedValue({
+    const today = localTodayDate();
+    vi.spyOn(wb, "instructMorningItem").mockResolvedValue({
       decisionId: "d1",
       changeId: "ch1",
       auditId: "aud-1",
+      routedAction: "proceed",
+      routedSummary: "已写入决定并同步更新《总览》",
+      ownerVerbatim: "采用方案 A",
       receipt: { text: "已写入决定", auditId: "aud-1", undoable: true } as never,
+      decisionReceipt: {
+        decisionId: "d1",
+        status: "decided",
+        decisionText: "采用方案 A",
+        ownerVerbatim: "采用方案 A",
+        decidedAt: nowIso,
+      },
     });
     await renderEl(
       h(MorningBriefingView, {
         nodeId: "n1",
         report: {
-          date: "2026-12-07",
+          date: today,
           relPath: null,
           summaryLines: ["摘要"],
           changes: [
@@ -398,16 +413,19 @@ describe("v0.2.7 Wave 1 UI pages regressions & contracts", () => {
         reload: vi.fn(),
       }),
     );
-    await clickBtn("直接拍板");
-    const decisionInput = document.querySelector<HTMLInputElement>('input[aria-label="你的决定"]')!;
+    expect(document.querySelector('[data-testid="morning-memory-changes-pill"]')?.textContent).toContain("记忆变动 (1)");
+    await clickBtn("批一句");
+    const decisionInput = document.querySelector<HTMLTextAreaElement>('[data-testid="morning-predict-textarea"]')!;
     await setInputValue(decisionInput, "采用方案 A");
     await act(async () => {
-      decisionInput.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      document.querySelector<HTMLButtonElement>('[data-testid="morning-predict-submit-btn"]')!.click();
     });
     await act(async () => {
       await Promise.resolve();
     });
-    expect(document.querySelector('[data-testid="morning-briefing-receipt"]')?.textContent).toContain("历史与撤销");
+    const resolvedBar = document.querySelector('[data-testid="morning-stage-item-resolved"][data-decision-id="d1"]');
+    expect(resolvedBar?.textContent).toContain("采用方案 A");
+    expect(resolvedBar?.querySelector('[data-testid="morning-item-revoke-btn"]')?.textContent).toContain("撤回");
     expect(document.body.textContent).not.toContain("安全中心 → 操作记录");
 
     // 2d. Knowledge Library direct edit for 笔记.md, protected read-only for 体检.md

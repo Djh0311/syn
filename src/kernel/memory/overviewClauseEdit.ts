@@ -1,5 +1,8 @@
 import type { ResolvedDecisionMeta } from "./decisionCoordinator";
-import { canonicalDecisionText, cleanDecisionClause, splitAwaiting, splitCompoundOverviewClauses, stripSubQuestionClause } from "./decisionHelpers";
+import {
+  PARTIAL_SCOPE_QUALIFIER_RE, canonicalDecisionText, cleanDecisionClause,
+  splitAwaiting, splitCompoundOverviewClauses, stripSubQuestionClause,
+} from "./decisionHelpers";
 import { hashContent } from "./markdownStorePaths";
 import { extractExplicitDecisionTag, type OverviewRowLike } from "./overviewDecisions";
 
@@ -103,13 +106,17 @@ export function buildOverviewClauseEdit(
   const hadPeriod = raw.trim().endsWith("。") || parts.at(-1)?.trim().endsWith("。") === true;
   const { explicitId, strippedText } = extractExplicitDecisionTag(raw);
   const text = cleanDecisionClause(strippedText);
+  const hasPartialQualifier = Boolean(meta.decisionText && PARTIAL_SCOPE_QUALIFIER_RE.test(meta.decisionText));
   let remaining = "";
   if (meta.remainingOverviewClause !== undefined) {
     const rem = cleanDecisionClause(meta.remainingOverviewClause);
     remaining = rem === "无" ? "" : rem;
     if (!remaining) {
       const { partial, hasUncoveredSiblings } = scope(meta);
-      if (partial && hasUncoveredSiblings) return null;
+      const { clauses } = splitOverviewSlot(text);
+      if (hasPartialQualifier || (partial && hasUncoveredSiblings) || (clauses.length > 1 && meta.overviewScopeMode !== "all")) return null;
+    } else if (explicitId && !/\[decisionId:[^\]]+\]/.test(remaining)) {
+      remaining += ` [decisionId:${explicitId}]`;
     }
   } else {
     if (meta.overviewScopeMode === "unknown" || !text) return null;
@@ -125,6 +132,7 @@ export function buildOverviewClauseEdit(
       const removed = matchingClauses(clauses, wanted);
       if (!removed.size) return null;
       if (removed.size === clauses.length) {
+        if (hasPartialQualifier) return null;
         const otherSlotsRemain = parts.some(
           (p, i) => i !== slot && Boolean(cleanDecisionClause(extractExplicitDecisionTag(p).strippedText)),
         );
@@ -145,6 +153,8 @@ export function buildOverviewClauseEdit(
         if (!remaining || remaining === text) return null;
         if (explicitId) remaining += ` [decisionId:${explicitId}]`;
       }
+    } else if (hasPartialQualifier) {
+      return null;
     } else if (compound && !childSlot && meta.overviewScopeMode !== "all" && !allCovered) {
       return null;
     } else if (explicitId && !explicitMatch && !childSlot && explicitId !== meta.overviewDecisionId) {

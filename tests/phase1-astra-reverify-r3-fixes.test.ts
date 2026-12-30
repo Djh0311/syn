@@ -34,7 +34,7 @@ function makeTmpKb(prefix: string) {
   return { root, kbDir, store, ledger };
 }
 
-function makeMemoryReq(data: Record<string, unknown>) {
+function makeMemoryReq(data: Record<string, unknown>, opts?: { consumedGavel?: boolean }) {
   return {
     section: "overview",
     id: "morning-report",
@@ -46,6 +46,7 @@ function makeMemoryReq(data: Record<string, unknown>) {
     data,
     headers: {},
     auth: { caller: "desktop", tokenId: "tok" },
+    consumedGavel: opts?.consumedGavel ?? false,
     setUndo: () => {},
     versions: () => {},
     recoverModule: async () => { throw new Error("unused"); },
@@ -996,18 +997,26 @@ describe("Phase 1 · Astra Round-3 Final Re-Verification Fixes (All 5 Remaining 
     expect(okOpt1.decisionReceipt?.status).toBe("authorized_once");
     expect(resolved1).toEqual([["APP-P", { optionId: "1" }]]);
 
+    // [旧预期 → 新预期 → 依据：v0.3.25 P0-01 服务端真实 428 落槌票据门禁]
+    // 旧预期：客户端仅传 highRiskConfirmed:true 直接放行高危付费授权
+    // 新预期：无服务端已验证落槌（consumedGavel）时即使传 highRiskConfirmed:true 仍抛 428，经落槌（consumedGavel:true）后放行 authorized_once
+    const highSamplePayload = {
+      source: "companion",
+      reportDate: day,
+      decisionId: "dec-auth-high-sample",
+      optionId: "opt-pay-sample",
+      kind: "authorize_once",
+      requiresHighRiskConfirm: true,
+      highRiskConfirmed: true,
+      decision: "仅允许本次调用付费接口生成样片",
+    };
+    await expect(
+      handleMemoryModule(ctx1 as never, makeMemoryReq(highSamplePayload)),
+    ).rejects.toMatchObject({ status: 428, code: "HIGH_RISK_CONFIRM_REQUIRED" });
+
     const okSample = await handleMemoryModule(
       ctx1 as never,
-      makeMemoryReq({
-        source: "companion",
-        reportDate: day,
-        decisionId: "dec-auth-high-sample",
-        optionId: "opt-pay-sample",
-        kind: "authorize_once",
-        requiresHighRiskConfirm: true,
-        highRiskConfirmed: true,
-        decision: "仅允许本次调用付费接口生成样片",
-      }),
+      makeMemoryReq(highSamplePayload, { consumedGavel: true }),
     );
     expect(okSample.decisionReceipt?.status).toBe("authorized_once");
 

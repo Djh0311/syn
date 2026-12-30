@@ -11,6 +11,7 @@ import { TodoInboxView, UnifiedInboxPane } from "../src/renderer/features/todo/U
 import { MemoryPanel, MemoryView } from "../src/renderer/features/memory/MemoryView";
 import { DocumentReader } from "../src/renderer/features/memory/MemoryDocumentReader";
 import { MorningBriefingView } from "../src/renderer/features/memory/morning/MorningBriefingView";
+import { useMorningSessionStore } from "../src/renderer/store/morningSessionStore";
 import { ensureTestStorage } from "./testStorage";
 
 vi.mock("../src/shared/remoteClient", async (load) => ({
@@ -502,15 +503,18 @@ describe("v0.3.7 S3 W3-C — Station 3 (todo) & Station 4 (memory)", () => {
     });
     expect(host.querySelectorAll('[data-testid="kb-sync-alert"]').length).toBe(0);
 
-    // Morning tab: ONLY 今日总览 | 项目 | 情报, NO MorningDock, NO ledger/decisions sub-views
+    // [旧预期 → 新预期 → 依据：v0.3.25 晨报重构]
+    // 旧预期：Morning tab 展示「今日总览 | 项目 (1) | 情报」三切页与左右分栏 morning-overview-left/right
+    // 新预期：一页纸早报（无 MorningDock、无旧三切页条），1 行报头在变动 >0 时显「记忆变动 (1)」胶囊，0 待批项展示安静日卡片
     expect(host.querySelector('[data-testid="morning-dock"]')).toBeNull();
-    expect(host.querySelector('[data-testid="morning-view-overview"]')).toBeTruthy();
-    expect(host.querySelector('[data-testid="morning-overview-left"]')?.className).toContain("overflow-y-auto");
-    expect(host.querySelector('[data-testid="morning-overview-right"]')).toBeTruthy();
+    expect(host.querySelector('[data-testid="morning-briefing-view"]')).toBeTruthy();
+    expect(host.querySelector('[data-testid="morning-masthead"]')).toBeTruthy();
+    expect(host.querySelector('[data-testid="morning-memory-changes-pill"]')?.textContent).toContain("记忆变动 (1)");
+    expect(host.querySelector('[data-testid="morning-quiet-day-card"]')).toBeTruthy();
     const morningTabs = Array.from(host.querySelectorAll('[data-testid="morning-briefing-view"] header button[aria-pressed]')).map(
       (b) => b.textContent?.trim(),
     );
-    expect(morningTabs).toEqual(["今日总览", "项目 (1)", "情报"]);
+    expect(morningTabs).toEqual([]);
 
     // Switch to 长期记忆 tab -> no static migration card, only 2-way filter (核心结论 | 全部含同步)
     const memTabBtn = Array.from(host.querySelectorAll('[data-testid="page-sub-bar"] button')).find(
@@ -630,7 +634,7 @@ describe("v0.3.7 S3 W3-C — Station 3 (todo) & Station 4 (memory)", () => {
     expect(onSaved).toHaveBeenCalledTimes(1);
   });
 
-  it("6. MorningBriefingView persists sub-view state and only exposes 3 views", async () => {
+  it("6. MorningBriefingView removes legacy sub-view tabs and persists scroll state", async () => {
     const report: MorningReport = {
       date: "2026-12-11",
       relPath: "总览.md",
@@ -640,16 +644,20 @@ describe("v0.3.7 S3 W3-C — Station 3 (todo) & Station 4 (memory)", () => {
       pendingProposals: [],
     };
     await renderEl(h(MorningBriefingView, { nodeId: "n-frontend", report, reload: vi.fn() }));
-    const intelBtn = Array.from(host.querySelectorAll("header button[aria-pressed]")).find(
-      (b) => b.textContent?.trim() === "情报",
-    ) as HTMLButtonElement;
-    await act(async () => {
-      intelBtn.click();
-    });
-    expect(host.querySelector('[data-testid="morning-view-intel"]')).toBeTruthy();
-    expect(localStorage.getItem("syn-ui:morning-view")).toBe("intel");
+    // [旧预期 → 新预期 → 依据：v0.3.25 晨报重构]
+    // 旧预期：暴露 3 个子视图切页并持久化 syn-ui:morning-view="intel"
+    // 新预期：旧版子视图切页条（overview/intel/ledger/decisions）全部物理移除，通过 morningSessionStore 持久化滚动位置
+    expect(host.querySelectorAll("header button[aria-pressed]").length).toBe(0);
+    expect(host.querySelector('[data-testid="morning-view-intel"]')).toBeNull();
     expect(host.querySelector('[data-testid="morning-view-ledger"]')).toBeNull();
     expect(host.querySelector('[data-testid="morning-view-decisions"]')).toBeNull();
+    expect(host.querySelector('[data-testid="morning-memory-changes-pill"]')).toBeNull();
+    const scroller = host.querySelector<HTMLDivElement>('[data-testid="morning-briefing-view"] > div.overflow-y-auto')!;
+    await act(async () => {
+      scroller.scrollTop = 210;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    expect(useMorningSessionStore.getState().sessionsByReportKey["n-frontend:2026-12-11"]?.scrollTop).toBe(210);
   });
 
   it("7. MemoryPanel persists collapsed and filter state via useUiPersistedState", async () => {

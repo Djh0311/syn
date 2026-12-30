@@ -128,6 +128,10 @@ it("the todo inbox shows a calm empty state when there are no exceptions", () =>
 it("the morning report hides toggles that would open nothing", () => {
   const report: MorningReport = {date:"2026-11-25",relPath:null,summaryLines:[],changes:[],pendingDecisions:[]};
   render(h(MorningBriefingView,{nodeId:"n",report,reload:vi.fn()}));
-  expect(document.querySelector('[data-testid="morning-briefing-toggle-details"]')).toBeNull();
-  expect(document.body.textContent).toContain("今天没有卡住等你拍板的事");
+  // [旧预期 → 新预期 → 依据：v0.3.25 晨报重构]
+  // 旧预期：隐藏 morning-briefing-toggle-details 并显示「今天没有卡住等你拍板的事」
+  // 新预期：0 变动与 0 缺口时隐藏报头胶囊（morning-memory-changes-pill / morning-missing-sources-pill），安静日卡片显示「今早一切平稳，无需你亲自拍板」
+  expect(document.querySelector('[data-testid="morning-memory-changes-pill"]')).toBeNull();
+  expect(document.querySelector('[data-testid="morning-missing-sources-pill"]')).toBeNull();
+  expect(document.querySelector('[data-testid="morning-quiet-day-card"]')?.textContent).toContain("今早一切平稳，无需你亲自拍板");
 });

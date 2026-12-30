@@ -7,6 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, describe, expect, it, onTestFinished } from "vitest";
 import { hashContent } from "../src/kernel/memory/markdownStore";
 import { MorningBriefingView } from "../src/renderer/features/memory/morning/MorningBriefingView";
+import { localTodayDate } from "../src/renderer/features/memory/morning/morningAdapter";
 import { TodoInboxView } from "../src/renderer/features/todo/UnifiedInboxPane";
 import { useMorningSessionStore } from "../src/renderer/store/morningSessionStore";
 import { resetSharedInboxCacheForTest } from "../src/renderer/store/useSiteAttentionCount";
@@ -83,7 +84,7 @@ describe("phase1 batch 3 & 4 full-stack zero-mock seam test (React UI <-> HTTP K
     await f.done(historicalThread.threadId);
     const historicalItemsBefore = (await f.client.getThreadDetail(historicalThread.threadId)).items.length;
 
-    const reportDate = "2026-12-14";
+    const reportDate = localTodayDate();
     const overviewMd = [
       "# 总览",
       "",
@@ -233,10 +234,15 @@ describe("phase1 batch 3 & 4 full-stack zero-mock seam test (React UI <-> HTTP K
     };
     await renderMorning();
 
-    // 1) Click concrete option pill #1 ("先核心规则内测") -> updates KB, closes ONLY sub-question, DOES NOT wake idle historicalThread!
-    const pills = Array.from(hostEl.querySelectorAll<HTMLButtonElement>('[data-testid="morning-companion-option-pill"]'));
+    // [旧预期 → 新预期 → 依据：v0.3.25 晨报重构]
+    // 旧预期：点击旧版选项胶囊 morning-companion-option-pill 直接走 decideMorningItem
+    // 新预期：点击「批一句」展开行内预测输入框并确认发送，经真实 /api/overview/morning-report/instruct 更新 KB、仅关闭已答子项且绝不唤醒历史对话
+    const orderCard = hostEl.querySelector<HTMLElement>('[data-decision-id="dec-seam-order"]')!;
     await act(async () => {
-      pills.find((p) => p.textContent?.includes("先核心规则内测"))!.click();
+      orderCard.querySelector<HTMLButtonElement>('[data-testid="morning-annotate-btn"]')!.click();
+    });
+    await act(async () => {
+      orderCard.querySelector<HTMLButtonElement>('[data-testid="morning-predict-submit-btn"]')!.click();
     });
     await expect.poll(() => reloadCount, { timeout: 4000 }).toBeGreaterThanOrEqual(1);
 
@@ -257,13 +263,14 @@ describe("phase1 batch 3 & 4 full-stack zero-mock seam test (React UI <-> HTTP K
     });
     await renderMorning();
 
-    // 2) Click one-time authorization pill ("仅允许本次写入 note.md") -> resolves real ACP subprocess approval & resumes turn to idle!
+    // 2) Submit one-time authorization instruction ("仅允许本次写入预览说明文件 note.md") -> resolves real ACP subprocess approval once & resumes turn to idle!
     const prevReload = reloadCount;
-    const pillsAfter = Array.from(
-      hostEl.querySelectorAll<HTMLButtonElement>('[data-testid="morning-companion-option-pill"]'),
-    );
+    const authCard = hostEl.querySelector<HTMLElement>('[data-decision-id="dec-seam-auth-once"]')!;
     await act(async () => {
-      pillsAfter.find((p) => p.textContent?.includes("仅允许本次写入 note.md"))!.click();
+      authCard.querySelector<HTMLButtonElement>('[data-testid="morning-annotate-btn"]')!.click();
+    });
+    await act(async () => {
+      authCard.querySelector<HTMLButtonElement>('[data-testid="morning-predict-submit-btn"]')!.click();
     });
     await expect.poll(() => reloadCount, { timeout: 4000 }).toBeGreaterThan(prevReload);
 

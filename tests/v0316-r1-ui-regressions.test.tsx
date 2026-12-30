@@ -3,7 +3,8 @@ import { act, createElement as h } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ImageLightbox, type GalleryImage } from "../src/renderer/widgets/ImageLightbox";
-import { MorningDecisionCard } from "../src/renderer/features/memory/morning/MorningDecisionCard";
+import { MorningStageItem } from "../src/renderer/features/memory/morning/MorningStageItem";
+import type { MorningStageEntry } from "../src/renderer/features/memory/morning/morningAdapter";
 import * as wb from "../src/renderer/store/workbenchStore";
 import { KernelSnapshot } from "../src/shared/protocol";
 import { ActiveThreadView } from "../src/renderer/features/chat/ActiveThreadView";
@@ -35,111 +36,165 @@ describe("v0.3.16 R1 Regressions · UI Seams (happy-dom)", () => {
     wb.useWorkbench.setState(originalState, true);
   });
 
-  it("R1-B02: pressing Enter in MorningDecisionCard artifact feedback input NEVER triggers accept_artifact; explicit accept button does", async () => {
-    const decideSpy = vi.spyOn(wb, "decideMorningItem").mockResolvedValue({
-      ok: true,
+  it("R1-B02: MorningStageItem keeps annotator collapsed by default, guards IME Enter, and sends rejection text via instructMorningItem without auto-accepting artifact", async () => {
+    // [旧预期：MorningDecisionCard 成品验收自由输入框回车不触发 accept_artifact，点显式「验收通过」按钮才发 accept_artifact + confirmed → 新预期：v0.3.25 升级为 MorningStageItem + MorningPredictAnnotator 自然语言批注走 instructMorningItem；保留未点批一句不露输入框防误触、中文 IME 组字态按 Enter 绝不误提交、以及否定返工原话走 instructMorningItem 不误发 accept_artifact 的防误触不变量 → 依据：v0.3.25 晨报重构]
+    const decideSpy = vi.spyOn(wb, "decideMorningItem");
+    const instructSpy = vi.spyOn(wb, "instructMorningItem").mockResolvedValue({
       decisionId: "art-r1-b02",
       changeId: "chg-1",
+      auditId: "aud-1",
       alreadyDecided: false,
       writtenTo: "晨报/decisions.companion.json",
+      routedAction: "rework",
+      routedSummary: "已退回返工",
+      ownerVerbatim: "先别验收，图片需要重做",
     } as never);
 
-    let draft = "先别验收，图片需要重做";
+    const entry: MorningStageEntry = {
+      num: 1,
+      decisionId: "art-r1-b02",
+      tier: "p1",
+      source: "companion",
+      projectName: "Demo",
+      projectCardPath: null,
+      tagText: "Demo · 成品亲审",
+      title: "封面图验收",
+      body: "请核对封面图",
+      advice: "建议检查尺寸后批示",
+      predictedInstruction: "先别验收，图片需要重做",
+      extraLink: { label: "查看成品原件", path: "out/cover.png" },
+      evidence: [],
+      decision: {
+        decisionId: "art-r1-b02",
+        category: "accept_artifact",
+        title: "封面图验收",
+        summary: "请核对封面图",
+        locator: {
+          projectName: "Demo",
+          nodeId: "local-18940",
+          artifactRelPath: "out/cover.png",
+          artifactVersion: "v1",
+        },
+        options: [],
+      },
+    };
+
+    let open = false;
     const renderCard = () =>
-      h(MorningDecisionCard, {
+      h(MorningStageItem, {
         reportNodeId: "local-18940",
         reportDate: "2026-12-24",
-        decision: {
-          decisionId: "art-r1-b02",
-          category: "accept_artifact",
-          title: "封面图验收",
-          summary: "请核对封面图",
-          locator: {
-            projectName: "Demo",
-            nodeId: "local-18940",
-            artifactRelPath: "out/cover.png",
-            artifactVersion: "v1",
-          },
-          options: [],
+        entry,
+        isAnnotating: open,
+        onToggleAnnotator: () => {
+          open = !open;
+          root.render(renderCard());
         },
-        stripBriefMarkdown: (raw: string) => raw,
-        draftValue: draft,
-        onDraftChange: (v: string) => {
-          draft = v;
+        onCloseAnnotator: () => {
+          open = false;
         },
+        onSettled: vi.fn(),
       });
 
     await act(async () => {
       root.render(renderCard());
     });
 
-    const form = container.querySelector("form");
-    expect(form).toBeTruthy();
-    const input = container.querySelector('[data-testid="morning-decision-custom-input"]') as HTMLInputElement;
-    expect(input).toBeTruthy();
-    expect(input.value).toBe("先别验收，图片需要重做");
-
-    // Simulate Enter form submission with feedback text.
+    // 默认折叠，不暴露输入框防误触
+    expect(container.querySelector('[data-testid="morning-predict-annotator"]')).toBeNull();
     await act(async () => {
-      form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      container.querySelector<HTMLButtonElement>('[data-testid="morning-annotate-btn"]')!.click();
     });
-    const acceptCallsAfterEnter = decideSpy.mock.calls.filter(
-      ([, payload]) => (payload as { kind?: string })?.kind === "accept_artifact",
+
+    const textarea = container.querySelector<HTMLTextAreaElement>('[data-testid="morning-predict-textarea"]')!;
+    expect(textarea).toBeTruthy();
+    expect(textarea.value).toBe("先别验收，图片需要重做");
+
+    // IME 组字态按 Enter 绝不误提交
+    await act(async () => {
+      textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      textarea.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    });
+    expect(instructSpy).not.toHaveBeenCalled();
+    expect(decideSpy).not.toHaveBeenCalled();
+
+    // 正常提交否定原话走 instructMorningItem，绝不误触发 decideMorningItem(accept_artifact)
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    expect(decideSpy).not.toHaveBeenCalled();
+    expect(instructSpy).toHaveBeenCalledWith(
+      "local-18940",
+      expect.objectContaining({
+        decisionId: "art-r1-b02",
+        mode: "instruct",
+        instructionText: "先别验收，图片需要重做",
+      }),
     );
-    expect(acceptCallsAfterEnter).toHaveLength(0);
-
-    // Clicking the explicit 「验收通过」 button MUST send kind: "accept_artifact".
-    const acceptBtn = container.querySelector('[data-testid="morning-artifact-accept-btn"]') as HTMLButtonElement;
-    expect(acceptBtn).toBeTruthy();
-    await act(async () => {
-      acceptBtn.click();
-    });
-    // [旧预期：只检查 accept_artifact → 新预期：必须同时显式 confirmed → 依据：R2-B02 自由文本不代表验收]
-    expect(decideSpy).toHaveBeenLastCalledWith("local-18940", expect.objectContaining({
-      kind: "accept_artifact", resolution: "confirmed",
-    }));
   });
 
-  it.each(["备注按钮", "回车", "验收通过", "按说明通过"])("R2-B02: %s 提交明确的 resolution", async (action) => {
-    const auth = action === "备注按钮" || action === "回车";
-    const decide = vi.spyOn(wb, "decideMorningItem").mockResolvedValue({ changeId: "change" } as never);
-    let draft = "";
-    const render = () => root.render(h(MorningDecisionCard, {
-      reportNodeId: "node", reportDate: "2026-12-24", draftValue: draft,
-      onDraftChange: value => { draft = value; render(); }, stripBriefMarkdown: text => text,
+  it.each(["回车提交", "点击发送", "先放放暂缓"])("R2-B02: %s 通过 instructMorningItem 忠实传递原话与明确模式", async (action) => {
+    // [旧预期：MorningDecisionCard 备注按钮/回车发 authorize_once deferred、验收通过/按说明通过发 accept_artifact confirmed → 新预期：v0.3.25 MorningStageItem 统一经由 instructMorningItem 提交（普通批示保留完整原话供后端确定性路由，先放放显式传 mode:"defer"） → 依据：v0.3.25 晨报重构]
+    const instruct = vi.spyOn(wb, "instructMorningItem").mockResolvedValue({
+      decisionId: "decision-" + action,
+      changeId: "change",
+      routedAction: action === "先放放暂缓" ? "defer" : "proceed",
+      routedSummary: "已记录",
+    } as never);
+    const entry: MorningStageEntry = {
+      num: 1,
+      decisionId: "decision-" + action,
+      tier: "p1",
+      source: "companion",
+      projectName: "Demo",
+      projectCardPath: null,
+      tagText: "Demo · 成品亲审",
+      title: "请确认",
+      body: "测试",
+      advice: "建议核对后确认",
+      predictedInstruction: "尺寸已核对，按建议推进",
+      extraLink: null,
+      evidence: [],
       decision: {
-        decisionId: "decision-" + action, title: "请确认", summary: "测试",
-        category: auth ? "authorize_once" : "accept_artifact",
-        locator: { projectName: "Demo", nodeId: "node", ...(auth
-          ? { threadId: "T1", approvalId: "A1" } : { artifactRelPath: "out/a.png", artifactVersion: "v1" }) },
-        options: action === "按说明通过"
-          ? [{ optionId: "return", label: "返工", decisionText: "返工", kind: "reject_artifact", resolution: "rejected" }]
-          : [],
+        decisionId: "decision-" + action,
+        title: "请确认",
+        summary: "测试",
+        category: "accept_artifact",
+        locator: { projectName: "Demo", nodeId: "node", artifactRelPath: "out/a.png", artifactVersion: "v1" },
+        options: [],
       },
-    }));
-    await act(async () => render());
-    const input = container.querySelector<HTMLInputElement>('[data-testid="morning-decision-custom-input"]')!;
-    if (action !== "验收通过") {
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, auth ? "拒绝" : "尺寸已核对");
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-      expect(draft).toBe(auth ? "拒绝" : "尺寸已核对");
-    }
+    };
     await act(async () => {
-      if (action === "回车") {
-        input.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      root.render(
+        h(MorningStageItem, {
+          reportNodeId: "node",
+          reportDate: "2026-12-24",
+          entry,
+          isAnnotating: true,
+          onToggleAnnotator: vi.fn(),
+          onCloseAnnotator: vi.fn(),
+          onSettled: vi.fn(),
+        }),
+      );
+    });
+    const textarea = container.querySelector<HTMLTextAreaElement>('[data-testid="morning-predict-textarea"]')!;
+    expect(textarea).toBeTruthy();
+    await act(async () => {
+      if (action === "回车提交") {
+        textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      } else if (action === "点击发送") {
+        container.querySelector<HTMLButtonElement>('[data-testid="morning-predict-submit-btn"]')!.click();
       } else {
-        const button = container.querySelector<HTMLButtonElement>(auth
-          ? '[data-testid="morning-decision-custom-submit"]' : '[data-testid="morning-artifact-accept-btn"]')!;
-        expect(button.textContent).toContain(auth ? "存为备注（待确认）" : action);
-        button.click();
+        container.querySelector<HTMLButtonElement>('[data-testid="morning-predict-defer-btn"]')!.click();
       }
     });
-    expect(decide).toHaveBeenCalledTimes(1);
-    expect(decide.mock.calls[0][1]).toMatchObject(auth
-      ? { kind: "authorize_once", decision: "拒绝", userVerbatim: "拒绝", resolution: "deferred" }
-      : { kind: "accept_artifact", resolution: "confirmed" });
+    expect(instruct).toHaveBeenCalledTimes(1);
+    expect(instruct.mock.calls[0][1]).toMatchObject(
+      action === "先放放暂缓"
+        ? { decisionId: "decision-" + action, mode: "defer" }
+        : { decisionId: "decision-" + action, mode: "instruct", instructionText: "尺寸已核对，按建议推进" },
+    );
   });
 
   it.each(["草稿首轮", "活跃插话", "历史并发", "历史空闲"])("R2-B04: 常驻助手 %s", async (entry) => {

@@ -35,7 +35,8 @@ import { ScheduleClaimStore } from "../src/kernel/scheduleClaims";
 import { Scheduler } from "../src/kernel/scheduler";
 import { TranscriptStore } from "../src/kernel/transcriptStore";
 import { BotSidebarPane } from "../src/renderer/features/bots/BotSidebarPane";
-import { MorningDecisionCard } from "../src/renderer/features/memory/morning/MorningDecisionCard";
+import { MorningStageItem } from "../src/renderer/features/memory/morning/MorningStageItem";
+import type { MorningStageEntry } from "../src/renderer/features/memory/morning/morningAdapter";
 import { apiModelRows } from "../src/renderer/features/usage/managedModels";
 import * as wb from "../src/renderer/store/workbenchStore";
 import { API_KEY_PAID_CONSENT_REQUIRED, PURE_LABOR_ERROR_CODES, type ApiKeyProviderPublic } from "../src/shared/contracts/apiKeyProviders";
@@ -422,31 +423,47 @@ describe("Batch 1 Realignment Core Regressions", () => {
     expect((botHost.querySelector('[data-bot-row="b-off"]')?.textContent ?? "").match(/已停用/g)?.length).toBe(1);
     for (const [id, text] of [["b-idle", "随时待命"], ["b-run", "正在处理中"], ["b-err", "上次执行失败"]]) expect(botHost.querySelector(`[data-bot-row="${id}"]`)?.textContent).toContain(text);
 
-    const dirDec: P.MorningCompanionDecision = { decisionId: "dec-card", category: "direction", title: "发布", summary: "确认", options: [{ optionId: "o1", label: "确认推进", decisionText: "确认推进", kind: "decide" }], locator: { projectName: "星海", nodeId: "local", threadId: "t-old" } };
-    const artDec: P.MorningCompanionDecision = { ...dirDec, category: "accept_artifact", options: [{ optionId: "o1", label: "通过", decisionText: "通过", kind: "accept_artifact", resolution: "confirmed" }, { optionId: "o2", label: "退回修改", decisionText: "退回修改", kind: "reject_artifact", resolution: "rejected" }] };
-    const rcDispatched: P.MorningDecisionReceipt = { decisionId: "dec-card", decisionRev: 1, intent: "continue", status: "decided", decisionText: "确认推进", projectName: "星海", sourceNodeId: "local", sourceThreadId: "t-old", decidedAt: NOW, followUp: { intent: "continue", phase: "dispatched", target: { mode: "assistant_handoff", nodeId: "local", projectId: "p1", botId: "b1", threadId: "t1" }, questions: [], dispatchId: "morning-dispatch:dec-card:rev1" } };
-    const decideSpy = vi.spyOn(wb, "decideMorningItem").mockResolvedValue({ decisionId: "dec-card", changeId: "c1", decisionReceipt: rcDispatched, followUp: rcDispatched.followUp, kbSync: { status: "failed", at: NOW, commitSha: null, paths: [], detail: "err", usedTailscale: false } } as never);
+    // [旧预期：MorningDecisionCard 暴露独立「仅记档/继续做/退回修改」与预设选项胶囊，kbSync 失败显示 sync-notice，accept_artifact 退回点「确认退回返工」 → 新预期：v0.3.25 物理删除 MorningDecisionCard 升级为 MorningStageItem + 行内自然语言预测批注 MorningPredictAnnotator，调用 wb.instructMorningItem；保留无旧意图条、kbSync 失败清晰提示、1 行收口回执与修改（amend）返工闭环 → 依据：v0.3.25 晨报重构]
+    const dirDec: P.MorningCompanionDecision = { decisionId: "dec-card", category: "direction", title: "发布", summary: "确认", advice: "建议按当前方案推进", predictedInstruction: "确认推进", options: [{ optionId: "o1", label: "确认推进", decisionText: "确认推进", kind: "decide" }], locator: { projectName: "星海", nodeId: "local", threadId: "t-old" } };
+    const toStageEntry = (d: P.MorningCompanionDecision): MorningStageEntry => ({
+      num: 1, decisionId: d.decisionId, tier: "p1", source: "companion", projectName: d.locator.projectName,
+      projectCardPath: d.locator.projectCardPath ?? null, tagText: `${d.locator.projectName} · 方向确认`,
+      title: d.title, body: d.summary, advice: d.advice ?? "", predictedInstruction: d.predictedInstruction ?? "确认推进",
+      extraLink: null, evidence: [], decision: d,
+    });
+    const rcDispatched: P.MorningDecisionReceipt = { decisionId: "dec-card", decisionRev: 1, intent: "continue", status: "decided", decisionText: "确认推进", ownerVerbatim: "确认推进", routedAction: "proceed", routedSummary: "已交给 星海 项目助手继续推进", projectName: "星海", sourceNodeId: "local", sourceThreadId: "t-old", decidedAt: NOW, followUp: { intent: "continue", phase: "dispatched", target: { mode: "assistant_handoff", nodeId: "local", projectId: "p1", botId: "b1", threadId: "t1" }, questions: [], dispatchId: "morning-dispatch:dec-card:rev1" } };
+    const instructSpy = vi.spyOn(wb, "instructMorningItem")
+      .mockResolvedValueOnce({ decisionId: "dec-card", changeId: "c-fail", routedAction: "proceed", routedSummary: "失败", kbSync: { status: "failed", at: NOW, commitSha: null, paths: [], detail: "远端超时", usedTailscale: false } } as never)
+      .mockResolvedValueOnce({ decisionId: "dec-card", changeId: "c1", decisionReceipt: rcDispatched, followUp: rcDispatched.followUp, ownerVerbatim: "确认推进", routedAction: "proceed", routedSummary: "已交给 星海 项目助手继续推进", kbSync: { status: "failed", at: NOW, commitSha: null, paths: [], detail: "err", usedTailscale: false } } as never)
+      .mockResolvedValueOnce({ decisionId: "dec-card", changeId: "c2", decisionReceipt: { ...rcDispatched, ownerVerbatim: "退回重做", routedAction: "rework", routedSummary: "已退回返工" }, ownerVerbatim: "退回重做", routedAction: "rework", routedSummary: "已退回返工" } as never);
     let settled: P.MorningDecisionReceipt | undefined;
-    const renderCard = (d: P.MorningCompanionDecision, rc?: P.MorningDecisionReceipt) => h(MorningDecisionCard, { reportNodeId: "local", reportDate: DAY, decision: d, receipt: rc, stripBriefMarkdown: (s: string) => s, draftValue: "推进", onDraftChange: vi.fn(), onDecisionSettled: (_id, next) => { settled = next; } });
+    let annotating = false;
+    const renderCard = (d: P.MorningCompanionDecision, rc?: P.MorningDecisionReceipt) => h(MorningStageItem, {
+      reportNodeId: "local", reportDate: DAY, entry: toStageEntry(d), receipt: rc, isAnnotating: annotating,
+      onToggleAnnotator: () => { annotating = !annotating; mRoot.render(renderCard(d, rc)); },
+      onCloseAnnotator: () => { annotating = false; },
+      onSettled: (_id: string, next: P.MorningDecisionReceipt) => { settled = next; },
+    });
     const { host: mHost, root: mRoot } = await mountUi(renderCard(dirDec));
     expect(mHost.querySelector('[data-testid="morning-decision-intent-record"]')).toBeNull();
-    expect([...mHost.querySelectorAll("button")].map((b) => b.textContent?.trim())).toEqual(expect.arrayContaining(["仅记档", "继续做", "退回修改"]));
-    await act(async () => (mHost.querySelector('[data-testid="morning-companion-option-pill"]') as HTMLButtonElement).click());
+    expect(mHost.querySelector('[data-testid="morning-companion-option-pill"]')).toBeNull();
+    await act(async () => (mHost.querySelector('[data-testid="morning-annotate-btn"]') as HTMLButtonElement).click());
+    await act(async () => (mHost.querySelector('[data-testid="morning-predict-submit-btn"]') as HTMLButtonElement).click());
+    await flushUi();
+    expect(mHost.textContent).toContain("写入远端知识主本失败：远端超时");
+    await act(async () => (mHost.querySelector('[data-testid="morning-predict-submit-btn"]') as HTMLButtonElement).click());
     await flushUi();
     await act(async () => mRoot.render(renderCard(dirDec, settled)));
-    expect([mHost.querySelector('[data-testid="morning-decision-sync-notice"]')?.textContent, mHost.textContent?.includes("本机没有改动"), (mHost.textContent ?? "").match(/已处理/g)?.length])
-      .toEqual(["已交给 星海 项目助手，记录同步失败（未写入远端主本）", false, 1]);
-    await act(async () => mRoot.render(renderCard(artDec, { ...rcDispatched, status: "artifact_accepted", resolution: "confirmed" })));
-    await act(async () => (mHost.querySelector('[data-testid="morning-decision-amend-btn"]') as HTMLButtonElement).click());
-    await act(async () => ([...mHost.querySelectorAll('[data-testid="morning-companion-option-pill"]')].find((b) => b.textContent?.includes("退回修改")) as HTMLButtonElement).click());
-    expect(decideSpy).toHaveBeenCalledTimes(1);
-    const confirm = mHost.querySelector<HTMLButtonElement>('[data-testid="morning-rework-feedback-confirm"]')!;
-    expect(confirm.textContent).toContain("确认退回返工");
-    await act(async () => confirm.click());
+    expect(mHost.querySelector('[data-testid="morning-stage-item-resolved"]')?.textContent).toContain("已交给 星海 项目助手继续推进");
+    await act(async () => (mHost.querySelector('[data-testid="morning-item-amend-btn"]') as HTMLButtonElement).click());
+    const amendArea = mHost.querySelector<HTMLTextAreaElement>('[data-testid="morning-predict-textarea"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(amendArea, "退回重做");
+      amendArea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => (mHost.querySelector('[data-testid="morning-predict-submit-btn"]') as HTMLButtonElement).click());
     await flushUi();
-    expect(decideSpy).toHaveBeenCalledTimes(2);
-    expect(decideSpy).toHaveBeenLastCalledWith("local", expect.objectContaining({ decisionId: "dec-card", kind: "amend", intent: "rework", resolution: "rejected" }));
-    await act(async () => mRoot.render(renderCard(dirDec, { ...rcDispatched, sourceThreadId: undefined, followUp: { intent: "continue", phase: "blocked", questions: [], blockedReason: "远端阻塞" } })));
-    expect(mHost.querySelector('[data-testid="morning-decision-delivery-retry-btn"]')?.textContent).toContain("重试投递");
+    expect(instructSpy).toHaveBeenCalledTimes(3);
+    expect(instructSpy).toHaveBeenLastCalledWith("local", expect.objectContaining({ decisionId: "dec-card", mode: "amend", instructionText: "退回重做" }));
   });
 });

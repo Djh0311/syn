@@ -6,7 +6,7 @@ import { createModuleStorage, withBoundedFileLock, type SyncOnlyResult } from ".
 import {
   CascadeCorrectionInputSchema, EvolutionAppliedArtifactSchema, EvolutionEntrySchema, EvolutionLedgerDocSchema,
   type EvolutionAppliedArtifact,
-  RecordOpportunityInputSchema, RecordReworkInputSchema,
+  RecordOpportunityInputSchema, RecordReworkInputSchema, ReworkOccurrenceSchema,
   type CascadeCorrectionInput, type EvolutionEntry, type RecordOpportunityInput, type RecordReworkInput,
 } from "../../shared/contracts/evolution";
 import { resolveEvolutionHotConfig } from "../../shared/contracts/unifiedConfig";
@@ -19,13 +19,28 @@ const file = "rework-evolution.json";
 const dayMs = 24 * 60 * 60 * 1000;
 const proposalDays = 7;
 
+const ReworkOccurrence2kSchema = ReworkOccurrenceSchema.extend({
+  ownerQuote: z.string().trim().min(1).max(2000),
+});
+const EvolutionEntry2kSchema = EvolutionEntrySchema.extend({
+  summary: z.string().trim().min(1).max(2000),
+  occurrences: z.array(ReworkOccurrence2kSchema).max(64).default([]),
+});
+const RecordReworkInput2kSchema = RecordReworkInputSchema.extend({
+  summary: z.string().trim().min(1).max(2000),
+  ownerQuote: z.string().trim().min(1).max(2000),
+});
+const EvolutionAppliedArtifact2kSchema = EvolutionAppliedArtifactSchema.extend({
+  summary: z.string().trim().min(1).max(2000),
+});
+
 const ledgerSchema = EvolutionLedgerDocSchema.extend({
   entries: z.array(z.preprocess(raw => {
     if (raw && typeof raw === "object" && "updatedAt" in raw && !("lastVerified" in raw)) {
       return { ...raw, lastVerified: raw.updatedAt };
     }
     return raw;
-  }, EvolutionEntrySchema)).default([]),
+  }, EvolutionEntry2kSchema)).default([]),
 });
 type Ledger = z.infer<typeof ledgerSchema>;
 
@@ -111,24 +126,24 @@ function linkedIssue(doc: Ledger, projectId?: string, decisionIds: readonly stri
 export function recordReworkOccurrence(dir: string, input: RecordReworkInput, deps?: {
   db?: IndexDb; store?: TranscriptReader; callerIsOwner?: boolean; decisionIds?: string[];
 }) {
-  const body = RecordReworkInputSchema.parse(input);
+  const body = RecordReworkInput2kSchema.parse(input);
   if (deps?.callerIsOwner === false) body.sourceKind = "ai_inference";
   if (body.sourceKind === "owner_quote" && deps?.store) {
     const item = verifyDirectQuoteItem(body.threadId, body.itemId, deps.db, deps.store);
     if (item?.type !== "user" || !item.text?.trim()) body.sourceKind = "ai_inference";
     else {
       if (item.createdAt && Number.isFinite(Date.parse(item.createdAt))) body.at = item.createdAt;
-      body.ownerQuote = item.text.trim().slice(0, 1200);
+      body.ownerQuote = item.text.trim().slice(0, 2000);
     }
   } else if (body.sourceKind === "verified_receipt" && deps?.store) {
     const text = verifiedReceiptText(deps.store, body.threadId, body.itemId, deps.db, body.projectId);
     if (!text) body.sourceKind = "ai_inference";
-    else body.ownerQuote = text.slice(0, 1200);
+    else body.ownerQuote = text.slice(0, 2000);
   }
   return appendReworkOccurrence(dir, body, deps?.decisionIds);
 }
 
-function appendReworkOccurrence(dir: string, body: z.output<typeof RecordReworkInputSchema>, ids: string[] = []) {
+function appendReworkOccurrence(dir: string, body: z.output<typeof RecordReworkInput2kSchema>, ids: string[] = []) {
   const effectiveSourceKind = body.sourceKind;
   const inference = effectiveSourceKind === "ai_inference";
   const nowMs = Date.now();
@@ -158,7 +173,7 @@ function appendReworkOccurrence(dir: string, body: z.output<typeof RecordReworkI
     const reopen = entry?.status === "archived" || entry?.status === "expired";
     if (entry?.status === "retired" || (reopen && inference)) throw httpError(409, "条目已关闭，请另建返工事项");
     if (!entry) {
-      entry = EvolutionEntrySchema.parse({
+      entry = EvolutionEntry2kSchema.parse({
         ...body, id: randomUUID(), createdAt: now, updatedAt: now, lastVerified: at,
         title: redactSecrets(body.title), summary: redactSecrets(body.summary),
       });
@@ -423,7 +438,7 @@ function buildAppliedArtifact(entry: EvolutionEntry, appliedAt: string, gavelApp
     `用原返工样例复测并回填证据，连续跟踪 ${entry.requiredCleanOpportunities} 次同类任务。`,
     ...(entry.temporalKind === "temporary_patch" && entry.retireWhen ? [`达到「${entry.retireWhen}」时提请本人复核退役。`] : []),
   ];
-  return EvolutionAppliedArtifactSchema.parse({
+  return EvolutionAppliedArtifact2kSchema.parse({
     schemaVersion: 1, appliedId, issueKey: entry.issueKey, entryId: entry.id, title: entry.title, summary: entry.summary,
     riskLevel: risky ? "high" : "low", highRiskDomain: entry.highRiskDomain, temporalKind: entry.temporalKind,
     projectId, projectName, decisionText: decisionText && redactSecrets(decisionText), gavelApproved,
@@ -579,14 +594,14 @@ function markAppliedArtifactsRevoked(dir: string, issueKey: string, now: string,
   for (const relPath of candidateRelPaths) {
     let artifact: EvolutionAppliedArtifact | undefined;
     try {
-      artifact = storage.readJson(relPath, EvolutionAppliedArtifactSchema);
+      artifact = storage.readJson(relPath, EvolutionAppliedArtifact2kSchema);
     } catch {
       continue;
     }
     if (!artifact || artifact.issueKey !== issueKey) continue;
     const revokedAt = artifact.revokedAt ?? now;
     if (artifact.status !== "revoked" || !artifact.revokedAt) {
-      storage.writeJson(relPath, EvolutionAppliedArtifactSchema.parse({
+      storage.writeJson(relPath, EvolutionAppliedArtifact2kSchema.parse({
         ...artifact,
         status: "revoked",
         revokedAt,
@@ -681,11 +696,11 @@ export function applyMorningDecisionToEvolution<T extends { changeId: string }>(
     try {
       if (params.isRework) {
         const feedback = params.ownerFeedback?.trim();
-        appendReworkOccurrence(dir, RecordReworkInputSchema.parse({
-          issueKey: params.receiptDecisionId, title: params.itemTitle.slice(0, 240), summary: params.decisionText.slice(0, 1200),
+        appendReworkOccurrence(dir, RecordReworkInput2kSchema.parse({
+          issueKey: params.receiptDecisionId, title: params.itemTitle.slice(0, 240), summary: params.decisionText.slice(0, 2000),
           threadId: params.sourceThreadId || "morning-decision",
           itemId: params.sourceItemId || `${params.receiptDecisionId}:${params.artifactVersion || change.changeId}`,
-          ownerQuote: feedback ? feedback.slice(0, 1200) : "（老板点击退回返工，未附具体文字说明）",
+          ownerQuote: feedback ? feedback.slice(0, 2000) : "（老板点击退回返工，未附具体文字说明）",
           at: params.nowIso, projectId: params.projectId,
           projectName: params.projectName, sourceKind: feedback ? "owner_quote" : "verified_receipt",
         }), [params.receiptDecisionId]);

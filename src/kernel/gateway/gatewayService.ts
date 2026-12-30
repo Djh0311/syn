@@ -33,7 +33,7 @@ import {
 } from "../../shared/protocol";
 import type { GatewayBackend, BackendStatus, GatewayControls } from "./backend";
 import { annotateQuotas, compactPlan, quotaTierInfoForAccount } from "../../infra/gateway/ssot";
-import { cachedAccounts, claudeQuota, MIN_VALID_RESET_MS } from "../../infra/gateway/quotas";
+import { cachedAccounts, claudeQuota, inspectClaudeSnapshot, MIN_VALID_RESET_MS } from "../../infra/gateway/quotas";
 import { OwnGatewayBackend, readGatewayStorageId } from "./ownGatewayBackend";
 import { inspectSelectorClosure } from "./selectorDiagnostic";
 import { canonicalAgent, readSelector, removed, setAccountAutoSwitchInSelector, setVendorAutoSwitchInSelector, updateSelector, type Selector } from "../../infra/gateway/selector";
@@ -80,7 +80,8 @@ export async function auxiliaryAlerts(report: string) {
   return alerts;
 }
 const claudeProbes = new Map<string, { until: number; provider: GatewayOptions["claudeStatusProvider"]; value: Promise<ClaudeStatus> }>();
-export async function localClaudeQuota(options: GatewayOptions, passive = false) {
+export type ClaudeAuthHint = "ready" | "logged_out" | "unknown";
+export async function localClaudeQuota(options: GatewayOptions, passive = false, authHint?: ClaudeAuthHint) {
   let stopped = false;
   try {
     stopped = new SettingsManager(options.dataDir).read().claudeOfficialStopped === true;
@@ -92,12 +93,15 @@ export async function localClaudeQuota(options: GatewayOptions, passive = false)
   }
   const file = join(options.dataDir, "gateway/claude-rate-limit.json");
   const record = read<Row | null>(file, {}) ?? {};
-  const cachedReadAtMs = Date.parse(typeof record.readAt === "string" ? record.readAt : "");
-  const isFreshCache = Number.isFinite(cachedReadAtMs) && Date.now() - cachedReadAtMs <= 24 * 60 * 60 * 1000;
+  const snap = inspectClaudeSnapshot(record);
   if (passive) {
-    const hasRecord = Object.keys(record).length > 0;
-    const quota = claudeQuota({ loggedIn: hasRecord }, record);
-    return isFreshCache || !hasRecord ? quota : { ...quota, stale: true };
+    if (authHint === "logged_out") {
+      return claudeQuota({ loggedIn: false, error: "未登录 Claude CLI" }, record);
+    }
+    if (authHint === "ready") {
+      return claudeQuota({ loggedIn: true }, record);
+    }
+    return claudeQuota({ loggedIn: false, authUnknown: true }, snap.hasRecord ? record : {});
   }
   const status = async (): Promise<ClaudeStatus> => {
     if (options.claudeStatusProvider) {
@@ -425,8 +429,11 @@ export class GatewayService {
   getRouting() {
     return this.routing(this.backend.getRouting());
   }
-  async getQuotas(passiveClaude=false) {
-    const [q, claude] = await Promise.all([this.backend.getQuotas(), localClaudeQuota(this.options,passiveClaude)]);
+  async getQuotas(passiveClaude = false, claudeAuthHint?: ClaudeAuthHint) {
+    const [q, claude] = await Promise.all([
+      this.backend.getQuotas(),
+      localClaudeQuota(this.options, passiveClaude, claudeAuthHint),
+    ]);
     return {...q, machine:this.options.machine, sources:[...q.sources.filter(s=>s.id!=="claude"), ...annotateQuotas([claude])]};
 
   }
@@ -444,10 +451,19 @@ export class GatewayService {
     const includeAllPermissions = detail === "full" || options.includePermissions === true;
     const entryIdFilter = options.entryId?.trim().toLowerCase() || undefined;
     const sourceFilter = options.source?.trim().toLowerCase() || undefined;
+    const claudeEntry = entries.find((e) => e.id === "claude");
+    const claudeAuthHint: ClaudeAuthHint | undefined =
+      claudeEntry?.authState === "logged_out"
+        ? "logged_out"
+        : claudeEntry?.installed && claudeEntry?.authState === "ready"
+          ? "ready"
+          : claudeEntry
+            ? "unknown"
+            : undefined;
 
     const [statusRes, quotasRes, routingRes, capsRes] = await Promise.allSettled([
       this.probeStatus(),
-      this.getQuotas(true),
+      this.getQuotas(true, claudeAuthHint),
       this.getRouting(),
       this.accountGateway?.getModelCapabilities(signal) ?? Promise.resolve(null),
     ]);
@@ -489,11 +505,13 @@ export class GatewayService {
 
     let claudeSource = quotas?.sources.find((s) => s.id === "claude");
     if (!claudeSource) {
-      claudeSource = await localClaudeQuota(this.options, true).catch(() => undefined);
+      claudeSource = await localClaudeQuota(this.options, true, claudeAuthHint).catch(() => undefined);
     }
     const claudeMode = getClaudeMode(this.options.dataDir).mode;
     const claudeAccount = claudeSource?.accounts[0];
-    const claudeLoggedIn = Boolean(claudeSource && claudeSource.accounts.length > 0);
+    const claudeStopped = Boolean(claudeSource?.health === "paused" && claudeSource.note?.includes("已停订"));
+    const claudeSnapshotExpired = Boolean(claudeSource?.stale && claudeSource?.health === "unknown");
+    const claudeLoggedIn = !claudeStopped && claudeAuthHint === "ready";
 
     const routingCooldownBySource = new Map<string, Set<string>>();
     for (const [key, engine] of [
@@ -604,18 +622,47 @@ export class GatewayService {
         }
       } else if (e.id === "claude") {
         const claudeReady = e.installed && e.authState === "ready";
-        available = claudeReady
-          ? enabledModels.length > 0 || e.probeSucceeded !== false
-          : e.installed && e.probeSucceeded !== false && e.authState !== "logged_out";
+        const claudeSourceSummary = sources.find((s) => s.source === "claude");
+        const claudeExhausted = Boolean(
+          claudeSource &&
+            !claudeSnapshotExpired &&
+            (claudeSource.health === "exhausted" ||
+              claudeSource.remainingPct === 0 ||
+              (claudeSourceSummary
+                ? claudeSourceSummary.availableAccounts === 0 && claudeSourceSummary.exhaustedAccounts > 0
+                : claudeSource.accounts.some((a) => a.state === "exhausted") &&
+                  !claudeSource.accounts.some((a) => a.available))),
+        );
         if (!e.installed) {
+          available = false;
           limitReason = "CLI 未安装";
         } else if (e.authState === "logged_out") {
+          available = false;
           limitReason = "未登录";
-        } else if (e.probeSucceeded === false) {
-          const errText = e.probeError ? redactSecrets(e.probeError).slice(0, 120) : "目录未完全探测";
-          limitReason = claudeReady ? `已登录可用，目录探测受限（${errText}）` : errText;
-        } else if (e.automationAllowed === false) {
-          limitReason = "禁止自动化调用";
+        } else if (claudeStopped) {
+          available = false;
+          limitReason = claudeSourceSummary?.limitReason ?? claudeSource?.note ?? "Claude 官方订阅已停订";
+        } else if (claudeReady) {
+          if (claudeExhausted) {
+            available = false;
+            limitReason = "账号额度已耗尽";
+          } else {
+            available = enabledModels.length > 0 || e.probeSucceeded !== false;
+            if (e.probeSucceeded === false) {
+              const errText = e.probeError ? redactSecrets(e.probeError).slice(0, 120) : "目录未完全探测";
+              limitReason = `已登录可用，目录探测受限（${errText}）`;
+            } else if (e.automationAllowed === false) {
+              limitReason = "禁止自动化调用";
+            }
+          }
+        } else {
+          available = false;
+          limitReason =
+            e.probeSucceeded === false
+              ? (e.probeError ? redactSecrets(e.probeError).slice(0, 120) : "探测失败")
+              : claudeSnapshotExpired
+                ? "未确认登录或额度快照已过期"
+                : (claudeSourceSummary?.limitReason ?? claudeSource?.note ?? "未确认 Claude 登录状态");
         }
       } else if (e.id === "opencode" || /^opencode[:-]/i.test(e.id)) {
         const hasEnabledFreeModel = e.models.some(
@@ -645,11 +692,13 @@ export class GatewayService {
         }
       }
 
+      const resolvedAuthState =
+        e.id === "claude" ? (e.authState ?? (claudeLoggedIn ? "ready" : "unknown")) : e.authState;
       return {
         id: e.id,
         label: e.label,
         available,
-        ...(e.authState !== undefined ? { authState: e.authState } : {}),
+        ...(resolvedAuthState !== undefined ? { authState: resolvedAuthState } : {}),
         ...(e.automationAllowed !== undefined ? { automationAllowed: e.automationAllowed } : {}),
         ...(e.capabilitySource ? { capabilitySource: e.capabilitySource } : {}),
         ...(limitReason ? { limitReason } : {}),

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { isOwnerPersonalActionAuthorized } from "../agent/userOriginPolicy";
 import { listReworkEvolution, morningEvolutionAction } from "../evolution/reworkEvolution";
@@ -18,12 +19,21 @@ import {
   type GavelCategory,
   type OperationalGavelMatch,
 } from "../gavelGate";
+import {
+  findCompanionDecisionContext,
+  localDay,
+  readMorningDecisionsLedgerDoc,
+} from "../memory/decisionCoordinator";
 import { needsDistillResolveGavel } from "../memory/distillApply";
 import {
   KB_ESSENCE_PREFIX,
   KB_PROFILE_DOC,
   isProtectedRuleDocPath,
 } from "../memory/markdownStorePaths";
+import {
+  isHighRiskInstruction,
+  parseMorningInstructionIntent,
+} from "../memory/morningInstructionRouter";
 import { MorningService } from "../memory/morningReport";
 import * as O from "../ops";
 import { resolveDockerContainerNameForGavel } from "../ops/serviceActions";
@@ -401,9 +411,146 @@ export async function resolveRouterGavelDecision(
       summary: "新建通用工作流（写入 工作流/*.md），需人工落槌确认",
     };
   }
-  const decisionId = (id === "decide_morning_item" || id === "overview.decide.post") &&
+  const isInstructMorning = id === "instruct_morning_item" || id === "overview.instruct.post";
+  const isInstructMorningBatch = id === "instruct_morning_batch" || id === "overview.instruct-batch.post";
+  const isDecideMorning = id === "decide_morning_item" || id === "overview.decide.post";
+  if (isInstructMorningBatch) {
+    const call = getCallState();
+    if (!isOwnerPersonalActionAuthorized({ caller: call?.auth?.caller, headers: call?.headers })) {
+      throw httpError(403, "仅本人可执行批量晨报批示操作");
+    }
+    return undefined;
+  }
+  if (isInstructMorning) {
+    const call = getCallState();
+    if (!isOwnerPersonalActionAuthorized({ caller: call?.auth?.caller, headers: call?.headers })) {
+      throw httpError(403, "仅本人可执行晨报批示操作");
+    }
+    const rawMode =
+      input.mode === "defer" || input.mode === "amend" || input.mode === "revoke" ? input.mode : "instruct";
+    if (rawMode === "revoke" || rawMode === "defer") return undefined;
+    const rawDecisionId = typeof input.decisionId === "string" ? input.decisionId.trim() : "";
+    const rawReportDate = typeof input.reportDate === "string" ? input.reportDate.trim() : undefined;
+    const instructionText = typeof input.instructionText === "string" ? input.instructionText.trim() : "";
+    const matchedDecision = rawDecisionId
+      ? findCompanionDecisionContext(ctx.memory, rawDecisionId, rawReportDate)?.decision
+      : undefined;
+    const existingReceipt = rawDecisionId
+      ? readMorningDecisionsLedgerDoc(ctx.memory).receipts[rawDecisionId]
+      : undefined;
+    const evoIssueKey =
+      rawDecisionId.startsWith("evo:") && !rawDecisionId.startsWith("evo:retire:")
+        ? rawDecisionId.slice(4).trim()
+        : "";
+    const evoEntry = evoIssueKey
+      ? listReworkEvolution(ctx.dir, Date.now(), true).entries.find((item) => item.issueKey === evoIssueKey)
+      : undefined;
+    const isHighRiskEvoCandidate = Boolean(
+      evoEntry &&
+        evoEntry.status === "candidate" &&
+        (evoEntry.requiresOwnerGavel || evoEntry.riskLevel === "high" || evoEntry.highRiskDomain),
+    );
+    const action = parseMorningInstructionIntent(instructionText, rawMode, matchedDecision);
+    const risk = isHighRiskInstruction(instructionText, matchedDecision, {
+      action,
+      isHighRiskEvo: isHighRiskEvoCandidate && action !== "rework",
+    });
+    if (risk.highRisk) {
+      const category: GavelCategory =
+        /(?:付款|发钱|打款|付钱|给钱|退款|转账|扣费|充值|付费)/.test(instructionText) ||
+        evoEntry?.highRiskDomain === "spend_permission"
+          ? "spend_or_billing"
+          : /(?:删库|删除|删掉|删数据|删文件|删记录|清库|销毁|覆盖生产)/.test(instructionText)
+            ? "destructive_delete"
+            : /(?:改全局规则|改共享规则|共享规则|修改规则)/.test(instructionText) || isHighRiskEvoCandidate
+              ? "identity_or_rules"
+              : "architecture_or_service_switch";
+      return {
+        category,
+        summary: risk.reason ?? `高危晨报批示（${matchedDecision?.title ?? rawDecisionId}），须本人落槌确认`,
+        bind: {
+          decisionId: rawDecisionId,
+          reportDate: rawReportDate ?? localDay(new Date()),
+          instructionTextHash: createHash("sha256").update(instructionText).digest("hex"),
+          decisionRev: existingReceipt?.decisionRev ?? 0,
+          ...(isHighRiskEvoCandidate && evoEntry ? { issueKey: evoEntry.issueKey, action: "approve" } : {}),
+        },
+      };
+    }
+    return undefined;
+  }
+  const isDecideDeferOrRevoke =
+    input.kind === "revoke" ||
+    input.mode === "revoke" ||
+    input.mode === "defer" ||
+    input.resolution === "deferred" ||
+    input.resolution === "rejected" ||
+    input.kind === "reject_artifact" ||
+    Boolean(input.retryDeliveryOf);
+  if (
+    isDecideMorning &&
+    !isDecideDeferOrRevoke &&
+    !(typeof input.decisionId === "string" && input.decisionId.startsWith("evo:"))
+  ) {
+    const rawDecisionId = typeof input.decisionId === "string" ? input.decisionId.trim() : "";
+    const rawReportDate = typeof input.reportDate === "string" ? input.reportDate.trim() : undefined;
+    const decisionText = typeof input.decision === "string" ? input.decision.trim() : "";
+    const verbatimText = typeof input.userVerbatim === "string" ? input.userVerbatim.trim() : "";
+    const matchedDecision = rawDecisionId
+      ? findCompanionDecisionContext(ctx.memory, rawDecisionId, rawReportDate)?.decision
+      : undefined;
+    const matchedOption =
+      typeof input.optionId === "string" && matchedDecision
+        ? matchedDecision.options.find((o) => o.optionId === input.optionId)
+        : undefined;
+    if (!matchedOption || (matchedOption.resolution !== "deferred" && matchedOption.resolution !== "rejected")) {
+      const combinedText = [decisionText, verbatimText].filter(Boolean).join("；");
+      const action = parseMorningInstructionIntent(combinedText, "instruct", matchedDecision);
+      const decisionForRisk = matchedOption && matchedDecision
+        ? { ...matchedDecision, options: [matchedOption] }
+        : matchedDecision;
+      const risk = isHighRiskInstruction(combinedText, decisionForRisk, { action });
+      const highRiskOpt =
+        action !== "defer" &&
+        action !== "revoke" &&
+        action !== "acknowledge" &&
+        action !== "rework" &&
+        Boolean(input.requiresHighRiskConfirm || matchedOption?.requiresHighRiskConfirm);
+      if (risk.highRisk || highRiskOpt) {
+        const call = getCallState();
+        if (!isOwnerPersonalActionAuthorized({ caller: call?.auth?.caller, headers: call?.headers })) {
+          throw httpError(403, "仅本人可执行高危晨报拍板操作");
+        }
+        const existingReceipt = rawDecisionId
+          ? readMorningDecisionsLedgerDoc(ctx.memory).receipts[rawDecisionId]
+          : undefined;
+        const category: GavelCategory =
+          /(?:付款|发钱|打款|付钱|给钱|退款|转账|扣费|充值|付费)/.test(combinedText)
+            ? "spend_or_billing"
+            : /(?:删库|删除|删掉|删数据|删文件|删记录|清库|销毁|覆盖生产)/.test(combinedText)
+              ? "destructive_delete"
+              : /(?:改全局规则|改共享规则|共享规则|修改规则)/.test(combinedText)
+                ? "identity_or_rules"
+                : "architecture_or_service_switch";
+        return {
+          category,
+          summary: risk.reason ?? `高危晨报拍板（${matchedDecision?.title ?? rawDecisionId}），须本人落槌确认`,
+          bind: {
+            decisionId: rawDecisionId,
+            reportDate: rawReportDate ?? localDay(new Date()),
+            decisionTextHash: createHash("sha256").update(combinedText).digest("hex"),
+            decisionRev: existingReceipt?.decisionRev ?? 0,
+          },
+        };
+      }
+    }
+  }
+  const decisionId =
+    isDecideMorning &&
     typeof input.decisionId === "string" && input.decisionId.startsWith("evo:") && !input.decisionId.startsWith("evo:retire:") &&
-    input.kind !== "revoke" && !input.retryDeliveryOf && input.resolution !== "deferred" ? input.decisionId : undefined;
+    !isDecideDeferOrRevoke
+      ? input.decisionId
+      : undefined;
   const issueKey = decisionId ? decisionId.slice(4).trim() :
     id === "evolution.post" && input.action === "approve" && typeof input.issueKey === "string" ? input.issueKey.trim() : undefined;
   if (issueKey) {
@@ -413,9 +560,16 @@ export async function resolveRouterGavelDecision(
     }
     const entry = listReworkEvolution(ctx.dir, Date.now(), true).entries.find(item => item.issueKey === issueKey);
     if (entry && (entry.requiresOwnerGavel || entry.riskLevel === "high" || entry.highRiskDomain)) {
-      if (decisionId && (entry.status !== "candidate" || morningEvolutionAction(
-        String(input.decision ?? ""), String(input.resolution ?? ""), input.intent === "rework" || input.kind === "reject_artifact",
-      ) !== "approve")) return;
+      if (decisionId) {
+        if (entry.status !== "candidate") return;
+        if (
+          morningEvolutionAction(
+            String(input.decision ?? ""), String(input.resolution ?? ""), input.intent === "rework" || input.kind === "reject_artifact",
+          ) !== "approve"
+        ) {
+          return;
+        }
+      }
       return {
         category: entry.highRiskDomain === "spend_permission" ? "spend_or_billing" : "identity_or_rules",
         summary: `批准高风险自进化提案（${entry.title}），须本人落槌确认`,

@@ -17,6 +17,7 @@ import { MarkdownStore, hashContent } from "../src/kernel/memory/markdownStore";
 import { MorningService } from "../src/kernel/memory/morningReport";
 import memoryModule, { handle as handleMemoryModule } from "../src/kernel/modules/memory";
 import { MorningBriefingView } from "../src/renderer/features/memory/morning/MorningBriefingView";
+import { localTodayDate } from "../src/renderer/features/memory/morning/morningAdapter";
 import { useMorningSessionStore } from "../src/renderer/store/morningSessionStore";
 import * as wb from "../src/renderer/store/workbenchStore";
 import { MorningReturnBar } from "../src/renderer/widgets/AppShell/MorningReturnBar";
@@ -39,7 +40,7 @@ function isolatedKb(prefix = "p1-astra34-") {
   return { root, kbDir, store, ledger, service };
 }
 
-function makeFakeReq(body: unknown, overrides?: Partial<{ action: string; method: string }>) {
+function makeFakeReq(body: unknown, overrides?: Partial<{ action: string; method: string; consumedGavel: boolean }>) {
   return {
     section: "overview",
     id: "morning-report",
@@ -51,6 +52,7 @@ function makeFakeReq(body: unknown, overrides?: Partial<{ action: string; method
     data: body,
     headers: {},
     auth: { caller: "desktop", tokenId: "tok" },
+    consumedGavel: overrides?.consumedGavel ?? false,
     setUndo: () => {},
     versions: () => {},
     recoverModule: async () => {
@@ -210,12 +212,27 @@ describe("Phase 1 Astra Batch 3 & 4 adjudication fixes", () => {
     expect(rejectOut.decisionReceipt?.status).not.toBe("authorized_once");
     expect(resolvedCalls).toEqual([{ threadId: "t-auth", approvalId: "app-1", answer: { optionId: "reject-new" } }]);
 
+    // [旧预期 → 新预期 → 依据：v0.3.25 P0-01 服务端真实 428 落槌票据门禁]
+    // 旧预期：未确认高危 Todo「同意」抛 409
+    // 新预期：未携带服务端已验证落槌（consumedGavel）一律抛 428（含伪造 highRiskConfirmed:true），不调用审批且不写回执
     await expect(
       handleMemoryModule(
         fakeCtx as never,
         makeFakeReq({ source: "overview_md", decisionId: "dec-auth-agree", projectName: "社交棋", decision: "同意" }),
       ),
-    ).rejects.toMatchObject({ status: 409 });
+    ).rejects.toMatchObject({ status: 428, code: "HIGH_RISK_CONFIRM_REQUIRED" });
+    await expect(
+      handleMemoryModule(
+        fakeCtx as never,
+        makeFakeReq({
+          source: "overview_md",
+          decisionId: "dec-auth-agree",
+          projectName: "社交棋",
+          decision: "同意",
+          highRiskConfirmed: true,
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 428, code: "HIGH_RISK_CONFIRM_REQUIRED" });
     expect(resolvedCalls).toHaveLength(1);
     expect(readMorningDecisionReceipts(store)["dec-auth-agree"]).toBeUndefined();
   });
@@ -764,6 +781,7 @@ describe("Phase 1 Astra Batch 3 & 4 adjudication fixes", () => {
   });
 
   it("P2-03 & P2-04: newer server amend/revoke overrides stale local optimistic receipt, and MorningReturnBar seq stays monotonic across A -> return -> B", async () => {
+    const today = localTodayDate();
     const decisionA: P.MorningCompanionDecision = {
       decisionId: "dec-art-a",
       category: "accept_artifact",
@@ -781,14 +799,14 @@ describe("Phase 1 Astra Batch 3 & 4 adjudication fixes", () => {
       locator: { projectName: "视频工坊", artifactRelPath: "b.md", artifactVersion: "v2" },
     };
     const makeReport = (receipts: Record<string, P.MorningDecisionReceipt>): P.MorningReport => ({
-      date: "2026-12-14",
-      relPath: "晨报/2026-12-14.md",
-      companionRelPath: "晨报/2026-12-14.companion.json",
+      date: today,
+      relPath: `晨报/${today}.md`,
+      companionRelPath: `晨报/${today}.companion.json`,
       markdownContent: "## 摘要\n- ok",
       companion: {
         schemaVersion: 1,
-        date: "2026-12-14",
-        finalizedAt: "2026-12-14T08:00:00.000Z",
+        date: today,
+        finalizedAt: `${today}T08:00:00.000Z`,
         editorModel: "gpt-6.3-astra",
         featuredDecisions: [decisionA, decisionB],
         highlights: [],
@@ -802,11 +820,11 @@ describe("Phase 1 Astra Batch 3 & 4 adjudication fixes", () => {
     });
 
     // Seed older local optimistic override on dec-art-a
-    useMorningSessionStore.getState().setReceiptOverride("mac:2026-12-14", "dec-art-a", {
+    useMorningSessionStore.getState().setReceiptOverride(`mac:${today}`, "dec-art-a", {
       decisionId: "dec-art-a",
       status: "artifact_accepted",
       decisionText: "本机旧乐观决定",
-      decidedAt: "2026-12-14T08:10:00.000Z",
+      decidedAt: `${today}T08:10:00.000Z`,
     });
 
     // Server sends newer remote revoke -> overrides local optimistic receipt and prunes override
@@ -815,8 +833,8 @@ describe("Phase 1 Astra Batch 3 & 4 adjudication fixes", () => {
         decisionId: "dec-art-a",
         status: "revoked",
         decisionText: "远端撤回",
-        decidedAt: "2026-12-14T08:10:00.000Z",
-        revokedAt: "2026-12-14T08:15:00.000Z",
+        decidedAt: `${today}T08:10:00.000Z`,
+        revokedAt: `${today}T08:15:00.000Z`,
       },
     });
 
@@ -832,12 +850,18 @@ describe("Phase 1 Astra Batch 3 & 4 adjudication fixes", () => {
       );
     });
 
-    const cardA = host.querySelector<HTMLElement>('[data-decision-id="dec-art-a"]')!;
-    expect(cardA.querySelector('[data-testid="morning-decision-revoked-tag"]')?.textContent).toContain("已撤回");
+    // [旧预期 → 新预期 → 依据：v0.3.25 晨报重构]
+    // 旧预期：旧版卡片显示 morning-decision-revoked-tag 与 morning-artifact-version-badge
+    // 新预期：远端撤回覆盖并清理旧乐观回执后，卡片回到可批示态 morning-stage-item（非 resolved 塌缩态），且在「看依据」中展示交付路径与版本 a.md (v1)
+    const cardA = host.querySelector<HTMLElement>('[data-testid="morning-stage-item"][data-decision-id="dec-art-a"]')!;
+    expect(cardA).toBeTruthy();
+    expect(host.querySelector('[data-testid="morning-stage-item-resolved"][data-decision-id="dec-art-a"]')).toBeNull();
     expect(cardA.textContent).not.toContain("本机旧乐观决定");
-    expect(cardA.querySelector('[data-testid="morning-artifact-version-badge"]')?.textContent).toContain(
-      "核对版本：v1（预览打开当前工作区文件）",
-    );
+    expect(useMorningSessionStore.getState().receiptOverridesByReportKey[`mac:${today}`]?.["dec-art-a"]).toBeUndefined();
+    await act(async () => {
+      cardA.querySelector<HTMLButtonElement>('[data-testid="morning-item-evidence-btn"]')!.click();
+    });
+    expect(cardA.querySelector('[data-testid="morning-item-evidence-box"]')?.textContent).toContain("交付路径：a.md (v1)");
 
     // P2-04: inspect A -> accept A -> return -> inspect B -> B must show fresh accept/reject buttons!
     vi.spyOn(wb, "decideMorningItem").mockResolvedValue({
@@ -849,14 +873,14 @@ describe("Phase 1 Astra Batch 3 & 4 adjudication fixes", () => {
         decisionId: "dec-art-a",
         status: "artifact_accepted",
         decisionText: "验收通过（v1）",
-        decidedAt: "2026-12-14T08:20:00.000Z",
+        decidedAt: `${today}T08:20:00.000Z`,
       },
     });
 
     await act(async () => {
       useMorningSessionStore.getState().setReturnContext({
         reportNodeId: "mac",
-        reportDate: "2026-12-14",
+        reportDate: today,
         targetKind: "inspect_artifact",
         decisionId: "dec-art-a",
         title: "成品 A",
@@ -879,7 +903,7 @@ describe("Phase 1 Astra Batch 3 & 4 adjudication fixes", () => {
     await act(async () => {
       useMorningSessionStore.getState().setReturnContext({
         reportNodeId: "mac",
-        reportDate: "2026-12-14",
+        reportDate: today,
         targetKind: "inspect_artifact",
         decisionId: "dec-art-b",
         title: "成品 B",

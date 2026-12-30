@@ -400,9 +400,14 @@ import {
   MorningDecisionsDeferredDoc,
   MorningDecisionsLedgerDoc,
   MorningDeferredNote,
+  MorningExtraLink,
   MorningFollowUpQuestion,
+  MorningInstructionAction,
   MorningMissingSource,
+  MorningOpsBriefItem,
   MorningPersistedDecisionReceipt,
+  MorningPriorityTier,
+  MorningShelvedItem,
   MorningSourceLocator,
   MorningThreadDeliveryReceipt,
 } from "../contracts/morningCompanion";
@@ -418,9 +423,14 @@ export {
   MorningDecisionsDeferredDoc,
   MorningDecisionsLedgerDoc,
   MorningDeferredNote,
+  MorningExtraLink,
   MorningFollowUpQuestion,
+  MorningInstructionAction,
   MorningMissingSource,
+  MorningOpsBriefItem,
   MorningPersistedDecisionReceipt,
+  MorningPriorityTier,
+  MorningShelvedItem,
   MorningSourceLocator,
   MorningThreadDeliveryReceipt,
 };
@@ -441,7 +451,8 @@ export const MorningDecideRequest = z.object({
   userVerbatim: z.string().max(2000).optional(),
   optionId: z.string().max(120).optional(),
   kind: z.enum(["decide", "authorize_once", "accept_artifact", "reject_artifact", "amend", "revoke"]).optional(),
-  reason: z.string().max(1000).optional(),
+  reason: z.string().max(2000).optional(),
+  snoozeDays: z.number().int().min(1).max(60).optional(),
   scopeNote: z.string().max(500).optional(),
   coveredSubQuestionIds: z.array(z.string()).optional(),
   artifactRelPath: z.string().max(500).optional(),
@@ -537,3 +548,70 @@ export const MorningDecideResult = z.object({
 });
 export type MorningUndoResult = z.infer<typeof MorningUndoResult>;
 export type MorningDecideResult = z.infer<typeof MorningDecideResult>;
+
+export const MorningInstructRequest = z.object({
+  decisionId: id,
+  instructionText: z.string().trim().max(2000).default(""),
+  reportDate: z.iso.date().optional(),
+  mode: z.enum(["instruct", "defer", "amend", "revoke"]).optional().default("instruct"),
+  source: z.enum(["companion", "shelved", "overview_md", "ledger"]).optional().default("companion"),
+  projectName: z.string().max(200).optional(),
+  projectCardPath: z.string().nullable().optional(),
+  title: z.string().max(500).optional(),
+  highRiskConfirmed: z.boolean().optional(),
+  expectedFileHash: z.string().optional(),
+});
+export type MorningInstructRequest = z.infer<typeof MorningInstructRequest>;
+
+export const MorningInstructResult = MorningDecideResult.extend({
+  ownerVerbatim: z.string().optional(),
+  routedAction: MorningInstructionAction,
+  routedSummary: z.string(),
+  reworkRecorded: z.boolean().optional(),
+  highRiskRequired: z.boolean().optional(),
+  highRiskReason: z.string().optional(),
+});
+export type MorningInstructResult = z.infer<typeof MorningInstructResult>;
+
+export const MorningInstructBatchItemRef = z.object({
+  num: z.number().int().positive(),
+  decisionId: id,
+  projectName: z.string().max(200).optional(),
+  title: z.string().max(500).optional(),
+  source: z.enum(["companion", "shelved", "overview_md", "ledger"]).optional(),
+});
+export type MorningInstructBatchItemRef = z.infer<typeof MorningInstructBatchItemRef>;
+
+export const MorningInstructBatchRequest = z.object({
+  reportDate: z.iso.date().optional(),
+  rawText: z.string().trim().min(1).max(8000),
+  items: z.array(MorningInstructBatchItemRef).optional(),
+  highRiskConfirmed: z.boolean().optional(),
+  reportVersion: z.string().max(120).optional(),
+});
+export type MorningInstructBatchRequest = z.infer<typeof MorningInstructBatchRequest>;
+
+export const MorningInstructBatchItemOutcome = z.object({
+  num: z.number().int().positive().optional(),
+  decisionId: id,
+  projectName: z.string().optional(),
+  title: z.string().optional(),
+  ownerVerbatim: z.string(),
+  ok: z.boolean(),
+  routedAction: MorningInstructionAction.optional(),
+  routedSummary: z.string().optional(),
+  receipt: MorningDecisionReceipt.optional(),
+  highRiskRequired: z.boolean().optional(),
+  highRiskReason: z.string().optional(),
+  error: z.string().optional(),
+});
+export type MorningInstructBatchItemOutcome = z.infer<typeof MorningInstructBatchItemOutcome>;
+
+export const MorningInstructBatchResult = z.object({
+  reportDate: z.iso.date(),
+  dispatched: z.array(MorningInstructBatchItemOutcome),
+  unmatchedSegments: z.array(z.string()),
+  highRiskPending: z.array(MorningInstructBatchItemOutcome).default([]),
+  summary: z.string(),
+});
+export type MorningInstructBatchResult = z.infer<typeof MorningInstructBatchResult>;

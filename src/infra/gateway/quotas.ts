@@ -420,23 +420,9 @@ export function quotaSources(
   });
 }
 
-export function claudeQuota(
-  status: Pick<ClaudeStatus, "loggedIn" | "subscriptionType" | "error" | "email" | "orgName"> & { stopped?: boolean },
-  record: Row,
-): QuotaSource {
-  if (status.stopped) {
-    return {
-      id: "claude",
-      name: "Claude",
-      kind: "claude",
-      isolated: true,
-      remainingPct: null,
-      pools: [],
-      accounts: [],
-      health: "paused",
-      note: "Claude 官方订阅已停订，已静默归档（0 后台探活）",
-    };
-  }
+export const CLAUDE_SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+export function inspectClaudeSnapshot(record: Row, now = Date.now()) {
   const resetAt = (value: unknown) => {
     const t =
       typeof value === "number"
@@ -449,9 +435,16 @@ export function claudeQuota(
     const date = new Date(t);
     return Number.isFinite(date.getTime()) ? date.toISOString() : null;
   };
-  const limits = status.loggedIn ? rowsOf((record?.rate_limits ?? record?.usage_report?.rate_limits)?.limits) : [];
-  const pools: QuotaWindow[] = limits.length
-    ? limits.map((w) => {
+  const hasRecord = isRow(record) && Object.keys(record).length > 0;
+  const hasReadAtKey = isRow(record) && Object.prototype.hasOwnProperty.call(record, "readAt");
+  const readAt = typeof record?.readAt === "string" && record.readAt.trim() ? record.readAt : undefined;
+  const readAtMs = readAt ? Date.parse(readAt) : NaN;
+  const readAtInvalid = hasReadAtKey && !Number.isFinite(readAtMs);
+  const readAtExpired = Number.isFinite(readAtMs) && now - readAtMs > CLAUDE_SNAPSHOT_MAX_AGE_MS;
+
+  const rawLimits = rowsOf((record?.rate_limits ?? record?.usage_report?.rate_limits)?.limits);
+  const rawPools: QuotaWindow[] = rawLimits.length
+    ? rawLimits.map((w) => {
         const session = w.kind === "session",
           weekly = w.kind === "weekly_all";
         const model = w.scope?.model?.display_name;
@@ -462,9 +455,7 @@ export function claudeQuota(
           resetsAt: resetAt(w.resets_at),
         };
       })
-    : Object.entries<Row>(
-        status.loggedIn ? ((record?.rate_limit_info ?? record)?.unifiedWindows ?? {}) : {},
-      )
+    : Object.entries<Row>((record?.rate_limit_info ?? record)?.unifiedWindows ?? {})
         .filter(([, w]) => isRow(w))
         .map(([key, w]) => ({
           id: key,
@@ -472,13 +463,121 @@ export function claudeQuota(
           remainingPct: typeof w.utilization === "number" ? pct(100 - w.utilization * 100) : null,
           resetsAt: resetAt(w.resetsAt),
         }));
+
+  const resetTimestamps = rawPools
+    .map((w) => (w.resetsAt ? Date.parse(w.resetsAt) : NaN))
+    .filter((ms) => Number.isFinite(ms));
+  const allResetsPastWithoutReadAt =
+    !hasReadAtKey && rawPools.length > 0 && resetTimestamps.length > 0 && resetTimestamps.every((ms) => ms <= now);
+  const snapshotExpired = readAtInvalid || readAtExpired || allResetsPastWithoutReadAt;
+  const isFresh = hasRecord && !snapshotExpired && (readAt !== undefined || rawPools.length > 0);
+
+  return { hasRecord, readAt, rawPools, snapshotExpired, isFresh };
+}
+
+export function claudeQuota(
+  status: Pick<ClaudeStatus, "loggedIn" | "subscriptionType" | "error" | "email" | "orgName"> & {
+    stopped?: boolean;
+    authUnknown?: boolean;
+  },
+  record: Row,
+): QuotaSource {
+  if (status.stopped) {
+    return {
+      id: "claude",
+      name: "Claude",
+      kind: "claude",
+      isolated: true,
+      remainingPct: null,
+      bottleneckPct: null,
+      pools: [],
+      accounts: [],
+      health: "paused",
+      note: "Claude 官方订阅已停订，已静默归档（0 后台探活）",
+    };
+  }
+  const now = Date.now();
+  const { hasRecord, readAt, rawPools, snapshotExpired } = inspectClaudeSnapshot(record, now);
+
+  if (status.authUnknown) {
+    const staleFlag = hasRecord
+      ? snapshotExpired || (readAt ? isStale(readAt, "claude", now) : false)
+      : undefined;
+    return {
+      readAt,
+      ...(staleFlag !== undefined ? { stale: staleFlag } : {}),
+      id: "claude",
+      name: "Claude",
+      kind: "claude",
+      isolated: true,
+      remainingPct: null,
+      bottleneckPct: null,
+      pools: [],
+      accounts: [],
+      health: "unknown",
+      note: status.error ?? (snapshotExpired ? "未确认登录且额度快照已过期" : "未确认 Claude 登录状态"),
+    };
+  }
+
+  if (!status.loggedIn) {
+    const staleFlag = hasRecord ? (snapshotExpired || (readAt ? isStale(readAt, "claude", now) : true)) : undefined;
+    return {
+      readAt,
+      ...(staleFlag !== undefined ? { stale: staleFlag } : {}),
+      id: "claude",
+      name: "Claude",
+      kind: "claude",
+      isolated: true,
+      remainingPct: null,
+      bottleneckPct: null,
+      pools: [],
+      accounts: [],
+      health: "paused",
+      note:
+        status.error ??
+        (hasRecord && (snapshotExpired || rawPools.length > 0)
+          ? "未登录 Claude CLI"
+          : "Claude 官方订阅已停用（未登录），不参与网关轮换"),
+    };
+  }
+
+  if (snapshotExpired) {
+    const ssot = computeSsotProjection("claude", [], { state: "unknown", stopped: false });
+    return {
+      readAt,
+      stale: true,
+      id: "claude",
+      name: "Claude",
+      kind: "claude",
+      isolated: true,
+      remainingPct: null,
+      bottleneckPct: null,
+      pools: [],
+      accounts: [
+        {
+          id: "claude",
+          label: status.email ? [status.email, status.orgName].filter(Boolean).join(" · ") : "Claude",
+          readAt,
+          stale: true,
+          plan: status.subscriptionType ?? undefined,
+          available: true,
+          state: "unknown",
+          windows: [],
+          ...ssot,
+        },
+      ],
+      health: "unknown",
+      note: status.error ?? "已登录，额度快照已过期待刷新",
+    };
+  }
+
+  const pools = rawPools;
   const known = pools.map((w) => w.remainingPct).filter((v) => v !== null);
   const remainingPct = known.length ? Math.min(...known) : null;
-  const readAt = typeof record?.readAt === "string" ? record.readAt : undefined;
-  const stale = isStale(readAt, "claude");
+  const stale = isStale(readAt, "claude", now);
   const ssot = computeSsotProjection("claude", pools, {
-    state: !status.loggedIn ? "stopped" : remainingPct === null ? "unknown" : remainingPct === 0 ? "exhausted" : "ready",
-    stopped: !status.loggedIn,
+    state: remainingPct === null ? "unknown" : remainingPct === 0 ? "exhausted" : "ready",
+    stopped: false,
   });
   return {
     readAt,
@@ -488,33 +587,26 @@ export function claudeQuota(
     kind: "claude",
     isolated: true,
     remainingPct,
+    bottleneckPct: remainingPct,
     pools,
-    accounts: status.loggedIn
-      ? [
-          {
-            id: "claude",
-            label: status.email ? [status.email, status.orgName].filter(Boolean).join(" · ") : "Claude",
-            readAt,
-            ...(readAt ? { stale } : {}),
-            plan: status.subscriptionType ?? undefined,
-            available: remainingPct !== null && remainingPct > 0,
-            state: remainingPct === null ? "unknown" : remainingPct === 0 ? "exhausted" : "ready",
-            windows: pools,
-            ...ssot,
-            nextResetAt: pools
-              .map((w) => w.resetsAt)
-              .filter((t): t is string => !!t && Date.parse(t) > Date.now())
-              .sort()[0],
-          },
-        ]
-      : [],
-    health: !status.loggedIn
-      ? "paused"
-      : remainingPct === null
-        ? "unknown"
-        : remainingPct === 0
-          ? "exhausted"
-          : "ok",
-    note: status.error ?? (status.loggedIn ? status.subscriptionType : "Claude 官方订阅已停用（未登录），不参与网关轮换"),
+    accounts: [
+      {
+        id: "claude",
+        label: status.email ? [status.email, status.orgName].filter(Boolean).join(" · ") : "Claude",
+        readAt,
+        ...(readAt ? { stale } : {}),
+        plan: status.subscriptionType ?? undefined,
+        available: remainingPct !== null && remainingPct > 0,
+        state: remainingPct === null ? "unknown" : remainingPct === 0 ? "exhausted" : "ready",
+        windows: pools,
+        ...ssot,
+        nextResetAt: pools
+          .map((w) => w.resetsAt)
+          .filter((t): t is string => !!t && Date.parse(t) > now)
+          .sort()[0],
+      },
+    ],
+    health: remainingPct === null ? "unknown" : remainingPct === 0 ? "exhausted" : "ok",
+    note: status.error ?? status.subscriptionType,
   };
 }

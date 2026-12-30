@@ -673,8 +673,258 @@ if self._migration_email and mid is None and msg.get('method') == 'session/updat
   return source;
 }
 
+const V0325_ACP_BRIDGE_MARKERS = [
+  "SYN_AGY_SYNC_ERR_DETAIL_V0325",
+  "SYN_AGY_REPLAY_SYNC_V0325",
+  "SYN_AGY_REWRITE_REPLAY_V0325",
+  "SYN_AGY_RECONCILE_EMPTY_V0325",
+  "SYN_AGY_RESUME_SPLIT_V0325",
+];
+
+function countExact(text, needle) {
+  let count = 0;
+  let pos = 0;
+  while ((pos = text.indexOf(needle, pos)) !== -1) {
+    count++;
+    pos += needle.length;
+  }
+  return count;
+}
+
+function hasV0325BridgeCapability(source) {
+  return (
+    source.includes("def _replay_config_sync(") ||
+    source.includes("def _reconcile_config(") ||
+    source.includes("def _rewrite_and_write(") ||
+    source.includes("def _sync_call(") ||
+    source.includes("get_session_thinking(") ||
+    V0325_ACP_BRIDGE_MARKERS.some((m) => source.includes(m))
+  );
+}
+
+const agyConfigHelpersV0325 = String.raw`
+# SYN_AGY_CONFIG_HELPERS_V0325
+def _syn_normalize_config_map(self, mapping):
+    out = dict(mapping or {})
+    model_val = out.get("model")
+    if isinstance(model_val, str) and model_val:
+        base, effort = self._split_model(model_val)
+        out["model"] = base
+        if effort and not out.get("thinking_level"):
+            out["thinking_level"] = effort
+    return out
+
+def _syn_apply_config_reply(self, reply, target_values, cid, send_val, remember=False):
+    res = reply.get("result") if isinstance(reply, dict) and isinstance(reply.get("result"), dict) else {}
+    before = dict(target_values) if remember else None
+    self._observe_options(res)
+    self._reconcile_config(res, target_values, (cid, send_val))
+    if (
+        isinstance(reply, dict)
+        and "error" not in reply
+        and not res.get("configOptions")
+        and not ((res.get("models") or {}).get("currentModelId"))
+    ):
+        if cid == "model" and isinstance(send_val, str) and send_val:
+            _base, _effort = self._split_model(send_val)
+            target_values["model"] = _base
+            if _effort and not target_values.get("thinking_level"):
+                target_values["thinking_level"] = _effort
+        elif cid and send_val is not None:
+            target_values[cid] = send_val
+    if remember and before is not None and hasattr(self, "remember_config"):
+        for _k, _v in target_values.items():
+            if before.get(_k) != _v:
+                self.remember_config(_k, _v)
+    return res
+
+def _syn_verify_joint_selection(self, values, expected_model=None, expected_thinking=None):
+    exp_m = expected_model
+    exp_t = expected_thinking
+    if isinstance(exp_m, str) and exp_m:
+        exp_m, split_t = self._split_model(exp_m)
+        if split_t and not exp_t:
+            exp_t = split_t
+    if exp_m:
+        self._require_selection(values, "model", exp_m)
+    if exp_t and self.thinking_supported:
+        self._require_selection(values, "thinking_level", exp_t)
+
+def _syn_set_transient_config_error(self, cid, value, err_text):
+    if cid not in ("model", "thinking_level"):
+        return
+    store = getattr(self, "_syn_transient_config_errors", None)
+    if not isinstance(store, dict):
+        store = {}
+        setattr(self, "_syn_transient_config_errors", store)
+    store[cid] = (value, str(err_text))
+
+def _syn_clear_transient_config_error(self, cid):
+    store = getattr(self, "_syn_transient_config_errors", None)
+    if isinstance(store, dict):
+        store.pop(cid, None)
+
+def _syn_is_selection_unsupported(self, exc, cid, value):
+    exc_text = str(exc)
+    exc_lower = exc_text.lower()
+    check_lower = exc_lower
+    if exc_lower.startswith("rpc error (") and "): " in exc_lower:
+        check_lower = exc_lower.split("): ", 1)[1]
+    elif exc_lower.startswith("rpc error"):
+        return False
+    for token in (
+        "backend",
+        "not available",
+        "unavailable",
+        "timeout",
+        "eof",
+        "rpc",
+        "connection",
+        "process",
+        "transport",
+        "broken pipe",
+        "closed",
+        "disconnected",
+        "not ready",
+        "busy",
+        "overloaded",
+        "rate limit",
+        "quota",
+    ):
+        if token in check_lower:
+            return False
+    avail_bases = {
+        self._split_model(m.get("modelId"))[0]
+        for m in (self.available_models or [])
+        if isinstance(m, dict) and isinstance(m.get("modelId"), str) and m.get("modelId")
+    }
+    target_base = self._split_model(value)[0] if cid == "model" else None
+    if cid != "model":
+        return False
+    if avail_bases and target_base in avail_bases:
+        return False
+    if "AGY 未确认所选" in exc_text:
+        return bool(avail_bases and target_base not in avail_bases)
+    return any(
+        marker in check_lower
+        for marker in ("model not supported", "unsupported model", "invalid model", "unknown model id")
+    )
+
+def _syn_handle_explicit_config_error(self, msg, msg_id, req_cid, req_val):
+    effort = self.model_effort_reqs.pop(msg_id, None) if hasattr(self, "model_effort_reqs") else None
+    if req_cid == "model" and isinstance(req_val, str) and req_val:
+        _base, _split_effort = self._split_model(req_val)
+        req_val = _base
+        if _split_effort and not effort:
+            effort = _split_effort
+    err = msg.get("error")
+    if isinstance(err, dict):
+        raw_msg = err.get("message")
+        err_text = (
+            raw_msg.strip()
+            if isinstance(raw_msg, str) and raw_msg.strip()
+            else ("rpc error (session/set_config_option, code %s)" % err.get("code"))
+        )
+    else:
+        err_text = str(err)
+    if req_cid in ("model", "thinking_level") and self._syn_is_selection_unsupported(err_text, req_cid, req_val):
+        self.selection_errors[req_cid] = req_val
+        self._syn_clear_transient_config_error(req_cid)
+    else:
+        if req_cid in ("model", "thinking_level"):
+            self.selection_errors.pop(req_cid, None)
+            self._syn_set_transient_config_error(req_cid, req_val, err_text)
+        if req_cid == "model" and effort:
+            self.selection_errors.pop("thinking_level", None)
+            self._syn_set_transient_config_error("thinking_level", effort, err_text)
+    return msg
+
+def _syn_check_prompt_selection(self):
+    if self.is_probe:
+        return
+    if self.set_config_reqs:
+        raise MigrationError('AGY 选模尚未确认；请稍后重试，或请切回该账号支持的模型或新建会话。')
+    _syn_norm = self._syn_normalize_config_map(self.desired_config)
+    self.desired_config.clear()
+    self.desired_config.update(_syn_norm)
+    _syn_trans = getattr(self, "_syn_transient_config_errors", None)
+    for cid, wanted in list(self.desired_config.items()):
+        if cid == 'thinking_level' and not self.thinking_supported:
+            continue
+        if cid in self.selection_errors and self.selection_errors.get(cid) == wanted:
+            raise MigrationError(self._selection_error(cid, wanted))
+        try:
+            self._require_selection(self.config_values, cid, wanted)
+            self._syn_clear_transient_config_error(cid)
+        except MigrationError as exc:
+            _t_entry = _syn_trans.get(cid) if isinstance(_syn_trans, dict) else None
+            if _t_entry and _t_entry[0] == wanted:
+                raise MigrationError(_t_entry[1])
+            if self.active_email and self._syn_is_selection_unsupported(exc, cid, wanted):
+                raise MigrationError(self._selection_error(cid, wanted))
+            raise
+
+def _syn_handle_explicit_config_reply(self, msg, msg_id, req_cid, req_val, proc):
+    effort = self.model_effort_reqs.pop(msg_id, None) if hasattr(self, "model_effort_reqs") else None
+    if req_cid == "model" and isinstance(req_val, str) and req_val:
+        _base, _split_effort = self._split_model(req_val)
+        req_val = _base
+        if _split_effort and not effort:
+            effort = _split_effort
+        self.desired_config["model"] = _base
+        if effort and not self.desired_config.get("thinking_level"):
+            self.desired_config["thinking_level"] = effort
+    self._syn_apply_config_reply(msg, self.config_values, req_cid, req_val, remember=True)
+    if req_cid in ("model", "thinking_level"):
+        _syn_err_cid, _syn_err_val = req_cid, req_val
+        try:
+            self._require_selection(self.config_values, req_cid, req_val)
+            self._syn_clear_transient_config_error(req_cid)
+            if req_cid == "model" and effort and self.thinking_supported:
+                if self.config_values.get("thinking_level") != effort:
+                    _syn_err_cid, _syn_err_val = "thinking_level", effort
+                    reply = self._sync_call(
+                        "session/set_config_option",
+                        self._config_params("thinking_level", effort),
+                        proc=proc,
+                    )
+                    _syn_t_res = self._syn_apply_config_reply(
+                        reply, self.config_values, "thinking_level", effort, remember=True
+                    )
+                    if _syn_t_res:
+                        msg["result"] = _syn_t_res
+                self.selection_errors.pop("thinking_level", None)
+                self._syn_clear_transient_config_error("thinking_level")
+            _syn_err_cid, _syn_err_val = req_cid, req_val
+            exp_model = req_val if req_cid == "model" else self.desired_config.get("model")
+            exp_thinking = (
+                effort
+                if req_cid == "model"
+                else (req_val if req_cid == "thinking_level" else self.desired_config.get("thinking_level"))
+            )
+            self._syn_verify_joint_selection(self.config_values, exp_model, exp_thinking)
+            self.selection_errors.pop(req_cid, None)
+            self._syn_clear_transient_config_error(req_cid)
+            if req_cid == "model" and effort:
+                self.selection_errors.pop("thinking_level", None)
+                self._syn_clear_transient_config_error("thinking_level")
+        except MigrationError as exc:
+            if self._syn_is_selection_unsupported(exc, _syn_err_cid, _syn_err_val):
+                self.selection_errors[_syn_err_cid] = _syn_err_val
+                self._syn_clear_transient_config_error(_syn_err_cid)
+                err_msg = self._selection_error(_syn_err_cid, _syn_err_val)
+            else:
+                self.selection_errors.pop(_syn_err_cid, None)
+                err_msg = str(exc)
+                self._syn_set_transient_config_error(_syn_err_cid, _syn_err_val, err_msg)
+            msg = {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32001, "message": err_msg}}
+    return msg
+`.trimStart();
+
 export function patchNativePython(file, source, options = {}) {
   const requirePopenAnchor = options.requirePopenAnchor === true;
+  const includeNoHold = options.includeNoHold !== false;
+  const includeV0325 = options.includeV0325 !== false;
   const name = file.startsWith('scripts/start_codex') ? 'CODEX' : 'AGY';
   const add = (anchor, code, opts) => { source = insert(file, source, anchor, code, name, opts); };
   const replace = (old, next) => {
@@ -807,28 +1057,331 @@ if self._migration_email and mid is None and msg.get('method') == 'session/updat
         return
 `.trimStart(), {before:true, indent:8});
     }
-    const noHoldEndTurnAnchor = '            if confirmed_end and not (self.saw_official_quota and self.held_quota is not None):\n';
-    if (source.includes(noHoldEndTurnAnchor) && !source.includes('SYN_ACP_NO_HOLD_END_TURN')) {
-      add(noHoldEndTurnAnchor, [
-        'if os.environ.get("SYN_ACP_NO_HOLD_END_TURN") == "1":',
-        '    with self.state_lock:',
-        '        self.held_end_turn = None',
-        '        self.bg_waiting = False',
-        '        self.bg_wakeup_seen = False',
-        '        self.bg_last_kind = None',
-        '        self.bg_open_tools.clear()',
-        '        self.in_turn = False',
-        '    self._record_terminal_usage(msg)',
-        '    self._forward_msg(msg)',
-        '    return',
-      ].join('\n'), {indent:16});
+    if (includeNoHold) {
+      const noHoldEndTurnAnchor = '            if confirmed_end and not (self.saw_official_quota and self.held_quota is not None):\n';
+      if (source.includes(noHoldEndTurnAnchor) && !source.includes('SYN_ACP_NO_HOLD_END_TURN')) {
+        add(noHoldEndTurnAnchor, [
+          'if os.environ.get("SYN_ACP_NO_HOLD_END_TURN") == "1":',
+          '    with self.state_lock:',
+          '        self.held_end_turn = None',
+          '        self.bg_waiting = False',
+          '        self.bg_wakeup_seen = False',
+          '        self.bg_last_kind = None',
+          '        self.bg_open_tools.clear()',
+          '        self.in_turn = False',
+          '    self._record_terminal_usage(msg)',
+          '    self._forward_msg(msg)',
+          '    return',
+        ].join('\n'), {indent:16});
+      }
+      const bgHoldLoopAnchor = '                if release is not None:\n                    self.held_end_turn = None\n';
+      if (source.includes(bgHoldLoopAnchor) && !source.includes('if release is None and not self.pending_server_ids and idle >= wait_max:')) {
+        add(bgHoldLoopAnchor, [
+          'if release is None and not self.pending_server_ids and idle >= wait_max:',
+          '    release = self.held_end_turn',
+        ].join('\n'), {before:true, indent:16});
+      }
     }
-    const bgHoldLoopAnchor = '                if release is not None:\n                    self.held_end_turn = None\n';
-    if (source.includes(bgHoldLoopAnchor) && !source.includes('if release is None and not self.pending_server_ids and idle >= wait_max:')) {
-      add(bgHoldLoopAnchor, [
-        'if release is None and not self.pending_server_ids and idle >= wait_max:',
-        '    release = self.held_end_turn',
-      ].join('\n'), {before:true, indent:16});
+    if (includeV0325 && hasV0325BridgeCapability(source)) {
+      const applyUniqueV0325 = (markerName, applyFn, anchors) => {
+        const markerCount = countExact(source, markerName);
+        if (markerCount > 1) {
+          throw Error(`AGY 桥接器补丁标记重复漂移: ${file} (${markerName})`);
+        }
+        if (markerCount === 0) {
+          for (const a of anchors) {
+            if (countExact(source, a) !== 1) {
+              throw Error(
+                `AGY 桥接器 v0.3.25 锚点缺失或不唯一漂移: ${file} (${markerName}: ${a.split('\n')[0].trim()})`,
+              );
+            }
+          }
+          applyFn();
+        }
+        if (countExact(source, markerName) !== 1) {
+          throw Error(`AGY 桥接器补丁标记校验失败漂移: ${file} (${markerName})`);
+        }
+      };
+
+      const syncErrAnchor = '                raise MigrationError("rpc error (%s, code %s)" % (method, reply[\'error\'].get(\'code\')))\n';
+      applyUniqueV0325(
+        "SYN_AGY_SYNC_ERR_DETAIL_V0325",
+        () => {
+          add(syncErrAnchor, [
+            '# SYN_AGY_SYNC_ERR_DETAIL_V0325',
+            '_syn_err = reply.get("error") if isinstance(reply.get("error"), dict) else {}',
+            '_syn_err_msg = _syn_err.get("message")',
+            'if isinstance(_syn_err_msg, str) and _syn_err_msg.strip():',
+            '    raise MigrationError("rpc error (%s, code %s): %s" % (method, _syn_err.get("code"), _syn_err_msg.strip()))',
+          ].join('\n'), { before: true, indent: 16 });
+        },
+        [syncErrAnchor],
+      );
+
+      const replaySyncAnchor =
+        '    def _replay_config_sync(self, stage: dict, wanted: dict, skip_ids=None) -> None:\n' +
+        '        skip = set(skip_ids or ())\n' +
+        '        if not self.session_id:\n' +
+        '            return\n';
+      applyUniqueV0325(
+        "SYN_AGY_REPLAY_SYNC_V0325",
+        () => {
+          if (countExact(source, "SYN_AGY_CONFIG_HELPERS_V0325") !== 0) {
+            throw Error(`AGY 桥接器补丁标记漂移: ${file} (SYN_AGY_CONFIG_HELPERS_V0325)`);
+          }
+          add(replaySyncAnchor, agyConfigHelpersV0325, { before: true, indent: 4 });
+          add(replaySyncAnchor, [
+            '# SYN_AGY_REPLAY_SYNC_V0325',
+            '_syn_dm = self._syn_normalize_config_map(self.desired_config)',
+            'self.desired_config.clear()',
+            'self.desired_config.update(_syn_dm)',
+            '_syn_wanted = self._syn_normalize_config_map(wanted)',
+            '_syn_order = [k for k in ("model", "thinking_level") if k in _syn_wanted] + [',
+            '    k for k in _syn_wanted if k not in ("model", "thinking_level")',
+            ']',
+            'for cid in _syn_order:',
+            '    if cid in skip:',
+            '        continue',
+            "    if cid == 'thinking_level' and not self.thinking_supported:",
+            '        continue',
+            '    send_val = _syn_wanted[cid]',
+            '    reply = self._sync_call(',
+            '        "session/set_config_option",',
+            '        self._config_params(cid, send_val),',
+            '    )',
+            '    self._syn_apply_config_reply(reply, stage, cid, send_val)',
+            '    if cid in ("model", "thinking_level"):',
+            '        self._require_selection(stage, cid, send_val)',
+            '_syn_exp_model = None if "model" in skip else (_syn_wanted.get("model") or self.desired_config.get("model"))',
+            '_syn_exp_thinking = None if "thinking_level" in skip else (_syn_wanted.get("thinking_level") or self.desired_config.get("thinking_level"))',
+            'self._syn_verify_joint_selection(stage, _syn_exp_model, _syn_exp_thinking)',
+            'return',
+          ].join('\n'), { indent: 8 });
+        },
+        [replaySyncAnchor],
+      );
+
+      const rewriteReplayedAnchor = '                replayed = set()\n';
+      const rewriteLoopAnchor = '                for cid, value in list(self.desired_config.items()):\n';
+      applyUniqueV0325(
+        "SYN_AGY_REWRITE_REPLAY_V0325",
+        () => {
+          add(rewriteReplayedAnchor, [
+            '# SYN_AGY_REWRITE_REPLAY_V0325',
+            '_syn_norm = self._syn_normalize_config_map(self.desired_config)',
+            'self.desired_config.clear()',
+            'self.desired_config.update(_syn_norm)',
+            '_syn_order = [k for k in ("model", "thinking_level") if k in self.desired_config] + [',
+            '    k for k in self.desired_config if k not in ("model", "thinking_level")',
+            ']',
+            '_syn_cur_cid = "model"',
+            '_syn_cur_val = self.desired_config.get("model")',
+            'try:',
+            '    for cid in _syn_order:',
+            '        if cid not in self.desired_config:',
+            '            continue',
+            '        value = self.desired_config[cid]',
+            "        if cid == 'thinking_level' and not self.thinking_supported:",
+            '            continue',
+            '        if self.config_values.get(cid) == value:',
+            '            continue',
+            '        _syn_cur_cid, _syn_cur_val = cid, value',
+            '        reply = self._sync_call("session/set_config_option",',
+            '            self._config_params(cid, value), proc=proc)',
+            '        self._syn_apply_config_reply(reply, self.config_values, cid, value)',
+            '        if cid in ("model", "thinking_level"):',
+            '            self._require_selection(self.config_values, cid, value)',
+            '        replayed.add(cid)',
+            '    _syn_cur_cid = "model"',
+            '    _syn_cur_val = self.desired_config.get("model")',
+            '    self._syn_verify_joint_selection(',
+            '        self.config_values,',
+            '        self.desired_config.get("model"),',
+            '        self.desired_config.get("thinking_level"),',
+            '    )',
+            '    self._syn_clear_transient_config_error("model")',
+            '    self._syn_clear_transient_config_error("thinking_level")',
+            'except MigrationError as exc:',
+            '    if self._syn_is_selection_unsupported(exc, _syn_cur_cid, _syn_cur_val):',
+            '        self.selection_errors[_syn_cur_cid] = _syn_cur_val',
+            '        self._syn_clear_transient_config_error(_syn_cur_cid)',
+            '        _syn_err_msg = self._selection_error(_syn_cur_cid, _syn_cur_val)',
+            '    else:',
+            '        self.selection_errors.pop(_syn_cur_cid, None)',
+            '        _syn_err_msg = str(exc)',
+            '        self._syn_set_transient_config_error(_syn_cur_cid, _syn_cur_val, _syn_err_msg)',
+            '    self.opening_replacement = False',
+            '    self.pending_forced_notice = None',
+            '    self._backend_eof(proc)',
+            '    self.write_client({"jsonrpc": "2.0", "id": msg_id, "error": {',
+            '        "code": -32001, "message": _syn_err_msg}})',
+            '    return',
+          ].join('\n'), { indent: 16 });
+          add(rewriteLoopAnchor, 'break', { indent: 20 });
+        },
+        [rewriteReplayedAnchor, rewriteLoopAnchor],
+      );
+
+      const reconcileEmptyAnchor =
+        "        ids = {o.get('category') or o.get('id') for o in result.get('configOptions') or [] if isinstance(o, dict)}\n" +
+        "        if 'model' in ids and 'mode' in ids and not ids & {'thinking_level', 'thought_level'}:\n" +
+        "            values.pop('thinking_level', None)\n";
+      applyUniqueV0325(
+        "SYN_AGY_RECONCILE_EMPTY_V0325",
+        () => {
+          add(reconcileEmptyAnchor, [
+            '# SYN_AGY_RECONCILE_EMPTY_V0325',
+            'if (isinstance(accepted, tuple) and len(accepted) == 2',
+            '        and not result.get("configOptions")',
+            '        and not ((result.get("models") or {}).get("currentModelId"))):',
+            '    _syn_acc_cid, _syn_acc_val = accepted',
+            '    if _syn_acc_cid == "model" and isinstance(_syn_acc_val, str) and _syn_acc_val:',
+            '        _syn_acc_base, _syn_acc_effort = Bridge._split_model(_syn_acc_val)',
+            '        values["model"] = _syn_acc_base',
+            '        if _syn_acc_effort and not values.get("thinking_level"):',
+            '            values["thinking_level"] = _syn_acc_effort',
+            '    elif _syn_acc_cid and _syn_acc_val is not None:',
+            '        values[_syn_acc_cid] = _syn_acc_val',
+          ].join('\n'), { indent: 8 });
+        },
+        [reconcileEmptyAnchor],
+      );
+
+      const resumeSplitAnchor =
+        '                    thinking = agy_account_router.get_session_thinking(sid)\n' +
+        '                    if thinking:\n' +
+        '                        bridge.desired_config["thinking_level"] = thinking\n';
+      applyUniqueV0325(
+        "SYN_AGY_RESUME_SPLIT_V0325",
+        () => {
+          add(resumeSplitAnchor, [
+            '# SYN_AGY_RESUME_SPLIT_V0325',
+            'if saved:',
+            '    _syn_base_model, _syn_split_thinking = bridge._split_model(saved)',
+            '    model = _syn_base_model',
+            '    bridge.desired_config["model"] = _syn_base_model',
+            '    if not thinking and _syn_split_thinking:',
+            '        bridge.desired_config["thinking_level"] = _syn_split_thinking',
+          ].join('\n'), { indent: 20 });
+        },
+        [resumeSplitAnchor],
+      );
+
+      if (source.includes('elif msg_id in self.set_config_reqs') || source.includes('SYN_AGY_EXPLICIT_SWITCH_V0325')) {
+        const explicitSwitchAnchor =
+          '        elif msg_id in self.set_config_reqs and isinstance(msg.get("result"), dict):\n' +
+          '            req_cid, req_val = self.set_config_reqs.pop(msg_id)\n' +
+          '            if forced_config:\n' +
+          '                req_cid, req_val = forced_config\n';
+        applyUniqueV0325(
+          "SYN_AGY_EXPLICIT_SWITCH_V0325",
+          () => {
+            if (countExact(source, "SYN_AGY_EXPLICIT_ERROR_V0325") !== 0) {
+              throw Error(`AGY 桥接器补丁标记漂移: ${file} (SYN_AGY_EXPLICIT_ERROR_V0325)`);
+            }
+            add(explicitSwitchAnchor, [
+              '# SYN_AGY_EXPLICIT_ERROR_V0325',
+              'elif msg_id in self.set_config_reqs and "error" in msg:',
+              '    req_cid, req_val = self.set_config_reqs.pop(msg_id)',
+              '    if forced_config:',
+              '        req_cid, req_val = forced_config',
+              '    msg = self._syn_handle_explicit_config_error(msg, msg_id, req_cid, req_val)',
+              '    if hasattr(self, "session_init_ids"):',
+              '        self.session_init_ids.discard(msg_id)',
+              '    self.write_client(msg)',
+              '    return',
+            ].join('\n'), { before: true, indent: 8 });
+            add(explicitSwitchAnchor, [
+              '# SYN_AGY_EXPLICIT_SWITCH_V0325',
+              'msg = self._syn_handle_explicit_config_reply(msg, msg_id, req_cid, req_val, proc)',
+              'if (isinstance(msg.get("result"), dict)',
+              '        and ("models" in msg["result"] or "configOptions" in msg["result"])',
+              '        and hasattr(self, "_expand_unprompted_picker")):',
+              '    self._expand_unprompted_picker(msg["result"])',
+              'self.write_client(msg)',
+              'if self.pending_forced_notice and isinstance(msg.get("result"), dict) and msg["result"].get("sessionId"):',
+              '    self.emit_notice(self.pending_forced_notice)',
+              '    self.pending_forced_notice = None',
+              'return',
+            ].join('\n'), { indent: 12 });
+          },
+          [explicitSwitchAnchor],
+        );
+        if (countExact(source, "SYN_AGY_EXPLICIT_ERROR_V0325") !== 1) {
+          throw Error(`AGY 桥接器补丁标记校验失败漂移: ${file} (SYN_AGY_EXPLICIT_ERROR_V0325)`);
+        }
+      }
+
+      if (
+        source.includes('    def check_prompt_selection(self):\n') ||
+        source.includes('SYN_AGY_CHECK_PROMPT_SELECTION_V0325')
+      ) {
+        const checkPromptSelectionAnchor = '    def check_prompt_selection(self):\n';
+        applyUniqueV0325(
+          "SYN_AGY_CHECK_PROMPT_SELECTION_V0325",
+          () => {
+            add(checkPromptSelectionAnchor, [
+              '# SYN_AGY_CHECK_PROMPT_SELECTION_V0325',
+              'return self._syn_check_prompt_selection()',
+            ].join('\n'), { indent: 8 });
+          },
+          [checkPromptSelectionAnchor],
+        );
+      }
+
+      if (
+        source.includes('def _model_unavailable(msg: dict):\n') ||
+        source.includes('SYN_AGY_MODEL_UNAVAILABLE_GUARD_V0325')
+      ) {
+        const modelUnavailableAnchor = '    message = err.get("message") or ""\n';
+        applyUniqueV0325(
+          "SYN_AGY_MODEL_UNAVAILABLE_GUARD_V0325",
+          () => {
+            add(modelUnavailableAnchor, [
+              '# SYN_AGY_MODEL_UNAVAILABLE_GUARD_V0325',
+              '_syn_mu_low = message.lower()',
+              'if any(_syn_tok in _syn_mu_low for _syn_tok in ("backend", "timeout", "eof", "connection", "transport", "process", "broken pipe", "not ready")):',
+              '    return None',
+            ].join('\n'), { indent: 4 });
+          },
+          [modelUnavailableAnchor],
+        );
+      }
+
+      if (
+        source.includes("elif method in ('session/set_config_option', 'session/set_model'):") ||
+        source.includes('SYN_AGY_SET_CONFIG_SPLIT_V0325')
+      ) {
+        const setConfigSplitAnchor =
+          '                if req_id is not None:\n' +
+          '                    bridge.set_config_reqs[req_id] = (cid, val)\n';
+        applyUniqueV0325(
+          "SYN_AGY_SET_CONFIG_SPLIT_V0325",
+          () => {
+            add(setConfigSplitAnchor, [
+              '# SYN_AGY_SET_CONFIG_SPLIT_V0325',
+              'if cid == "model" and isinstance(val, str) and val:',
+              '    _syn_split_base, _syn_split_effort = bridge._split_model(val)',
+              '    if _syn_split_base != val or _syn_split_effort:',
+              '        val = _syn_split_base',
+              '        params["value"] = _syn_split_base',
+              '        msg["params"] = params',
+              '        raw_line = (json.dumps(msg, ensure_ascii=False) + "\\n").encode("utf-8")',
+              '        if _syn_split_effort:',
+              '            if req_id is not None:',
+              '                bridge.model_effort_reqs[req_id] = _syn_split_effort',
+              '            bridge.desired_config["thinking_level"] = _syn_split_effort',
+            ].join('\n'), { before: true, indent: 16 });
+          },
+          [setConfigSplitAnchor],
+        );
+      }
+
+      for (const markerName of V0325_ACP_BRIDGE_MARKERS) {
+        if (countExact(source, markerName) !== 1) {
+          throw Error(`AGY 桥接器 v0.3.25 补丁不完整漂移: ${file} (${markerName})`);
+        }
+      }
     }
   } else if (file === 'scripts/start_codex.py') {
     add('    async def backend(self,account):\n', codexRouter+'\n', {before:true});
@@ -964,13 +1517,13 @@ function stripAgyBlocks(text) {
   }
   if (inBlock) throw Error("AGY 补丁标记未闭合漂移");
   const stripped = out.join("\n");
-  if (/SYN_GATEWAY_AGY|SYN_AGY_NATIVE_REFRESH_V025/.test(stripped)) {
+  if (/SYN_GATEWAY_AGY|SYN_AGY_NATIVE_REFRESH_V025|SYN_AGY_[A-Z0-9_]+_V0325/.test(stripped)) {
     throw Error("AGY 启动器存在未知残留标记漂移");
   }
   return { stripped, blockCount };
 }
 
-function isLegacyAgyPatchMatch(relFile, normalized, v024Text, v025Text) {
+function isLegacyAgyPatchMatch(relFile, normalized, v024Text, v025Text, stripped) {
   if (normalized === v024Text) return true;
   if (relFile === "scripts/start_agy.py") {
     const fourVar =
@@ -990,6 +1543,12 @@ function isLegacyAgyPatchMatch(relFile, normalized, v024Text, v025Text) {
     if (v025Prev.includes(fourVar) && normalized === v025Prev.replace(fourVar, () => oneVar)) return true;
   }
   if (relFile === "adapters/agy/acp_bridge.py") {
+    if (typeof stripped === "string") {
+      const v025PrevV0324 = patchNativePython(relFile, stripped, { requirePopenAnchor: true, includeV0325: false });
+      if (v025PrevV0324 !== v025Text && normalized === v025PrevV0324) return true;
+      const v025PrevBase = patchNativePython(relFile, stripped, { requirePopenAnchor: true, includeNoHold: false, includeV0325: false });
+      if (v025PrevBase !== v025Text && normalized === v025PrevBase) return true;
+    }
     const noHoldBlock = [
       '                # >>> SYN_GATEWAY_AGY_BEGIN >>>',
       '                if os.environ.get("SYN_ACP_NO_HOLD_END_TURN") == "1":',
@@ -1054,12 +1613,41 @@ function candidateAgyFile(relFile, raw) {
     throw Error("AGY 启动器锚点漂移: " + relFile + " (" + err.message + ")");
   }
 
+  if (relFile === "adapters/agy/acp_bridge.py" && hasV0325BridgeCapability(stripped)) {
+    for (const markerName of V0325_ACP_BRIDGE_MARKERS) {
+      if (countExact(v025Text, markerName) !== 1) {
+        throw Error("AGY 桥接器 v0.3.25 补丁标记校验失败漂移: " + markerName);
+      }
+    }
+  }
+
   let version;
   if (blockCount === 0) {
     version = "unpatched-upstream";
   } else if (normalized === v025Text) {
+    if (relFile === "adapters/agy/acp_bridge.py" && hasV0325BridgeCapability(stripped)) {
+      const requiredMarkers = [...V0325_ACP_BRIDGE_MARKERS];
+      if (stripped.includes("elif msg_id in self.set_config_reqs")) {
+        requiredMarkers.push("SYN_AGY_EXPLICIT_SWITCH_V0325");
+        requiredMarkers.push("SYN_AGY_EXPLICIT_ERROR_V0325");
+      }
+      if (stripped.includes("    def check_prompt_selection(self):\n")) {
+        requiredMarkers.push("SYN_AGY_CHECK_PROMPT_SELECTION_V0325");
+      }
+      if (stripped.includes("def _model_unavailable(msg: dict):\n")) {
+        requiredMarkers.push("SYN_AGY_MODEL_UNAVAILABLE_GUARD_V0325");
+      }
+      if (stripped.includes("elif method in ('session/set_config_option', 'session/set_model'):")) {
+        requiredMarkers.push("SYN_AGY_SET_CONFIG_SPLIT_V0325");
+      }
+      for (const markerName of requiredMarkers) {
+        if (countExact(normalized, markerName) !== 1) {
+          throw Error("AGY 启动器补丁块内容漂移: " + relFile + " (缺少 " + markerName + ")");
+        }
+      }
+    }
     version = "v0.2.5-native-refresh";
-  } else if (isLegacyAgyPatchMatch(relFile, normalized, v024Text, v025Text)) {
+  } else if (isLegacyAgyPatchMatch(relFile, normalized, v024Text, v025Text, stripped)) {
     version = "v0.2.4-lease-patch";
   } else {
     throw Error("AGY 启动器补丁块内容漂移: " + relFile);

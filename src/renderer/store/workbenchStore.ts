@@ -502,6 +502,10 @@ export const undoMorningChange = (nodeId: string, ...args: Parameters<RemoteKern
   client(nodeId).undoMorningChange(...args);
 export const decideMorningItem = (nodeId: string, ...args: Parameters<RemoteKernelClient["decideMorningItem"]>) =>
   client(nodeId).decideMorningItem(...args);
+export const instructMorningItem = (nodeId: string, ...args: Parameters<RemoteKernelClient["instructMorningItem"]>) =>
+  client(nodeId).instructMorningItem(...args);
+export const instructMorningBatch = (nodeId: string, ...args: Parameters<RemoteKernelClient["instructMorningBatch"]>) =>
+  client(nodeId).instructMorningBatch(...args);
 export const listDistillMaterials = (
   nodeId: string,
   ...args: Parameters<RemoteKernelClient["listDistillMaterials"]>

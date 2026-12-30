@@ -50,6 +50,8 @@ export const CAPABILITY_SUMMARIES: Readonly<Record<string, string>> = {
   resolve_distill_item: "原地确认、改落点或忽略待确认沉淀条目",
   undo_morning_change: "撤销晨报中的某次自动变更",
   decide_morning_item: "处理晨报中的待决条目",
+  instruct_morning_item: "用自然语言批示单条晨报事项（推进/返工/暂缓/修改/撤回）",
+  instruct_morning_batch: "按编号一口气批量批示多条晨报事项",
   list_overview_items: "查看知识库总览追踪事项",
   refresh_overview: "刷新每日汇总与总览视图",
   distill_thread: "读取指定对话的归档覆盖状态（只读，不产生待确认队列）",

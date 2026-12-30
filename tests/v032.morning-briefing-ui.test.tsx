@@ -8,6 +8,7 @@ import { MorningBriefingView } from "../src/renderer/features/memory/morning/Mor
 import { ensureTestStorage } from "./testStorage";
 import {
   adaptMorningReport,
+  localTodayDate,
   parseSummaryLines,
 } from "../src/renderer/features/memory/morning/morningAdapter";
 
@@ -235,7 +236,7 @@ async function setInput(input: HTMLInputElement, value: string) {
 }
 
 describe("v0.3.2 MorningBriefingView & morningAdapter", () => {
-  it("adapts summaryLines sections, project groups, and ledger data accurately", () => {
+  it("adapts summaryLines sections, stage entries, and ledger data accurately", () => {
     const parsed = parseSummaryLines(baseReport.summaryLines);
     expect(parsed.sections).toHaveLength(2);
     expect(parsed.sections[0].heading).toBe("今日主线");
@@ -246,155 +247,132 @@ describe("v0.3.2 MorningBriefingView & morningAdapter", () => {
     expect(adapted.dateDisplay).toContain("2026 年 12 月 9 日");
     expect(adapted.overviewDecisions).toHaveLength(2);
     expect(adapted.legacyLedgerCount).toBe(1);
-    expect(adapted.projects.map((p) => p.name)).toContain("项目乙");
+    // [旧预期：adapted.projects 包含项目乙 → 新预期：v0.3.25 删除顶部子 Tab 与 projects 聚合，改由 adapted.stageEntries 承载主舞台项目条目 → 依据：v0.3.25 晨报重构]
+    expect(adapted.stageEntries.map((p) => p.projectName)).toContain("项目乙");
   });
 
-  it("renders 69%/31% overview with Syn-first delivery pill, humanized changes, and no default diff wall", async () => {
-    vi.spyOn(wb, "getRenewals").mockRejectedValue(new Error("offline"));
-    vi.spyOn(wb, "loadUsageSummary").mockRejectedValue(new Error("offline"));
-
+  it("renders 1:1 widescreen editorial layout with memory-changes pill, humanized changes in drawer, and no default diff wall", async () => {
+    // [旧预期：69%/31% morning-view-overview + delivery-pill + 折叠 details 展示变动 → 新预期：v0.3.25 改为一页纸 1:1 宽屏早报（左主舞台 morning-main-stage + 右轻读流 morning-reading-stream），记忆变动收敛进报头胶囊 morning-memory-changes-pill 与抽屉 MorningMemoryDrawer，默认不铺 diff 墙且不展示旧台账 → 依据：v0.3.25 晨报重构]
     await renderView();
 
-    const overview = document.querySelector('[data-testid="morning-view-overview"]');
-    expect(overview).toBeTruthy();
-    expect(overview?.className).toContain("lg:grid-cols-[minmax(0,69fr)_minmax(280px,31fr)]");
-    expect(document.querySelector('[data-testid="morning-delivery-pill"]')?.textContent).toContain(
-      "优先推送 Syn · 同步飞书",
-    );
-    expect(document.body.textContent).toContain("长期记忆变动 2 处");
-    expect(document.body.textContent).toContain("待拍板 2 项");
-    expect(document.body.textContent).toContain("教训");
-    expect(document.body.textContent).toContain("补充了 409 冲突自动刷新规则");
+    expect(document.querySelector('[data-testid="morning-main-stage"]')).toBeTruthy();
+    expect(document.querySelector('[data-testid="morning-reading-stream"]')).toBeTruthy();
+    expect(document.querySelector('[data-testid="morning-memory-changes-pill"]')?.textContent).toContain("记忆变动 (2)");
+    expect(document.body.textContent).toContain("项目乙");
     expect(document.body.textContent).not.toContain("旧台账条目不应展示");
+    // 默认视图绝不铺展 raw diff 墙
+    expect(document.body.textContent).not.toContain("- 旧规则：手工刷新");
 
-    // Diff lines live inside collapsed <details>, never open as a raw diff wall by default
-    const detailEls = [...document.querySelectorAll("details")];
-    expect(detailEls.length).toBeGreaterThan(0);
-    expect(detailEls.every((d) => !d.open)).toBe(true);
+    // 点击记忆变动胶囊打开抽屉，查看人话变动摘要
+    await clickSelector('[data-testid="morning-memory-changes-pill"]');
+    const drawer = document.querySelector('[data-testid="morning-memory-drawer"]')!;
+    expect(drawer).toBeTruthy();
+    expect(drawer.textContent).toContain("教训");
+    expect(drawer.textContent).toContain("补充了 409 冲突自动刷新规则");
   });
 
-  it("switches the 3 top sub-views (今日总览/项目/情报) without MorningDock and persists selection", async () => {
-    vi.spyOn(wb, "getRenewals").mockResolvedValue(mockRenewals);
-    vi.spyOn(wb, "loadUsageSummary").mockResolvedValue(mockUsage);
-
+  it("renders unified single-page briefing without legacy MorningDock or 3-tab switcher", async () => {
+    // [旧预期：顶部切换「今日总览/项目/情报」三视图并写入 localStorage → 新预期：v0.3.25 取消顶部三视图切页与 MorningDock，将主舞台、轻读流与报头抽屉统一于单页宽屏早报 → 依据：v0.3.25 晨报重构]
     await renderView();
-    expect(document.querySelector('[data-testid="morning-view-overview"]')).toBeTruthy();
+    expect(document.querySelector('[data-testid="morning-briefing-view"]')).toBeTruthy();
     expect(document.querySelector('[data-testid="morning-dock"]')).toBeNull();
     expect(document.querySelector('[data-testid="morning-dock-ledger"]')).toBeNull();
     expect(document.querySelector('[data-testid="morning-dock-decisions"]')).toBeNull();
-
-    const clickViewTab = async (label: string) => {
-      const btn = [...document.querySelectorAll<HTMLButtonElement>('[data-testid="morning-briefing-view"] header button')].find(
-        (b) => b.textContent?.trim() === label || b.textContent?.trim().startsWith(`${label} (`),
-      );
-      expect(btn).toBeTruthy();
-      await act(async () => btn!.click());
-    };
-
-    await clickViewTab("项目");
-    expect(document.querySelector('[data-testid="morning-view-projects"]')).toBeTruthy();
-    expect(localStorage.getItem("syn-ui:morning-view")).toBe("projects");
-
-    await clickViewTab("情报");
-    expect(document.querySelector('[data-testid="morning-view-intel"]')).toBeTruthy();
-    expect(document.body.textContent).toContain("建议将晨报推送说明写入工作流文档");
-    expect(localStorage.getItem("syn-ui:morning-view")).toBe("intel");
-
-    await clickViewTab("今日总览");
-    expect(document.querySelector('[data-testid="morning-view-overview"]')).toBeTruthy();
+    expect(document.querySelector('[data-testid="morning-main-stage"]')).toBeTruthy();
+    expect(document.querySelector('[data-testid="morning-reading-stream"]')).toBeTruthy();
   });
 
-  it("submits inline decision in 今日总览 with expectedFileHash, updates UI, supports undoAudit & askWithDoc", async () => {
-    vi.spyOn(wb, "getRenewals").mockRejectedValue(new Error("offline"));
-    vi.spyOn(wb, "loadUsageSummary").mockRejectedValue(new Error("offline"));
-    const decideSpy = vi.spyOn(wb, "decideMorningItem").mockResolvedValue({
+  it("submits inline instruction with expectedFileHash, collapses to receipt, supports revoke & askWithDoc", async () => {
+    // [旧预期：硬编码 2026-12-09 过去日期仍可交互批示 → 新预期：v0.3.25 P1-08 按报告日期实施历史只读硬保护，当日晨报才允许行内批示/撤回 → 依据：v0.3.25 R2 P1-08]
+    const today = localTodayDate();
+    const todayReport: MorningReport = { ...baseReport, date: today, relPath: `晨报/${today}.md` };
+    const instructSpy = vi.spyOn(wb, "instructMorningItem").mockResolvedValue({
       decisionId: "dec-1",
       changeId: "ch-1",
       auditId: "audit-dec-1",
       writtenTo: "项目卡-项目乙.md",
-      receipt: { auditId: "audit-dec-1", summary: "已写入", undoable: true, createdAt: "2026-12-09T02:00:00Z" },
+      ownerVerbatim: "今晚 22:00 推双机",
+      routedAction: "proceed",
+      routedSummary: "已写入 项目卡-项目乙.md",
+      receipt: { auditId: "audit-dec-1", summary: "已写入", undoable: true, createdAt: `${today}T02:00:00Z` },
     });
-    const undoAuditSpy = vi.spyOn(wb, "undoAudit").mockResolvedValue({} as Awaited<ReturnType<typeof wb.undoAudit>>);
     const askWithDoc = vi.fn().mockResolvedValue(undefined);
-    const { reload } = await renderView({ askWithDoc });
+    const { reload } = await renderView({ report: todayReport, askWithDoc });
 
     // Send morning briefing to chat
     await clickSelector('[data-testid="morning-ask-ai-btn"]');
     expect(askWithDoc).toHaveBeenCalledWith(
       "node-1",
-      expect.objectContaining({ title: "晨报追问 · 2026-12-09" }),
+      expect.objectContaining({ title: `晨报追问 · ${today}` }),
     );
 
-    // Open inline decision form in 今日总览 and submit
-    const inlineBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-      b.textContent?.includes("直接拍板"),
-    );
-    expect(inlineBtn).toBeTruthy();
-    await act(async () => inlineBtn!.click());
-    const input = document.querySelector<HTMLInputElement>('input[aria-label="你的决定"]')!;
-    expect(input).toBeTruthy();
-    await setInput(input, "今晚 22:00 推双机");
-    const submitBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
-      b.textContent?.includes("记下决定"),
-    );
-    expect(submitBtn).toBeTruthy();
-    await act(async () => submitBtn!.click());
-
-    expect(decideSpy).toHaveBeenCalledWith("node-1", {
-      source: "overview_md",
-      decisionId: "dec-1",
-      decision: "今晚 22:00 推双机",
-      expectedFileHash: "hash-overview-1",
+    // Open inline annotator and submit
+    await clickSelector('[data-testid="morning-annotate-btn"]', 0);
+    const textarea = document.querySelector<HTMLTextAreaElement>('[data-testid="morning-predict-textarea"]')!;
+    expect(textarea).toBeTruthy();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "今晚 22:00 推双机");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
     });
+    await clickSelector('[data-testid="morning-predict-submit-btn"]');
+
+    expect(instructSpy).toHaveBeenCalledWith(
+      "node-1",
+      expect.objectContaining({
+        source: "overview_md",
+        decisionId: "dec-1",
+        instructionText: "今晚 22:00 推双机",
+        expectedFileHash: "hash-overview-1",
+        mode: "instruct",
+      }),
+    );
     expect(reload).toHaveBeenCalledTimes(1);
-    expect(document.querySelector('[data-testid="morning-briefing-receipt"]')?.textContent).toContain(
-      "已记下你的决定，写入 项目卡-项目乙.md",
+    expect(document.querySelector('[data-testid="morning-stage-item-resolved"]')?.textContent).toContain(
+      "已写入 项目卡-项目乙.md",
     );
 
-    // Undo decision from receipt
-    await clickSelector('[data-testid="morning-briefing-receipt"] button');
-    expect(undoAuditSpy).toHaveBeenCalledWith("node-1", "audit-dec-1");
+    // Revoke instruction from 1-line receipt
+    await clickSelector('[data-testid="morning-item-revoke-btn"]');
+    expect(instructSpy).toHaveBeenLastCalledWith(
+      "node-1",
+      expect.objectContaining({ decisionId: "dec-1", mode: "revoke" }),
+    );
   });
 
-  it("undoes a memory change via wb.undoMorningChange and opens KB doc from 项目 view", async () => {
-    vi.spyOn(wb, "getRenewals").mockRejectedValue(new Error("offline"));
-    vi.spyOn(wb, "loadUsageSummary").mockRejectedValue(new Error("offline"));
+  it("undoes a memory change via wb.undoMorningChange from MorningMemoryDrawer and opens KB doc from stage item", async () => {
+    // [旧预期：硬编码 2026-12-09 历史日期仍允许在记忆抽屉点击撤销 → 新预期：v0.3.25 P1-08 历史晨报记忆抽屉严格只读禁止撤销，当日晨报可从 MorningMemoryDrawer 点击 morning-memory-undo-btn 撤销 → 依据：v0.3.25 R2 P1-08]
+    const today = localTodayDate();
+    const todayReport: MorningReport = { ...baseReport, date: today, relPath: `晨报/${today}.md` };
     const undoSpy = vi.spyOn(wb, "undoMorningChange").mockResolvedValue({
       entryId: "chg-1",
       changeId: "ch-undo-1",
       auditId: "audit-undo-1",
-      receipt: { auditId: "audit-undo-1", summary: "已撤销", undoable: false, createdAt: "2026-12-09T02:05:00Z" },
+      receipt: { auditId: "audit-undo-1", summary: "已撤销", undoable: false, createdAt: `${today}T02:05:00Z` },
     });
     const openKbDoc = vi.fn();
-    const { reload } = await renderView({ openKbDoc });
+    const { reload } = await renderView({ report: todayReport, openKbDoc });
 
-    await clickSelector('[data-testid="morning-briefing-change-undo"]', 0);
+    await clickSelector('[data-testid="morning-memory-changes-pill"]');
+    await clickSelector('[data-testid="morning-memory-undo-btn"]', 0);
     expect(undoSpy).toHaveBeenCalledWith("node-1", {
       entryId: "chg-1",
-      date: "2026-12-09",
+      date: today,
       expectedFileHash: "hash-lesson-1",
     });
     expect(reload).toHaveBeenCalledTimes(1);
-    expect(document.querySelectorAll('[data-testid="morning-briefing-change-row"]')[0]?.textContent).toContain(
+    expect(document.querySelectorAll('[data-testid="morning-memory-diff-card"]')[0]?.textContent).toContain(
       "已撤销",
     );
 
-    // Navigate to 项目 view and click "在知识库打开"
-    const projectsBtn = [...document.querySelectorAll<HTMLButtonElement>('[data-testid="morning-briefing-view"] header button')].find(
-      (b) => b.textContent?.trim().startsWith("项目"),
-    )!;
-    await act(async () => projectsBtn.click());
-    const openDocBtn = [...document.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("在知识库打开"),
-    );
+    // Click "项目卡" button on stage item to open KB doc
+    const openDocBtn = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "项目卡");
     expect(openDocBtn).toBeTruthy();
     await act(async () => openDocBtn!.click());
     expect(openKbDoc).toHaveBeenCalledWith("项目卡-项目乙.md");
   });
 
-  it("shows honest empty states when MorningReport has zero decisions/changes/summary", async () => {
-    vi.spyOn(wb, "getRenewals").mockRejectedValue(new Error("offline"));
-    vi.spyOn(wb, "loadUsageSummary").mockRejectedValue(new Error("offline"));
+  it("shows honest quiet-day state and hides memory-changes pill when MorningReport has zero decisions/changes/summary", async () => {
+    // [旧预期：空状态在三视图里各自显示占位文案 → 新预期：v0.3.25 无待拍板时渲染平稳日卡片 morning-quiet-day-card，0 记忆变动时不渲染 morning-memory-changes-pill → 依据：v0.3.25 晨报重构]
     const emptyReport: MorningReport = {
       date: "2026-12-09",
       relPath: null,
@@ -403,19 +381,10 @@ describe("v0.3.2 MorningBriefingView & morningAdapter", () => {
       pendingDecisions: [],
     };
     await renderView({ report: emptyReport });
-    expect(document.body.textContent).toContain("今天没有卡住等你拍板的事");
-    expect(document.body.textContent).toContain("昨晚长期记忆没有变动");
-
-    const projectsBtn = [...document.querySelectorAll<HTMLButtonElement>('[data-testid="morning-briefing-view"] header button')].find(
-      (b) => b.textContent?.trim().startsWith("项目"),
-    )!;
-    await act(async () => projectsBtn.click());
-    expect(document.body.textContent).toContain("今天没有项目或知识库文档变动");
-
-    const intelBtn = [...document.querySelectorAll<HTMLButtonElement>('[data-testid="morning-briefing-view"] header button')].find(
-      (b) => b.textContent?.trim() === "情报",
-    )!;
-    await act(async () => intelBtn.click());
-    expect(document.body.textContent).toContain("今日晨报没有额外的文字摘要条目");
+    expect(document.querySelector('[data-testid="morning-quiet-day-card"]')?.textContent).toContain(
+      "今早一切平稳，无需你亲自拍板",
+    );
+    expect(document.querySelector('[data-testid="morning-memory-changes-pill"]')).toBeNull();
+    expect(document.querySelector('[data-testid="morning-global-batch-bar"]')).toBeNull();
   });
 });

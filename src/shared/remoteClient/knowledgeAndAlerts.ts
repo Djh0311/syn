@@ -274,6 +274,20 @@ export class RemoteKernelKnowledgeClient extends RemoteKernelSessionClient {
   decideMorningItem(input: z.infer<typeof M3.MorningDecideRequest>, signal?: AbortSignal) {
     return this.request("/api/overview/morning-report/decide", M3.MorningDecideResult, { method: "POST", body: JSON.stringify(M3.MorningDecideRequest.parse(input)), signal });
   }
+  instructMorningItem(input: z.input<typeof M3.MorningInstructRequest>, signal?: AbortSignal) {
+    return this.request("/api/overview/morning-report/instruct", M3.MorningInstructResult, {
+      method: "POST",
+      body: JSON.stringify(M3.MorningInstructRequest.parse(input)),
+      signal,
+    });
+  }
+  instructMorningBatch(input: z.input<typeof M3.MorningInstructBatchRequest>, signal?: AbortSignal) {
+    return this.request("/api/overview/morning-report/instruct-batch", M3.MorningInstructBatchResult, {
+      method: "POST",
+      body: JSON.stringify(M3.MorningInstructBatchRequest.parse(input)),
+      signal,
+    });
+  }
   getOverview(signal?: AbortSignal) {
     return this.request(`/api/overview`, M3.OverviewPayload, { signal });
   }

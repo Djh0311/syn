@@ -148,26 +148,35 @@ describe("Phase 1 · Astra Incremental Re-Verification Fixes (All 10 PARTIAL Fin
       nodeStatus: async () => ({ localNodeId: "local", nodes: [] }),
     };
 
-    // 1) Explicit high-risk button (`opt-allow` with `resolution: "confirmed"`) still triggers 409 with 0 approval calls & 0 最近动态 writes
+    // [旧预期 → 新预期 → 依据：v0.3.25 P0-01 服务端真实 428 落槌票据门禁]
+    // 旧预期：高危选项 opt-allow 缺 highRiskConfirmed 时抛 409
+    // 新预期：未携带服务端已验证落槌（consumedGavel）一律抛 428（含伪造 highRiskConfirmed:true），0 次审批调用且 0 次最近动态写入
     await expect(
       handleMemoryModule(
         fakeCtx as never,
         makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-hr-auth", optionId: "opt-allow", kind: "authorize_once", resolution: "confirmed", decision: "仅允许本次推送" }),
       ),
-    ).rejects.toMatchObject({ status: 409 });
+    ).rejects.toMatchObject({ status: 428, code: "HIGH_RISK_CONFIRM_REQUIRED" });
+    await expect(
+      handleMemoryModule(
+        fakeCtx as never,
+        makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-hr-auth", optionId: "opt-allow", kind: "authorize_once", resolution: "confirmed", decision: "仅允许本次推送", highRiskConfirmed: true }),
+      ),
+    ).rejects.toMatchObject({ status: 428, code: "HIGH_RISK_CONFIRM_REQUIRED" });
     expect(resolvedCalls).toHaveLength(0);
     expect(store.readOptional("最近动态.md")).toBeNull();
 
-    // [旧预期：自由文本 "同意" 在高风险卡上猜 confirmed 并抛 409、0 写入 → 新预期：自由文本 "同意" 保守 deferred，0 次审批调用，最近动态记录暂缓而非 "定了" → 依据：波次 2 口径 3A 取消中文自由文本猜授权/验收正则，仅认显式按钮/结构化 resolution]
-    const agreeFreeRes = await handleMemoryModule(
-      fakeCtx as never,
-      makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-hr-auth", kind: "decide", decision: "同意" }),
-    );
-    expect(agreeFreeRes.decisionReceipt?.status).toBe("deferred");
-    expect(agreeFreeRes.decisionReceipt?.userVerbatim).toBe("同意");
+    // [旧预期 → 新预期 → 依据：v0.3.25 P0-01 服务端真实 428 落槌票据门禁]
+    // 旧预期：自由文本 "同意" 在高危授权卡上保守 deferred 并写最近动态
+    // 新预期：高危授权卡上显式批准词 "同意" 未经服务端落槌（consumedGavel）即被 428 拦截，0 次审批调用且 0 次最近动态写入
+    await expect(
+      handleMemoryModule(
+        fakeCtx as never,
+        makeMemoryReq({ source: "companion", reportDate: day, decisionId: "dec-hr-auth", kind: "decide", decision: "同意" }),
+      ),
+    ).rejects.toMatchObject({ status: 428, code: "HIGH_RISK_CONFIRM_REQUIRED" });
     expect(resolvedCalls).toHaveLength(0);
-    expect(store.readOptional("最近动态.md") ?? "").toContain("同意");
-    expect(store.readOptional("最近动态.md") ?? "").not.toContain("定了");
+    expect(store.readOptional("最近动态.md")).toBeNull();
 
     // 2) Morning custom input (`kind: "decide"`) with "稍后再说" -> deferred progress, 0 approval calls, 最近动态 records progress (never "定了")
     const deferRes = await handleMemoryModule(

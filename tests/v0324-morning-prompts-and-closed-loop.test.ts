@@ -182,7 +182,9 @@ describe("V4 晨报配置与急事", () => {
     expect(start).toBeGreaterThanOrEqual(0);
     expect(end).toBeGreaterThan(start);
     const urgentBlock = prompt.slice(start, end);
-    expect(urgentBlock).toContain("最高优先");
+    // [旧预期：07:35 巡检回执标「最高优先」 → 新预期：v0.3.25 严格区分 5 档优先级，07:35 回执限定仅过去 24h 新突发急事或硬截止进 P2、多日未理自动沉底 P5 严禁抢占 P1/P2 → 依据：v0.3.25 晨报重构]
+    expect(urgentBlock).toContain("仅过去 24h 新突发急事或硬截止进 P2");
+    expect(urgentBlock).toContain("严禁抢占 P1/P2");
     for (const text of [outage, capacity]) {
       expect(receipt.content).toContain(text);
       expect(urgentBlock).toContain(text);
@@ -339,7 +341,7 @@ describe("V2 晨报拍板与项目助手", () => {
     await expect(f.client.decideMorningItem({
       source: "companion", reportDate: day, decisionId, optionId: "confirm", decision,
       kind: "authorize_once", resolution: "confirmed", intent: "continue",
-    })).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/高风险|确认风险/) });
+    })).rejects.toMatchObject({ status: 428 });
     expect(readMorningDecisionReceipts(new MarkdownStore(f.dataDir, kbDir))[decisionId]).toBeUndefined();
     expect(f.calls().filter(call => call.method === "session/prompt")).toHaveLength(0);
   });

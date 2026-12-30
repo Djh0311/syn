@@ -36,6 +36,25 @@ export const MorningDecisionOption = z.object({
 });
 export type MorningDecisionOption = z.infer<typeof MorningDecisionOption>;
 
+export const MorningPriorityTier = z.enum(["p1", "p2", "p5_shelved"]);
+export type MorningPriorityTier = z.infer<typeof MorningPriorityTier>;
+
+export const MorningExtraLink = z.union([
+  z.string(),
+  z.object({ label: z.string().optional(), path: z.string() }),
+]);
+export type MorningExtraLink = z.infer<typeof MorningExtraLink>;
+
+export const MorningInstructionAction = z.enum([
+  "proceed",
+  "rework",
+  "defer",
+  "acknowledge",
+  "authorize_once",
+  "revoke",
+]);
+export type MorningInstructionAction = z.infer<typeof MorningInstructionAction>;
+
 const MorningCardDetails = z.object({
   before: z.string().optional(),
   after: z.string().optional(),
@@ -51,9 +70,14 @@ export const MorningCompanionDecision = MorningCardDetails.extend({
   subQuestionId: z.string().optional(),
   subQuestionClause: z.string().optional(),
   category: z.enum(["direction", "authorize_once", "answer_question", "accept_artifact"]),
+  priorityTier: MorningPriorityTier.optional(),
   title: z.string(),
   summary: z.string(),
-  options: z.array(MorningDecisionOption),
+  advice: z.string().optional(),
+  predictedInstruction: z.string().optional(),
+  extraLink: MorningExtraLink.optional(),
+  inactiveDays: z.number().int().nonnegative().optional(),
+  options: z.array(MorningDecisionOption).default([]),
   locator: MorningSourceLocator,
   updatedAt: z.string().optional(),
   versionTag: z.string().optional(),
@@ -84,6 +108,10 @@ export type MorningCompanionDecision = z.infer<typeof MorningCompanionDecision>;
 export const MorningCompanionHighlight = MorningCardDetails.extend({
   id: z.string(),
   section: z.enum(["change", "achievement", "opportunity", "attention", "risk", "content_topic"]),
+  sourceKind: z.enum(["mine", "radar", "project"]).optional(),
+  targetProjects: z.array(z.string()).optional(),
+  sourceUrl: z.string().optional(),
+  sourceRelPath: z.string().optional(),
   title: z.string(),
   summary: z.string(),
   locator: MorningSourceLocator.optional(),
@@ -92,6 +120,30 @@ export const MorningCompanionHighlight = MorningCardDetails.extend({
   staleArchived: z.boolean().optional(),
 });
 export type MorningCompanionHighlight = z.infer<typeof MorningCompanionHighlight>;
+
+export const MorningShelvedItem = z.object({
+  id: z.string(),
+  decisionId: z.string().optional(),
+  projectName: z.string(),
+  projectId: z.string().optional(),
+  projectCardPath: z.string().nullable().optional(),
+  title: z.string(),
+  summary: z.string(),
+  inactiveDays: z.number().int().nonnegative(),
+  advice: z.string().optional(),
+  predictedInstruction: z.string().optional(),
+  locator: MorningSourceLocator.optional(),
+  updatedAt: z.string().optional(),
+});
+export type MorningShelvedItem = z.infer<typeof MorningShelvedItem>;
+
+export const MorningOpsBriefItem = z.object({
+  id: z.string(),
+  label: z.string(),
+  detail: z.string(),
+  severity: z.enum(["info", "warn", "error"]).optional(),
+});
+export type MorningOpsBriefItem = z.infer<typeof MorningOpsBriefItem>;
 
 export const MorningMissingSource = z.object({
   sourceKind: z.enum(["project_assistant", "remote_node", "radar", "clips", "rooms", "ops"]),
@@ -108,8 +160,11 @@ export const MorningCompanion = z.object({
   date: z.iso.date(),
   finalizedAt: z.string(),
   editorModel: z.string(),
+  leadSummary: z.string().optional(),
   featuredDecisions: z.array(MorningCompanionDecision),
   highlights: z.array(MorningCompanionHighlight).default([]),
+  shelvedItems: z.array(MorningShelvedItem).optional(),
+  opsAlerts: z.array(MorningOpsBriefItem).optional(),
   missingSources: z.array(MorningMissingSource).default([]),
   projectBriefCount: z.number().int().nonnegative().default(0),
   coverageNote: z.string().optional(),
@@ -205,6 +260,9 @@ export const MorningDecisionReceipt = z.object({
   optionId: z.string().optional(),
   decisionText: z.string(),
   userVerbatim: z.string().optional(),
+  ownerVerbatim: z.string().optional(),
+  routedAction: MorningInstructionAction.optional(),
+  routedSummary: z.string().optional(),
   reason: z.string().optional(),
   scopeNote: z.string().optional(),
   coveredSubQuestionIds: z.array(z.string()).optional(),

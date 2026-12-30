@@ -405,13 +405,11 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
         return { id: capability, input };
       }
     }
-    const morningRoute:Record<string,string>={
-      "POST /api/memory/project-facts":"record_project_fact",
-      "GET /api/memory/distill/materials":"list_distill_materials",
-      "GET /api/memory/distill/digest":"get_distill_digest",
-      "GET /api/overview/morning-report":"get_morning_report",
-      "POST /api/overview/morning-report/undo":"undo_morning_change",
-      "POST /api/overview/morning-report/decide":"decide_morning_item",
+    const morningRoute: Record<string, string> = {
+      "POST /api/memory/project-facts": "record_project_fact", "GET /api/memory/distill/materials": "list_distill_materials",
+      "GET /api/memory/distill/digest": "get_distill_digest", "GET /api/overview/morning-report": "get_morning_report",
+      "POST /api/overview/morning-report/undo": "undo_morning_change", "POST /api/overview/morning-report/decide": "decide_morning_item",
+      "POST /api/overview/morning-report/instruct": "instruct_morning_item", "POST /api/overview/morning-report/instruct-batch": "instruct_morning_batch",
     };
     const morning=morningRoute[method+" "+url.pathname];
     if(morning) return {id:morning,input:method==="GET"?Object.fromEntries(url.searchParams):data};
@@ -946,7 +944,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
       write &&
       (section === "workflows" ||
         section === "renewals" ||
-        (section === "overview" && id === "morning-report" && (action === "decide" || action === "undo")) ||
+        (section === "overview" && id === "morning-report" && (action === "decide" || action === "undo" || action === "instruct" || action === "instruct-batch")) ||
         (section === "kb" && id === "doc" && !action) ||
         (section === "memory" &&
           ((id === "distill" && action === "items") ||

@@ -167,6 +167,8 @@ defineSpec("resolve_distill_item", P.ResolveDistillItemRequest.extend({ itemId: 
 });
 defineSpec("undo_morning_change", P.MorningUndoRequest);
 defineSpec("decide_morning_item", P.MorningDecideRequest);
+defineSpec("instruct_morning_item", P.MorningInstructRequest, { moduleId: "memory", mutating: true });
+defineSpec("instruct_morning_batch", P.MorningInstructBatchRequest, { moduleId: "memory", mutating: true });
 defineSpec("list_overview_items", empty);
 defineSpec("refresh_overview", empty);
 defineSpec("distill_thread", thread);

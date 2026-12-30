@@ -17,6 +17,7 @@ import { materialReceipt } from "./distillReceiptParser";
 import { LedgerStore } from "./ledger";
 import { DEPRECATED_LEDGER_MESSAGE, MarkdownStore, diff, hashContent } from "./markdownStore";
 import { isProtectedRuleDocPath } from "./markdownStorePaths";
+import { enrichDeferredInstructionReceipts } from "./morningInstructionRouter";
 import { matchProjectCardPath } from "./morningWindowHelpers";
 import { PROJECT_CARD_DECISIONS_HEADING_RE, findReceiptForOverviewItem, parseOverviewAwaitingSlots } from "./overviewDecisions";
 
@@ -643,6 +644,7 @@ export class MorningService {
     }
     const pendingProposals: Array<{ proposalId: string; reason: string; createdAt: string }> = [];
     const decisionReceipts = resolveReportDecisionReceipts(this.store, companion);
+    enrichDeferredInstructionReceipts(decisionReceipts);
     const artifactMutations: Record<string, P.MorningArtifactMutation> = {};
     if (companion && this.resolveWorkspaceDir) {
       for (const d of companion.featuredDecisions) {
@@ -727,6 +729,7 @@ export class MorningService {
     };
   }
   undo(input: z.infer<typeof P.MorningUndoRequest>, approved: boolean) {
+    if (input.date && input.date < localDay(new Date())) throw httpError(409, "历史晨报仅支持只读查看，不可再批示或撤销");
     const entry = this.report(input.date).changes.find((e) => e.entryId === input.entryId);
     if (!entry) throw httpError(409, "未找到变更");
     if (entry.requiresGavel && !approved) throw httpError(428, "修改受保护个人画像、长期规则或已否决规矩需要落槌");
@@ -818,7 +821,7 @@ export class MorningService {
   decide(
     input: z.infer<typeof P.MorningDecideRequest>,
     threadDelivery?: P.MorningThreadDeliveryReceipt,
-    opts?: { fromThreadSync?: boolean; callerCanAuthorize?: boolean; gavelApproved?: boolean },
+    opts?: { fromThreadSync?: boolean; callerCanAuthorize?: boolean; gavelApproved?: boolean; noSnooze?: boolean },
   ): Omit<P.MorningDecideResult, "auditId" | "receipt"> {
     if (input.source === "ledger") throw httpError(410, DEPRECATED_LEDGER_MESSAGE);
     const meta = resolveDecisionMeta(this.store, input, { ...opts, resolveWorkspaceDir: this.resolveWorkspaceDir });
@@ -842,13 +845,13 @@ export class MorningService {
       if (!isEvolution) return executeRevokeDecision(this.store, meta, input);
       if (opts?.callerCanAuthorize === false) throw httpError(403, "仅本人可撤回自进化裁决");
       const prior = meta.existingDirect;
-      if (!prior) throw httpError(409, "未找到可撤回的决定回执");
+      if (!prior) { if (meta.existingDeferred) return executeRevokeDecision(this.store, meta, input); throw httpError(409, "未找到可撤回的决定回执"); }
       if (prior.status === "revoked") {
         revertMorningDecisionOnEvolution(this.store.snapshotDataDir, decisionId);
         return executeRevokeDecision(this.store, meta, input);
       }
       const { edit, receipt } = buildLedgerEdit(this.store, allReceipts, decisionId, {
-        ...prior, status: "revoked", resolution: undefined, followUp: undefined, revokedAt: nowIso,
+        ...prior, decisionRev: (prior.decisionRev ?? 0) + 1, status: "revoked", resolution: undefined, followUp: undefined, revokedAt: nowIso,
         decisionText: oneLineDecisionText(input.decision), reason: input.reason?.trim() || prior.reason,
       }, nowIso);
       guardDecisionFiles([edit]);
@@ -856,7 +859,7 @@ export class MorningService {
       revertMorningDecisionOnEvolution(this.store.snapshotDataDir, decisionId);
       return { decisionId, changeId, kbSync, writtenTo: edit.relPath, decisionReceipt: { ...receipt, changeId } };
     }
-    const receiptDecisionId = !isEvolution && meta.overviewScopeMode === "unknown"
+    const receiptDecisionId = !isEvolution && meta.overviewScopeMode === "unknown" && (input.source === "overview_md" || input.source === "overview")
       ? hashContent(JSON.stringify([targetDecisionId, oneLineDecisionText(input.decision)]))
       : targetDecisionId;
     const files: Array<{ relPath: string; content: string; expectedFileHash?: string }> = [];
@@ -897,7 +900,7 @@ export class MorningService {
         content: upsertRecentDecision(prevRecent, deferBullet, day, { decisionId: targetDecisionId, title: itemTitle }),
         ...(prevRecent !== null ? { expectedFileHash: hashContent(prevRecent) } : {}),
       });
-      const snoozeUntil = new Date(Date.parse(nowIso) + DEFAULT_DEFER_SNOOZE_MS).toISOString();
+      const snoozeUntil = opts?.noSnooze ? nowIso : new Date(Date.parse(nowIso) + (input.snoozeDays ? input.snoozeDays * 86_400_000 : DEFAULT_DEFER_SNOOZE_MS)).toISOString();
       const sourceTextSnapshot = oneLineDecisionText(meta.subQuestionClause ?? overviewMatch?.item.text ?? matchedCompanion?.title ?? "");
       const deferredNote: P.MorningDeferredNote = {
         decisionId: targetDecisionId,

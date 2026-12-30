@@ -19,7 +19,9 @@ const APPROVAL_ITEM_PREFIX = "approval:";
 const APPROVAL_ITEM_SEP = "@@approval:";
 
 const OVERVIEW_DEFERRAL_RE =
-  /(?:暂不|先不|先别|暂别|暂缓|另议|待定|稍后|晚点|以后再定|再议|再看|再定|再决定|再说|搁置|等我|等.+?(?:再|后|确认|通知|给|出|完|看|说|回复|通过|明确)|待.+?(?:确认|提供|给出|补充|完成|明确)|先问|先聊聊|还没定|未定|先等等|等一等)/;
+  /(?:暂不|先不|先别|暂别|暂缓|另议|待定|稍后|晚点|以后再定|再议|再看|再定|再决定|再说|再想想|再考虑|还没想好|没想好|搁置|等我|等.+?(?:再|后|确认|通知|给|出|完|看|说|回复|通过|明确)|待.+?(?:确认|提供|给出|补充|完成|明确)|先问|先聊聊|暂未定|还没定|还没确定|没确定|未确定|没定|未定|先不定|暂不定|先等等|等一等|另外.*没|其余.*没|剩下.*没|其[他它].*没)/;
+export const PARTIAL_SCOPE_QUALIFIER_RE =
+  /(?:只确认|仅确认|先确认|只定|仅定|没定|未定|暂未定|还没定|还没确定|未确定|没确定|先不定|暂不定|待定|再定|再想想|再考虑|其余不变|剩下.*(?:再定|没|未)|另外.*(?:再说|没|未)|其余.*(?:再说|再定|没|未)|其[他它].*(?:再说|再定|没|未))/;
 const OVERVIEW_ALL_CLAUSES_RE =
   /(?:全部|全都|都同意|都通过|都按|一并|一起|两个都|两项都|三项都|全按|均同意|均按)/;
 const CLAUSE_STOPWORDS = new Set(["安排", "问题", "事项", "是否", "能否", "可否", "怎么", "如何", "以及", "还有", "进行"]);
@@ -762,11 +764,11 @@ export function stripSubQuestionClause(slotText: string, clauses: string[]): str
   return cleanDecisionClause(text) || null;
 }
 
-/** Split compound overview clause on conjunctions when multiple sub-clauses are joined. */
+/** Split compound overview clause on conjunctions, commas, or slashes when multiple sub-clauses are joined. */
 export function splitCompoundOverviewClauses(slotText: string): string[] {
   const clean = cleanDecisionClause(slotText);
   const parts = clean
-    .split(/\s*(?:以及|并且|还有|与|和|及|、)\s*/)
+    .split(/\s*(?:以及|并且|还有|与|和|及|、|，|(?<!\d),(?!\d)|(?<![:/\d])[/／](?![/\d]))\s*/)
     .map((p) => cleanDecisionClause(p))
     .filter(Boolean);
   if (parts.length < 2) return [];
@@ -795,10 +797,9 @@ export function resolveOverviewClauseScope(
   const trimmed = answerText.trim();
   if (!trimmed) return { mode: "unknown", clauses };
   if (clauses.length <= 1) {
-    if (isDeferralOnlyAnswer(trimmed)) {
-      const fallbackClauses = clauses.length > 0 ? clauses : (slotText ? [cleanDecisionClause(slotText)].filter(Boolean) : []);
-      return { mode: "unknown", clauses: fallbackClauses, deferredOnly: true };
-    }
+    const fallbackClauses = clauses.length > 0 ? clauses : (slotText ? [cleanDecisionClause(slotText)].filter(Boolean) : []);
+    if (isDeferralOnlyAnswer(trimmed)) return { mode: "unknown", clauses: fallbackClauses, deferredOnly: true };
+    if (PARTIAL_SCOPE_QUALIFIER_RE.test(trimmed)) return { mode: "unknown", clauses: fallbackClauses };
     return { mode: "all" };
   }
 
@@ -899,19 +900,22 @@ export function resolveOverviewClauseScope(
   if (affirmativeParts.length === 0 && hasDeferral) {
     return { mode: "unknown", clauses, deferredOnly: true };
   }
-  if (!hasDeferral && affirmativeParts.some((s) => OVERVIEW_ALL_CLAUSES_RE.test(s))) {
+  const hasPartialQualifier = PARTIAL_SCOPE_QUALIFIER_RE.test(trimmed);
+  if (!hasDeferral && !hasPartialQualifier && affirmativeParts.some((s) => OVERVIEW_ALL_CLAUSES_RE.test(s))) {
     return { mode: "all" };
   }
 
   const affNorm = canonicalDecisionText(affirmativeParts.join(""));
   const matched = matchers.filter((m) => !deferredClauseIdx.has(m.idx) && m.matchesIn(affNorm)).map((m) => m.clause);
+  const hasUnresolvedSignal = hasPartialQualifier || hasDeferral || deferredClauseIdx.size > 0;
 
-  if (matched.length === clauses.length) return { mode: "all" };
+  if (matched.length === clauses.length) return hasUnresolvedSignal ? { mode: "unknown", clauses } : { mode: "all" };
   if (matched.length >= 1) {
-    const remainingText = stripSubQuestionClause(slotText ?? clauses.join("与"), matched);
+    const remainingClauses = clauses.filter((c) => !matched.includes(c));
+    const remainingText = stripSubQuestionClause(slotText ?? clauses.join("与"), matched) || (remainingClauses.length > 0 ? remainingClauses.join("、") : null);
     return remainingText
       ? { mode: "partial", answeredClauses: matched, remainingText }
-      : { mode: "all" };
+      : hasUnresolvedSignal ? { mode: "unknown", clauses } : { mode: "all" };
   }
   return { mode: "unknown", clauses };
 }

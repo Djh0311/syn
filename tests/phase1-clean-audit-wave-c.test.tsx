@@ -17,6 +17,7 @@ import { MarkdownStore, hashContent } from "../src/kernel/memory/markdownStore";
 import { MorningService } from "../src/kernel/memory/morningReport";
 import { handle as handleMemoryModule } from "../src/kernel/modules/memory";
 import { MorningBriefingView } from "../src/renderer/features/memory/morning/MorningBriefingView";
+import { localTodayDate } from "../src/renderer/features/memory/morning/morningAdapter";
 import { TodoInboxView } from "../src/renderer/features/todo/UnifiedInboxPane";
 import { useMorningSessionStore } from "../src/renderer/store/morningSessionStore";
 import { resetSharedInboxCacheForTest } from "../src/renderer/store/useSiteAttentionCount";
@@ -307,35 +308,47 @@ describe("Phase 1 Wave-C clean audit regressions (P0-01, P1-01..04, P1-10, P2-09
   it("P1-02, P1-04, P1-10 & P2-12 UI: renders unambiguous artifact buttons, mutated warning banner, cross-entry revoke, and InboxHighRiskConfirmBar on 409", async () => {
     const fileBytes = "v2-content";
     const v2Sha = createHash("sha256").update(fileBytes).digest("hex");
-    const decideSpy = vi.spyOn(wb, "decideMorningItem")
-      // 1) Cross-entry revoke on dec-vid-end passes backingDecisionId="dec-vid-open"
+    const today = localTodayDate();
+    // [旧预期 → 新预期 → 依据：v0.3.25 晨报重构]
+    // 旧预期：MorningBriefingView 通过 decideMorningItem 执行撤回与成品退回
+    // 新预期：MorningBriefingView 统一通过 instructMorningItem 执行行内批示/撤回；TodoInboxView 仍走 decideMorningItem 409/落槌确认
+    const instructSpy = vi.spyOn(wb, "instructMorningItem")
+      // 1) Revoke mirrored receipt on dec-vid-end
       .mockResolvedValueOnce({
-        decisionId: "dec-vid-open",
+        decisionId: "dec-vid-end",
         changeId: "chg-rev",
         auditId: "aud-rev",
+        routedAction: "revoke",
+        routedSummary: "已撤回批示并恢复待定",
+        ownerVerbatim: "",
         receipt: { auditId: "aud-rev", ok: true } as never,
         decisionReceipt: {
           decisionId: "dec-vid-open",
           status: "revoked",
           decisionText: "撤回决定",
-          decidedAt: "2026-12-14T08:05:00.000Z",
-          revokedAt: "2026-12-14T08:15:00.000Z",
+          decidedAt: `${today}T08:05:00.000Z`,
+          revokedAt: `${today}T08:15:00.000Z`,
         },
       })
-      // 2) Artifact custom reject button sends kind="reject_artifact"
+      // 2) Artifact rework via inline predict annotator
       .mockResolvedValueOnce({
         decisionId: "dec-art-clean",
         changeId: "chg-art-rej",
         auditId: "aud-art-rej",
+        routedAction: "rework",
+        routedSummary: "已记入返工进化账本",
+        ownerVerbatim: "字幕太小，调大一点",
         receipt: { auditId: "aud-art-rej", ok: true } as never,
         decisionReceipt: {
           decisionId: "dec-art-clean",
           status: "artifact_rejected",
           decisionText: "字幕太小，调大一点",
-          decidedAt: "2026-12-14T08:16:00.000Z",
+          ownerVerbatim: "字幕太小，调大一点",
+          decidedAt: `${today}T08:16:00.000Z`,
         },
-      })
-      // 3) Todo 409 -> InboxHighRiskConfirmBar -> confirmed retry with highRiskConfirmed: true
+      });
+    const decideSpy = vi.spyOn(wb, "decideMorningItem")
+      // Todo 409 -> InboxHighRiskConfirmBar -> confirmed retry with highRiskConfirmed: true
       .mockRejectedValueOnce(Object.assign(new Error("该单次授权涉及费用或高风险操作，需先明确确认风险后再提交"), { status: 409 }))
       .mockResolvedValueOnce({
         decisionId: "ov-high-risk",
@@ -347,19 +360,19 @@ describe("Phase 1 Wave-C clean audit regressions (P0-01, P1-01..04, P1-10, P2-09
           decisionId: "ov-high-risk",
           status: "authorized_once",
           decisionText: "同意执行",
-          decidedAt: "2026-12-14T08:17:00.000Z",
+          decidedAt: `${today}T08:17:00.000Z`,
         },
       });
 
     const report: P.MorningReport = {
-      date: "2026-12-14",
-      relPath: "晨报/2026-12-14.md",
-      companionRelPath: "晨报/2026-12-14.companion.json",
+      date: today,
+      relPath: `晨报/${today}.md`,
+      companionRelPath: `晨报/${today}.companion.json`,
       markdownContent: "# 晨报\n- ok",
       companion: {
         schemaVersion: 1,
-        date: "2026-12-14",
-        finalizedAt: "2026-12-14T08:00:00.000Z",
+        date: today,
+        finalizedAt: `${today}T08:00:00.000Z`,
         editorModel: "gpt-6.3-astra",
         projectBriefCount: 1,
         featuredDecisions: [
@@ -401,7 +414,7 @@ describe("Phase 1 Wave-C clean audit regressions (P0-01, P1-01..04, P1-10, P2-09
           status: "artifact_accepted",
           decisionText: "片头片尾均通过",
           coveredSubQuestionIds: ["opening", "ending"],
-          decidedAt: "2026-12-14T08:05:00.000Z",
+          decidedAt: `${today}T08:05:00.000Z`,
         },
       },
       artifactMutations: {
@@ -421,32 +434,32 @@ describe("Phase 1 Wave-C clean audit regressions (P0-01, P1-01..04, P1-10, P2-09
       reactRoot!.render(h(MorningBriefingView, { nodeId: "local", report, reload: vi.fn() }));
     });
 
-    // P1-04: Mutated artifact card displays prominent banner & disables accept buttons
+    // P1-04: Mutated artifact card displays prominent warning badge with exact mutation reason tooltip
     const mutatedCard = rootEl.querySelector<HTMLElement>('[data-decision-id="dec-art-mutated"]')!;
-    expect(mutatedCard.querySelector('[data-testid="morning-artifact-mutated-banner"]')?.textContent).toContain(
-      "检测到当前工作区文件已在本次晨报定稿后更新",
-    );
-    expect(mutatedCard.querySelector<HTMLButtonElement>('[data-testid="morning-artifact-accept-btn"]')?.disabled).toBe(true);
+    const mutatedBadge = mutatedCard.querySelector<HTMLElement>('[data-testid="morning-artifact-mutated-badge"]')!;
+    expect(mutatedBadge?.textContent).toContain("原件已变动，建议复看");
+    expect(mutatedBadge?.getAttribute("title")).toContain("检测到当前工作区文件已在本次晨报定稿后更新");
 
-    // P1-10: Revoke mirrored receipt on dec-vid-end passes backingDecisionId="dec-vid-open"
-    const endCard = rootEl.querySelector<HTMLElement>('[data-decision-id="dec-vid-end"]')!;
-    await act(async () => endCard.querySelector<HTMLButtonElement>('[data-testid="morning-decision-revoke-btn"]')!.click());
-    expect(decideSpy).toHaveBeenNthCalledWith(
+    // P1-10: Revoke mirrored receipt on dec-vid-end restores active stage item
+    const endCard = rootEl.querySelector<HTMLElement>('[data-testid="morning-stage-item-resolved"][data-decision-id="dec-vid-end"]')!;
+    await act(async () => endCard.querySelector<HTMLButtonElement>('[data-testid="morning-item-revoke-btn"]')!.click());
+    expect(instructSpy).toHaveBeenNthCalledWith(
       1,
       "local",
-      expect.objectContaining({ decisionId: "dec-vid-end", backingDecisionId: "dec-vid-open", kind: "revoke" }),
+      expect.objectContaining({ decisionId: "dec-vid-end", mode: "revoke" }),
     );
-    expect(endCard.querySelector('[data-testid="morning-decision-revoked-tag"]')).toBeTruthy();
+    expect(rootEl.querySelector('[data-testid="morning-stage-item"][data-decision-id="dec-vid-end"]')).toBeTruthy();
 
-    // P1-02: Custom artifact input offers unambiguous "附备注退回修改" (reject_artifact) & "附备注验收通过" (accept_artifact)
+    // P1-02: Inline predict annotator submits rework instruction for dec-art-clean
     const cleanCard = rootEl.querySelector<HTMLElement>('[data-decision-id="dec-art-clean"]')!;
-    const customInput = cleanCard.querySelector<HTMLInputElement>('[data-testid="morning-decision-custom-input"]')!;
-    await setInputValue(customInput, "字幕太小，调大一点");
-    await act(async () => cleanCard.querySelector<HTMLButtonElement>('[data-testid="morning-artifact-custom-reject"]')!.click());
-    expect(decideSpy).toHaveBeenNthCalledWith(
+    await act(async () => cleanCard.querySelector<HTMLButtonElement>('[data-testid="morning-annotate-btn"]')!.click());
+    const predictInput = cleanCard.querySelector<HTMLTextAreaElement>('[data-testid="morning-predict-textarea"]')!;
+    await setInputValue(predictInput, "字幕太小，调大一点");
+    await act(async () => cleanCard.querySelector<HTMLButtonElement>('[data-testid="morning-predict-submit-btn"]')!.click());
+    expect(instructSpy).toHaveBeenNthCalledWith(
       2,
       "local",
-      expect.objectContaining({ decisionId: "dec-art-clean", kind: "reject_artifact", decision: "字幕太小，调大一点" }),
+      expect.objectContaining({ decisionId: "dec-art-clean", mode: "instruct", instructionText: "字幕太小，调大一点" }),
     );
 
     // P2-12: Todo Inbox 409 shows InboxHighRiskConfirmBar and retries with highRiskConfirmed: true
@@ -499,7 +512,7 @@ describe("Phase 1 Wave-C clean audit regressions (P0-01, P1-01..04, P1-10, P2-09
 
     await act(async () => rootEl!.querySelector<HTMLButtonElement>('[data-testid="inbox-high-risk-confirm-btn"]')!.click());
     expect(decideSpy).toHaveBeenNthCalledWith(
-      4,
+      2,
       "local",
       expect.objectContaining({ decisionId: "ov-high-risk", decision: "同意执行", highRiskConfirmed: true }),
     );

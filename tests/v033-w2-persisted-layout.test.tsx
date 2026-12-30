@@ -23,6 +23,7 @@ import { ModelSwitchboardView } from "../src/renderer/features/usage/ModelSwitch
 import { LiveRoutingFeed } from "../src/renderer/features/usage/LiveRoutingFeed";
 import { MemoryPanel } from "../src/renderer/features/memory/MemoryView";
 import { MorningBriefingView } from "../src/renderer/features/memory/morning/MorningBriefingView";
+import { useMorningSessionStore } from "../src/renderer/store/morningSessionStore";
 import { FileDrawer } from "../src/renderer/widgets/FileDrawer";
 import { ModulesJobsPanel } from "../src/renderer/features/ops/ModulesJobsPanel";
 import { OpsView } from "../src/renderer/features/ops/OpsView";
@@ -292,8 +293,18 @@ describe("v0.3.3 W-2 persistedState, view migrations, search fix, and layout bas
       pendingDecisions: [],
     };
     await remount(h(MorningBriefingView, { nodeId: "n1", report, reload: vi.fn() }));
-    await clickEl([...host.querySelectorAll("button")].find((b) => b.textContent === "情报"));
-    expect(localStorage.getItem("syn-ui:morning-view")).toBe("intel");
+    // [旧预期 → 新预期 → 依据：v0.3.25 晨报重构]
+    // 旧预期：点击「情报」切页条并将 syn-ui:morning-view 持久化为 "intel"
+    // 新预期：旧版「今日总览|项目|情报」切页条已物理移除，改为一页纸布局并通过 morningSessionStore 持久化滚动位置
+    const scroller = host.querySelector<HTMLDivElement>('[data-testid="morning-briefing-view"] > div.overflow-y-auto')!;
+    expect(scroller).toBeTruthy();
+    await act(async () => {
+      scroller.scrollTop = 180;
+      scroller.dispatchEvent(new Event("scroll"));
+    });
+    expect(useMorningSessionStore.getState().sessionsByReportKey["n1:2026-12-10"]?.scrollTop).toBe(180);
+    await remount(h(MorningBriefingView, { nodeId: "n1", report, reload: vi.fn() }));
+    expect(host.querySelector<HTMLDivElement>('[data-testid="morning-briefing-view"] > div.overflow-y-auto')?.scrollTop).toBe(180);
 
     vi.spyOn(store, "loadProjectFiles").mockImplementation(async (_n, _p, dir) => ({
       dir,

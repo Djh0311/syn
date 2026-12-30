@@ -5,11 +5,13 @@ import { recordProjectFact, clearedByFact, listProjectFacts } from "../memory/pr
 import { isLocalNodeRef } from "../../shared/nodeIdentity";
 import { isOwnerPersonalActionAuthorized } from "../agent/userOriginPolicy";
 import { MorningService, listDistillMaterials } from "../memory/morningReport";
+import { handleMorningInstruct, handleMorningInstructBatch, isHighRiskInstruction, parseMorningInstructionIntent } from "../memory/morningInstructionRouter";
 import { resolveArtifactWorkspaceRoots } from "../memory/decisionHelpers";
 import {
   MORNING_DECISIONS_LEDGER_REL,
   buildDeliveryHints,
   findCompanionDecisionContext,
+  localDay,
   readMorningDecisionReceipts,
   syncThreadBusEventToMorning,
   updateReceiptFollowUp,
@@ -283,7 +285,17 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       });
     }
     if (action === "undo" && method === "POST") {
-      const out = morning.undo(P.MorningUndoRequest.parse(data), !!req.morningConfirmed);
+      const parsedUndo = P.MorningUndoRequest.parse(data);
+      const today = localDay(new Date());
+      if (parsedUndo.date && parsedUndo.date < today) {
+        throw httpError(409, "历史晨报仅支持只读查看，不可再批示或撤销");
+      }
+      const undoReport = morning.report(parsedUndo.date);
+      const undoEntry = undoReport.changes.find((c) => c.entryId === parsedUndo.entryId);
+      if (undoReport.date < today || (undoEntry?.timestamp && localDay(new Date(undoEntry.timestamp)) < today)) {
+        throw httpError(409, "历史晨报仅支持只读查看，不可再批示或撤销");
+      }
+      const out = morning.undo(parsedUndo, !!req.morningConfirmed);
       req.onReceipt?.((receipt) => {
         memory.saveMorningAction(out.entryId, out.changeId, receipt.auditId);
         publishMemory("undo_morning_change", true);
@@ -299,6 +311,32 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
           caller: req.auth?.caller,
           headers: req.headers,
         });
+      const isDeferOrRevoke =
+        parsed.kind === "revoke" || parsed.resolution === "deferred" || parsed.resolution === "rejected" ||
+        parsed.kind === "reject_artifact" || Boolean(parsed.retryDeliveryOf);
+      if (!isDeferOrRevoke && !req.consumedGavel && !parsed.decisionId?.startsWith("evo:")) {
+        const matchedDecision = parsed.decisionId
+          ? findCompanionDecisionContext(memory, parsed.decisionId, parsed.reportDate)?.decision
+          : undefined;
+        const matchedOption = parsed.optionId && matchedDecision
+          ? matchedDecision.options.find((o) => o.optionId === parsed.optionId)
+          : undefined;
+        if (!matchedOption || (matchedOption.resolution !== "deferred" && matchedOption.resolution !== "rejected")) {
+          const combinedText = [parsed.decision, parsed.userVerbatim].filter(Boolean).join("；");
+          const intentAction = parseMorningInstructionIntent(combinedText, "instruct", matchedDecision);
+          const decisionForRisk = matchedOption && matchedDecision ? { ...matchedDecision, options: [matchedOption] } : matchedDecision;
+          const risk = isHighRiskInstruction(combinedText, decisionForRisk, { action: intentAction });
+          const highRiskOpt =
+            intentAction !== "defer" && intentAction !== "revoke" && intentAction !== "acknowledge" && intentAction !== "rework" &&
+            Boolean(parsed.requiresHighRiskConfirm || matchedOption?.requiresHighRiskConfirm);
+          if (risk.highRisk || highRiskOpt) {
+            if (!callerCanAuthorize) throw httpError(403, "仅本人可执行高危晨报拍板操作");
+            throw Object.assign(httpError(428, risk.reason ?? "该操作涉及费用、权限或高风险操作，须本人落槌确认后方可执行"), {
+              code: "HIGH_RISK_CONFIRM_REQUIRED", highRiskRequired: true, highRiskReason: risk.reason,
+            });
+          }
+        }
+      }
       const out = morning.decide(parsed, undefined, { callerCanAuthorize, gavelApproved: Boolean(req.consumedGavel) });
       const safeFlushPending = async (opts?: { postDispatch?: boolean }): Promise<{
         status: "ok" | "skipped" | "pending" | "failed" | "unknown";
@@ -560,6 +598,27 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         return { auditId: receipt.auditId };
       });
       return out;
+    }
+    if (action === "instruct" && method === "POST") {
+      const callerCanAuthorize =
+        Boolean(req.consumedGavel) ||
+        isOwnerPersonalActionAuthorized({ caller: req.auth?.caller, headers: req.headers });
+      return handleMorningInstruct(ctx, P.MorningInstructRequest.parse(data), {
+        morning,
+        callerCanAuthorize,
+        gavelApproved: Boolean(req.consumedGavel),
+        onReceipt: req.onReceipt,
+      });
+    }
+    if (action === "instruct-batch" && method === "POST") {
+      const callerCanAuthorize =
+        Boolean(req.consumedGavel) ||
+        isOwnerPersonalActionAuthorized({ caller: req.auth?.caller, headers: req.headers });
+      return handleMorningInstructBatch(ctx, P.MorningInstructBatchRequest.parse(data), {
+        morning,
+        callerCanAuthorize,
+        gavelApproved: Boolean(req.consumedGavel),
+      });
     }
     if (action === "send-feishu" && method === "POST") {
       const query = P.MorningQuery.parse(data && typeof data === "object" ? data : {});

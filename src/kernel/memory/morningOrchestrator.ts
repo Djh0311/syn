@@ -1,3 +1,4 @@
+import { postProcessCompanionPriority } from "./morningPriorityClassifier";
 import { collectMorningScheduleRisks, filterPreviouslyDeliveredMorningScheduleRisks, mergeMorningScheduleRisks } from "./morningScheduleRisks";
 import { isLocalNodeRef } from "../../shared/nodeIdentity";
 import { readMorningDecisionsLedgerDoc } from "./decisionCoordinator";
@@ -1079,13 +1080,14 @@ export class MorningBriefingOrchestrator {
     const recentActivityText = this.ctx.memory.readOptional("最近动态.md") ?? "";
     const previousCompanions = readRecentFinalizedCompanions(this.ctx.memory, day, 10);
     const pendingDecisionStreaks = collectRecentPendingDecisionStreaks(previousCompanions, answeredIds, snoozedIds);
+    const projectsList = this.ctx.db.projects(), threadsList = this.ctx.db.threads(), readThreadItems = (tid: string) => this.ctx.store.read(tid);
     const editorPrompt = buildMorningEditorPrompt({
       dataDir: this.ctx.configDataDir ?? this.ctx.dir,
-      day, briefs: allBriefs, silentProjectTodos, missingSources, roomsSummary, orphanThreads, botAndScheduleSummaries,
+      day, nowMs, briefs: allBriefs, silentProjectTodos, missingSources, roomsSummary, orphanThreads, botAndScheduleSummaries,
       radarSummary, clipsSummary, opsAnomalies, recurringIssues, dailyUrgentReceipt,
       recheckAlerts: evolutionPrompt?.recheckLines, sharedFactAlerts, recentActivityText, answeredIds,
       snoozedIds, answeredArtifactVersions, overviewPendingText: this.ctx.memory.readOptional("总览.md") ?? "",
-      pendingDecisionStreaks,
+      pendingDecisionStreaks, previousCompanions, staleDays: deps.staleInventoryDays, projects: projectsList, threads: threadsList, readThreadItems,
     });
 
     refreshRunningLease();
@@ -1125,8 +1127,9 @@ export class MorningBriefingOrchestrator {
       });
       const merged = mergeMorningScheduleRisks(parsedOutput.markdown, builtCompanion,
         filterPreviouslyDeliveredMorningScheduleRisks(risks, day, (previousDay) => readFinalizedMorningBriefing(this.ctx.memory, previousDay).companion));
-      const foldedCompanion = foldStaleMorningInventory(merged.companion, {
-        day, staleDays: deps.staleInventoryDays, previousCompanions,
+      const foldedCompanion = postProcessCompanionPriority({
+        companion: foldStaleMorningInventory(merged.companion, { day, staleDays: deps.staleInventoryDays, previousCompanions }),
+        day, nowMs, staleDays: deps.staleInventoryDays, briefs: allBriefs, pendingDecisionStreaks, previousCompanions, opsAnomalies, dailyUrgentReceipt, markdown: merged.markdown, projects: projectsList, threads: threadsList, readThreadItems, answeredIds, snoozedIds, decisionReceipts,
       });
       const verified = sanitizeAndVerifyMorningArtifacts(merged.markdown, foldedCompanion);
       const mdRelPath = morningReportRelPath(day);
@@ -1152,6 +1155,7 @@ export class MorningBriefingOrchestrator {
           const deliveredInReport = evolutionPrompt.deliveredIssueKeys.filter(
             (key) =>
               verified.companion.featuredDecisions.some((d) => d.decisionId === `evo:${key}`) ||
+              Boolean(verified.companion.shelvedItems?.some((s) => (s.decisionId ?? s.id) === `evo:${key}`)) ||
               verified.markdown.includes(`evo:${key}`) ||
               verified.markdown.includes(`[${key}]`),
           );

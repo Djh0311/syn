@@ -7,7 +7,7 @@ import {
   resolveBillingPolicyHotConfig,
   resolvePureLaborDefaultsHotConfig,
 } from "../src/shared/contracts/unifiedConfig";
-import { MorningDecisionCard } from "../src/renderer/features/memory/morning/MorningDecisionCard";
+import { MorningStageItem } from "../src/renderer/features/memory/morning/MorningStageItem";
 import { InboxDetail } from "../src/renderer/features/todo/inbox/InboxDetailPanels";
 import { correctionSourceRef } from "../src/renderer/widgets/OwnerCorrectionControl";
 import { ApiKeyProvidersSection } from "../src/renderer/widgets/VendorModelList/ApiKeyProvidersSection";
@@ -41,23 +41,38 @@ const nodeId = "local",
   text = "字幕待核查";
 function panel(kind: string) {
   if (kind === "card")
+    // [旧预期：MorningDecisionCard 直接挂载 OwnerCorrectionControl → 新预期：v0.3.25 升级为 MorningStageItem，将 OwnerCorrectionControl 完整保留在低调「···」更多操作菜单中，展开后纠偏链路完全不变 → 依据：v0.3.25 晨报重构]
     return (
-      <MorningDecisionCard
+      <MorningStageItem
         reportNodeId={nodeId}
         reportDate="2026-12-28"
-        decision={
-          {
+        entry={{
+          num: 1,
+          decisionId,
+          tier: "p1",
+          source: "companion",
+          projectName: "剪辑",
+          projectCardPath: null,
+          tagText: "剪辑 · 方向确认",
+          title: text,
+          body: text,
+          advice: "建议核查字幕",
+          predictedInstruction: "字幕待核查，请复核",
+          extraLink: null,
+          evidence: [],
+          decision: {
             decisionId,
             title: text,
             summary: text,
             category: "direction",
             options: [],
             locator: { threadId: "t", itemId: "i", projectName: "剪辑" },
-          } as never
-        }
-        stripBriefMarkdown={(s) => s}
-        draftValue=""
-        onDraftChange={vi.fn()}
+          } as never,
+        }}
+        isAnnotating={false}
+        onToggleAnnotator={vi.fn()}
+        onCloseAnnotator={vi.fn()}
+        onSettled={vi.fn()}
       />
     );
   const payload =
@@ -124,6 +139,9 @@ for (const kind of ["card", "morning_decision", "overview_decision"]) {
     window.addEventListener("syn:inbox-sync", sync);
     onTestFinished(() => window.removeEventListener("syn:inbox-sync", sync));
     await render(panel(kind));
+    if (kind === "card") {
+      await click("morning-item-more-btn");
+    }
     expect(get("owner-correction-btn").textContent).toContain("纠偏 / 标为待重核");
     await click("owner-correction-btn");
     expect(get("owner-correction-submit-btn").hasAttribute("disabled")).toBe(true);

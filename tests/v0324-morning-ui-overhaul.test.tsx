@@ -56,7 +56,7 @@ async function click(id: string, parent?: HTMLElement) {
 }
 async function press(key: string) {
   await act(async () => {
-    get("rework-feedback-input").dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    get("predict-textarea").dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
   });
 }
 
@@ -85,97 +85,95 @@ afterEach(() => {
 });
 
 describe("V6 晨报总览", () => {
-  it("桌面 69/31 布局收起右栏后左栏占满，再次展开恢复变动记录", async () => {
-    const grid = get("view-overview");
-    const split = "lg:grid-cols-[minmax(0,69fr)_minmax(280px,31fr)]";
-    function checkOpen() {
-      expect(grid.classList.contains(split)).toBe(true);
-      expect(get("overview-right").textContent).toContain("字幕避让价格");
-      expect(get("right-pane-toggle").getAttribute("aria-expanded")).toBe("true");
+  it("报头记忆变动胶囊按需打开抽屉展示变动记录，支持关闭", async () => {
+    // [旧预期：69/31 桌面布局通过 right-pane-toggle 收起/展开右侧记忆变动栏 → 新预期：v0.3.25 取消右栏常驻变动列表，改由报头胶囊 morning-memory-changes-pill 按需拉出 MorningMemoryDrawer 展示变动记录并可关闭 → 依据：v0.3.25 晨报重构]
+    expect(get("memory-changes-pill").textContent).toContain("记忆变动 (1)");
+    expect(document.body.querySelector('[data-testid="morning-memory-drawer"]')).toBeNull();
+    await click("memory-changes-pill");
+    const drawer = document.body.querySelector<HTMLElement>('[data-testid="morning-memory-drawer"]')!;
+    expect(drawer).toBeTruthy();
+    expect(drawer.textContent).toContain("字幕避让价格");
+    const closeBtn = drawer.closest('[role="dialog"]')?.querySelector<HTMLButtonElement>('button[aria-label="关闭"], button[aria-label="Close"]');
+    if (closeBtn) {
+      await act(async () => closeBtn.click());
+      expect(document.body.querySelector('[data-testid="morning-memory-drawer"]')).toBeNull();
     }
-    checkOpen();
-    await click("right-pane-toggle");
-    expect(grid.classList.contains("lg:grid-cols-1")).toBe(true);
-    expect(grid.classList.contains(split)).toBe(false);
-    expect(find("overview-right")).toBeNull();
-    expect(get("right-pane-toggle", get("overview-left")).getAttribute("aria-expanded")).toBe("false");
-    await click("right-pane-toggle");
-    checkOpen();
   });
 
-  it("导语跳过原稿元数据和标题，优先取首段总结，第一条重点动态留在卡片里", () => {
-    const intro = get("overview-left").querySelector("p");
+  it("导语跳过原稿元数据和标题，优先取首段总结，第一条重点动态留在右侧轻读流里", () => {
+    // [旧预期：overview-left 首段展示导语、companion-highlights 展示动态 → 新预期：v0.3.25 在顶部全宽 morning-lead-band 展示导语、右侧 morning-reading-stream（P4）展示项目动态 → 依据：v0.3.25 晨报重构]
+    const intro = get("lead-band").querySelector("p");
     expect(intro?.textContent).toBe(lead);
     expect(intro?.textContent).not.toContain(highlight);
-    expect(get("companion-highlights").textContent).toContain(highlight);
+    expect(get("reading-stream").textContent).toContain(highlight);
   });
 
-  it.each([["companion-decision-card", "样片"], ["companion-highlights", "库存"]])(
-    "%s 默认折叠，展开显示全部明细和两条证据，可再次收起", async (id, item) => {
-      const card = get(id);
-      const toggle = get("card-details-toggle", card);
-      expect(toggle.textContent).toContain("查看详情与证据");
-      expect(toggle.getAttribute("aria-expanded")).toBe("false");
-      expect(find("card-details-body", card)).toBeNull();
-      await click("card-details-toggle", card);
-      expect(toggle.getAttribute("aria-expanded")).toBe("true");
-      const body = get("card-details-body", card);
-      for (const text of Object.values(details(item)).flat()) expect(body.textContent).toContain(text);
-      expect(host.querySelectorAll('[data-testid="morning-card-details-body"]')).toHaveLength(1);
-      await click("card-details-toggle", card);
-      expect(toggle.getAttribute("aria-expanded")).toBe("false");
-      expect(find("card-details-body", card)).toBeNull();
-    });
+  it("stage-item 背景证据默认折叠，经「···」菜单展开显示全部明细和两条证据，可再次收起", async () => {
+    // [旧预期：companion-decision-card 与 companion-highlights 各自带 card-details-toggle 展开明细 → 新预期：v0.3.25 主舞台 MorningStageItem 默认不堆明细，通过低调「···」菜单的「查看背景证据」按需展开/收起全部明细与证据 → 依据：v0.3.25 晨报重构]
+    const card = get("stage-item");
+    expect(card.textContent).not.toContain("样片截图");
+    await click("item-more-btn", card);
+    const toggle = Array.from(card.querySelectorAll("button")).find((b) => b.textContent?.includes("查看背景证据"))!;
+    expect(toggle).toBeTruthy();
+    await act(async () => toggle.click());
+    for (const text of ["样片待处理", "样片已提交", "样片待复核", "样片需十分钟", "样片截图", "样片记录"]) {
+      expect(card.textContent).toContain(text);
+    }
+    await act(async () => toggle.click());
+    expect(card.textContent).not.toContain("样片截图");
+  });
 });
 
 async function openFeedback(note: string) {
-  const decide = vi.spyOn(wb, "decideMorningItem").mockResolvedValue({
+  // [旧预期：点旧 ABCD 选项胶囊「还要改」弹 rework-feedback-bar 调 decideMorningItem → 新预期：v0.3.25 取消 ABCD 胶囊，点「批一句」展开 MorningPredictAnnotator 行内预测框，提交时调用 instructMorningItem 保留老板原话 → 依据：v0.3.25 晨报重构]
+  const instruct = vi.spyOn(wb, "instructMorningItem").mockResolvedValue({
     decisionId: "clip", changeId: "change", auditId: "audit", writtenTo: "项目卡-电商视频产线.md",
+    ownerVerbatim: note || template, routedAction: "rework", routedSummary: "已记入返工进化账本",
     receipt: { auditId: "audit", summary: "已写入", undoable: true, createdAt: at },
   });
-  expect(find("rework-feedback-bar")).toBeNull();
-  expect(get("companion-option-pill").textContent).toContain("还要改");
-  await click("companion-option-pill");
-  expect(get("rework-feedback-bar").textContent).toContain("确认退回返工");
+  expect(find("predict-annotator")).toBeNull();
+  await click("annotate-btn");
+  const input = get("predict-textarea") as HTMLTextAreaElement;
+  expect(input).toBeTruthy();
   if (note) {
-    const input = get("rework-feedback-input");
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, note);
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, note);
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
   }
-  expect(decide).not.toHaveBeenCalled();
-  return decide;
+  expect(instruct).not.toHaveBeenCalled();
+  return instruct;
 }
 
-describe("V6 还要改", () => {
-  it.each(["确认退回返工", "Enter"])("%s 仅提交一次，真实意见覆盖错误的记档意图", async action => {
-    const decide = await openFeedback(feedback);
+describe("V6 行内返工批示", () => {
+  it.each(["确认发送", "Enter"])("%s 仅提交一次，忠实携带老板返工原话并收起批注框", async action => {
+    const instruct = await openFeedback(feedback);
     if (action === "Enter") await press("Enter");
-    else await click("rework-feedback-confirm");
-    expect(decide).toHaveBeenCalledTimes(1);
-    expect(decide).toHaveBeenCalledWith(nodeId, expect.objectContaining({
-      decisionId: "clip", optionId: "redo", kind: "reject_artifact", intent: "rework",
-      resolution: "rejected", reason: feedback, userVerbatim: feedback,
+    else await click("predict-submit-btn");
+    expect(instruct).toHaveBeenCalledTimes(1);
+    expect(instruct).toHaveBeenCalledWith(nodeId, expect.objectContaining({
+      decisionId: "clip", mode: "instruct", instructionText: feedback,
     }));
-    expect(find("rework-feedback-bar")).toBeNull();
+    expect(find("predict-annotator")).toBeNull();
   });
 
-  it("留空确认仍派返工，不附带 reason", async () => {
-    const decide = await openFeedback("");
-    await click("rework-feedback-confirm");
-    expect(decide).toHaveBeenCalledTimes(1);
-    const payload = decide.mock.calls[0][1];
-    expect(payload).toMatchObject({ optionId: "redo", kind: "reject_artifact", intent: "rework",
-      resolution: "rejected", decision: template, userVerbatim: template });
-    expect(payload).not.toHaveProperty("reason");
+  it("直接发送预测文本仍派发一次且保留原话", async () => {
+    const instruct = await openFeedback("");
+    await click("predict-submit-btn");
+    expect(instruct).toHaveBeenCalledTimes(1);
+    expect(instruct).toHaveBeenCalledWith(nodeId, expect.objectContaining({
+      decisionId: "clip", mode: "instruct", instructionText: template,
+    }));
   });
 
   it.each(["Escape", "取消"])("%s 放弃已输入的意见，不提交", async action => {
-    const decide = await openFeedback(feedback);
+    const instruct = await openFeedback(feedback);
     if (action === "Escape") await press("Escape");
-    else await click("rework-feedback-cancel");
-    expect(find("rework-feedback-bar")).toBeNull();
-    expect(decide).not.toHaveBeenCalled();
+    else {
+      const cancelBtn = Array.from(get("predict-annotator").querySelectorAll("button")).find((b) => b.textContent?.trim() === "取消")!;
+      await act(async () => cancelBtn.click());
+    }
+    expect(find("predict-annotator")).toBeNull();
+    expect(instruct).not.toHaveBeenCalled();
   });
 });

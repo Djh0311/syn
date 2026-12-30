@@ -4,8 +4,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { foldStaleMorningInventory } from "../src/kernel/memory/morningOrchestrator";
 import { adaptMorningReport } from "../src/renderer/features/memory/morning/morningAdapter";
-import { MorningDecisionCard } from "../src/renderer/features/memory/morning/MorningDecisionCard";
-import { MorningFeaturedSection } from "../src/renderer/features/memory/morning/MorningFeaturedSection";
+import { MorningBriefingView } from "../src/renderer/features/memory/morning/MorningBriefingView";
+import { MorningStageItem } from "../src/renderer/features/memory/morning/MorningStageItem";
+import type { MorningStageEntry } from "../src/renderer/features/memory/morning/morningAdapter";
 import { useMorningSessionStore } from "../src/renderer/store/morningSessionStore";
 import { projectHarnessKey, useProjectHarnessStore } from "../src/renderer/store/projectHarnessStore";
 import * as wb from "../src/renderer/store/workbenchStore";
@@ -187,7 +188,8 @@ describe("Wave 2 UI Real-Seam Tests · Morning Grouping, Decision Follow-Up, Pro
     expect(container.textContent).not.toContain("在跑子代理");
   });
 
-  it("W2-C MorningFeaturedSection collapses 6 projects into 4 top-level groups (top 3 + 其他项目与动态) with 0 items swallowed, persists expand/collapse to localStorage, and renders stale inventory in collapsible section", async () => {
+  it("W2-C MorningBriefingView + MorningReadingStream renders all 6 active project items with 0 swallowed and collapses stale inventory in P5 shelved toggle", async () => {
+    // [旧预期：MorningFeaturedSection 将 6 个项目折叠成 4 组（top 3 + 其他项目与动态）并持久化展开状态，老库存单独折叠于 staleDecisions → 新预期：v0.3.25 物理删除 MorningFeaturedSection，改由 adaptMorningReport + MorningBriefingView / MorningReadingStream 呈现 6 条活跃事项零吞噬于 stageEntries、2 条动态于 p4ReadingItems，并将老库存沉底至 shelvedItems 默认折叠于 morning-shelved-toggle 点开可见 → 依据：v0.3.25 晨报重构]
     const day = "2026-12-25";
     const projects = ["ProjA", "ProjB", "ProjC", "ProjD", "ProjE", "ProjF"];
     const activeDecisions: P.MorningCompanionDecision[] = projects.map((name, idx) => ({
@@ -199,7 +201,6 @@ describe("Wave 2 UI Real-Seam Tests · Morning Grouping, Decision Follow-Up, Pro
       options: [{ optionId: "o1", label: "确认", decisionText: `${name} 确认`, kind: "decide" }],
       locator: { projectName: name, nodeId: "local" },
     }));
-    // Give ProjA an extra highlight so ordering is deterministic
     const activeHighlights: P.MorningCompanionHighlight[] = [
       {
         id: "hl-a",
@@ -254,80 +255,49 @@ describe("Wave 2 UI Real-Seam Tests · Morning Grouping, Decision Follow-Up, Pro
     };
 
     const adapted = adaptMorningReport(report, new Date(`${day}T08:30:00+08:00`));
-    // 6 distinct active projects -> 4 top-level groups (top 3 + 其他项目与动态) with ZERO items swallowed
-    expect(adapted.topProjectGroups).toHaveLength(4);
-    expect(adapted.topProjectGroups[3]!.isOtherBucket).toBe(true);
-    expect(adapted.topProjectGroups[3]!.title).toBe("其他项目与动态");
-    const totalGroupedDecisions = adapted.topProjectGroups.reduce((s, g) => s + g.decisions.length, 0);
-    const totalGroupedHighlights = adapted.topProjectGroups.reduce((s, g) => s + g.highlights.length, 0);
-    expect(totalGroupedDecisions).toBe(6);
-    expect(totalGroupedHighlights).toBe(2);
-    expect(adapted.staleDecisions.map((d) => d.decisionId)).toEqual(["dec-stale-1"]);
-
-    const renderSection = () =>
-      h(MorningFeaturedSection, {
-        reportNodeId: "local",
-        adapted,
-        receiptsByDecisionId: {},
-        draftsByKey: {},
-        onDraftChange: vi.fn(),
-        selectedContextKey: null,
-        onSelectContext: vi.fn(),
-        stripBriefMarkdown: (s: string) => s,
-        chatBusy: false,
-      });
+    expect(adapted.stageEntries).toHaveLength(6);
+    expect(adapted.p4ReadingItems).toHaveLength(2);
+    expect(adapted.shelvedItems.map((d) => d.decisionId)).toEqual(["dec-stale-1"]);
 
     await act(async () => {
-      root.render(renderSection());
+      root.render(
+        h(MorningBriefingView, {
+          nodeId: "local",
+          report,
+          reload: vi.fn(),
+        }),
+      );
     });
 
-    const groupEls = container.querySelectorAll('[data-testid="morning-top-project-group"]');
-    expect(groupEls).toHaveLength(4);
-    expect(groupEls[3]!.textContent).toContain("其他项目与动态");
     // All 6 active decision titles rendered (0 swallowed)
     for (const name of projects) {
       expect(container.textContent).toContain(`${name} 待定事项`);
     }
+    expect(container.textContent).toContain("ProjA 额外成果");
+    expect(container.textContent).toContain("ProjF 改动");
 
-    // Collapse first group -> aria-expanded=false & persisted to localStorage
-    const firstGroupId = groupEls[0]!.getAttribute("data-group-id")!;
-    const firstToggle = groupEls[0]!.querySelector('[data-testid="morning-top-project-group-toggle"]') as HTMLButtonElement;
-    expect(firstToggle.getAttribute("aria-expanded")).toBe("true");
+    // Stale inventory section defaults collapsed in P5 shelved toggle, expands on click to show stale card
+    const shelvedToggle = container.querySelector('[data-testid="morning-shelved-toggle"]') as HTMLButtonElement;
+    expect(shelvedToggle).toBeTruthy();
+    expect(shelvedToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(container.textContent).not.toContain("五天前老库存待定");
     await act(async () => {
-      firstToggle.click();
+      shelvedToggle.click();
     });
-    expect(firstToggle.getAttribute("aria-expanded")).toBe("false");
-    const persisted = JSON.parse(window.localStorage.getItem("syn-ui:morning-top-groups-v1") ?? "{}") as Record<string, boolean>;
-    expect(persisted[firstGroupId]).toBe(false);
-
-    // Stale inventory section defaults collapsed, expands on click to show stale card
-    const staleSection = container.querySelector('[data-testid="morning-stale-inventory-section"]')!;
-    expect(staleSection).toBeTruthy();
-    const staleToggle = staleSection.querySelector('[data-testid="morning-stale-inventory-toggle"]') as HTMLButtonElement;
-    expect(staleToggle.getAttribute("aria-expanded")).toBe("false");
-    expect(staleSection.textContent).not.toContain("五天前老库存待定");
-    await act(async () => {
-      staleToggle.click();
-    });
-    expect(staleToggle.getAttribute("aria-expanded")).toBe("true");
-    expect(staleSection.textContent).toContain("五天前老库存待定");
-
-    // Remount restores collapsed group & expanded stale state from localStorage
-    await act(async () => {
-      root.unmount();
-    });
-    root = createRoot(container);
-    await act(async () => {
-      root.render(renderSection());
-    });
-    const remountFirstToggle = container
-      .querySelector(`[data-group-id="${firstGroupId}"] [data-testid="morning-top-project-group-toggle"]`) as HTMLButtonElement;
-    expect(remountFirstToggle.getAttribute("aria-expanded")).toBe("false");
-    const remountStaleToggle = container.querySelector('[data-testid="morning-stale-inventory-toggle"]') as HTMLButtonElement;
-    expect(remountStaleToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(shelvedToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(container.textContent).toContain("五天前老库存待定");
   });
 
-  it("W2-D MorningDecisionCard intent pills submit correct intent and awaiting_confirmation renders inline Q&A submitting confirmFollowUp + followUpAnswers", async () => {
+  it("W2-D MorningStageItem submits natural-language instruction via instructMorningItem and awaiting_confirmation renders inline Q&A submitting confirmFollowUp + followUpAnswers", async () => {
+    // [旧预期：MorningDecisionCard 预设选项与直接按钮提交 intent，awaiting_confirmation 渲染行内问答提交 confirmFollowUp + followUpAnswers → 新预期：v0.3.25 升级为 MorningStageItem，保留无旧 3 粒意图选择条、通过行内自然语言批注提交 instructMorningItem（instruct/defer），且已收口回执带 awaiting_confirmation 时完整保留行内追问确认面板（morning-followup-confirm-panel）提交 decideMorningItem({ confirmFollowUp: true, followUpAnswers }) → 依据：v0.3.25 晨报重构]
+    const instructSpy = vi.spyOn(wb, "instructMorningItem").mockResolvedValue({
+      decisionId: "dec-ui-1",
+      writtenTo: "最近动态.md",
+      changeId: "chg-ui-1",
+      alreadyDecided: false,
+      routedAction: "proceed",
+      routedSummary: "已推进",
+    } as never);
     const decideSpy = vi.spyOn(wb, "decideMorningItem").mockResolvedValue({
       decisionId: "dec-ui-1",
       writtenTo: "最近动态.md",
@@ -340,78 +310,61 @@ describe("Wave 2 UI Real-Seam Tests · Morning Grouping, Decision Follow-Up, Pro
       category: "direction",
       title: "是否重构同步模块",
       summary: "请选择处理意图",
-      options: [
-        { optionId: "opt-a", label: "采用新方案", decisionText: "采用新方案", kind: "decide" },
-        { optionId: "opt-reject", label: "驳回此提案", decisionText: "驳回此提案", kind: "decide", resolution: "rejected" },
-      ],
+      options: [],
       locator: { projectName: "Syn", nodeId: "local", threadId: "t-1" },
     };
+    const entry: MorningStageEntry = {
+      num: 1,
+      decisionId: decision.decisionId,
+      tier: "p1",
+      source: "companion",
+      projectName: "Syn",
+      projectCardPath: null,
+      tagText: "Syn · 方向确认",
+      title: decision.title,
+      body: decision.summary,
+      advice: "建议采用新方案",
+      predictedInstruction: "采用新方案继续推进",
+      extraLink: null,
+      evidence: [],
+      decision,
+    };
 
-    const renderCard = (receipt?: P.MorningDecisionReceipt, draftValue = "") =>
-      h(MorningDecisionCard, {
+    const renderCard = (receipt?: P.MorningDecisionReceipt, isAnnotating = true) =>
+      h(MorningStageItem, {
         reportNodeId: "local",
         reportDate: "2026-12-25",
-        decision,
+        entry,
         receipt,
-        stripBriefMarkdown: (s: string) => s,
-        draftValue,
-        onDraftChange: vi.fn(),
+        isAnnotating,
+        onToggleAnnotator: vi.fn(),
+        onCloseAnnotator: vi.fn(),
+        onSettled: vi.fn(),
       });
 
     await act(async () => {
-      root.render(renderCard(undefined, "自定义补充决定"));
+      root.render(renderCard(undefined, true));
     });
 
-    // [旧预期：存在独立 3 粒意图选择条 morning-decision-intent-record/continue/rework 先选意图再点选项 → 新预期：去掉重复意图选择条，预设选项直接按卡片/选项语义提交（continue/rework），自定义表单直接提供「仅记档 / 继续做 / 退回修改」动作按钮 → 依据：第 1 批纠偏重构（MorningDecisionCard.tsx）]
     expect(container.querySelector('[data-testid="morning-decision-intent-record"]')).toBeNull();
     expect(container.querySelector('[data-testid="morning-decision-intent-continue"]')).toBeNull();
     expect(container.querySelector('[data-testid="morning-decision-intent-rework"]')).toBeNull();
 
-    const findDirectBtn = (label: string) =>
-      Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.trim() === label) as HTMLButtonElement | undefined;
-    const recordActionBtn = findDirectBtn("仅记档");
-    const continueActionBtn = findDirectBtn("继续做");
-    const reworkActionBtn = findDirectBtn("退回修改");
-    expect(recordActionBtn).toBeTruthy();
-    expect(continueActionBtn).toBeTruthy();
-    expect(reworkActionBtn).toBeTruthy();
-
-    // Direct custom action buttons submit corresponding intents directly
+    // Natural-language submit & defer route to instructMorningItem
     await act(async () => {
-      recordActionBtn!.click();
+      container.querySelector<HTMLButtonElement>('[data-testid="morning-predict-submit-btn"]')!.click();
     });
-    expect(decideSpy).toHaveBeenLastCalledWith("local", expect.objectContaining({ intent: "record", decision: "自定义补充决定" }));
-
-    await act(async () => {
-      continueActionBtn!.click();
-    });
-    expect(decideSpy).toHaveBeenLastCalledWith("local", expect.objectContaining({ intent: "continue", decision: "自定义补充决定" }));
-
-    await act(async () => {
-      reworkActionBtn!.click();
-    });
-    expect(decideSpy).toHaveBeenLastCalledWith(
+    expect(instructSpy).toHaveBeenLastCalledWith(
       "local",
-      expect.objectContaining({ intent: "rework", decision: "自定义补充决定", resolution: "rejected" }),
+      expect.objectContaining({ decisionId: "dec-ui-1", mode: "instruct", instructionText: "采用新方案继续推进" }),
     );
 
-    // Preset option pills directly submit inferred intent (continue for normal option with threadId, rework for rejected option)
-    const optionBtns = Array.from(
-      container.querySelectorAll('[data-testid="morning-companion-option-pill"]'),
-    ) as HTMLButtonElement[];
-    const optionBtn = optionBtns[0]!;
-    const rejectedOptionBtn = optionBtns[1]!;
     await act(async () => {
-      optionBtn.click();
+      container.querySelector<HTMLButtonElement>('[data-testid="morning-predict-defer-btn"]')!.click();
     });
-    expect(decideSpy).toHaveBeenLastCalledWith("local", expect.objectContaining({ intent: "continue", decision: "采用新方案" }));
-
-    await act(async () => {
-      rejectedOptionBtn.click();
-    });
-    expect(decideSpy).toHaveBeenLastCalledWith(
+    expect(instructSpy).toHaveBeenLastCalledWith(
       "local",
-      expect.objectContaining({ intent: "rework", decision: "驳回此提案", resolution: "rejected" }),
+      expect.objectContaining({ decisionId: "dec-ui-1", mode: "defer" }),
     );
 
     // Render with awaiting_confirmation followUp receipt -> renders inline Q&A and confirm button
@@ -656,9 +609,9 @@ describe("Wave 2 UI Real-Seam Tests · Morning Grouping, Decision Follow-Up, Pro
       new Date(`${day}T08:30:00+08:00`),
     );
 
-    // v2 stays active in topProjectGroups and is NOT re-folded into staleDecisions!
-    expect(adapted.staleDecisions).toEqual([]);
-    const activeIds = adapted.topProjectGroups.flatMap((g) => g.decisions.map((d) => d.decisionId));
+    // [旧预期：adapted.staleDecisions 为空且 activeIds 来自 adapted.topProjectGroups → 新预期：v0.3.25 中 v2 更新后不沉底，adapted.shelvedItems 为空且 activeIds 来自 adapted.stageEntries → 依据：v0.3.25 晨报重构]
+    expect(adapted.shelvedItems).toEqual([]);
+    const activeIds = adapted.stageEntries.map((d) => d.decisionId);
     expect(activeIds).toEqual(["dec-v1-to-v2"]);
   });
 

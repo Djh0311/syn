@@ -337,32 +337,48 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
     const { kbDir } = isolatedKb("p1-34-auth-");
     const reportDate = "2026-12-14";
     const seeded = buildSocialChessFixtures(kbDir, reportDate);
-    const f = await fixture({ kbDir });
+    const desktopToken = "p1-34-auth-desktop-tok";
+    const f = await fixture({ kbDir, authToken: desktopToken });
 
-    // Missing highRiskConfirmed must throw 409.
-    await expect(
-      f.client.decideMorningItem({
-        source: "companion",
-        reportDate,
-        decisionId: "dec-social-push",
-        optionId: "opt-push-once",
-        kind: "authorize_once",
-        decision: "仅允许本次推送至测试分支",
-        requiresHighRiskConfirm: true,
-      }),
-    ).rejects.toMatchObject({ status: 409 });
-
-    // Confirmed one-time authorization persists in ledger and NEVER touches 项目卡-社交棋.md.
-    const authOk = await f.client.decideMorningItem({
-      source: "companion",
+    // [旧预期 → 新预期 → 依据：v0.3.25 P0-01 服务端真实 428 落槌票据门禁]
+    // 旧预期：缺 highRiskConfirmed 抛 409，客户端补传 highRiskConfirmed:true 直接放行
+    // 新预期：未携带已确认落槌票据时（含伪造 highRiskConfirmed:true）一律返回 428 并签发 gavel ticket，经 /api/gavel/:id/confirm 确认后带 X-Gavel-Ticket 重提放行
+    const authPayload = {
+      source: "companion" as const,
       reportDate,
       decisionId: "dec-social-push",
       optionId: "opt-push-once",
-      kind: "authorize_once",
+      kind: "authorize_once" as const,
       decision: "仅允许本次推送至测试分支",
       requiresHighRiskConfirm: true,
-      highRiskConfirmed: true,
+    };
+    await expect(f.client.decideMorningItem(authPayload)).rejects.toMatchObject({ status: 428 });
+
+    // Client-forged highRiskConfirmed: true without real gavel ticket must still be blocked with 428 and return a ticket.
+    let ticketId = "";
+    try {
+      await f.client.decideMorningItem({ ...authPayload, highRiskConfirmed: true });
+      expect.unreachable("expected 428 gavel gate");
+    } catch (err) {
+      expect(err).toMatchObject({ status: 428 });
+      ticketId = (err as { ticket?: { id?: string } }).ticket?.id ?? "";
+      expect(ticketId).toBeTruthy();
+    }
+
+    // Confirm real gavel ticket as desktop owner, then replay with X-Gavel-Ticket header.
+    await f.client.confirmGavelTicket(ticketId, { autoExecute: false }, { desktopUiAuthorized: true });
+    const authReplay = await fetch(`${f.url}/api/overview/morning-report/decide`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${desktopToken}`,
+        "content-type": "application/json",
+        "x-syn-desktop-ui": "1",
+        "x-gavel-ticket": ticketId,
+      },
+      body: JSON.stringify({ ...authPayload, highRiskConfirmed: true }),
     });
+    expect(authReplay.status).toBe(200);
+    const authOk = P.MorningDecideResult.parse(await authReplay.json());
     expect(authOk.decisionReceipt?.status).toBe("authorized_once");
     expect(authOk.decisionReceipt?.scopeNote).toContain("仅限本次请求");
     expect(fs.readFileSync(path.join(kbDir, "项目卡-社交棋.md"), "utf8")).toBe(seeded.card);
@@ -609,7 +625,8 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
 
     // 4d. End-to-end kernel fixture: idle thread is NEVER woken (zero new transcript user messages),
     //     and waiting approval thread resolves ONLY with `allow_once` (never `allow_always`).
-    const f = await fixture({ kbDir });
+    const localDesktopToken = "p1-34-delivery-desktop-tok";
+    const f = await fixture({ kbDir, authToken: localDesktopToken });
     const idleThread = await f.thread();
     await f.message(idleThread.threadId, "plain");
     const idleBefore = await f.done(idleThread.threadId);
@@ -672,18 +689,43 @@ describe("phase1 batch 3 & 4 backend decision coordinator", () => {
     });
     fs.writeFileSync(path.join(kbDir, `晨报/${localReportDate}.md`), `# ${localReportDate} 每日晨报\n\n- ok\n`, "utf8");
     fs.writeFileSync(path.join(kbDir, `晨报/${localReportDate}.companion.json`), JSON.stringify(localCompanion, null, 2), "utf8");
-    const pushApproval = await f.client.decideMorningItem({
-      source: "companion",
+    // [旧预期 → 新预期 → 依据：v0.3.25 P0-01 服务端真实 428 落槌票据门禁]
+    // 旧预期：客户端传 highRiskConfirmed:true 直接 200 投递审批
+    // 新预期：先返回 428 签发 gavel ticket，经 /api/gavel/:id/confirm 确认后带 X-Gavel-Ticket 重提放行
+    const localPushPayload = {
+      source: "companion" as const,
       reportDate: localReportDate,
       decisionId: "dec-social-push-local",
       optionId: "opt-push-once",
-      kind: "authorize_once",
+      kind: "authorize_once" as const,
       decision: "仅允许本次推送至测试分支",
       requiresHighRiskConfirm: true,
       highRiskConfirmed: true,
       targetThreadId: approvalThread.threadId,
       targetApprovalId: localApprovalId,
+    };
+    let localTicketId = "";
+    try {
+      await f.client.decideMorningItem(localPushPayload);
+      expect.unreachable("expected 428 gavel gate");
+    } catch (err) {
+      expect(err).toMatchObject({ status: 428 });
+      localTicketId = (err as { ticket?: { id?: string } }).ticket?.id ?? "";
+      expect(localTicketId).toBeTruthy();
+    }
+    await f.client.confirmGavelTicket(localTicketId, { autoExecute: false }, { desktopUiAuthorized: true });
+    const pushApprovalRes = await fetch(`${f.url}/api/overview/morning-report/decide`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${localDesktopToken}`,
+        "content-type": "application/json",
+        "x-syn-desktop-ui": "1",
+        "x-gavel-ticket": localTicketId,
+      },
+      body: JSON.stringify(localPushPayload),
     });
+    expect(pushApprovalRes.status).toBe(200);
+    const pushApproval = P.MorningDecideResult.parse(await pushApprovalRes.json());
     expect(pushApproval.decisionReceipt?.threadDelivery).toMatchObject({
       attempted: true,
       delivered: true,

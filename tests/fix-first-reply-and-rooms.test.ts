@@ -22,8 +22,10 @@ import {
 } from "../src/kernel/memory/morningOrchestratorHelpers";
 import { MorningService } from "../src/kernel/memory/morningReport";
 import { handle as handleMemoryModule } from "../src/kernel/modules/memory";
-import { MorningDecisionCard } from "../src/renderer/features/memory/morning/MorningDecisionCard";
+import { MorningStageItem } from "../src/renderer/features/memory/morning/MorningStageItem";
+import type { MorningStageEntry } from "../src/renderer/features/memory/morning/morningAdapter";
 import * as workbenchStore from "../src/renderer/store/workbenchStore";
+import { RemoteHttpError } from "../src/shared/remoteClient/transport";
 import * as P from "../src/shared/protocol";
 
 beforeAll(() => {
@@ -1131,13 +1133,15 @@ describe("Fix-First Item 2 · Morning & Overview Reply Classification, Deferred 
     expect(filteredAfter.featuredDecisions.map((d) => d.decisionId)).toEqual(["dec-a-q1", "dec-b-q1"]);
   });
 
-  it("2.11 Astra R1-2.5: MorningDecisionCard does not pre-open high-risk confirm for conditional option and shows error (not high-risk confirm) on non-high-risk 409 conflict", async () => {
+  it("2.11 Astra R1-2.5: MorningStageItem does not pre-open high-risk confirm and shows error (not high-risk confirm) on non-high-risk 409 conflict", async () => {
+    // [旧预期：MorningDecisionCard 点击条件选项不预弹确认框，非高危 409 冲突展示错误而非高危确认框 → 新预期：v0.3.25 升级为 MorningStageItem + 行内自然语言批注走 instructMorningItem，保留同样不预弹高危确认框与非高危 409 仅报错误不误弹高危确认条的不变量 → 依据：v0.3.25 晨报重构]
     const win = new Window({ url: "http://localhost/" });
     const prevGlobals = {
       window: globalThis.window,
       document: globalThis.document,
       HTMLElement: globalThis.HTMLElement,
       HTMLButtonElement: globalThis.HTMLButtonElement,
+      HTMLTextAreaElement: globalThis.HTMLTextAreaElement,
       Node: globalThis.Node,
       Event: globalThis.Event,
       IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
@@ -1147,6 +1151,7 @@ describe("Fix-First Item 2 · Morning & Overview Reply Classification, Deferred 
       document: win.document,
       HTMLElement: win.HTMLElement,
       HTMLButtonElement: win.HTMLButtonElement,
+      HTMLTextAreaElement: win.HTMLTextAreaElement,
       Node: win.Node,
       Event: win.Event,
       IS_REACT_ACT_ENVIRONMENT: true,
@@ -1160,69 +1165,76 @@ describe("Fix-First Item 2 · Morning & Overview Reply Classification, Deferred 
       Object.assign(globalThis, prevGlobals);
     });
 
-    const decideSpy = vi
-      .spyOn(workbenchStore, "decideMorningItem")
+    const instructSpy = vi
+      .spyOn(workbenchStore, "instructMorningItem")
       .mockResolvedValueOnce({
         decisionId: "dec-hr-ui",
         changeId: "chg-1",
         auditId: "aud-1",
-        receipt: { auditId: "aud-1", action: "decide_morning_item", summary: "ok", undoable: false },
+        routedAction: "defer",
+        routedSummary: "已暂缓",
+        receipt: { auditId: "aud-1", action: "instruct_morning_item", summary: "ok", undoable: false },
         decisionReceipt: {
           decisionId: "dec-hr-ui",
           status: "deferred",
           resolution: "deferred",
           decisionText: "同意推送，周末发",
-          userVerbatim: "同意推送，周末发",
+          ownerVerbatim: "同意推送，周末发",
           decidedAt: STAMP,
         },
       } as never)
-      .mockRejectedValueOnce(Object.assign(new Error("审批目标与卡片绑定不一致"), { status: 409 }));
-    onTestFinished(() => decideSpy.mockRestore());
+      .mockRejectedValueOnce(new RemoteHttpError(409, "审批目标与卡片绑定不一致"));
+    onTestFinished(() => instructSpy.mockRestore());
 
     const decision = P.MorningCompanionDecision.parse({
       decisionId: "dec-hr-ui",
       category: "authorize_once",
       title: "高风险推送授权",
       summary: "测试高风险确认框边界",
-      options: [
-        {
-          optionId: "opt-cond-hr",
-          label: "同意推送，周末发",
-          decisionText: "同意推送，周末发",
-          kind: "authorize_once",
-          requiresHighRiskConfirm: true,
-        },
-      ],
+      options: [],
       locator: { projectName: "社交棋", threadId: "t-a", approvalId: "APP-A" },
     });
+    const entry: MorningStageEntry = {
+      num: 1,
+      decisionId: decision.decisionId,
+      tier: "p2",
+      source: "companion",
+      projectName: "社交棋",
+      projectCardPath: null,
+      tagText: "社交棋 · 单次授权",
+      title: decision.title,
+      body: decision.summary,
+      advice: "建议确认后执行",
+      predictedInstruction: "同意推送，周末发",
+      extraLink: null,
+      evidence: [],
+      decision,
+    };
 
     await act(async () => {
       root.render(
-        h(MorningDecisionCard, {
+        h(MorningStageItem, {
           reportNodeId: "local",
           reportDate: DAY,
-          decision,
-          stripBriefMarkdown: (s) => s,
-          draftValue: "同意",
-          onDraftChange: vi.fn(),
+          entry,
+          isAnnotating: true,
+          onToggleAnnotator: vi.fn(),
+          onCloseAnnotator: vi.fn(),
+          onSettled: vi.fn(),
         }),
       );
     });
 
-    // 1) Clicking conditional high-risk option MUST NOT pre-open high-risk confirm dialog; submits directly
-    const condBtn = Array.from(win.document.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("同意推送，周末发"),
-    ) as unknown as HTMLButtonElement;
-    expect(condBtn).toBeTruthy();
+    // 1) Submitting conditional text MUST NOT pre-open high-risk confirm dialog; submits directly
+    const submitBtn = win.document.querySelector('[data-testid="morning-predict-submit-btn"]') as unknown as HTMLButtonElement;
+    expect(submitBtn).toBeTruthy();
     await act(async () => {
-      condBtn.click();
+      submitBtn.click();
     });
     expect(win.document.querySelector('[data-testid="morning-high-risk-confirm"]')).toBeNull();
-    expect(decideSpy).toHaveBeenCalledTimes(1);
+    expect(instructSpy).toHaveBeenCalledTimes(1);
 
-    // 2) Submitting custom text when backend returns cross-target 409 MUST show error text and NEVER open high-risk confirm dialog
-    const submitBtn = win.document.querySelector('[data-testid="morning-decision-custom-submit"]') as unknown as HTMLButtonElement;
-    expect(submitBtn).toBeTruthy();
+    // 2) Submitting when backend returns non-high-risk 409 MUST show error text and NEVER open high-risk confirm dialog
     await act(async () => {
       submitBtn.click();
     });

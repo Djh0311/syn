@@ -26,7 +26,8 @@ import { ModuleRegistry } from "../src/kernel/moduleRegistry";
 import { filterActiveRoomMembers } from "../src/kernel/rooms/roomArchiveGuard";
 import { ToolboxManager } from "../src/kernel/toolbox";
 import { TranscriptStore } from "../src/kernel/transcriptStore";
-import { MorningDecisionCard } from "../src/renderer/features/memory/morning/MorningDecisionCard";
+import { MorningStageItem } from "../src/renderer/features/memory/morning/MorningStageItem";
+import type { MorningStageEntry } from "../src/renderer/features/memory/morning/morningAdapter";
 import * as wb from "../src/renderer/store/workbenchStore";
 import { evaluateCandidateBillingPolicy } from "../src/shared/contracts/paidBillingPolicy";
 import type { DiscussionRoom, RoomMember } from "../src/shared/contracts/rooms";
@@ -217,26 +218,36 @@ describe("Batch 4 Closeout & Cross-Batch Acceptance Regressions", () => {
     expect(fullReal.stageEvidence.projectAssistant.receipts[0]).toMatchObject({ invocationId: "inv-asst-2", modelId: "gemini-4-neon-low" });
     expect(fullReal.stageEvidence.morningEditor.receipts[0]).toMatchObject({ invocationId: "inv-ed-3", modelId: "gemini-4-neon-low" });
 
-    // MorningDecisionCard: clicking "仅记档" pill MUST submit intent="record" (0 dispatch), "继续做" submits intent="continue"
+    // [旧预期：MorningDecisionCard 点击「仅记档」胶囊提交 decideMorningItem({ intent: "record" }) → 新预期：v0.3.25 升级为 MorningStageItem + 行内自然语言预测批注，输入「知道了不用提醒」走 instructMorningItem（后台路由为 acknowledge 仅记档不派工），点「先放放，过几天再说」走 mode="defer" → 依据：v0.3.25 晨报重构]
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
     ensureTestStorage();
-    const decideSpy = vi.spyOn(wb, "decideMorningItem").mockResolvedValue({ ok: true, writtenTo: "总览.md" } as never);
-    onTestFinished(() => decideSpy.mockRestore());
+    const instructSpy = vi.spyOn(wb, "instructMorningItem").mockResolvedValue({
+      decisionId: "dec-intent-1", changeId: "chg-1", routedAction: "acknowledge", routedSummary: "已记档收口", writtenTo: "总览.md",
+    } as never);
+    onTestFinished(() => instructSpy.mockRestore());
     const host = document.body.appendChild(document.createElement("div"));
     const rootUi = createRoot(host);
     onTestFinished(async () => { await act(async () => rootUi.unmount()); host.remove(); });
     const decision: P.MorningCompanionDecision = {
       decisionId: "dec-intent-1", category: "direction", title: "算力切换", summary: "确认是否切换",
-      options: [
-        { optionId: "o-rec", label: "仅记档：暂不派工", decisionText: "仅记档，暂不派工", kind: "decide" },
-        { optionId: "o-go", label: "继续做", decisionText: "确认继续推进", kind: "decide", intent: "continue" },
-      ],
+      options: [],
       locator: { projectName: "视频工坊", projectId: "p1", threadId: "t1", nodeId: "local" },
     };
-    await act(async () => { rootUi.render(h(MorningDecisionCard, { decision, reportNodeId: "local", reportDate: day, draftValue: "", onDraftChange: () => {}, stripBriefMarkdown: (s: string) => s })); });
-    const pills = [...host.querySelectorAll<HTMLButtonElement>('[data-testid="morning-companion-option-pill"]')];
-    await act(async () => { pills.find((b) => b.textContent?.includes("仅记档"))!.click(); });
-    expect(decideSpy).toHaveBeenCalledWith("local", expect.objectContaining({ intent: "record" }));
+    const stageEntry: MorningStageEntry = {
+      num: 1, decisionId: decision.decisionId, tier: "p1", source: "companion", projectName: "视频工坊",
+      projectCardPath: null, tagText: "视频工坊 · 方向确认", title: decision.title, body: decision.summary,
+      advice: "建议确认是否切换", predictedInstruction: "知道了不用提醒", extraLink: null, evidence: [], decision,
+    };
+    await act(async () => {
+      rootUi.render(h(MorningStageItem, {
+        entry: stageEntry, reportNodeId: "local", reportDate: day, isAnnotating: true,
+        onToggleAnnotator: () => {}, onCloseAnnotator: () => {}, onSettled: () => {},
+      }));
+    });
+    await act(async () => { host.querySelector<HTMLButtonElement>('[data-testid="morning-predict-submit-btn"]')!.click(); });
+    expect(instructSpy).toHaveBeenCalledWith("local", expect.objectContaining({ decisionId: "dec-intent-1", mode: "instruct", instructionText: "知道了不用提醒" }));
+    await act(async () => { host.querySelector<HTMLButtonElement>('[data-testid="morning-predict-defer-btn"]')!.click(); });
+    expect(instructSpy).toHaveBeenLastCalledWith("local", expect.objectContaining({ decisionId: "dec-intent-1", mode: "defer" }));
   });
 
   it("3. Closure B & C: A100->Tela sync, cross-machine globalRulesUnavailable preservation, entry-level group guard, strict manual keyId, Cursor pool & Warp-only", async () => {
