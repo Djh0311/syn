@@ -13,8 +13,14 @@ import { isLocalNodeRef, resolvePeerNodeByIdentity } from "../shared/nodeIdentit
 import { isSensitiveLexicalPath, isSensitivePathSegment } from "../shared/sensitivePaths";
 import { defaultDataDir, loadRuntimeSettings } from "./config";
 import { httpError } from "./db";
+import {
+  hasValidRasterImageMagic,
+  isLocalRasterImagePath,
+  resolveLocalRasterImageEntry,
+} from "./localImagePreview";
 import { getPeerBridge, isPeerTransportFailure } from "./peerBridge";
 import type { KernelContext } from "./modules/context";
+export { isLocalRasterImagePath };
 
 type RootEntry = { root: string; scope: FileAccessScope; projectId?: string; threadId?: string };
 type Owner = { projectId?: string; threadId?: string };
@@ -29,73 +35,6 @@ type ScanBudget = {
 };
 type SensitiveCtx = (Pick<KernelContext, "dir"> & { memory?: { kbDir?: string | null } }) | string;
 export const IGNORED_NODE_FILE_SEGMENTS = new Set([".git", ".syn-memory", ".vault-index", "node_modules", ".pnpm-store", ".ds_store", "thumbs.db"]);
-const LOCAL_RASTER_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".ico"]);
-export function isLocalRasterImagePath(filePath: string): boolean {
-  return LOCAL_RASTER_IMAGE_EXTS.has(path.extname(filePath).toLowerCase());
-}
-
-function eqBytes(buf: Buffer, offset: number, expected: readonly number[]): boolean {
-  if (offset < 0 || offset + expected.length > buf.length) return false;
-  for (let i = 0; i < expected.length; i += 1) {
-    if (buf[offset + i] !== expected[i]) return false;
-  }
-  return true;
-}
-
-const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
-const JPEG_MAGIC = [0xff, 0xd8, 0xff] as const;
-const GIF87A_MAGIC = [0x47, 0x49, 0x46, 0x38, 0x37, 0x61] as const;
-const GIF89A_MAGIC = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61] as const;
-const RIFF_MAGIC = [0x52, 0x49, 0x46, 0x46] as const;
-const WEBP_MAGIC = [0x57, 0x45, 0x42, 0x50] as const;
-const FTYP_MAGIC = [0x66, 0x74, 0x79, 0x70] as const;
-const AVIF_BRAND = [0x61, 0x76, 0x69, 0x66] as const;
-const AVIS_BRAND = [0x61, 0x76, 0x69, 0x73] as const;
-const MIF1_BRAND = [0x6d, 0x69, 0x66, 0x31] as const;
-const MSF1_BRAND = [0x6d, 0x73, 0x66, 0x31] as const;
-const BMP_DIB_HEADER_SIZES = new Set([12, 40, 52, 56, 108, 124]);
-
-/**
- * Verify that an already-open descriptor starts with genuine raster image magic bytes
- * (using exact byte comparisons and format-specific structural bounds, never lossy ASCII decoding).
- * Prevents non-image files (e.g. plaintext keys, JSON, SQLite, scripts) renamed or linked
- * with an image extension from being exfiltrated via the outside-root raster preview path.
- */
-function hasValidRasterImageMagic(fd: number, ext: string): boolean {
-  const fileSize = fs.fstatSync(fd).size;
-  const header = Buffer.alloc(64);
-  const read = fs.readSync(fd, header, 0, 64, 0);
-  // Strong universal raster signatures (PNG, JPEG, GIF, WEBP, AVIF)
-  if (read >= 8 && eqBytes(header, 0, PNG_MAGIC)) return true;
-  if (read >= 3 && eqBytes(header, 0, JPEG_MAGIC)) return true;
-  if (read >= 6 && (eqBytes(header, 0, GIF87A_MAGIC) || eqBytes(header, 0, GIF89A_MAGIC))) return true;
-  if (read >= 12 && eqBytes(header, 0, RIFF_MAGIC) && eqBytes(header, 8, WEBP_MAGIC)) return true;
-  if (read >= 12 && eqBytes(header, 4, FTYP_MAGIC)) {
-    const boxSize = header.readUInt32BE(0);
-    if (boxSize >= 12 && boxSize <= fileSize) {
-      if (eqBytes(header, 8, AVIF_BRAND) || eqBytes(header, 8, AVIS_BRAND)) return true;
-      if (eqBytes(header, 8, MIF1_BRAND) || eqBytes(header, 8, MSF1_BRAND)) {
-        const scanEnd = Math.min(boxSize, read);
-        for (let off = 16; off + 4 <= scanEnd; off += 4) {
-          if (eqBytes(header, off, AVIF_BRAND) || eqBytes(header, off, AVIS_BRAND)) return true;
-        }
-      }
-    }
-  }
-  // Short signatures scoped strictly to their declared extension with structural bounds
-  const lower = ext.toLowerCase();
-  if (lower === ".bmp" && read >= 26 && header[0] === 0x42 && header[1] === 0x4d) {
-    const declaredSize = header.readUInt32LE(2), dataOffset = header.readUInt32LE(10), dibSize = header.readUInt32LE(14);
-    return declaredSize >= 26 && declaredSize <= fileSize && header.readUInt16LE(6) === 0 &&
-      header.readUInt16LE(8) === 0 && dataOffset >= 26 && dataOffset < fileSize && BMP_DIB_HEADER_SIZES.has(dibSize);
-  }
-  if (lower === ".ico" && read >= 22 && header[0] === 0x00 && header[1] === 0x00 && header[2] === 0x01 && header[3] === 0x00) {
-    const count = header.readUInt16LE(4), dirEnd = 6 + count * 16;
-    const bytesInRes = header.readUInt32LE(14), imageOffset = header.readUInt32LE(18);
-    return count >= 1 && fileSize >= dirEnd && bytesInRes > 0 && imageOffset >= dirEnd && imageOffset + bytesInRes <= fileSize;
-  }
-  return false;
-}
 
 const OS_SYSTEM_ROOT_SYMLINKS = new Set(
   process.platform === "darwin" ? ["/var", "/tmp", "/etc"] : [],
@@ -140,37 +79,13 @@ function hasUserSymlinkInChain(lexical: string, stopRoot?: string): boolean {
   return false;
 }
 
-/**
- * Resolve the real parent directory for a non-sensitive local raster image (excluding SVG)
- * so AI-generated images saved outside the 5 fixed user directories can still be read-only previewed.
- * Rejects sensitive paths, symlinks anywhere in the user-space ancestor chain, and missing files
- * while preserving `openScopedFile` checks.
- */
-function resolveLocalRasterImageEntry(
-  ctx: KernelContext,
-  candidatePath: string,
-): { entry: RootEntry; candidate: string } | "sensitive" | undefined {
-  if (!(path.isAbsolute(candidatePath) || path.win32.isAbsolute(candidatePath)) || !isLocalRasterImagePath(candidatePath)) return undefined;
-  const lexical = path.resolve(candidatePath);
-  if (isSensitivePath(ctx, lexical, undefined, { projectScoped: false })) return "sensitive";
-  if (isWslPathNegativelyCached(lexical)) return undefined;
-  let lst: fs.Stats | undefined;
-  try { lst = fs.lstatSync(lexical, { throwIfNoEntry: false }); }
-  catch (error) { if (unavailableFs(error)) return "sensitive"; throw error; }
-  if (!lst) return undefined;
-  if (lst.isSymbolicLink() || lst.nlink !== 1) return "sensitive";
-  if (!lst.isFile()) return undefined;
-  if (hasUserSymlinkInChain(path.dirname(lexical))) return "sensitive";
-  const realParent = realDirectory(path.dirname(lexical));
-  if (!realParent) return undefined;
-  let targetInRealParent: string;
-  try { targetInRealParent = fs.realpathSync(lexical); }
-  catch (error) { if (unavailableFs(error)) return "sensitive"; throw error; }
-  if (!inside(realParent, targetInRealParent) || !isLocalRasterImagePath(targetInRealParent)) return "sensitive";
-  if (isSensitivePath(ctx, realParent, undefined, { projectScoped: false }) ||
-      isSensitivePath(ctx, targetInRealParent, undefined, { projectScoped: false })) return "sensitive";
-  return { entry: { root: realParent, scope: "user_root" }, candidate: targetInRealParent };
-}
+const resolveRasterImage = (ctx: KernelContext, candidatePath: string) =>
+  resolveLocalRasterImageEntry(candidatePath, {
+    isSensitivePath: (target) => isSensitivePath(ctx, target, undefined, { projectScoped: false }),
+    isWslPathNegativelyCached,
+    realDirectory,
+    inside,
+  });
 const inside = (root: string, target: string) => {
   const rel = path.relative(root, target);
   return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
@@ -779,14 +694,27 @@ function matchInRoot(
     if ((entry.scope === "user_root" || entry.scope === "kb") && hasUserSymlinkInChain(candidate)) {
       return undefined;
     }
-    try { candidate = fs.realpathSync(candidate); }
-    catch (error) { if (unavailableFs(error)) return undefined; throw error; }
-    if (!inside(entry.root, candidate)) return undefined;
+    const realParent = realDirectory(path.dirname(candidate));
+    if (realParent && inside(entry.root, realParent)) {
+      candidate = path.join(realParent, path.basename(candidate));
+    } else {
+      try {
+        if (fs.lstatSync(candidate, { throwIfNoEntry: false })?.isSymbolicLink()) return undefined;
+        candidate = fs.realpathSync(candidate);
+      } catch (error) { if (unavailableFs(error)) return undefined; throw error; }
+      if (!inside(entry.root, candidate)) return undefined;
+    }
   }
-  const opened = safeOpen(ctx, entry.root, candidate, entry.scope, extra);
+  const effectiveExtra =
+    entry.scope === "user_root" && (isLocalRasterImagePath(candidate) || isLocalRasterImagePath(file))
+      ? { ...extra, requireSingleHardlink: true, requireRasterMagic: true }
+      : extra;
+  const opened = safeOpen(ctx, entry.root, candidate, entry.scope, effectiveExtra);
   if (!opened) return undefined;
   try {
+    const machineId = ctx.machine?.machineId?.trim();
     return { relPath: opened.relPath, absPath: opened.absPath, nodePath: opened.absPath, scope: entry.scope,
+      ...(machineId ? { targetMachineId: machineId } : {}),
       ...(entry.projectId ? { targetProjectId: entry.projectId } : {}),
       ...(entry.threadId ? { targetThreadId: entry.threadId } : {}),
       ...(entry.scope === "kb" ? { kbRelPath: opened.relPath } : {}),
@@ -879,17 +807,26 @@ function localResult(ctx: KernelContext, relativeRoots: RootEntry[][], absoluteR
   const candidateGroups = absolute
     ? [...absoluteRoots, userRoots(Boolean(wslDrive), true, wslDrive).map((root): RootEntry => ({ root, scope: "user_root" }))]
     : relativeRoots;
-  if (absolute && isLocalRasterImagePath(clean)) {
-    // Compare against canonical roots without following user links into a project.
-    const lexical = path.resolve(clean);
-    const alias = [...OS_SYSTEM_ROOT_SYMLINKS].find(root => inside(root, lexical) && isSystemRootAlias(root));
-    const comparable = alias ? path.join("/private", lexical) : lexical;
-    const inAuthorizedRoot = candidateGroups.some(group => group.some(entry => inside(entry.root, comparable)));
-    if (!inAuthorizedRoot && hasUserSymlinkInChain(lexical)) {
-      return outside(FILE_ERROR_CODES.SENSITIVE_PATH, "路径包含受保护内容或符号链接逃逸");
-    }
-  }
+  const isAbsRaster = absolute && isLocalRasterImagePath(clean);
+  const isRelRaster = !absolute && !bare && isLocalRasterImagePath(clean);
   let candidateIncomplete = false;
+  let deferredSensitive = false;
+  const tryRasterHit = (candidateAbs: string): { hit: ResolvedFileMatch } | { denied: ResolvedCandidateResult } | undefined => {
+    const raster = resolveRasterImage(ctx, candidateAbs);
+    if (raster === "sensitive") return { denied: outside(FILE_ERROR_CODES.SENSITIVE_PATH, "路径包含受保护内容或符号链接逃逸") };
+    if (!raster) return undefined;
+    try {
+      const hit = matchInRoot(ctx, raster.entry, raster.candidate, { requireSingleHardlink: true, requireRasterMagic: true });
+      return hit ? { hit } : undefined;
+    } catch (error) {
+      const rec = error as { code?: string };
+      if (rec.code === FILE_ERROR_CODES.SENSITIVE_PATH || rec.code === "ELOOP") {
+        return { denied: outside(FILE_ERROR_CODES.SENSITIVE_PATH, "路径包含受保护内容或符号链接逃逸") };
+      }
+      if (!unavailableFs(error)) throw error;
+      return undefined;
+    }
+  };
   for (const group of candidateGroups) {
     const hits: ResolvedFileMatch[] = [];
     for (const entry of group) {
@@ -905,9 +842,24 @@ function localResult(ctx: KernelContext, relativeRoots: RootEntry[][], absoluteR
       } catch (error) {
         const rec = error as { code?: string; status?: number };
         if (rec.code === FILE_ERROR_CODES.SENSITIVE_PATH || rec.code === "ELOOP") {
+          if (isAbsRaster || (isRelRaster && (entry.scope === "project" || entry.scope === "worktree"))) {
+            deferredSensitive = true;
+            continue;
+          }
           return outside(FILE_ERROR_CODES.SENSITIVE_PATH, "路径包含受保护内容或符号链接逃逸");
         }
         if (!unavailableFs(error)) throw error;
+      }
+    }
+    if (!hits.length && isRelRaster) {
+      for (const entry of group) {
+        if (entry.scope !== "project" && entry.scope !== "worktree") continue;
+        const candidateAbs = path.resolve(entry.root, clean);
+        if (!inside(entry.root, candidateAbs) || isIgnoredNodeFilePath(path.relative(entry.root, candidateAbs))) continue;
+        const fallback = tryRasterHit(candidateAbs);
+        if (!fallback) continue;
+        if ("denied" in fallback) return fallback.denied;
+        if (!hits.some((other) => other.absPath === fallback.hit.absPath)) hits.push(fallback.hit);
       }
     }
     if (hits.length) {
@@ -916,21 +868,12 @@ function localResult(ctx: KernelContext, relativeRoots: RootEntry[][], absoluteR
         ...(ambiguous ? { errorKind: "ambiguous_location" } : {}), ...(bare && candidateIncomplete ? { incomplete: true } : {}) };
     }
   }
-  if (absolute && isLocalRasterImagePath(clean)) {
-    const raster = resolveLocalRasterImageEntry(ctx, clean);
-    if (raster === "sensitive") return outside(FILE_ERROR_CODES.SENSITIVE_PATH, "路径包含受保护内容或符号链接逃逸");
-    if (raster) {
-      try {
-        const hit = matchInRoot(ctx, raster.entry, raster.candidate, { requireSingleHardlink: true, requireRasterMagic: true });
-        if (hit) return { ...result, status: "resolved", matches: [hit] };
-      } catch (error) {
-        const rec = error as { code?: string };
-        if (rec.code === FILE_ERROR_CODES.SENSITIVE_PATH || rec.code === "ELOOP") {
-          return outside(FILE_ERROR_CODES.SENSITIVE_PATH, "路径包含受保护内容或符号链接逃逸");
-        }
-        if (!unavailableFs(error)) throw error;
-      }
-    }
+  if (isAbsRaster) {
+    const fallback = tryRasterHit(clean);
+    if (fallback) return "denied" in fallback ? fallback.denied : { ...result, status: "resolved", matches: [fallback.hit] };
+  }
+  if (deferredSensitive) {
+    return outside(FILE_ERROR_CODES.SENSITIVE_PATH, "路径包含受保护内容或符号链接逃逸");
   }
   return { ...result, status: inTree ? "missing" : "outside", errorKind: inTree ? "missing_original" : "preview_forbidden",
     errorCode: inTree ? FILE_ERROR_CODES.NOT_FOUND : FILE_ERROR_CODES.OUTSIDE_SCOPE,
@@ -1053,7 +996,21 @@ export async function resolveNodeFileCandidates(ctx: KernelContext, cwd: string,
       const found = remote.response?.results[batch.items.findIndex((item) => item.index === index)];
       if (!found || found.candidate !== result.candidate) continue;
       if (found.status === "resolved" || found.status === "ambiguous") {
-        hits.push(...found.matches.map((match) => ({ ...match, nodePath: match.nodePath ?? match.absPath, targetNodeId: target.nodeId })));
+        const rawMachineId =
+          ctx.lastNodeStatus.find((s) => s.nodeId === target.nodeId)?.machineId ??
+          (target as { machineId?: string }).machineId;
+        const statusMachineId = typeof rawMachineId === "string" && rawMachineId.trim() ? rawMachineId.trim() : undefined;
+        hits.push(
+          ...found.matches.map((match) => {
+            const resolvedMachineId = match.targetMachineId?.trim() || statusMachineId;
+            return {
+              ...match,
+              nodePath: match.nodePath ?? match.absPath,
+              targetNodeId: target.nodeId,
+              ...(resolvedMachineId ? { targetMachineId: resolvedMachineId } : {}),
+            };
+          }),
+        );
         incomplete ||= Boolean(found.incomplete);
         ambiguous ||= found.status === "ambiguous";
       } else if (!remoteFailure || found.errorCode === FILE_ERROR_CODES.SENSITIVE_PATH) remoteFailure = found;
@@ -1086,16 +1043,32 @@ export function openNodeFile(ctx: KernelContext, req: NodeFileOpenRequest) {
   if (!ref) throw fileError(403, "文件路径格式无效或越界", FILE_ERROR_CODES.OUTSIDE_SCOPE);
   const roots = scopeRoots(ctx, req.scope, req, req.path), absolute = path.isAbsolute(ref) || path.win32.isAbsolute(ref);
   let inTree = !absolute;
+  const isUserRootRaster = req.scope === "user_root" && isLocalRasterImagePath(ref);
+  const isUserRootAbsRaster = isUserRootRaster && absolute;
+  let deferredSensitiveError: unknown;
   if (!isWslPathNegativelyCached(ref)) {
     for (const entry of roots) {
       const candidate = absolute ? path.resolve(ref) : path.resolve(entry.root, ref);
       if (!inside(entry.root, candidate)) continue;
       inTree = true;
-      const opened = safeOpen(ctx, entry.root, candidate, entry.scope);
-      if (opened) return { ...opened, root: entry.root, scope: entry.scope };
+      try {
+        const rasterExtra =
+          isUserRootRaster || (entry.scope === "user_root" && isLocalRasterImagePath(candidate))
+            ? { requireSingleHardlink: true, requireRasterMagic: true }
+            : undefined;
+        const opened = safeOpen(ctx, entry.root, candidate, entry.scope, rasterExtra);
+        if (opened) return { ...opened, root: entry.root, scope: entry.scope };
+      } catch (error) {
+        const rec = error as { code?: string };
+        if (isUserRootAbsRaster && (rec.code === FILE_ERROR_CODES.SENSITIVE_PATH || rec.code === "ELOOP")) {
+          deferredSensitiveError ??= error;
+          continue;
+        }
+        throw error;
+      }
     }
-    if (req.scope === "user_root" && absolute && isLocalRasterImagePath(ref)) {
-      const raster = resolveLocalRasterImageEntry(ctx, ref);
+    if (isUserRootAbsRaster) {
+      const raster = resolveRasterImage(ctx, ref);
       if (raster === "sensitive") throw sensitiveError();
       if (raster) {
         const opened = safeOpen(ctx, raster.entry.root, raster.candidate, "user_root", { requireSingleHardlink: true, requireRasterMagic: true });
@@ -1103,6 +1076,7 @@ export function openNodeFile(ctx: KernelContext, req: NodeFileOpenRequest) {
       }
     }
   }
+  if (deferredSensitiveError) throw deferredSensitiveError;
   throw fileError(inTree || !roots.length ? 404 : 403, inTree || !roots.length ? "允许范围内未找到原文件" : "文件不在指定只读范围内",
     inTree || !roots.length ? FILE_ERROR_CODES.NOT_FOUND : FILE_ERROR_CODES.OUTSIDE_SCOPE);
 }

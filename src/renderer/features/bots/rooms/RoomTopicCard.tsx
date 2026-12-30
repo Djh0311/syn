@@ -156,7 +156,7 @@ function ReplyContent({
     );
   }
   if (streaming && !content) return <span className="text-xs italic text-muted-foreground">正在思考…</span>;
-  return <MarkdownBody text={content} isStreaming={streaming} />;
+  return <MarkdownBody text={content} isStreaming={streaming} allowRemoteImages />;
 }
 
 function ReplyStatus({ roundId, memberId, streaming, masked, status, latencyMs, error, errorCategory }: DisplayReplyItem & { roundId: string }) {

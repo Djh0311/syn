@@ -5,8 +5,11 @@ import {
   ChevronRight,
   Copy,
   Download,
+  ExternalLink,
   FolderOpen,
+  Link2,
   MessageSquare,
+  RotateCw,
   X,
   ZoomIn,
   ZoomOut,
@@ -34,6 +37,8 @@ export type GalleryImage = {
   sourceMachineLabel?: string;
   /** Lazy backend lookup for verified original path when not pre-resolved. */
   resolveAbsPath?: () => Promise<{ absPath: string; localRevealPath?: string } | undefined>;
+  /** Original external URL for remote images or link-wrapped images. */
+  externalUrl?: string;
   directory?: string;
   blob?: Blob;
   readOriginal?: () => Promise<Blob>;
@@ -42,17 +47,76 @@ export type GalleryImage = {
 export const imageReferences = new WeakMap<HTMLImageElement, GalleryImage>();
 export function galleryImageForElement(img: HTMLImageElement): GalleryImage {
   const ref = imageReferences.get(img);
-  return { ...(ref?.src === img.src ? ref : { src: img.src, name: img.alt }), blob: fileBlobForUrl(img.src) };
+  const remoteAttr = img.getAttribute("data-remote-image-url") || undefined;
+  const matchesRef = Boolean(ref && (ref.src === img.src || (remoteAttr && ref.src === remoteAttr)));
+  if (matchesRef && ref) {
+    return { ...ref, blob: fileBlobForUrl(img.src) ?? ref.blob };
+  }
+  return {
+    src: img.src,
+    name: img.alt || undefined,
+    ...(remoteAttr && isRemoteHttpImageUrl(remoteAttr) ? { externalUrl: remoteAttr } : {}),
+    blob: fileBlobForUrl(img.src),
+  };
+}
+
+export function isRemoteHttpImageUrl(src: string): boolean {
+  const trimmed = src.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 export function safeImageSource(src: string) {
-  return /^blob:|^data:image\/(?:png|jpe?g|webp|gif);base64,/i.test(src);
+  return (
+    /^blob:|^data:image\/(?:png|jpe?g|webp|gif|bmp|avif|x-icon|vnd\.microsoft\.icon);base64,/i.test(src) ||
+    isRemoteHttpImageUrl(src)
+  );
+}
+
+export function collectMessageLightboxImages(
+  triggerEl: Element | null,
+  clickedImg: HTMLImageElement | null,
+  fallbackItem: GalleryImage,
+): { items: GalleryImage[]; initialIndex: number } {
+  const scope = triggerEl?.closest("[data-chat-role]") ?? triggerEl?.closest(".markdown");
+  const imgs = Array.from(scope?.querySelectorAll<HTMLImageElement>('img[data-lightbox-image="true"]') ?? []).filter(
+    (img) => safeImageSource(img.src),
+  );
+  if (!imgs.length) {
+    return { items: [{ ...fallbackItem, id: fallbackItem.id ?? "dom-img:0" }], initialIndex: 0 };
+  }
+  const items = imgs.map((img, idx) => {
+    const entry = galleryImageForElement(img);
+    return { ...entry, id: entry.id ?? `dom-img:${idx}` };
+  });
+  const matchedIdx = clickedImg ? imgs.indexOf(clickedImg) : -1;
+  const initialIndex = matchedIdx >= 0 ? matchedIdx : Math.max(0, items.findIndex((g) => g.src === fallbackItem.src));
+  return { items, initialIndex };
 }
 
 async function imageData({ src, blob: loaded, readOriginal }: GalleryImage) {
   if (!safeImageSource(src)) throw Error("不安全的图片地址");
   if (src.startsWith("data:")) return src;
-  const blob = loaded ?? fileBlobForUrl(src) ?? await readOriginal?.();
+  let blob = loaded ?? fileBlobForUrl(src) ?? await readOriginal?.();
+  if (!blob && isRemoteHttpImageUrl(src)) {
+    try {
+      const response = await fetch(src, { referrerPolicy: "no-referrer" });
+      if (!response.ok) throw Error(`HTTP ${response.status}`);
+      const contentLength = Number(response.headers.get("content-length"));
+      if (Number.isFinite(contentLength) && contentLength > 20 * 1024 * 1024) {
+        throw Error("图片超过 20 MiB");
+      }
+      blob = await response.blob();
+    } catch (err) {
+      if (err instanceof Error && err.message === "图片超过 20 MiB") throw err;
+      throw Error("无法直接获取该外网图片（可能受跨域或网络限制），请使用「复制链接」或「在浏览器打开」");
+    }
+  }
   if (!blob) throw Error("图片原件不可用，请重新打开图片");
   if (blob.size > 20 * 1024 * 1024) throw Error("图片超过 20 MiB");
   return new Promise<string>((resolve, reject) => {
@@ -82,6 +146,14 @@ async function rasterizeToPngDataUrl(srcUrl: string): Promise<string> {
   return canvas.toDataURL("image/png");
 }
 
+const NATIVE_SAVE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpe?g|webp|gif);base64,/i;
+
+function replaceExtensionWithPng(name?: string): string {
+  const trimmed = name?.trim();
+  if (!trimmed) return "image.png";
+  return /\.[a-z0-9]+$/i.test(trimmed) ? trimmed.replace(/\.[a-z0-9]+$/i, ".png") : `${trimmed}.png`;
+}
+
 async function toCopyableImageDataUrl(originalSrc: string, dataUrl: string): Promise<string> {
   if (/^data:image\/(?:png|jpeg);base64,/i.test(dataUrl)) return dataUrl;
   const rasterSource = /^data:image\//i.test(dataUrl) ? dataUrl : originalSrc;
@@ -98,7 +170,12 @@ export interface ImageLightboxProps {
 
 function galleryImageKey(item: GalleryImage | undefined, fallbackIndex: number): string {
   if (!item) return `idx:${fallbackIndex}`;
-  return item.id ?? (item.itemId ? `${item.itemId}:${item.name ?? item.src}` : item.src || `idx:${fallbackIndex}`);
+  return (
+    item.id ??
+    (item.itemId
+      ? `${item.itemId}:${fallbackIndex}:${item.name ?? item.src}`
+      : `${fallbackIndex}:${item.src}`)
+  );
 }
 
 export function ImageLightbox({
@@ -182,8 +259,11 @@ export function ImageLightbox({
   const [loadedImages, setLoadedImages] = useState(() => new Map<string, GalleryImage>());
   const [loadError, setLoadError] = useState("");
   const [retry, setRetry] = useState(0);
+  const [imgErrorKey, setImgErrorKey] = useState<string | null>(null);
+  const [imgRetrySeq, setImgRetrySeq] = useState(0);
   const image = loadedImages.get(requestedKey) ?? requestedImage;
   const imageReady = Boolean(image && safeImageSource(image.src));
+  const hasImgError = imgErrorKey === requestedKey;
   useEffect(() => {
     setLoadError("");
     if (!requestedImage?.load || loadedImages.has(requestedKey)) return;
@@ -227,6 +307,35 @@ export function ImageLightbox({
     !canRevealLocal && (effectiveAbsPath || (image.canRevealLocal === false && image.resolveAbsPath)),
   );
   const canOpenLegacyDir = Boolean(!canRevealLocal && !effectiveAbsPath && image.directory && window.synDesktop?.openDirectoryPath);
+  const externalTargetUrl =
+    image.externalUrl && isRemoteHttpImageUrl(image.externalUrl)
+      ? image.externalUrl.trim()
+      : isRemoteHttpImageUrl(image.src)
+        ? image.src.trim()
+        : undefined;
+
+  async function copyExternalLink() {
+    if (!externalTargetUrl) return;
+    try {
+      await navigator.clipboard.writeText(externalTargetUrl);
+      toast.success("已复制图片链接");
+    } catch {
+      toast.error("复制链接失败");
+    }
+  }
+
+  async function openExternalLink() {
+    if (!externalTargetUrl || !isRemoteHttpImageUrl(externalTargetUrl)) return;
+    if (!window.synDesktop?.openExternal) {
+      toast.error("当前环境不支持在浏览器打开链接");
+      return;
+    }
+    try {
+      await window.synDesktop.openExternal(externalTargetUrl);
+    } catch {
+      toast.error("无法打开链接");
+    }
+  }
 
   function currentZoomRatio() {
     const img = imgRef.current;
@@ -313,15 +422,24 @@ export function ImageLightbox({
         } else {
           throw Error("当前环境不支持复制图片");
         }
-      } else if (window.synDesktop?.saveImage) {
-        const result: SaveImageResult = await window.synDesktop.saveImage(data, image.name);
-        if (result?.saved) toast.success("已保存图片");
       } else {
-        const a = document.createElement("a");
-        a.href = data;
-        a.download = image.name || "image.png";
-        a.click();
-        toast.info("已请求下载图片");
+        let saveData = data;
+        let saveName = image.name;
+        if (!NATIVE_SAVE_IMAGE_DATA_URL_RE.test(data)) {
+          const rasterSource = /^data:image\//i.test(data) ? data : image.src;
+          saveData = await rasterizeToPngDataUrl(rasterSource);
+          saveName = replaceExtensionWithPng(image.name);
+        }
+        if (window.synDesktop?.saveImage) {
+          const result: SaveImageResult = await window.synDesktop.saveImage(saveData, saveName);
+          if (result?.saved) toast.success("已保存图片");
+        } else {
+          const a = document.createElement("a");
+          a.href = saveData;
+          a.download = saveName || "image.png";
+          a.click();
+          toast.info("已请求下载图片");
+        }
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : typeof err === "string" ? err : "";
@@ -390,11 +508,53 @@ export function ImageLightbox({
             {loadError || "正在加载图片…"}
             {loadError && <button type="button" className="ml-2 underline" onClick={() => setRetry(n => n + 1)}>重试</button>}
           </div>
+        ) : hasImgError ? (
+          <div
+            data-testid="lightbox-image-error"
+            className="flex max-w-md flex-col items-center gap-3 rounded-xl border border-white/15 bg-zinc-900/90 px-6 py-5 text-center text-sm text-white/85 shadow-xl"
+            role="status"
+          >
+            <p className="m-0 font-medium">图片加载失败</p>
+            {externalTargetUrl && (
+              <p className="m-0 max-w-full break-all text-xs text-white/55">{externalTargetUrl}</p>
+            )}
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                data-testid="lightbox-retry-btn"
+                onClick={() => {
+                  setImgErrorKey(null);
+                  setImgRetrySeq((n) => n + 1);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-3 py-1 text-xs text-white transition-colors hover:bg-white/20"
+              >
+                <RotateCw size={12} aria-hidden />
+                <span>重试</span>
+              </button>
+              {externalTargetUrl && (
+                <button
+                  type="button"
+                  data-testid="lightbox-error-open-external"
+                  onClick={() => void openExternalLink()}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-3 py-1 text-xs text-white transition-colors hover:bg-white/20"
+                >
+                  <ExternalLink size={12} aria-hidden />
+                  <span>在浏览器打开</span>
+                </button>
+              )}
+            </div>
+          </div>
         ) : <img
+          key={imgRetrySeq}
           ref={imgRef}
           src={image.src}
           alt={image.name || "图片"}
+          referrerPolicy="no-referrer"
           draggable={false}
+          onLoad={() => {
+            if (imgErrorKey === requestedKey) setImgErrorKey(null);
+          }}
+          onError={() => setImgErrorKey(requestedKey)}
           onDoubleClick={() => {
             if (zoom === "fit") {
               setZoom(1);
@@ -474,14 +634,38 @@ export function ImageLightbox({
             1:1
           </button>
           <span className="mx-0.5 h-4 w-px bg-white/15" aria-hidden />
-          <button type="button" disabled={!imageReady} onClick={() => void action("copy")} title="复制图片" className={toolBtn}>
+          <button type="button" disabled={!imageReady || hasImgError} onClick={() => void action("copy")} title="复制图片" className={toolBtn}>
             <Copy size={13} aria-hidden />
             <span className="sr-only">复制图片</span>
           </button>
-          <button type="button" disabled={!imageReady} onClick={() => void action("save")} title="保存图片" className={toolBtn}>
+          <button type="button" disabled={!imageReady || hasImgError} onClick={() => void action("save")} title="保存图片" className={toolBtn}>
             <Download size={13} aria-hidden />
             <span className="sr-only">保存图片</span>
           </button>
+          {externalTargetUrl && (
+            <>
+              <button
+                type="button"
+                data-testid="lightbox-copy-link"
+                onClick={() => void copyExternalLink()}
+                title={`复制链接：${externalTargetUrl}`}
+                className={toolBtn}
+              >
+                <Link2 size={13} aria-hidden />
+                <span>复制链接</span>
+              </button>
+              <button
+                type="button"
+                data-testid="lightbox-open-external"
+                onClick={() => void openExternalLink()}
+                title={`在浏览器打开：${externalTargetUrl}`}
+                className={toolBtn}
+              >
+                <ExternalLink size={13} aria-hidden />
+                <span>在浏览器打开</span>
+              </button>
+            </>
+          )}
           {canCopyRemotePath ? (
             <button
               type="button"
@@ -493,7 +677,7 @@ export function ImageLightbox({
               <Copy size={13} aria-hidden />
               <span>复制源路径（来自 {sourceLabel}）</span>
             </button>
-          ) : (
+          ) : (!externalTargetUrl || canRevealLocal || canOpenLegacyDir || image.resolveAbsPath) ? (
             <button
               type="button"
               data-testid="lightbox-reveal-folder"
@@ -505,7 +689,7 @@ export function ImageLightbox({
               <FolderOpen size={13} aria-hidden />
               <span className="sr-only">{revealLabel}</span>
             </button>
-          )}
+          ) : null}
           {onJumpToMessage && image.itemId && (
             <button type="button" data-testid="lightbox-jump-to-message" className={toolBtn} onClick={() => onJumpToMessage(image)}>
               <MessageSquare size={13} aria-hidden />

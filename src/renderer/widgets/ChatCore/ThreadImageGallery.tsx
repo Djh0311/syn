@@ -2,12 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Images, MessageSquare } from "lucide-react";
 import type { KernelSnapshot, TranscriptItem } from "../../../shared/protocol";
 import { createFileObjectUrl, fileBlobForUrl, releaseFileObjectUrl } from "../../store/fileObjectUrl";
-import { resolveMessageOriginNodeId, resolveNodeListForOrigin } from "../../store/messageFiles";
+import { resolveMatchTargetNodeId, resolveMessageOriginNodeId, resolveNodeListForOrigin } from "../../store/messageFiles";
 import {
   client, loadFileRawBlob, loadFileRawBlobUrl as loadFileObjectUrl, requestTranscriptJump, useWorkbench, type NodeView,
 } from "../../store/workbenchStore";
 import { Btn, Modal } from "../../ui";
-import { ImageLightbox, safeImageSource, type GalleryImage } from "../ImageLightbox";
+import { ImageLightbox, isRemoteHttpImageUrl, safeImageSource, type GalleryImage } from "../ImageLightbox";
 import { resolveDesktopLocalPath, resolveMessageFiles } from "../fileLinks";
 import { extractThreadImages, type ThreadGalleryImage } from "./threadImageGallery";
 
@@ -18,9 +18,12 @@ function ImageCard({ image, load, open, jump }: {
   jump: () => void;
 }) {
   const host = useRef<HTMLElement>(null);
+  const imageRef = useRef(image);
+  imageRef.current = image;
   const [visible, setVisible] = useState(() => typeof IntersectionObserver !== "function");
   const [src, setSrc] = useState(image.kind === "data" ? image.src : "");
   const [error, setError] = useState(false);
+  const [retrySeq, setRetrySeq] = useState(0);
   useEffect(() => {
     if (visible || !host.current) return;
     const observer = new IntersectionObserver(entries => {
@@ -30,20 +33,42 @@ function ImageCard({ image, load, open, jump }: {
     return () => observer.disconnect();
   }, [visible]);
   useEffect(() => {
+    setSrc(image.kind === "data" ? image.src : "");
+    setError(false);
     if (!visible) return;
     let active = true;
-    void load(image).then(value => {
-      if (active) setSrc(value.src);
+    void load(imageRef.current).then(value => {
+      if (active) {
+        setError(false);
+        setSrc(value.src);
+      }
     }).catch(() => {
       if (active) setError(true);
     });
     return () => { active = false; };
-  }, [image, load, visible]);
+  }, [image.id, image.kind, image.src, load, visible, retrySeq]);
+  const handleClick = () => {
+    if (error) {
+      setError(false);
+      setSrc("");
+      setRetrySeq(n => n + 1);
+      return;
+    }
+    open();
+  };
   return (
     <article ref={host} className="min-w-0 overflow-hidden rounded-xl border bg-background">
-      <button type="button" aria-label={`查看图片：${image.name}`} onClick={open} className="relative flex aspect-square w-full min-w-0 items-center justify-center overflow-hidden bg-secondary/50">
+      <button type="button" aria-label={`查看图片：${image.name}`} onClick={handleClick} className="relative flex aspect-square w-full min-w-0 items-center justify-center overflow-hidden bg-secondary/50">
         {src && safeImageSource(src) ? (
-          <img src={src} alt={image.name} loading="lazy" onError={() => { setSrc(""); setError(true); }} className="h-full w-full object-contain" />
+          <img
+            key={retrySeq}
+            src={src}
+            alt={image.name}
+            referrerPolicy={image.kind === "remote" ? "no-referrer" : undefined}
+            loading="lazy"
+            onError={() => { setSrc(""); setError(true); }}
+            className="h-full w-full object-contain"
+          />
         ) : <span className="px-2 text-xs text-muted-foreground">{error ? "预览暂不可用，点击重试" : "等待加载…"}</span>}
       </button>
       <div className="min-w-0 space-y-1 p-2">
@@ -166,14 +191,37 @@ function GallerySession({
 
   const load = useCallback((image: ThreadGalleryImage): Promise<GalleryImage> => {
     const state = resources.current;
-    const cached = state.pending.get(image.id);
+    const cacheKey = `${image.id}::${image.kind}::${image.src}`;
+    const cached = state.pending.get(cacheKey);
     if (cached) return cached;
     const signal = state.controller.signal;
+    const externalUrl =
+      image.externalUrl && isRemoteHttpImageUrl(image.externalUrl)
+        ? image.externalUrl.trim()
+        : image.kind === "remote" && isRemoteHttpImageUrl(image.src)
+          ? image.src.trim()
+          : undefined;
     const task = (async (): Promise<GalleryImage> => {
       if (signal.aborted || !state.active) throw Error("画廊已关闭");
       if (image.kind === "data") {
         if (!safeImageSource(image.src)) throw Error("不安全的图片地址");
-        return { src: image.src, name: image.name, itemId: image.itemId };
+        return {
+          id: image.id,
+          src: image.src,
+          name: image.name,
+          itemId: image.itemId,
+          ...(externalUrl ? { externalUrl } : {}),
+        };
+      }
+      if (image.kind === "remote") {
+        if (!isRemoteHttpImageUrl(image.src)) throw Error("不安全的图片地址");
+        return {
+          id: image.id,
+          src: image.src,
+          name: image.name,
+          itemId: image.itemId,
+          externalUrl: externalUrl ?? image.src,
+        };
       }
       const currentNodes = nodesRef.current;
       const origin = resolveMessageOriginNodeId({ nodeId: image.nodeId, machineId: image.sourceOrigin?.machineId }, resolveNodeListForOrigin(currentNodes));
@@ -185,7 +233,9 @@ function GallerySession({
       const result = batch.results[0];
       const match = result?.matches[0];
       if (result?.status !== "resolved" || result.incomplete || result.matches.length !== 1 || !match) throw Error("图片路径暂不可用或需要确认");
-      const targetNodeId = match.targetNodeId ?? origin.nodeId;
+      const targetResolved = resolveMatchTargetNodeId(match, origin.nodeId, currentNodes);
+      if (!targetResolved.nodeId || targetResolved.offline) throw Error("图片来源设备暂不可用");
+      const targetNodeId = targetResolved.nodeId;
       const targetProjectId = match.targetProjectId ?? targetProjFallback;
       const targetThreadId = match.targetProjectId ? match.targetThreadId : targetThreadFallback;
       const nodeScope = match.scope === "kb" || match.scope === "user_root" ? match.scope : null;
@@ -214,15 +264,17 @@ function GallerySession({
           }
         : () => loadFileRawBlob(targetNodeId, targetProjectId, match.relPath, undefined, targetThreadId, image.mimeType);
       return {
+        id: image.id,
         src: url, blob, readOriginal, name: image.name, itemId: image.itemId, absPath: match.absPath,
+        ...(externalUrl ? { externalUrl } : {}),
         canRevealLocal: Boolean(sourceNode?.config.isLocal),
         localRevealPath: resolveDesktopLocalPath(match.absPath, sourceNode, platform) ?? undefined,
         sourceMachineLabel: sourceNode?.snapshot?.machine?.displayName,
       };
     })();
-    state.pending.set(image.id, task);
+    state.pending.set(cacheKey, task);
     void task.catch(() => {
-      if (state.pending.get(image.id) === task) state.pending.delete(image.id);
+      if (state.pending.get(cacheKey) === task) state.pending.delete(cacheKey);
     });
     return task;
   }, []);
@@ -231,10 +283,17 @@ function GallerySession({
     () => (filter === "all" ? images : images.filter(image => image.role === filter)),
     [images, filter],
   );
-  const lightboxImages = useMemo<GalleryImage[]>(() => visible.map(image => ({
-    id: image.id,
-    src: image.kind === "data" ? image.src : "", name: image.name, itemId: image.itemId, load: () => load(image),
-  })), [visible, load]);
+  const lightboxImages = useMemo<GalleryImage[]>(() => visible.map(image => {
+    const externalUrl = image.externalUrl ?? (image.kind === "remote" ? image.src : undefined);
+    return {
+      id: image.id,
+      src: image.kind === "data" || image.kind === "remote" ? image.src : "",
+      name: image.name,
+      itemId: image.itemId,
+      ...(externalUrl ? { externalUrl } : {}),
+      load: () => load(image),
+    };
+  }), [visible, load]);
   const jump = (itemId: string) => {
     const image = images.find(item => item.itemId === itemId);
     if (!image) return;

@@ -1,7 +1,7 @@
-import { safeImageSource } from "../../ImageLightbox";
+import { isRemoteHttpImageUrl, safeImageSource } from "../../ImageLightbox";
 import { isImageCandidatePath, isTraversalImageRef } from "../../fileLinks";
 import { canonicalLanguage } from "./markdownCode";
-import { displayImageLabel, extractLocalAbsolutePath } from "./markdownContext";
+import { displayImageLabel } from "./markdownContext";
 
 interface HastNode {
   type: string;
@@ -21,25 +21,35 @@ function hastText(node: HastNode): string {
   return (node.children ?? []).map(hastText).join("");
 }
 
-function isExtractableImageHast(node: HastNode): boolean {
+function findExtractableImageDescendant(node: HastNode, allowRemoteImages: boolean): HastNode | undefined {
+  for (const child of node.children ?? []) {
+    if (isExtractableImageHast(child, allowRemoteImages)) return child;
+    if (child.type === "element" && TRANSPARENT_INLINE_TAGS.has(child.tagName ?? "")) {
+      const nested = findExtractableImageDescendant(child, allowRemoteImages);
+      if (nested) return nested;
+    }
+  }
+  return undefined;
+}
+
+function isExtractableImageHast(node: HastNode, allowRemoteImages: boolean): boolean {
   if (node.type !== "element") return false;
   const props = node.properties ?? {};
   if (node.tagName === "img") {
-    const rawSrc = String(props["data-raw-src"] ?? props.src ?? "");
-    if (/^https?:\/\//i.test(rawSrc)) return false;
+    const rawSrc = String(props["data-raw-src"] ?? props.src ?? "").trim();
     if (props["data-image-rejected"] === "outside" || isTraversalImageRef(rawSrc)) return false;
-    if (extractLocalAbsolutePath(rawSrc) !== null) return false;
+    if (rawSrc && /^file:/i.test(rawSrc) && !isImageCandidatePath(rawSrc)) return false;
+    if (isRemoteHttpImageUrl(rawSrc) && !allowRemoteImages) return false;
     if (rawSrc && /^(?:javascript|vbscript|data):/i.test(rawSrc) && !safeImageSource(rawSrc)) return false;
     return true;
   }
   if (node.tagName === "span" && props["data-neutralized-image-link"] === "true") {
-    return (node.children ?? []).some((c) => isExtractableImageHast(c));
+    return Boolean(findExtractableImageDescendant(node, allowRemoteImages));
   }
   if (
     (node.tagName === "span" || node.tagName === "code" || node.tagName === "a") &&
     typeof props["data-file-path"] === "string" &&
     props["data-image-rejected"] !== "outside" &&
-    extractLocalAbsolutePath(props["data-file-path"]) === null &&
     isImageCandidatePath(props["data-file-path"])
   ) {
     return true;
@@ -47,11 +57,11 @@ function isExtractableImageHast(node: HastNode): boolean {
   return false;
 }
 
-function extractLabelForHastImage(node: HastNode): string {
+function extractLabelForHastImage(node: HastNode, allowRemoteImages: boolean): string {
   const props = node.properties ?? {};
   if (node.tagName === "span" && props["data-neutralized-image-link"] === "true") {
-    const inner = (node.children ?? []).find((c) => isExtractableImageHast(c));
-    if (inner) return extractLabelForHastImage(inner);
+    const inner = findExtractableImageDescendant(node, allowRemoteImages);
+    if (inner) return extractLabelForHastImage(inner, allowRemoteImages);
   }
   const alt = typeof props.alt === "string" ? props.alt : hastText(node);
   const srcHint =
@@ -103,12 +113,15 @@ function hasVisibleContentAfterMarker(nodes: HastNode[], nodeIdx: number, charEn
   return false;
 }
 
-function extractInlineImagesFromNodes(inlineNodes: HastNode[]): { cleaned: HastNode[]; extracted: HastNode[] } {
+function extractInlineImagesFromNodes(
+  inlineNodes: HastNode[],
+  allowRemoteImages: boolean,
+): { cleaned: HastNode[]; extracted: HastNode[] } {
   const extracted: HastNode[] = [];
   const walk = (nodes: HastNode[]): HastNode[] => {
     const out: HastNode[] = [];
     for (const node of nodes) {
-      if (isExtractableImageHast(node)) {
+      if (isExtractableImageHast(node, allowRemoteImages)) {
         const idx = extracted.length;
         extracted.push(node);
         out.push({ type: "text", value: `\uE000${idx}\uE001` });
@@ -167,7 +180,7 @@ function extractInlineImagesFromNodes(inlineNodes: HastNode[]): { cleaned: HastN
         buf.trim().length > 0 ||
         finalNodes.some((n) => hastText(n).trim().length > 0);
       if (hasAfter || (hasBefore && beforeEndsWithConjunction)) {
-        const label = extractLabelForHastImage(extracted[idx]);
+        const label = extractLabelForHastImage(extracted[idx], allowRemoteImages);
         if (buf) {
           finalNodes.push({ type: "text", value: buf });
           buf = "";
@@ -191,7 +204,40 @@ function extractInlineImagesFromNodes(inlineNodes: HastNode[]): { cleaned: HastN
   return { cleaned: nonEmpty.length ? finalNodes : [], extracted };
 }
 
-export function rehypeExtractInlineImages() {
+function isMediaGroupHast(node: HastNode): boolean {
+  return node.type === "element" && node.tagName === "div" && node.properties?.["data-markdown-media-group"] === "true";
+}
+
+function isWhitespaceTextHast(node: HastNode): boolean {
+  return node.type === "text" && !(node.value ?? "").trim();
+}
+
+function mergeAdjacentMediaGroups(nodes: HastNode[]): HastNode[] {
+  const merged: HastNode[] = [];
+  let pendingSpace: HastNode[] = [];
+  for (const item of nodes) {
+    if (isWhitespaceTextHast(item)) {
+      pendingSpace.push(item);
+      continue;
+    }
+    const prev = merged[merged.length - 1];
+    if (prev && isMediaGroupHast(prev) && isMediaGroupHast(item)) {
+      merged[merged.length - 1] = createMediaGroupHast([...(prev.children ?? []), ...(item.children ?? [])]);
+      pendingSpace = [];
+      continue;
+    }
+    if (pendingSpace.length) {
+      merged.push(...pendingSpace);
+      pendingSpace = [];
+    }
+    merged.push(item);
+  }
+  if (pendingSpace.length) merged.push(...pendingSpace);
+  return merged;
+}
+
+export function rehypeExtractInlineImages(options?: { allowRemoteImages?: boolean }) {
+  const allowRemoteImages = Boolean(options?.allowRemoteImages);
   return (tree: HastNode) => {
     const transformChildren = (children: HastNode[]): HastNode[] => {
       const next: HastNode[] = [];
@@ -201,7 +247,7 @@ export function rehypeExtractInlineImages() {
           continue;
         }
         if (child.tagName === "p" && child.children?.length) {
-          const { cleaned, extracted } = extractInlineImagesFromNodes(child.children);
+          const { cleaned, extracted } = extractInlineImagesFromNodes(child.children, allowRemoteImages);
           if (extracted.length > 0) {
             if (cleaned.length > 0) {
               next.push({ ...child, children: cleaned });
@@ -216,7 +262,7 @@ export function rehypeExtractInlineImages() {
           );
           const head = firstBlockIdx === -1 ? child.children : child.children.slice(0, firstBlockIdx);
           const tail = firstBlockIdx === -1 ? [] : transformChildren(child.children.slice(firstBlockIdx));
-          const { cleaned, extracted } = extractInlineImagesFromNodes(head);
+          const { cleaned, extracted } = extractInlineImagesFromNodes(head, allowRemoteImages);
           if (extracted.length > 0) {
             next.push({
               ...child,
@@ -233,7 +279,7 @@ export function rehypeExtractInlineImages() {
         }
         next.push(child);
       }
-      return next;
+      return mergeAdjacentMediaGroups(next);
     };
     if (tree.children?.length) {
       tree.children = transformChildren(tree.children);

@@ -56,8 +56,8 @@ export interface AttachmentLike {
   sizeBytes?: number;
 }
 
-const IMAGE_MIME_RE = /^image\/(?:png|jpe?g|webp|gif|svg\+xml)$/i;
-const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg)$/i;
+const IMAGE_MIME_RE = /^image\/(?:png|jpe?g|webp|gif|svg\+xml|bmp|avif|x-icon|vnd\.microsoft\.icon)$/i;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|avif|ico)$/i;
 
 /**
  * Determine whether an attachment should be displayed as an image thumbnail.
@@ -84,6 +84,12 @@ export function inferAttachmentMimeType(relPath: string): string | undefined {
       return "image/gif";
     case "svg":
       return "image/svg+xml";
+    case "bmp":
+      return "image/bmp";
+    case "avif":
+      return "image/avif";
+    case "ico":
+      return "image/x-icon";
     case "pdf":
       return "application/pdf";
     case "txt":

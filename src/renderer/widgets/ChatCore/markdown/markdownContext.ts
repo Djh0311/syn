@@ -1,5 +1,6 @@
 import { createContext } from "react";
 import { parseFileReference, type ResolvedCandidateResult } from "../../../../shared/fileLinkProtocol";
+import type { GalleryImage } from "../../ImageLightbox";
 
 export interface RichTextContext {
   messageId?: string;
@@ -10,6 +11,7 @@ export interface RichTextContext {
   kbDocPath?: string;
   kbPaths?: readonly string[];
   onOpenKbDoc?: (relPath: string) => void;
+  allowRemoteImages?: boolean;
 }
 
 export interface BatchState {
@@ -20,7 +22,12 @@ export interface BatchState {
   refresh: () => void;
 }
 
-export const MessageContext = createContext<RichTextContext & { setImage?: (src: string) => void; streamingMermaidSource?: string }>({});
+export const MessageContext = createContext<
+  RichTextContext & {
+    openGallery?: (gallery: { items: GalleryImage[]; initialIndex: number }) => void;
+    streamingMermaidSource?: string;
+  }
+>({});
 export const MatchesContext = createContext<BatchState>({ results: [], loaded: false, error: false, refresh: () => {} });
 export type MediaVariant = "inline" | "card" | "gallery";
 export const MediaVariantContext = createContext<MediaVariant>("inline");

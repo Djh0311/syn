@@ -2,7 +2,7 @@ import { memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode 
 import { AlertTriangle, Check, Copy, FileText, GitFork, Pencil, Quote, RotateCcw, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { AlertBanner, AnchoredPopover, Btn, cn } from "../../ui";
-import { parseFileReference, type ResolvedFileMatch } from "../../../shared/fileLinkProtocol";
+import type { ResolvedFileMatch } from "../../../shared/fileLinkProtocol";
 import { humanizeError } from "../../store/errorHumanize";
 import { formatMessageTime, formatTime } from "../../../shared/format";
 import {
@@ -27,14 +27,25 @@ import {
   MessageOriginContext,
   MessageShellContext,
   openMessageFileTarget,
+  resolveMatchTargetNodeId,
   resolveMessageOriginNodeId,
   resolveNodeListForOrigin,
 } from "../../store/messageFiles";
 import type { ProcessGroup } from "../../store/transcriptView";
 import { cleanMarkdownText } from "../../store/cleanMarkdown";
+import { safeImageSource } from "../ImageLightbox";
 import { extractPlainTextFileSegments, isImageCandidatePath } from "../fileLinks";
 import { MatchesContext, MessageContext } from "./markdown/markdownContext";
-import { FileBatch, OutsideImageNotice, ProjectImage, ResolvedImageSlot } from "./markdown/markdownMedia";
+import {
+  ExtractedMediaGroup,
+  FileBatch,
+  InlineDataImage,
+  OutsideImageNotice,
+  ProjectImage,
+  ResolvedImageSlot,
+} from "./markdown/markdownMedia";
+import { RemoteImage } from "./markdown/RemoteImage";
+import { collectUserBubbleMedia, extractMarkdownImagesDetailed } from "./userMessageImages";
 import { redactDiagnosticForExport } from "../../utils/redactionExit";
 import { RouteMetadata } from "./RouteMetadata";
 import { permissionLabels } from "./PermissionPicker";
@@ -478,11 +489,16 @@ function UserInlinePathToken({ path, text }: { path: string; text: string }) {
 
   const open = (match: ResolvedFileMatch) => {
     setExpanded(false);
+    const resolvedTarget = resolveMatchTargetNodeId(match, nodeId, useWorkbench.getState().nodes);
+    if (resolvedTarget.offline || !resolvedTarget.nodeId) {
+      toast.error("来源设备离线，暂无法打开该文件");
+      return;
+    }
     const targetProject = match.targetProjectId ?? projectId;
     const nodeScope = match.scope === "kb" || match.scope === "user_root" ? match.scope : undefined;
     if (!targetProject && !nodeScope) return;
     void openMessageFileTarget({
-      nodeId: match.targetNodeId ?? nodeId,
+      nodeId: resolvedTarget.nodeId,
       nodeScope,
       nodePath: nodeScope ? match.nodePath ?? match.absPath : undefined,
       projectId: targetProject,
@@ -602,11 +618,26 @@ export const UserMessageRow = memo(function UserMessageRow({
     userTextAuthoritative: item.userTextAuthoritative,
     createdBy: item.createdBy,
   });
-  const parsedUserText = useMemo(
-    () => (displayText ? extractPlainTextFileSegments(displayText) : { segments: [], candidates: [] }),
+  const extractedUserMd = useMemo(
+    () =>
+      displayText
+        ? extractMarkdownImagesDetailed(displayText)
+        : { images: [], textForPlainFileScan: "", displayTextForBubble: "" },
     [displayText],
   );
-  const hasUserFileSegments = parsedUserText.segments.some((s) => s.kind !== "text");
+  const parsedScanText = useMemo(
+    () =>
+      extractedUserMd.textForPlainFileScan
+        ? extractPlainTextFileSegments(extractedUserMd.textForPlainFileScan)
+        : { segments: [], candidates: [] },
+    [extractedUserMd.textForPlainFileScan],
+  );
+  const bubbleDisplayText = extractedUserMd.displayTextForBubble;
+  const parsedBubbleText = useMemo(
+    () => (bubbleDisplayText ? extractPlainTextFileSegments(bubbleDisplayText) : { segments: [], candidates: [] }),
+    [bubbleDisplayText],
+  );
+  const hasUserFileSegments = parsedScanText.segments.some((s) => s.kind !== "text");
   const structuredAttachments = item.attachments ?? [];
   const legacyAttachments =
     structuredAttachments.length === 0 && item.userTextAuthoritative !== true
@@ -617,23 +648,47 @@ export const UserMessageRow = memo(function UserMessageRow({
     () => new Set(effectiveAttachments.map((a) => a.relPath)),
     [effectiveAttachments],
   );
-  const pastedUserMediaSegments = useMemo(() => {
-    const seen = new Set<string>();
-    const list: Array<{ kind: "file" | "rejected"; text: string; candidate: string }> = [];
-    for (const seg of parsedUserText.segments) {
-      if (seg.kind === "text") continue;
-      if (seg.kind === "file" && !isImageCandidatePath(seg.candidate)) continue;
-      const refFile = parseFileReference(seg.candidate)?.file ?? seg.candidate;
-      if (attachedRelPaths.has(refFile) || attachedRelPaths.has(seg.candidate)) continue;
-      if (seen.has(seg.candidate)) continue;
-      seen.add(seg.candidate);
-      list.push(seg);
-    }
-    return list;
-  }, [parsedUserText.segments, attachedRelPaths]);
+  const userBubbleMedia = useMemo(
+    () =>
+      displayText
+        ? collectUserBubbleMedia(extractedUserMd.images, parsedScanText.segments, parsedScanText.candidates, attachedRelPaths)
+        : { items: [], fileCandidates: [] },
+    [displayText, extractedUserMd.images, parsedScanText.segments, parsedScanText.candidates, attachedRelPaths],
+  );
+  const needsUserFileBatch = hasUserFileSegments || userBubbleMedia.fileCandidates.length > 0;
   const userTime = compact ? "" : formatMessageTime(item.createdAt);
   const canEdit = Boolean(onEdit && (!item.threadId || !threadId || item.threadId === threadId));
   const hasActions = !compact && Boolean(displayText.length || onFork || canEdit || userTime);
+  const renderedUserMedia = userBubbleMedia.items.length > 0 && (() => {
+    const nodesList = userBubbleMedia.items.map((media, mIdx) => {
+      if (media.kind === "remote") {
+        return <RemoteImage key={`remote:${media.url}:${mIdx}`} url={media.url} alt={media.alt} linkHref={media.externalUrl} />;
+      }
+      if (media.kind === "data") {
+        return <InlineDataImage key={`data:${mIdx}`} src={media.src} alt={media.alt} externalUrl={media.externalUrl} />;
+      }
+      if (media.kind === "rejected") {
+        return <OutsideImageNotice key={`rej:${media.candidate}:${mIdx}`} label={media.text} candidate={media.candidate} />;
+      }
+      return (
+        <ResolvedImageSlot
+          key={`local:${media.candidate}:${mIdx}`}
+          candidate={media.candidate}
+          fallbackAlt={media.alt}
+          externalUrl={media.externalUrl}
+        />
+      );
+    });
+    return (
+      <div className="markdown mt-1.5">
+        {userBubbleMedia.items.length >= 2 ? (
+          <ExtractedMediaGroup count={userBubbleMedia.items.length}>{nodesList}</ExtractedMediaGroup>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">{nodesList}</div>
+        )}
+      </div>
+    );
+  })();
 
   return (
     <MessageOriginContext.Provider value={originInfo}>
@@ -669,37 +724,43 @@ export const UserMessageRow = memo(function UserMessageRow({
           </button>
         ))}
         {displayText &&
-          (hasUserFileSegments ? (
+          (needsUserFileBatch ? (
             <MessageContext.Provider value={userMsgCtx}>
-              <FileBatch paths={JSON.stringify(parsedUserText.candidates)}>
-                <div data-user-text className="min-w-0 max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-                  {parsedUserText.segments.map((seg, sIdx) =>
-                    seg.kind === "file" ? (
-                      <UserInlinePathToken key={sIdx} path={seg.candidate} text={seg.text} />
-                    ) : (
-                      <span key={sIdx}>{seg.text}</span>
-                    ),
-                  )}
-                </div>
-                {pastedUserMediaSegments.length > 0 && (
-                  <div className="markdown mt-1.5 flex flex-wrap items-center gap-2">
-                    {pastedUserMediaSegments.map((seg, mIdx) =>
-                      seg.kind === "rejected" ? (
-                        <OutsideImageNotice key={seg.candidate + ":" + mIdx} label={seg.text} candidate={seg.candidate} />
+              <FileBatch paths={JSON.stringify(userBubbleMedia.fileCandidates)}>
+                {bubbleDisplayText && (
+                  <div data-user-text className="min-w-0 max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+                    {parsedBubbleText.segments.map((seg, sIdx) =>
+                      seg.kind === "file" ? (
+                        <UserInlinePathToken key={sIdx} path={seg.candidate} text={seg.text} />
                       ) : (
-                        <ResolvedImageSlot key={seg.candidate + ":" + mIdx} candidate={seg.candidate} fallbackAlt={seg.text} />
+                        <span key={sIdx}>{seg.text}</span>
                       ),
                     )}
                   </div>
                 )}
+                {renderedUserMedia}
               </FileBatch>
             </MessageContext.Provider>
           ) : (
-            <div data-user-text className="min-w-0 max-w-full break-words [overflow-wrap:anywhere]">{displayText}</div>
+            <>
+              {bubbleDisplayText && (
+                <div data-user-text className="min-w-0 max-w-full break-words [overflow-wrap:anywhere]">{bubbleDisplayText}</div>
+              )}
+              {renderedUserMedia}
+            </>
           ))}
         {effectiveAttachments.length > 0 && (
           <div className={cn("markdown flex flex-wrap items-center gap-2", displayText && "mt-1.5")}>
             {effectiveAttachments.map((att, idx) => {
+              if (/^data:/i.test(att.relPath) && safeImageSource(att.relPath)) {
+                return (
+                  <InlineDataImage
+                    key={`att-data:${idx}`}
+                    src={att.relPath}
+                    alt={att.name?.trim() || "图片"}
+                  />
+                );
+              }
               const attOrigin: MessageSourceOrigin | undefined =
                 (att as { sourceOrigin?: MessageSourceOrigin }).sourceOrigin ?? item.sourceOrigin;
               const attResolved = attOrigin?.machineId

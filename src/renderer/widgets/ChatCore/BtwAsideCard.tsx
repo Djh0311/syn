@@ -121,7 +121,7 @@ export function BtwAsideCard({
         <p className="mt-1.5 min-w-0 max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-xs text-muted-foreground">{answer}</p>
       ) : (
         <div className="markdown mt-1.5 text-xs leading-relaxed text-foreground/90">
-          <RichText text={answer} nodeId={nodeId} projectId={resolvedProjectId} threadId={threadId} messageId={`btw:${threadId}:${asideId}`} />
+          <RichText text={answer} nodeId={nodeId} projectId={resolvedProjectId} threadId={threadId} messageId={`btw:${threadId}:${asideId}`} allowRemoteImages />
         </div>
       )}
       <small className="mt-1.5 block text-[11px] text-muted-foreground">不写入对话记录 · Esc 关闭</small>

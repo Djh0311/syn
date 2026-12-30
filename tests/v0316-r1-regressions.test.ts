@@ -608,7 +608,7 @@ describe("v0.3.16 R1 Regressions · Backend & Security Seams", () => {
     expect(fetchFn).toHaveBeenCalledTimes(3);
   });
 
-  it("R1-B11: outside raster image with symlink parent dir OR outside symlink pointing into fixed root are rejected consistently across resolve, preview, and raw", async () => {
+  it("R1-B11: outside raster image under symlink parent dir is allowed (200), while leaf-node symlink pointing into fixed root remains rejected (403) across resolve, preview, and raw", async () => {
     const outsideBase = path.join("/var/tmp", `syn-r1-b11-${randomUUID()}`);
     const insideBase = tempDir("syn-r1-b11-in-");
     onTestFinished(() => fs.rmSync(outsideBase, { recursive: true, force: true }));
@@ -637,17 +637,35 @@ describe("v0.3.16 R1 Regressions · Backend & Security Seams", () => {
     fs.symlinkSync(insideRealImg, outsideSymlinkToInside);
 
     const { req } = await isolatedKernel();
-    for (const badPath of [viaSymlinkParent, outsideSymlinkToInside]) {
-      const rRes = await req("/api/fs/files/resolve", { body: { candidates: [badPath] } });
-      expect(rRes.status, `resolve ${badPath}`).toBe(200);
+    // Aligned with owner decision 2026-12-30 21:21 (v0.3.26): legitimate raster images under symlinked parent directories
+    // (e.g. WSL .gemini -> .config/magpie, Mac .gemini -> .poracode) are now readable across resolve, preview, and raw,
+    // while leaf-node symlinks (outsideSymlinkToInside) remain rejected.
+    {
+      const rRes = await req("/api/fs/files/resolve", { body: { candidates: [viaSymlinkParent] } });
+      expect(rRes.status, `resolve ${viaSymlinkParent}`).toBe(200);
       const rBody = ResolveFilesResponse.parse(await rRes.json());
-      expect(rBody.results[0]?.status, `resolve status ${badPath}`).toBe("outside");
+      expect(rBody.results[0]?.status, `resolve status ${viaSymlinkParent}`).toBe("resolved");
 
-      const pRes = await req("/api/fs/files/preview?" + new URLSearchParams({ scope: "user_root", path: badPath }));
-      expect(pRes.status, `preview ${badPath}`).toBe(403);
+      const pRes = await req("/api/fs/files/preview?" + new URLSearchParams({ scope: "user_root", path: viaSymlinkParent }));
+      expect(pRes.status, `preview ${viaSymlinkParent}`).toBe(200);
 
-      const rawRes = await req("/api/fs/files/raw?" + new URLSearchParams({ scope: "user_root", path: badPath }));
-      expect(rawRes.status, `raw ${badPath}`).toBe(403);
+      const rawRes = await req("/api/fs/files/raw?" + new URLSearchParams({ scope: "user_root", path: viaSymlinkParent }));
+      expect(rawRes.status, `raw ${viaSymlinkParent}`).toBe(200);
+      const rawBuf = Buffer.from(await rawRes.arrayBuffer());
+      expect(rawBuf.equals(jpegBytes)).toBe(true);
+    }
+
+    {
+      const rRes = await req("/api/fs/files/resolve", { body: { candidates: [outsideSymlinkToInside] } });
+      expect(rRes.status, `resolve ${outsideSymlinkToInside}`).toBe(200);
+      const rBody = ResolveFilesResponse.parse(await rRes.json());
+      expect(rBody.results[0]?.status, `resolve status ${outsideSymlinkToInside}`).toBe("outside");
+
+      const pRes = await req("/api/fs/files/preview?" + new URLSearchParams({ scope: "user_root", path: outsideSymlinkToInside }));
+      expect(pRes.status, `preview ${outsideSymlinkToInside}`).toBe(403);
+
+      const rawRes = await req("/api/fs/files/raw?" + new URLSearchParams({ scope: "user_root", path: outsideSymlinkToInside }));
+      expect(rawRes.status, `raw ${outsideSymlinkToInside}`).toBe(403);
     }
   });
 

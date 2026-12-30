@@ -173,13 +173,15 @@ test("Item #6: resolves qualified subdir file byte-for-byte over same-named root
     const spacedImgBytes = Buffer.from([0x89, 80, 78, 71, 13, 10, 26, 10, 4, 5, 6, 7]);
     const parensImgBytes = Buffer.from([0x89, 80, 78, 71, 13, 10, 26, 10, 2, 3, 4, 5]);
     const spacedPdfBytes = Buffer.from("%PDF-1.4 sample-report");
+    // B01 (v0.3.26): user_root raster images require genuine magic bytes
+    const outsideRealBytes = Buffer.from([0x89, 80, 78, 71, 13, 10, 26, 10, 7, 7, 7, 7]);
 
     fs.writeFileSync(path.join(projectRoot, "01-feed-battle.png"), rootDecoyBytes);
     fs.writeFileSync(path.join(subdir, "01-feed-battle.png"), subdirRealBytes);
     fs.writeFileSync(path.join(outputDir, "今天 第一版.png"), spacedImgBytes);
     fs.writeFileSync(path.join(projectRoot, "截图 (1).png"), parensImgBytes);
     fs.writeFileSync(path.join(projectRoot, "报告 初稿.pdf"), spacedPdfBytes);
-    fs.writeFileSync(path.join(outsideDir, "01-feed-battle.png"), Buffer.from("OUTSIDE_ONLY"));
+    fs.writeFileSync(path.join(outsideDir, "01-feed-battle.png"), outsideRealBytes);
 
     const sha = (buf: Buffer) => createHash("sha256").update(buf).digest("hex");
     const { results } = ResolveFilesResponse.parse(
@@ -206,7 +208,7 @@ test("Item #6: resolves qualified subdir file byte-for-byte over same-named root
     if (outsideMatch.status === "resolved") {
       expect(outsideMatch.matches[0]).toMatchObject({ scope: "user_root", absPath: path.join(outsideDir, "01-feed-battle.png") });
       expect(outsideMatch.matches[0]?.targetProjectId).toBeUndefined();
-      expect(sha(fs.readFileSync(outsideMatch.matches[0]!.absPath))).toBe(sha(Buffer.from("OUTSIDE_ONLY")));
+      expect(sha(fs.readFileSync(outsideMatch.matches[0]!.absPath))).toBe(sha(outsideRealBytes));
       expect(sha(fs.readFileSync(outsideMatch.matches[0]!.absPath))).not.toBe(sha(rootDecoyBytes));
     } else {
       expect(outsideMatch).toMatchObject({ status: "outside", matches: [] });

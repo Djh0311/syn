@@ -799,7 +799,8 @@ describe("A2 · I-5b (5 standard syntaxes + T2-03 linked remote images + T3-01 b
       expect(img?.src, `local syntax #${idx}: ${syntax}`).toMatch(/^blob:http:\/\/localhost\//);
     }
 
-    // 2. T2-03 + T3-01: Standard HTTP/HTTPS, link-wrapped remote image, and reference-style remote image -> inert domain placeholder, 0 openExternal!
+    // 2. T2-03 + T3-01: Standard HTTP/HTTPS, link-wrapped remote image, and reference-style remote image
+    // Aligned with owner decision 2026-12-30 21:21 (v0.3.26): all chat remote images display directly via <img> (no-referrer, lazy), never wrapped in bare <a> or triggering openExternal on image click.
     externalOpened.length = 0;
     rawRequests.length = 0;
     const remoteVariants = [
@@ -812,15 +813,23 @@ describe("A2 · I-5b (5 standard syntaxes + T2-03 linked remote images + T3-01 b
     ];
     for (const [idx, md] of remoteVariants.entries()) {
       const { host } = await mount(
-        h(MarkdownBody, { text: `A\n\n${md}\n\nB`, messageId: `rem-v-${idx}`, nodeId: "n", projectId: "p", threadId: "t" }),
+        h(MarkdownBody, { text: `A\n\n${md}\n\nB`, messageId: `rem-v-${idx}`, nodeId: "n", projectId: "p", threadId: "t", allowRemoteImages: true }),
       );
-      expect(host.querySelector("img"), `remote variant #${idx}`).toBeNull();
+      expect(host.querySelector("[data-remote-image]"), `remote variant #${idx} must not render legacy placeholder`).toBeNull();
       expect(host.querySelector("a"), `remote variant #${idx} must not render <a>`).toBeNull();
-      const badge = host.querySelector<HTMLElement>("[data-remote-image]")!;
-      expect(badge).toBeTruthy();
+      const img = host.querySelector<HTMLImageElement>('img[data-lightbox-image="true"]');
+      expect(img, `remote variant #${idx} renders <img>`).toBeTruthy();
+      expect(img?.getAttribute("referrerpolicy"), `remote variant #${idx} referrerpolicy`).toBe("no-referrer");
+      expect(img?.getAttribute("loading"), `remote variant #${idx} loading`).toBe("lazy");
+      const trigger = img?.closest("button") ?? img!;
       await act(async () => {
-        badge.click();
-        badge.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+        trigger.click();
+      });
+      // Close lightbox so subsequent iterations start clean
+      const closeBtn = document.querySelector<HTMLButtonElement>('[data-testid="lightbox-close-btn"]');
+      expect(closeBtn).toBeTruthy();
+      await act(async () => {
+        closeBtn!.click();
       });
     }
     expect(externalOpened).toEqual([]);

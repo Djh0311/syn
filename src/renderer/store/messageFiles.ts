@@ -2,9 +2,10 @@ import { createContext } from "react";
 import {
   FILE_ERROR_CODES,
   type MessageFileErrorKind,
+  type ResolvedFileMatch,
   type ResolveFilesResponse,
 } from "../../shared/fileLinkProtocol";
-import { findNodeStatusByIdentity } from "../../shared/nodeIdentity";
+import { findNodeStatusByIdentity, normalizeNodeRef } from "../../shared/nodeIdentity";
 import { RemoteHttpError } from "../../shared/remoteClient";
 import { client, openFilePreview, resolveProjectFiles, type NodeView } from "./workbenchStore";
 
@@ -42,6 +43,12 @@ export function isNodeExplicitlyOffline(status?: string): boolean {
   return status === "offline" || status === "error";
 }
 
+function nodeStatusRank(status?: string): number {
+  if (status === "online") return 2;
+  if (!isNodeExplicitlyOffline(status)) return 1;
+  return 0;
+}
+
 export function resolveMessageOriginNodeId(
   origin: { nodeId?: string | null; machineId?: string | null },
   nodes: readonly { nodeId: string; machineId?: string | null; status?: string }[],
@@ -50,22 +57,67 @@ export function resolveMessageOriginNodeId(
   const wantedMachine = origin.machineId?.trim() || "";
   const normalized = nodes.map((n) => ({
     ...n,
+    machineId: normalizeNodeRef(n.machineId) || null,
     online: !isNodeExplicitlyOffline(n.status),
+    rank: nodeStatusRank(n.status),
   }));
-  const explicitNode = wantedNode ? normalized.find((n) => n.nodeId === wantedNode) : undefined;
-  if (explicitNode && (!wantedMachine || !explicitNode.machineId || explicitNode.machineId === wantedMachine)) {
-    return { nodeId: explicitNode.nodeId, offline: !explicitNode.online };
-  }
   if (wantedMachine) {
-    // Sort online matches first so single-source findNodeStatusByIdentity prefers a live node.
-    const ordered = [...normalized].sort((a, b) => Number(b.online) - Number(a.online));
-    const chosen = findNodeStatusByIdentity(ordered, wantedMachine);
+    // 1. Prefer confirmed machineId matches first: online > connecting > offline, then nodeId === wantedNode.
+    const confirmed = normalized
+      .filter((n) => n.machineId === wantedMachine)
+      .sort((a, b) => (b.rank - a.rank) || (Number(b.nodeId === wantedNode) - Number(a.nodeId === wantedNode)));
+    const chosen = confirmed.length ? (findNodeStatusByIdentity(confirmed, wantedMachine) ?? confirmed[0]) : undefined;
     if (chosen && chosen.machineId === wantedMachine) {
       return { nodeId: chosen.nodeId, offline: !chosen.online };
     }
+    // 2. Only when NO node has confirmed this machineId, fallback to an unconfirmed entry matching wantedNode.
+    const explicitNode = wantedNode ? normalized.find((n) => n.nodeId === wantedNode) : undefined;
+    if (explicitNode && !explicitNode.machineId) {
+      return { nodeId: explicitNode.nodeId, offline: !explicitNode.online };
+    }
     return { nodeId: null, offline: true };
   }
+  const explicitNode = wantedNode ? normalized.find((n) => n.nodeId === wantedNode) : undefined;
+  if (explicitNode) {
+    return { nodeId: explicitNode.nodeId, offline: !explicitNode.online };
+  }
   return { nodeId: null, offline: true };
+}
+
+export function resolveMatchTargetNodeId(
+  match: Pick<ResolvedFileMatch, "targetNodeId" | "targetMachineId"> | undefined,
+  fallbackNodeId: string | undefined,
+  nodes: Record<string, NodeView>,
+): { nodeId: string | undefined; offline: boolean } {
+  const targetNodeId = match?.targetNodeId?.trim() || undefined;
+  const targetMachineId = match?.targetMachineId?.trim() || undefined;
+  if (!targetNodeId && !targetMachineId) {
+    const fbNode = fallbackNodeId ? nodes[fallbackNodeId] : undefined;
+    return { nodeId: fallbackNodeId, offline: isNodeExplicitlyOffline(fbNode?.status) };
+  }
+  const nodeList = resolveNodeListForOrigin(nodes);
+  if (!targetMachineId && targetNodeId && nodeList.length === 0) {
+    return { nodeId: targetNodeId, offline: false };
+  }
+  const preferredNodeId = targetNodeId ?? fallbackNodeId;
+  const resolved = resolveMessageOriginNodeId(
+    { nodeId: preferredNodeId, machineId: targetMachineId },
+    nodeList,
+  );
+  if (resolved.nodeId) {
+    return { nodeId: resolved.nodeId, offline: resolved.offline };
+  }
+  if (!targetMachineId && targetNodeId) {
+    return { nodeId: targetNodeId, offline: resolved.offline };
+  }
+  // Local same-node resolve returned targetMachineId without targetNodeId:
+  // if no store entry claims that machineId yet (e.g. cold snapshot or test fixture),
+  // fall back to the origin node that actually resolved the file.
+  if (!targetNodeId && fallbackNodeId) {
+    const fbNode = nodes[fallbackNodeId];
+    return { nodeId: fallbackNodeId, offline: isNodeExplicitlyOffline(fbNode?.status) };
+  }
+  return { nodeId: undefined, offline: true };
 }
 
 export function classifyMessageFileError(

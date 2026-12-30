@@ -77,7 +77,8 @@ describe("v0.3.6 W3-D: frontend 7 large components split & 5 pure-render surface
     const markdownMod = await import("../src/renderer/widgets/ChatCore/MarkdownBody");
     expect(typeof markdownMod.default).toBe("object"); // memo component
     expect(typeof markdownMod.ProjectImage).toBe("function");
-    expect(typeof markdownMod.RemoteImagePlaceholder).toBe("function");
+    // Aligned with owner decision 2026-12-30 21:21 (v0.3.26): RemoteImagePlaceholder removed and replaced by RemoteImage for direct external image display.
+    expect(typeof markdownMod.RemoteImage).toBe("function");
     expect(typeof markdownMod.stabilizeStreamingMarkdown).toBe("function");
     expect(typeof markdownMod.highlightCode).toBe("function");
 

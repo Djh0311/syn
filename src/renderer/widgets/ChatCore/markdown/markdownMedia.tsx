@@ -6,8 +6,7 @@ import {
   MessageOriginContext,
   MessageShellContext,
   openMessageFileTarget,
-  resolveMessageOriginNodeId,
-  resolveNodeListForOrigin,
+  resolveMatchTargetNodeId,
   watchProjectFileLinks,
 } from "../../../store/messageFiles";
 import { Copy, ExternalLink, FolderOpen } from "lucide-react";
@@ -17,9 +16,15 @@ import type { MessageSourceOrigin } from "../../../../shared/protocol";
 import { createFileObjectUrl, fileBlobForUrl, releaseFileObjectUrl } from "../../../store/fileObjectUrl";
 import { client, loadFilePreview, loadFileRawBlob, loadFileRawBlobUrl, useWorkbench } from "../../../store/workbenchStore";
 import { AnchoredPopover } from "../../../ui";
-import { ImageLightbox, galleryImageForElement, imageReferences, safeImageSource, type GalleryImage } from "../../ImageLightbox";
 import {
-  extractRemoteHost,
+  ImageLightbox,
+  collectMessageLightboxImages,
+  imageReferences,
+  isRemoteHttpImageUrl,
+  safeImageSource,
+  type GalleryImage,
+} from "../../ImageLightbox";
+import {
   invalidateMessageFiles,
   isBareFileCandidate,
   isImageCandidatePath,
@@ -348,20 +353,17 @@ export function OutsideImageNotice({ label, candidate }: { label?: ReactNode; ca
   );
 }
 
-export function RemoteImagePlaceholder({ url, alt }: { url: string; alt?: string }) {
-  const host = extractRemoteHost(url) ?? "外部域名";
-  return (
-    <span
-      data-remote-image={host}
-      className="inline-flex items-center gap-1.5 rounded-lg border bg-accent/40 px-2.5 py-1 text-xs text-muted-foreground"
-    >
-      <span>外部图片 · {host}</span>
-      {alt && alt !== "图片" && <span>（{alt}）</span>}
-    </span>
-  );
-}
-
-export function ResolvedImageSlot({ candidate, children, fallbackAlt }: { candidate: string; children?: ReactNode; fallbackAlt?: string }) {
+export function ResolvedImageSlot({
+  candidate,
+  children,
+  fallbackAlt,
+  externalUrl,
+}: {
+  candidate: string;
+  children?: ReactNode;
+  fallbackAlt?: string;
+  externalUrl?: string;
+}) {
   const { results, loaded, error, reason, refresh } = useContext(MatchesContext);
   const msgCtx = useContext(MessageContext);
   const originCtx = useContext(MessageOriginContext);
@@ -457,11 +459,13 @@ export function ResolvedImageSlot({ candidate, children, fallbackAlt }: { candid
           src={chosenMatch.relPath}
           alt={chosenMatch.relPath}
           verifiedAbsPath={chosenMatch.absPath}
-          contextNodeId={chosenMatch.targetNodeId ?? nodeId}
+          contextNodeId={chosenMatch.targetNodeId}
+          contextMachineId={chosenMatch.targetMachineId}
           contextProjectId={chosenMatch.targetProjectId ?? projectId}
           contextThreadId={chosenMatch.targetProjectId ? chosenMatch.targetThreadId : threadId}
           nodeScope={chosenNodeScope}
           nodePath={chosenMatch.nodePath ?? chosenMatch.absPath}
+          externalUrl={externalUrl}
         />
       );
     }
@@ -495,11 +499,13 @@ export function ResolvedImageSlot({ candidate, children, fallbackAlt }: { candid
       src={matched.relPath}
       alt={fallbackAlt || matched.relPath}
       verifiedAbsPath={matched.absPath}
-      contextNodeId={matched.targetNodeId ?? nodeId}
+      contextNodeId={matched.targetNodeId}
+      contextMachineId={matched.targetMachineId}
       contextProjectId={matched.targetProjectId ?? projectId}
       contextThreadId={matched.targetProjectId ? matched.targetThreadId : threadId}
       nodeScope={matchedNodeScope}
       nodePath={matched.nodePath ?? matched.absPath}
+      externalUrl={externalUrl}
     />
   );
 }
@@ -629,7 +635,12 @@ export function FileLink({ path, children, choice }: { path: string; children?: 
   }
   const open = (match: ResolvedFileMatch) => {
     setExpanded(false);
-    const targetNodeId = match.targetNodeId ?? nodeId;
+    const resolvedTarget = resolveMatchTargetNodeId(match, nodeId, useWorkbench.getState().nodes);
+    if (resolvedTarget.offline || !resolvedTarget.nodeId) {
+      toast.error("来源设备离线，暂无法打开该文件");
+      return;
+    }
+    const targetNodeId = resolvedTarget.nodeId;
     const nodeScope = match.scope === "kb" || match.scope === "user_root" ? match.scope : undefined;
     if (tryOpenResolvedHtmlMatch({ nodeId: targetNodeId, projectId, threadId, match, onOpenKbDoc })) return;
     if (match.kbRelPath && onOpenKbDoc && /\.mdx?$/i.test(match.kbRelPath)) {
@@ -737,42 +748,147 @@ export function HtmlHrefLink({ href, children }: { href: string; children?: Reac
   );
 }
 
+export function InlineDataImage({
+  src,
+  alt,
+  rawSrc,
+  externalUrl,
+}: {
+  src: string;
+  alt?: string;
+  rawSrc?: string;
+  externalUrl?: string;
+}) {
+  const { openGallery } = useContext(MessageContext);
+  const variant = useContext(MediaVariantContext);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const [localGallery, setLocalGallery] = useState<{ items: GalleryImage[]; initialIndex: number }>();
+  const label = displayImageLabel(alt, rawSrc);
+  const safeExternalUrl = externalUrl && isRemoteHttpImageUrl(externalUrl) ? externalUrl.trim() : undefined;
+  const item = useMemo<GalleryImage>(
+    () => ({
+      src,
+      name: label,
+      ...(safeExternalUrl ? { externalUrl: safeExternalUrl } : {}),
+    }),
+    [src, label, safeExternalUrl],
+  );
+
+  useEffect(() => {
+    if (imgRef.current) imageReferences.set(imgRef.current, item);
+  }, [item]);
+
+  if (!safeImageSource(src)) return null;
+
+  const rememberImage = (el: HTMLImageElement | null) => {
+    imgRef.current = el;
+    if (el) imageReferences.set(el, item);
+  };
+
+  const handleOpen = (e: MouseEvent<HTMLButtonElement>) => {
+    e.currentTarget.focus({ preventScroll: true });
+    const clickedImg =
+      imgRef.current ?? e.currentTarget.querySelector<HTMLImageElement>('img[data-lightbox-image="true"]');
+    const collected = collectMessageLightboxImages(e.currentTarget, clickedImg, item);
+    if (openGallery) openGallery(collected);
+    else setLocalGallery(collected);
+  };
+
+  const trigger = (imgClass: string, btnClass: string) => (
+    <button
+      type="button"
+      className={btnClass}
+      onClick={handleOpen}
+      aria-label={"放大图片 " + (alt || "")}
+    >
+      <img ref={rememberImage} data-lightbox-image="true" src={src} alt={alt || "图片"} className={imgClass} />
+    </button>
+  );
+
+  const lightbox = localGallery ? (
+    <ImageLightbox
+      images={localGallery.items}
+      initialIndex={localGallery.initialIndex}
+      close={() => setLocalGallery(undefined)}
+    />
+  ) : null;
+
+  if (variant === "gallery") {
+    return (
+      <>
+        <figure className="group m-0 overflow-hidden rounded-lg border bg-card/60">
+          {trigger(
+            "h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]",
+            "block aspect-[4/3] w-full overflow-hidden bg-muted/20",
+          )}
+          <figcaption className="truncate border-t bg-card/85 px-2.5 py-1 text-[11px] text-muted-foreground" title={label}>
+            {label}
+          </figcaption>
+        </figure>
+        {lightbox}
+      </>
+    );
+  }
+  return (
+    <>
+      <figure className="m-0 w-fit max-w-full overflow-hidden rounded-xl border bg-card/60">
+        {trigger("block max-h-72 w-auto max-w-full object-contain", "block max-w-md overflow-hidden bg-muted/20")}
+        <figcaption className="flex items-center justify-between gap-3 border-t bg-card/85 px-3 py-1.5 text-[11px] text-muted-foreground">
+          <span className="truncate" title={label}>{label}</span>
+        </figcaption>
+      </figure>
+      {lightbox}
+    </>
+  );
+}
+
 export function ProjectImage({
   src,
   alt,
   mimeType,
   contextNodeId,
+  contextMachineId,
   contextProjectId,
   contextThreadId,
   verifiedAbsPath,
   nodeScope,
   nodePath,
   sourceOrigin,
+  externalUrl,
 }: {
   src: string;
   alt: string;
   mimeType?: string;
   contextNodeId?: string;
+  contextMachineId?: string;
   contextProjectId?: string;
   contextThreadId?: string;
   verifiedAbsPath?: string;
   nodeScope?: "kb" | "user_root";
   nodePath?: string;
   sourceOrigin?: MessageSourceOrigin;
+  externalUrl?: string;
 }) {
   const msgCtx = useContext(MessageContext);
   const originCtx = useContext(MessageOriginContext);
   const nodes = useWorkbench((s) => s.nodes);
+  const fallbackNodeId = originCtx?.nodeId ?? msgCtx.nodeId;
   const originResolution = useMemo(() => {
-    const explicitMachineId = contextNodeId ? undefined : (sourceOrigin?.machineId ?? originCtx?.machineId);
-    const explicitNodeId = contextNodeId ?? originCtx?.nodeId ?? msgCtx.nodeId;
-    if (!explicitMachineId && !explicitNodeId) return { nodeId: null, offline: false };
-    const nodeList = resolveNodeListForOrigin(nodes);
-    if (!explicitMachineId && explicitNodeId && nodeList.length === 0) {
-      return { nodeId: explicitNodeId, offline: false };
+    if (contextNodeId || contextMachineId) {
+      return resolveMatchTargetNodeId(
+        { targetNodeId: contextNodeId, targetMachineId: contextMachineId },
+        fallbackNodeId,
+        nodes,
+      );
     }
-    return resolveMessageOriginNodeId({ nodeId: explicitNodeId, machineId: explicitMachineId }, nodeList);
-  }, [sourceOrigin?.machineId, originCtx?.machineId, contextNodeId, msgCtx.nodeId, originCtx?.nodeId, nodes]);
+    const explicitMachineId = sourceOrigin?.machineId ?? originCtx?.machineId;
+    if (!explicitMachineId && !fallbackNodeId) return { nodeId: undefined, offline: false };
+    return resolveMatchTargetNodeId(
+      { targetNodeId: fallbackNodeId, targetMachineId: explicitMachineId },
+      undefined,
+      nodes,
+    );
+  }, [contextNodeId, contextMachineId, fallbackNodeId, sourceOrigin?.machineId, originCtx?.machineId, nodes]);
   const resolvedNodeId = originResolution.nodeId ?? undefined;
   const node = resolvedNodeId ? nodes[resolvedNodeId] : undefined;
   const ownProjectId = sourceOrigin?.projectId ?? originCtx?.projectId ?? msgCtx.projectId;
@@ -788,12 +904,15 @@ export function ProjectImage({
     candidateThread && resolvedProjectId && candidateThread.projectId !== resolvedProjectId
       ? undefined
       : candidateThreadId;
-  const isOriginOffline = Boolean(originResolution.offline || originCtx?.offline || isNodeExplicitlyOffline(node?.status));
+  const hasExplicitTarget = Boolean(contextNodeId || contextMachineId);
+  const isOriginOffline = Boolean(
+    originResolution.offline || (!hasExplicitTarget && originCtx?.offline) || isNodeExplicitlyOffline(node?.status),
+  );
 
   const safePath = nodeScope ? Boolean(nodePath || src) : Boolean(src) && !/^(?:[a-z]+:|[\\/])|(?:^|\/)\.\.(?:\/|$)/i.test(src);
   const hasPreviewableImageType =
-    /\.(png|jpe?g|webp|gif|svg)$/i.test(src) ||
-    Boolean(mimeType && /^image\/(?:png|jpe?g|webp|gif|svg\+xml)$/i.test(mimeType));
+    /\.(png|jpe?g|webp|gif|svg|bmp|avif|ico)$/i.test(src) ||
+    Boolean(mimeType && /^image\/(?:png|jpe?g|webp|gif|svg\+xml|bmp|avif|x-icon|vnd\.microsoft\.icon)$/i.test(mimeType));
   const canPreview = Boolean(resolvedNodeId && (resolvedProjectId || nodeScope) && safePath && hasPreviewableImageType && !isOriginOffline);
 
   const variant = useContext(MediaVariantContext);
@@ -832,10 +951,13 @@ export function ProjectImage({
   }, [canPreview, nearViewport, src]);
 
   useEffect(() => {
+    setGallery(undefined);
+  }, [src]);
+
+  useEffect(() => {
     setUrl("");
     setLoadFailed(false);
     setLoadError(null);
-    setGallery(undefined);
     if (!canPreview || !nearViewport || !resolvedNodeId || (!resolvedProjectId && !nodeScope)) return;
     const controller = new AbortController();
     let objectUrl = "";
@@ -866,31 +988,28 @@ export function ProjectImage({
     };
   }, [canPreview, nearViewport, resolvedNodeId, resolvedProjectId, nodeScope, nodePath, effectiveThreadId, src, mimeType, retryCount]);
 
+  let content: ReactNode;
   if (isOriginOffline && safePath && hasPreviewableImageType) {
     const info = classifyMessageFileError(undefined, { nodeStatus: "offline" });
-    return (
+    content = (
       <span ref={hostRef} data-image-error={src} data-file-error-kind={info.kind} className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-warn/40 bg-warn/10 px-2.5 py-1 text-xs text-warn">
         <span>{info.label}：{alt || src}</span>
         <button type="button" className="underline" onClick={() => setRetryCount((n) => n + 1)}>重试</button>
         <button type="button" className="underline" onClick={() => void copyOutsidePath(verifiedAbsPath || src)}>复制源路径</button>
       </span>
     );
-  }
-
-  if (!canPreview) {
-    return (
+  } else if (!canPreview) {
+    content = (
       <span data-image-unpreviewable={src || "true"} className="inline-flex items-center gap-1.5 rounded-full border bg-background px-2.5 py-1 text-xs text-foreground">
         {alt || src || "图片"}
       </span>
     );
-  }
-
-  if (loadFailed) {
+  } else if (loadFailed) {
     const info = classifyMessageFileError(loadError, { nodeStatus: node?.status });
     const platform = resolveDesktopPlatform();
     const localReveal = verifiedAbsPath ? resolveDesktopLocalPath(verifiedAbsPath, node, platform || undefined) : null;
     const revealLabel = platform === "darwin" ? "在访达显示" : "在文件夹显示";
-    return (
+    content = (
       <span ref={hostRef} data-image-error={src} data-file-error-kind={info.kind} className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-warn/40 bg-warn/10 px-2.5 py-1 text-xs text-warn">
         <span>{info.label}：{alt || src}</span>
         <button type="button" className="underline" onClick={() => { setLoadFailed(false); setLoadError(null); setRetryCount((n) => n + 1); }}>
@@ -906,56 +1025,54 @@ export function ProjectImage({
         </button>
       </span>
     );
-  }
-
-  const platform = resolveDesktopPlatform();
-  const verifiedLocalRevealPath = verifiedAbsPath
-    ? (resolveDesktopLocalPath(verifiedAbsPath, node, platform || undefined) ?? undefined)
-    : undefined;
-  const item: GalleryImage = {
-    src: url,
-    name: src.split("/").pop() || alt,
-    absPath: verifiedAbsPath,
-    localRevealPath: verifiedLocalRevealPath,
-    canRevealLocal: Boolean(node?.config?.isLocal),
-    sourceMachineLabel: formatNodeSourceLabel(node),
-    resolveAbsPath:
-      !verifiedAbsPath && resolvedNodeId && resolvedProjectId
-        ? async () => {
-            try {
-              const p = await loadFilePreview(resolvedNodeId, resolvedProjectId, src, undefined, effectiveThreadId);
-              const abs = p?.absPath;
-              return abs ? { absPath: abs, localRevealPath: resolveDesktopLocalPath(abs, node, platform || undefined) ?? undefined } : undefined;
-            } catch (err) {
-              console.warn("[ProjectImage] loadFilePreview path lookup failed:", err);
-              return undefined;
+  } else {
+    const platform = resolveDesktopPlatform();
+    const verifiedLocalRevealPath = verifiedAbsPath
+      ? (resolveDesktopLocalPath(verifiedAbsPath, node, platform || undefined) ?? undefined)
+      : undefined;
+    const safeExternalUrl = externalUrl && isRemoteHttpImageUrl(externalUrl) ? externalUrl.trim() : undefined;
+    const item: GalleryImage = {
+      src: url,
+      name: src.split("/").pop() || alt,
+      absPath: verifiedAbsPath,
+      localRevealPath: verifiedLocalRevealPath,
+      canRevealLocal: Boolean(node?.config?.isLocal),
+      sourceMachineLabel: formatNodeSourceLabel(node),
+      ...(safeExternalUrl ? { externalUrl: safeExternalUrl } : {}),
+      resolveAbsPath:
+        !verifiedAbsPath && resolvedNodeId && resolvedProjectId
+          ? async () => {
+              try {
+                const p = await loadFilePreview(resolvedNodeId, resolvedProjectId, src, undefined, effectiveThreadId);
+                const abs = p?.absPath;
+                return abs ? { absPath: abs, localRevealPath: resolveDesktopLocalPath(abs, node, platform || undefined) ?? undefined } : undefined;
+              } catch (err) {
+                console.warn("[ProjectImage] loadFilePreview path lookup failed:", err);
+                return undefined;
+              }
             }
+          : undefined,
+      readOriginal: resolvedNodeId && nodeScope
+        ? async () => {
+            const raw = await client(resolvedNodeId).getNodeFileRaw(nodeScope, nodePath ?? src);
+            return new Blob([raw.data], { type: raw.contentType || mimeType || "application/octet-stream" });
           }
-        : undefined,
-    readOriginal: resolvedNodeId && nodeScope
-      ? async () => {
-          const raw = await client(resolvedNodeId).getNodeFileRaw(nodeScope, nodePath ?? src);
-          return new Blob([raw.data], { type: raw.contentType || mimeType || "application/octet-stream" });
-        }
-      : resolvedNodeId && resolvedProjectId
-        ? () => loadFileRawBlob(resolvedNodeId, resolvedProjectId, src, undefined, effectiveThreadId, mimeType)
-        : undefined,
-  };
-  const rememberImage = (el: HTMLImageElement | null) => { if (el) imageReferences.set(el, item); };
-  const openLightbox = (event: MouseEvent<HTMLButtonElement>) => {
-    event.currentTarget.focus({ preventScroll: true });
-    const scope = event.currentTarget.closest("[data-chat-role], .markdown");
-    const imgs = Array.from(scope?.querySelectorAll<HTMLImageElement>('img[data-lightbox-image="true"]') ?? []).filter((img) => safeImageSource(img.src));
-    const items = imgs.length ? imgs.map(galleryImageForElement) : [{ ...item, blob: fileBlobForUrl(url) }];
-    setGallery({ items, initialIndex: Math.max(0, items.findIndex((img) => img.src === url)) });
-  };
+        : resolvedNodeId && resolvedProjectId
+          ? () => loadFileRawBlob(resolvedNodeId, resolvedProjectId, src, undefined, effectiveThreadId, mimeType)
+          : undefined,
+    };
+    const rememberImage = (el: HTMLImageElement | null) => { if (el) imageReferences.set(el, item); };
+    const openLightbox = (event: MouseEvent<HTMLButtonElement>) => {
+      event.currentTarget.focus({ preventScroll: true });
+      const clickedImg = event.currentTarget.querySelector<HTMLImageElement>('img[data-lightbox-image="true"]');
+      setGallery(collectMessageLightboxImages(event.currentTarget, clickedImg, { ...item, blob: fileBlobForUrl(url) }));
+    };
 
-  if (variant === "gallery" || variant === "card") {
-    const isGallery = variant === "gallery";
-    return (
-      <span ref={hostRef} className="block" data-inline-image-slot={src}>
-        {url ? (
-          <>
+    if (variant === "gallery" || variant === "card") {
+      const isGallery = variant === "gallery";
+      content = (
+        <span ref={hostRef} className="block" data-inline-image-slot={src}>
+          {url ? (
             <figure className={isGallery ? "group m-0 overflow-hidden rounded-lg border bg-card/60" : "m-0 w-fit max-w-full overflow-hidden rounded-xl border bg-card/60"}>
               <button
                 type="button"
@@ -979,33 +1096,36 @@ export function ProjectImage({
                 <span className="truncate">{label}</span>
               </figcaption>
             </figure>
-            {gallery && <ImageLightbox images={gallery.items} initialIndex={gallery.initialIndex} close={() => setGallery(undefined)} />}
-          </>
-        ) : (
-          <span aria-label={alt} className={isGallery ? "block aspect-[4/3] w-full animate-pulse rounded-lg border bg-muted/25" : "block h-40 w-64 animate-pulse rounded-xl border bg-muted/25"} />
-        )}
-      </span>
-    );
+          ) : (
+            <span aria-label={alt} className={isGallery ? "block aspect-[4/3] w-full animate-pulse rounded-lg border bg-muted/25" : "block h-40 w-64 animate-pulse rounded-xl border bg-muted/25"} />
+          )}
+        </span>
+      );
+    } else {
+      content = (
+        <span ref={hostRef} className="inline-block align-middle" data-inline-image-slot={src}>
+          {url ? (
+            <button type="button" data-inline-image={src} aria-label={"放大图片 " + alt} onClick={openLightbox}>
+              <img
+                data-lightbox-image="true" ref={rememberImage}
+                src={url}
+                alt={alt}
+                className="max-h-64 rounded"
+                onError={() => { releaseFileObjectUrl(url); setUrl(""); setLoadFailed(true); }}
+              />
+            </button>
+          ) : (
+            <span aria-label={alt} className="inline-block min-h-8 min-w-8 rounded bg-muted/20" />
+          )}
+        </span>
+      );
+    }
   }
 
   return (
-    <span ref={hostRef} className="inline-block align-middle" data-inline-image-slot={src}>
-      {url ? (
-        <>
-          <button type="button" data-inline-image={src} aria-label={"放大图片 " + alt} onClick={openLightbox}>
-            <img
-              data-lightbox-image="true" ref={rememberImage}
-              src={url}
-              alt={alt}
-              className="max-h-64 rounded"
-              onError={() => { releaseFileObjectUrl(url); setUrl(""); setLoadFailed(true); }}
-            />
-          </button>
-          {gallery && <ImageLightbox images={gallery.items} initialIndex={gallery.initialIndex} close={() => setGallery(undefined)} />}
-        </>
-      ) : (
-        <span aria-label={alt} className="inline-block min-h-8 min-w-8 rounded bg-muted/20" />
-      )}
-    </span>
+    <>
+      {content}
+      {gallery && <ImageLightbox images={gallery.items} initialIndex={gallery.initialIndex} close={() => setGallery(undefined)} />}
+    </>
   );
 }

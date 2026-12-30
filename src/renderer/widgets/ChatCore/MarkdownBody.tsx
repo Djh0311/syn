@@ -2,13 +2,12 @@ import { createContext, memo, useContext, useMemo, useRef, useState, type ReactN
 import { toast } from "sonner";
 import Markdown, { type Components, type Options, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { ImageLightbox, galleryImageForElement, safeImageSource, type GalleryImage } from "../ImageLightbox";
-import { isFileCandidate, isTraversalImageRef, normalizeMarkdownFileLinks, remarkFileLinks } from "../fileLinks";
+import { ImageLightbox, isRemoteHttpImageUrl, safeImageSource, type GalleryImage } from "../ImageLightbox";
+import { extractRemoteHost, isFileCandidate, isTraversalImageRef, normalizeMarkdownFileLinks, remarkFileLinks } from "../fileLinks";
 import { isHtmlPreviewCandidateCode, isHtmlPreviewPath } from "../htmlPreviewLink";
 import { CodeBlockView, CopyCode, highlightCode, stabilizeStreamingMarkdown } from "./markdown/markdownCode";
 import {
   displayImageLabel,
-  MediaVariantContext,
   MessageContext,
   type RichTextContext,
 } from "./markdown/markdownContext";
@@ -17,27 +16,64 @@ import {
   FileBatch,
   FileLink,
   HtmlHrefLink,
+  InlineDataImage,
   OutsideImageNotice,
   ProjectImage,
-  RemoteImagePlaceholder,
   ResolvedImageSlot,
 } from "./markdown/markdownMedia";
+import { RemoteImage } from "./markdown/RemoteImage";
 import { rehypeExtractInlineImages, splitLargeMarkdownSegments } from "./markdown/markdownRehypeImages";
 
-export { highlightCode, ProjectImage, RemoteImagePlaceholder, stabilizeStreamingMarkdown, type RichTextContext };
+export { highlightCode, ProjectImage, RemoteImage, stabilizeStreamingMarkdown, type RichTextContext };
 
-const rehypePlugins: Options["rehypePlugins"] = [rehypeExtractInlineImages];
+const rehypePluginsDefault: Options["rehypePlugins"] = [[rehypeExtractInlineImages, { allowRemoteImages: false }]];
+const rehypePluginsWithRemote: Options["rehypePlugins"] = [[rehypeExtractInlineImages, { allowRemoteImages: true }]];
 
-const urlTransform: UrlTransform = (url, key, node) => {
-  if (key === "src" && /^https?:/i.test(url)) return "";
-  if (key === "href" && url.startsWith("syn-kb://")) return url;
-  if (key === "href" && node.properties["data-file-path"] && isFileCandidate(url, { allowParensAndComma: true })) return url;
-  if (key === "href" && isHtmlPreviewPath(url)) return url;
-  if (key === "src" && node.properties["data-file-path"] && isFileCandidate(url, { allowParensAndComma: true })) return "";
-  if (safeImageSource(url)) return url;
-  if (key === "href" && /^https?:/i.test(url)) return url;
-  return /^[^:/\\]+(?:\/[^:/\\]+)*$/.test(url) ? url : "";
-};
+function createUrlTransform(allowRemoteImages: boolean): UrlTransform {
+  return (url, key, node) => {
+    if (key === "href" && url.startsWith("syn-kb://")) return url;
+    if (key === "href" && node.properties["data-file-path"] && isFileCandidate(url, { allowParensAndComma: true })) return url;
+    if (key === "href" && isHtmlPreviewPath(url)) return url;
+    if (key === "src" && node.properties["data-file-path"] && isFileCandidate(url, { allowParensAndComma: true })) return "";
+    if (key === "src" && isRemoteHttpImageUrl(url)) return allowRemoteImages ? url : "";
+    if (safeImageSource(url)) return url;
+    if (key === "href" && /^https?:/i.test(url)) return url;
+    return /^[^:/\\]+(?:\/[^:/\\]+)*$/.test(url) ? url : "";
+  };
+}
+
+const urlTransformDefault = createUrlTransform(false);
+const urlTransformWithRemote = createUrlTransform(true);
+
+function ExternalImageLinkChip({ url, alt, linkHref }: { url: string; alt?: string; linkHref?: string }) {
+  const normalizedUrl = url.trim();
+  const targetUrl = linkHref && isRemoteHttpImageUrl(linkHref) ? linkHref.trim() : normalizedUrl;
+  const host = extractRemoteHost(normalizedUrl) ?? "外部域名";
+  const label = displayImageLabel(alt, normalizedUrl);
+  const summary = label && label !== "图片" ? `${label} · ${host}` : host;
+  return (
+    <span
+      data-external-image-link={normalizedUrl}
+      title={targetUrl}
+      className="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-xs text-muted-foreground align-baseline"
+    >
+      <span className="min-w-0 truncate">外链图片：{summary}</span>
+      <button
+        type="button"
+        className="shrink-0 text-primary underline underline-offset-2 hover:text-primary/80"
+        onClick={() => {
+          if (!window.synDesktop?.openExternal) {
+            toast.error("当前环境不支持在浏览器打开链接");
+            return;
+          }
+          void window.synDesktop.openExternal(targetUrl).catch(() => toast.error("无法打开链接"));
+        }}
+      >
+        打开原链接
+      </button>
+    </span>
+  );
+}
 
 function normalizeWikiLinks(text: string): string {
   if (!text.includes("[[")) return text;
@@ -266,8 +302,7 @@ const components: Components = {
   pre: ({ children }) => <CopyCode>{children}</CopyCode>,
   table: ({ children, ...props }) => <div className="markdown-table-wrap"><table {...props}>{children}</table></div>,
   img: function MessageImage({ node, alt, src }) {
-    const { setImage, nodeId, projectId, threadId, messageId, isStreaming } = useContext(MessageContext);
-    const variant = useContext(MediaVariantContext);
+    const { nodeId, projectId, threadId, messageId, isStreaming, allowRemoteImages } = useContext(MessageContext);
     const rawSrc =
       typeof node?.properties?.["data-raw-src"] === "string"
         ? node.properties["data-raw-src"]
@@ -275,46 +310,24 @@ const components: Components = {
           ? src
           : "";
     const filePath = typeof node?.properties?.["data-file-path"] === "string" ? node.properties["data-file-path"] : undefined;
+    const rawLinkHref =
+      typeof node?.properties?.["data-image-link-href"] === "string"
+        ? node.properties["data-image-link-href"]
+        : undefined;
+    const linkHref = rawLinkHref && isRemoteHttpImageUrl(rawLinkHref) ? rawLinkHref : undefined;
 
-    if (/^https?:\/\//i.test(rawSrc)) {
-      return <RemoteImagePlaceholder url={rawSrc} alt={alt} />;
+    if (isRemoteHttpImageUrl(rawSrc)) {
+      return allowRemoteImages === true ? (
+        <RemoteImage url={rawSrc} alt={alt} linkHref={linkHref} />
+      ) : (
+        <ExternalImageLinkChip url={rawSrc} alt={alt} linkHref={linkHref} />
+      );
+    }
+    if (rawSrc && /^https?:/i.test(rawSrc.trim())) {
+      return <span data-unsafe-link="true">{alt || "图片"}</span>;
     }
     if (typeof src === "string" && safeImageSource(src)) {
-      const label = displayImageLabel(alt, rawSrc);
-      const trigger = (imgClass: string, btnClass: string) => (
-        <button
-          type="button"
-          className={btnClass}
-          onClick={(e) => {
-            e.currentTarget.focus({ preventScroll: true });
-            setImage?.(src);
-          }}
-          aria-label={"放大图片 " + (alt || "")}
-        >
-          <img data-lightbox-image="true" src={src} alt={alt || "图片"} className={imgClass} />
-        </button>
-      );
-      if (variant === "gallery") {
-        return (
-          <figure className="group m-0 overflow-hidden rounded-lg border bg-card/60">
-            {trigger(
-              "h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]",
-              "block aspect-[4/3] w-full overflow-hidden bg-muted/20",
-            )}
-            <figcaption className="truncate border-t bg-card/85 px-2.5 py-1 text-[11px] text-muted-foreground" title={label}>
-              {label}
-            </figcaption>
-          </figure>
-        );
-      }
-      return (
-        <figure className="m-0 w-fit max-w-full overflow-hidden rounded-xl border bg-card/60">
-          {trigger("block max-h-72 w-auto max-w-full object-contain", "block max-w-md overflow-hidden bg-muted/20")}
-          <figcaption className="flex items-center justify-between gap-3 border-t bg-card/85 px-3 py-1.5 text-[11px] text-muted-foreground">
-            <span className="truncate" title={label}>{label}</span>
-          </figcaption>
-        </figure>
-      );
+      return <InlineDataImage src={src} alt={alt} rawSrc={rawSrc} externalUrl={linkHref} />;
     }
     if (node?.properties?.["data-image-rejected"] === "outside" || isTraversalImageRef(rawSrc)) {
       return <OutsideImageNotice label={alt || rawSrc || "图片"} candidate={filePath ?? (rawSrc || undefined)} />;
@@ -327,7 +340,7 @@ const components: Components = {
         return <span className="text-xs text-muted-foreground">{alt || rawSrc || "图片"}</span>;
       }
       if (filePath) {
-        return <ResolvedImageSlot candidate={filePath} fallbackAlt={alt || filePath} />;
+        return <ResolvedImageSlot candidate={filePath} fallbackAlt={alt || filePath} externalUrl={linkHref} />;
       }
     }
     return (
@@ -337,17 +350,13 @@ const components: Components = {
         contextNodeId={nodeId}
         contextProjectId={projectId}
         contextThreadId={threadId}
+        externalUrl={linkHref}
       />
     );
   },
-  // Web links open in the system browser; image-wrapping external links and unsafe schemes stay inert.
+  // Web links open in the system browser; image-wrapping links are neutralized to spans and unsafe schemes stay inert.
   a: ({ node, children, href }) =>
-    typeof node?.properties?.["data-remote-image-link"] === "string" ? (
-      <RemoteImagePlaceholder
-        url={node.properties["data-remote-image-link"]}
-        alt={typeof node.properties["data-remote-image-alt"] === "string" ? node.properties["data-remote-image-alt"] : undefined}
-      />
-    ) : node?.properties?.["data-image-rejected"] === "outside" ? (
+    node?.properties?.["data-image-rejected"] === "outside" ? (
       <OutsideImageNotice
         label={children}
         candidate={typeof node?.properties?.["data-file-path"] === "string" ? node.properties["data-file-path"] : undefined}
@@ -390,14 +399,26 @@ function pickPlainPlugins(text: string): Options["remarkPlugins"] | undefined {
 }
 
 const MarkdownBody = memo(function MarkdownBody({
-  text, nodeId, projectId, threadId, messageId, isStreaming = false, kbDocPath, kbPaths, onOpenKbDoc, onOpenWikiLink,
+  text, nodeId, projectId, threadId, messageId, isStreaming = false, kbDocPath, kbPaths, onOpenKbDoc, onOpenWikiLink, allowRemoteImages = false,
 }: { text: string; onOpenWikiLink?: (target: string) => void } & RichTextContext) {
-  const [image, setImage] = useState<string>();
+  const [gallery, setGallery] = useState<{ items: GalleryImage[]; initialIndex: number }>();
   const markdownRootRef = useRef<HTMLDivElement>(null);
   const streamingMermaidSource = useMemo(() => unclosedMermaidSource(text, isStreaming), [text, isStreaming]);
   const context = useMemo(
-    () => ({ nodeId, projectId, threadId, messageId, isStreaming, kbDocPath, kbPaths, onOpenKbDoc, setImage, streamingMermaidSource }),
-    [nodeId, projectId, threadId, messageId, isStreaming, kbDocPath, kbPaths, onOpenKbDoc, streamingMermaidSource],
+    () => ({
+      nodeId,
+      projectId,
+      threadId,
+      messageId,
+      isStreaming,
+      kbDocPath,
+      kbPaths,
+      onOpenKbDoc,
+      allowRemoteImages,
+      openGallery: setGallery,
+      streamingMermaidSource,
+    }),
+    [nodeId, projectId, threadId, messageId, isStreaming, kbDocPath, kbPaths, onOpenKbDoc, allowRemoteImages, streamingMermaidSource],
   );
   const enableWikiLinks = Boolean(onOpenWikiLink || onOpenKbDoc);
   const markdownText = useMemo(
@@ -407,20 +428,8 @@ const MarkdownBody = memo(function MarkdownBody({
     },
     [text, isStreaming, enableWikiLinks],
   );
-  const galleryImages = useMemo<GalleryImage[]>(() => {
-    if (!image) return [];
-    const domImgs = Array.from(
-      markdownRootRef.current?.querySelectorAll<HTMLImageElement>('img[data-lightbox-image="true"]') ?? [],
-    )
-      .filter((el) => safeImageSource(el.src))
-      .map(galleryImageForElement);
-    if (domImgs.length) return domImgs;
-    const matched = [...markdownText.matchAll(/!\[[^\]]*\]\(([^\s)]+)\)/g)]
-      .map((m) => m[1])
-      .filter(safeImageSource)
-      .map((src) => ({ src }));
-    return matched.length ? matched : [{ src: image }];
-  }, [image, markdownText]);
+  const activeUrlTransform = allowRemoteImages === true ? urlTransformWithRemote : urlTransformDefault;
+  const activeRehypePlugins = allowRemoteImages === true ? rehypePluginsWithRemote : rehypePluginsDefault;
   // Keep file link structure even when projectId or nodeId is transiently missing (e.g. hydrating or offline).
   const scanFiles = Boolean(!isStreaming && messageId);
   const hasFileContext = Boolean(messageId || (nodeId && (projectId || kbDocPath)));
@@ -441,11 +450,11 @@ const MarkdownBody = memo(function MarkdownBody({
     <WikiLinkContext.Provider value={onOpenWikiLink}>
     <MessageContext.Provider value={context}>
       <div ref={markdownRootRef} className="markdown min-w-0 max-w-full">
-        {image && (
+        {gallery && (
           <ImageLightbox
-            images={galleryImages}
-            initialIndex={Math.max(0, galleryImages.findIndex((g) => g.src === image))}
-            close={() => setImage(undefined)}
+            images={gallery.items}
+            initialIndex={gallery.initialIndex}
+            close={() => setGallery(undefined)}
           />
         )}
         {largeSegments ? (
@@ -456,14 +465,14 @@ const MarkdownBody = memo(function MarkdownBody({
               ) : seg.kind === "code" ? (
                 <CodeBlockView key={idx} raw={seg.raw} language={seg.language} />
               ) : (
-                <Markdown key={idx} urlTransform={urlTransform} remarkPlugins={pickPlainPlugins(seg.text)} rehypePlugins={rehypePlugins} components={components}>
+                <Markdown key={idx} urlTransform={activeUrlTransform} remarkPlugins={pickPlainPlugins(seg.text)} rehypePlugins={activeRehypePlugins} components={components}>
                   {seg.text}
                 </Markdown>
               ),
             )}
           </section>
         ) : (
-          <Markdown urlTransform={urlTransform} remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components}>
+          <Markdown urlTransform={activeUrlTransform} remarkPlugins={remarkPlugins} rehypePlugins={activeRehypePlugins} components={components}>
             {markdownText}
           </Markdown>
         )}

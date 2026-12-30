@@ -221,6 +221,7 @@ export const ResolvedFileMatch = z.object({
   kbRelPath: z.string().min(1).optional(),
   scope: FileAccessScope.optional(),
   targetNodeId: z.string().min(1).optional(),
+  targetMachineId: z.string().min(1).optional(),
   nodePath: z.string().min(1).optional(),
 });
 export type ResolvedFileMatch = z.infer<typeof ResolvedFileMatch>;

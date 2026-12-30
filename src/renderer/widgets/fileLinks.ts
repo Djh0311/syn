@@ -6,7 +6,36 @@ import {
 } from "../../shared/fileLinkProtocol";
 export { invalidateMessageFiles, peekMessageFiles, resolveMessageFiles } from "../store/messageFiles";
 
-export const IMAGE_CANDIDATE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg"]);
+export const IMAGE_CANDIDATE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "ico"]);
+
+function isValidHttpUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function isUnsafeImageScheme(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  if (/^(?:javascript|vbscript):/i.test(trimmed)) return true;
+  if (/^data:/i.test(trimmed) && !/^data:image\/(?:png|jpe?g|webp|gif|bmp|avif|x-icon);base64,/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function isSafeDirectImageSrc(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  return (
+    isValidHttpUrl(trimmed) ||
+    /^blob:|^data:image\/(?:png|jpe?g|webp|gif|bmp|avif|x-icon);base64,/i.test(trimmed)
+  );
+}
 
 export function isImageCandidatePath(value: string): boolean {
   const ref = parseFileReference(value);
@@ -565,7 +594,14 @@ function inspectImageWrapperLink(
   linkNode: MarkdownNode,
   linkUrl: string,
   defs: Map<string, string>,
-): { isImageWrapper: boolean; remoteUrl?: string; alt?: string; innerImageNode?: MarkdownNode; innerImageUrl?: string } {
+): {
+  isImageWrapper: boolean;
+  alt?: string;
+  innerImageNode?: MarkdownNode;
+  innerImageUrl?: string;
+  externalLinkHref?: string;
+  innerUnsafe?: boolean;
+} {
   const transparentTypes = new Set(["emphasis", "strong", "delete"]);
   const soleImage = (node: MarkdownNode): MarkdownNode | undefined => {
     const meaningful = (node.children ?? []).filter(
@@ -577,26 +613,20 @@ function inspectImageWrapperLink(
     if (transparentTypes.has(only.type)) return soleImage(only);
     return undefined;
   };
-  const meaningful = (linkNode.children ?? []).filter(
-    (c) => !(c.type === "text" && typeof c.value === "string" && !c.value.trim()),
-  );
-  if (meaningful.length !== 1) return { isImageWrapper: false };
-  const only = meaningful[0];
   const imageNode = soleImage(linkNode);
   const imgUrl = imageNode ? resolveImageNodeUrl(imageNode, defs) : undefined;
   if (!imageNode || imgUrl === undefined) return { isImageWrapper: false };
   const alt = collectNodeText(imageNode).trim() || undefined;
-  if (/^https?:\/\//i.test(imgUrl)) {
-    return { isImageWrapper: true, remoteUrl: imgUrl, alt, innerImageNode: imageNode, innerImageUrl: imgUrl };
-  }
-  if (/^https?:\/\//i.test(linkUrl) && (isImageCandidatePath(linkUrl) || !imgUrl || /^(?:data|javascript|vbscript):/i.test(imgUrl))) {
-    return { isImageWrapper: true, remoteUrl: linkUrl, alt, innerImageNode: imageNode, innerImageUrl: imgUrl };
-  }
-  if (/^https?:\/\//i.test(linkUrl)) {
-    // Even if inner image URL is relative/unknown, wrapping an image in an external link to an image/remote target must not bypass inert image policy if inner is remote; if inner is a valid local image, render the local image without opening external browser on click!
-    return { isImageWrapper: true, innerImageNode: imageNode, innerImageUrl: imgUrl, alt };
-  }
-  return { isImageWrapper: true, innerImageNode: imageNode, innerImageUrl: imgUrl, alt };
+  const innerUnsafe = isUnsafeImageScheme(imgUrl);
+  const externalLinkHref = isValidHttpUrl(linkUrl) ? linkUrl.trim() : undefined;
+  return {
+    isImageWrapper: true,
+    alt,
+    innerImageNode: imageNode,
+    innerImageUrl: imgUrl,
+    externalLinkHref,
+    innerUnsafe,
+  };
 }
 
 // Work from the same Markdown syntax tree that supplies the rendered elements.
@@ -638,18 +668,23 @@ export function findFileLinks(root: MarkdownNode, source: string, splitBareFiles
     return false;
   }
 
-  function processImageLikeNode(node: MarkdownNode, rawUrl: string, dirContext?: string) {
+  function processImageLikeNode(node: MarkdownNode, rawUrl: string, dirContext?: string, linkHref?: string) {
     const altText = collectNodeText(node);
+    const trimmedRaw = rawUrl.trim();
+    const safeLinkHref = linkHref && !isUnsafeImageScheme(rawUrl) && isValidHttpUrl(linkHref) ? linkHref.trim() : undefined;
     node.data = {
       ...node.data,
       ...(node.type === "imageReference" ? { hName: "img" } : {}),
       hProperties: {
         ...node.data?.hProperties,
-        ...(node.type === "imageReference" ? { alt: altText, src: "" } : {}),
+        ...(node.type === "imageReference"
+          ? { alt: altText, src: isSafeDirectImageSrc(rawUrl) ? trimmedRaw : "" }
+          : {}),
         "data-raw-src": rawUrl,
+        ...(safeLinkHref ? { "data-image-link-href": safeLinkHref } : {}),
       },
     };
-    if (/^(?:https?:|blob:|data:)/i.test(rawUrl)) return;
+    if (/^(?:https?:|blob:|data:|javascript:|vbscript:)/i.test(trimmedRaw)) return;
     let value: string;
     try {
       value = /^file:/i.test(rawUrl) ? rawUrl : decodeURIComponent(rawUrl);
@@ -669,30 +704,19 @@ export function findFileLinks(root: MarkdownNode, source: string, splitBareFiles
     const wrapper = inspectImageWrapperLink(node, rawUrl, defs);
     if (wrapper.isImageWrapper) {
       if (wrapper.innerImageNode && wrapper.innerImageUrl !== undefined) {
-        processImageLikeNode(wrapper.innerImageNode, wrapper.innerImageUrl, dirContext);
+        processImageLikeNode(
+          wrapper.innerImageNode,
+          wrapper.innerImageUrl,
+          dirContext,
+          wrapper.innerUnsafe ? undefined : wrapper.externalLinkHref,
+        );
       }
-      if (wrapper.remoteUrl) {
-        node.data = {
-          ...node.data,
-          hName: "a",
-          hProperties: {
-            ...node.data?.hProperties,
-            href: "",
-            "data-remote-image-link": wrapper.remoteUrl,
-            ...(wrapper.alt ? { "data-remote-image-alt": wrapper.alt } : {}),
-          },
-        };
-        return;
-      }
-      if (/^https?:\/\//i.test(rawUrl)) {
-        // Local image wrapped in an external link: keep the inner local image slot interactive (lightbox), neutralize outer external open!
-        node.data = {
-          ...node.data,
-          hName: "span",
-          hProperties: { ...node.data?.hProperties, "data-neutralized-image-link": "true" },
-        };
-        return;
-      }
+      node.data = {
+        ...node.data,
+        hName: "span",
+        hProperties: { ...node.data?.hProperties, "data-neutralized-image-link": "true" },
+      };
+      return;
     }
 
     if (node.type === "linkReference") {
@@ -954,21 +978,34 @@ export function remarkFileLinks({ scan }: { scan: boolean }) {
         src.includes("javascript:") ||
         src.includes("vbscript:");
       if (needsStreamingWalk) {
-        // Even while streaming, neutralize remote images, reference images, and image-wrapping external links!
+        // Even while streaming, mark images, reference images, and neutralize image-wrapping links for direct display.
         const defs = collectDefinitions(root);
+        const markStreamingImageNode = (imgNode: MarkdownNode, rawImgUrl: string, linkHref?: string) => {
+          const trimmedImg = rawImgUrl.trim();
+          const safeLinkHref =
+            linkHref && !isUnsafeImageScheme(rawImgUrl) && isValidHttpUrl(linkHref) ? linkHref.trim() : undefined;
+          imgNode.data = {
+            ...imgNode.data,
+            ...(imgNode.type === "imageReference" ? { hName: "img" } : {}),
+            hProperties: {
+              ...imgNode.data?.hProperties,
+              ...(imgNode.type === "imageReference"
+                ? { alt: collectNodeText(imgNode), src: isSafeDirectImageSrc(rawImgUrl) ? trimmedImg : "" }
+                : {}),
+              "data-raw-src": rawImgUrl,
+              ...(safeLinkHref ? { "data-image-link-href": safeLinkHref } : {}),
+            },
+          };
+        };
         const markStreamingNodes = (n: MarkdownNode) => {
           if (n.type === "image") {
-            n.data = { ...n.data, hProperties: { ...n.data?.hProperties, "data-raw-src": n.url ?? "" } };
+            markStreamingImageNode(n, n.url ?? "");
             return;
           }
           if (n.type === "imageReference") {
             const defUrl = typeof n.identifier === "string" ? defs.get(n.identifier.trim().toLowerCase()) : undefined;
             if (defUrl !== undefined) {
-              n.data = {
-                ...n.data,
-                hName: "img",
-                hProperties: { ...n.data?.hProperties, alt: collectNodeText(n), src: "", "data-raw-src": defUrl },
-              };
+              markStreamingImageNode(n, defUrl);
             }
             return;
           }
@@ -980,16 +1017,18 @@ export function remarkFileLinks({ scan }: { scan: boolean }) {
                   ? (defs.get(n.identifier.trim().toLowerCase()) ?? "")
                   : "";
             const wrapper = inspectImageWrapperLink(n, rawUrl, defs);
-            if (wrapper.isImageWrapper && wrapper.remoteUrl) {
+            if (wrapper.isImageWrapper) {
+              if (wrapper.innerImageNode && wrapper.innerImageUrl !== undefined) {
+                markStreamingImageNode(
+                  wrapper.innerImageNode,
+                  wrapper.innerImageUrl,
+                  wrapper.innerUnsafe ? undefined : wrapper.externalLinkHref,
+                );
+              }
               n.data = {
                 ...n.data,
-                hName: "a",
-                hProperties: {
-                  ...n.data?.hProperties,
-                  href: "",
-                  "data-remote-image-link": wrapper.remoteUrl,
-                  ...(wrapper.alt ? { "data-remote-image-alt": wrapper.alt } : {}),
-                },
+                hName: "span",
+                hProperties: { ...n.data?.hProperties, "data-neutralized-image-link": "true" },
               };
               return;
             }

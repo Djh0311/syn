@@ -1,9 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  FILE_ERROR_CODES,
+  isWslUncPath,
   parseFileReference,
   type ResolveFilesRequest,
   type ResolveFilesResponse,
+  type ResolvedCandidateResult,
 } from "../shared/fileLinkProtocol";
 import type { MessageSourceOrigin, TranscriptItem } from "../shared/protocol";
 import { EventBus } from "./eventBus";
@@ -13,12 +16,61 @@ import { filesRoot } from "./projectFilesRoot";
 import { effectiveThreadCwd } from "./gitWorktree";
 import { messageAbsolutePath, isWslPathNegativelyCached, resolveLocalNodeFileCandidates, resolveNodeFileCandidates } from "./nodeFileLocator";
 
+function isAbsoluteOrRootedCandidate(candidate: string): boolean {
+  const file = parseFileReference(candidate)?.file;
+  if (!file) return false;
+  return path.isAbsolute(file) || path.win32.isAbsolute(file) || file.startsWith("~/") || isWslUncPath(file);
+}
+
 export function resolveThreadFiles(ctx: KernelContext, projectId: string, req: ResolveFilesRequest): Promise<ResolveFilesResponse> {
   const id = req.threadId ?? null;
-  const root = filesRoot(ctx, projectId, id, undefined, { allowNegativelyCachedRaw: true });
   const owner = { projectId, threadId: id ?? undefined };
+  let root: string;
+  try {
+    root = filesRoot(ctx, projectId, id, undefined, { allowNegativelyCachedRaw: true });
+  } catch (err) {
+    const status = (err as { status?: number })?.status;
+    const errCode = (err as { code?: string })?.code;
+    if ((status === 404 || status === 409) && req.candidates.some(isAbsoluteOrRootedCandidate)) {
+      const absIndices: number[] = [];
+      const absCandidates: string[] = [];
+      const results: ResolvedCandidateResult[] = new Array(req.candidates.length);
+      const isWorktreeErr = errCode === FILE_ERROR_CODES.WORKTREE_UNAVAILABLE || status === 409;
+      for (let i = 0; i < req.candidates.length; i += 1) {
+        const candidate = req.candidates[i]!;
+        if (isAbsoluteOrRootedCandidate(candidate)) {
+          absIndices.push(i);
+          absCandidates.push(candidate);
+        } else {
+          const ref = parseFileReference(candidate);
+          results[i] = {
+            candidate,
+            status: "missing",
+            matches: [],
+            line: ref?.line,
+            column: ref?.column,
+            errorKind: "missing_original",
+            errorCode: isWorktreeErr ? FILE_ERROR_CODES.WORKTREE_UNAVAILABLE : FILE_ERROR_CODES.NOT_FOUND,
+            errorDetail: isWorktreeErr ? "原工作副本目录已不存在，请恢复工作副本后重试" : "项目目录已不存在",
+          };
+        }
+      }
+      return resolveNodeFileCandidates(
+        ctx,
+        "",
+        { ...req, candidates: absCandidates, allowCrossNode: req.allowCrossNode !== false },
+        owner,
+      ).then((absResponse) => {
+        for (let j = 0; j < absIndices.length; j += 1) {
+          results[absIndices[j]!] = absResponse.results[j]!;
+        }
+        return { results };
+      });
+    }
+    throw err;
+  }
   function withOriginals(response: ResolveFilesResponse) {
-    if (!id) return response;
+    if (!id || !root) return response;
     let originals: string | undefined;
     for (const [i, item] of response.results.entries()) {
       const rel = parseFileReference(item.candidate)?.file;

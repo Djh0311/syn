@@ -257,6 +257,7 @@ export function ThinkingRichText({
         nodeId={nodeId}
         projectId={projectId}
         threadId={threadId}
+        allowRemoteImages
       />
     );
   }
@@ -274,6 +275,7 @@ export function ThinkingRichText({
           nodeId={nodeId}
           projectId={projectId}
           threadId={threadId}
+          allowRemoteImages
         />
       )}
     </div>
