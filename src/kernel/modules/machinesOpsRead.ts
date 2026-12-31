@@ -78,6 +78,8 @@ export interface OpsReadContext {
   devStateProtections?: () => {
     activeWorktreePaths: string[];
     synWorktreeThreads: Record<string, O.DevStateSynThreadInfo>;
+    unreadable?: boolean;
+    worktreeProtectionsUnreadable?: boolean;
   };
   getQuotas?: () => Promise<P.GatewayQuotasPayload>;
   listGatewayConnections?: () => Promise<unknown[]>;
@@ -584,17 +586,49 @@ export async function readOps(ctx: OpsReadContext, url: URL) {
 function collectWorktreeProtections(ctx: KernelContext): {
   activeWorktreePaths: string[];
   synWorktreeThreads: Record<string, O.DevStateSynThreadInfo>;
+  unreadable?: boolean;
+  worktreeProtectionsUnreadable?: boolean;
 } {
   const activeWorktreePaths: string[] = [];
   const synWorktreeThreads: Record<string, O.DevStateSynThreadInfo> = {};
+  const hasCustomMetaStub = Boolean((ctx as { conversationMeta?: unknown }).conversationMeta);
   const metaSource =
     (ctx as { conversationMeta?: { read?: () => ReturnType<KernelContext["engine"]["meta"]["read"]> } })
       .conversationMeta ?? ctx.engine?.meta;
+  const prefsFile = ctx.dir ? path.join(ctx.dir, "modules", "conversations", "preferences.json") : "";
+  const worktreesDir = ctx.dir ? path.join(ctx.dir, "modules", "conversations", "worktrees") : "";
+  if (
+    !hasCustomMetaStub &&
+    prefsFile &&
+    !fs.existsSync(prefsFile) &&
+    (ctx.db.threads().length > 0 || fs.existsSync(worktreesDir))
+  ) {
+    return {
+      activeWorktreePaths: [],
+      synWorktreeThreads: {},
+      unreadable: true,
+      worktreeProtectionsUnreadable: true,
+    };
+  }
   let metaThreads: Record<string, { worktree?: P.WorktreeMeta }> = {};
   try {
-    metaThreads = metaSource?.read?.()?.threads ?? {};
+    const meta = metaSource?.read?.();
+    if (!meta || meta.unreadable !== false) {
+      return {
+        activeWorktreePaths: [],
+        synWorktreeThreads: {},
+        unreadable: true,
+        worktreeProtectionsUnreadable: true,
+      };
+    }
+    metaThreads = meta.threads ?? {};
   } catch {
-    metaThreads = {};
+    return {
+      activeWorktreePaths: [],
+      synWorktreeThreads: {},
+      unreadable: true,
+      worktreeProtectionsUnreadable: true,
+    };
   }
   for (const t of ctx.db.threads()) {
     const wt = metaThreads[t.threadId]?.worktree;
@@ -603,7 +637,13 @@ function collectWorktreeProtections(ctx: KernelContext): {
     const running = busy || t.status === "running" || t.status === "waiting_approval";
     const state = wt.status === "merged" || wt.status === "discarded" ? wt.status : t.status;
     synWorktreeThreads[wt.path] = { threadId: t.threadId, busy, state };
-    if (!t.archived && (running || wt.status === "active" || wt.status === "handed_off")) {
+    // Protect active, handed_off, and uncleaned merged worktrees (including archived ones) from dev-state cleanup.
+    if (
+      running ||
+      wt.status === "active" ||
+      wt.status === "handed_off" ||
+      (wt.status === "merged" && wt.cleanupStatus !== "cleaned")
+    ) {
       activeWorktreePaths.push(wt.path);
     }
   }

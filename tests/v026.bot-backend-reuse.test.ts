@@ -105,11 +105,12 @@ describe("v0.2.6 P2 bot backend reuse", () => {
       recipeContent: "严格配方",
       allowedCommands: ["rm -rf /"],
     });
+    // 2026-12-31 老板拍板：新助手默认 50% 自动压缩 1 次，第二次到 75% 直接换窗
     expect(created).toMatchObject({
-      compactTriggerRatio: 0.35,
-      postCompactRolloverRatio: 0.7,
-      fallbackRolloverRatio: 0.7,
-      maxNativeCompacts: 2,
+      compactTriggerRatio: 0.5,
+      postCompactRolloverRatio: 0.75,
+      fallbackRolloverRatio: 0.75,
+      maxNativeCompacts: 1,
     });
 
     // Startup preserves persisted values even if they matched earlier defaults.

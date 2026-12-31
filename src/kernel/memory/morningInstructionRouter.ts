@@ -5,23 +5,22 @@ import type {
 import * as P from "../../shared/protocol";
 import { AlertStateStore } from "../alerts/alertStateStore";
 import { httpError } from "../db";
-import { listReworkEvolution, recordReworkOccurrence } from "../evolution/reworkEvolution";
+import { listReworkEvolution, morningEvolutionAction, recordReworkOccurrence } from "../evolution/reworkEvolution";
 import type { DomainRequest, KernelContext } from "../modules/context";
 import {
   MORNING_DECISIONS_LEDGER_REL, buildDeliveryHints, findCompanionDecisionContext,
   localDay, readMorningDecisionsLedgerDoc, updateReceiptFollowUp,
 } from "./decisionCoordinator";
 import { handleMorningDecisionFollowUp } from "./decisionFollowUp";
+import { MORNING_ACKNOWLEDGE_RE, MORNING_REWORK_RE } from "./decisionHelpers";
 import type { MarkdownStore } from "./markdownStore";
 import type { MorningService } from "./morningReport";
 
 type DecideReqInput = z.infer<typeof P.MorningDecideRequest>;
 
 const DEFER_RE = /(?:先放放|过几天再说|暂缓|先不管|跳过|回头再看|延后|先搁置|最近先不管|两周内别提醒|别提醒我|先放一边|缓一缓|改天再看|以后再说)/;
-const REWORK_RE =
-  /(?:重做|退回|打回|不行|不要这样|改成|重写|还要改|太差|不对|改一下|返工|重新|不同意|不批准|不允许|不放行|不要放行|禁止放行|严禁放行|不得放行|不能放行|别放行|先不放行|暂不放行|不要批准|禁止批准|严禁批准|不得批准|不能批准|别批准|先不批准|暂不批准|不要同意|禁止同意|不得同意|不能同意|别同意|先不同意|暂不同意|不要允许|禁止允许|别允许|不要授权|禁止授权|不授权|别授权|驳回|否决|拒绝|不通过|未通过|没通过|通不过|不过关|(?:^|(?<![，,；;。.！!\n]))不过(?=$|[。.！!；;，,]|关))/;
-const ACKNOWLEDGE_RE =
-  /(?:知道了|不用提醒|以后别提|忽略|已处理|我已处理|已经处理|已手动处理|已看|仅记档|记一下就行|不用动|停掉提醒|停止提醒|不再提醒|已在.*点同意|已点同意|我已.*同意|记账收口|记档收口|已办完|已经办完|已退款|纯知悉)/;
+const REWORK_RE = MORNING_REWORK_RE;
+const ACKNOWLEDGE_RE = MORNING_ACKNOWLEDGE_RE;
 const AUTHORIZE_APPROVE_RE = /(?:同意|批准|允许|放行)/;
 const QUESTION_SENTENCE_RE = /[?？]|(?:吗|呢|么|是否|是不是|要不要|能不能|可不可以|行不行)(?:$|[，,。！!？?\s])/;
 const AUTHORIZE_NEGATION_RE =
@@ -34,11 +33,6 @@ const ARTIFACT_WAIT_OR_HESITATE_RE =
   /(?:晚点|先核对|先看|抽看|再验收|待定|回头|暂不|先不|下午给反馈|等我|稍后|改天|再说|先检查|待看|待验)/;
 const ARTIFACT_CLAUSE_NEGATION_RE =
   /(?:尚未|还未|还没|还没有|并未|还没法|不能|不可|无法|暂未|暂不|不要|不用|不得|不准|禁止|严禁|别|勿|莫|没|未|不)/;
-const HIGH_RISK_TERM_RE =
-  /(?:发版|上线|发布|删库|删除|删掉|删数据|删文件|删记录|清库|销毁|付款|发钱|打款|付钱|给钱|退款|转账|扣费|充值|覆盖生产|不可逆|正式发包|改全局规则|改共享规则|共享规则|修改规则|对外发|群发)/g;
-const NEGATION_WORD_RE = /(?:先不要|暂不要|先不用|暂不用|先不得|先不能|不要|不用|不得|不能|不准|不可|禁止|阻止|严禁|先不|暂不|别|勿|莫|不)/g;
-const NEGATION_DIRECT_ADVERB_RE =
-  /^(?:再|先|立刻|马上|立即|直接|擅自|自动|单独|继续|随便|随意|盲目|提前|统一|全部|一并|顺便|顺手|贸然|私自|发版|发布|上线|删除|删掉|删库|删数据|删文件|删记录|清库|销毁|付款|发钱|打款|付钱|给钱|退款|转账|扣费|充值|覆盖生产|对外发|群发|、|和|或|\s)*$/;
 const CIRCLED_NUMS: Record<string, number> = { "①": 1, "②": 2, "③": 3, "④": 4, "⑤": 5, "⑥": 6, "⑦": 7, "⑧": 8, "⑨": 9, "⑩": 10 };
 const CN_NUM_MAP: Record<string, number> = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
 const BATCH_SPLIT_LOOKAHEAD_RE =
@@ -140,38 +134,74 @@ export function parseMorningInstructionIntent(
   return "proceed";
 }
 
-/** Detect irreversible / high-risk actions that require server-verified owner gavel confirmation (428 gate). */
+/** Single source of truth for whether a morning text/resolution actually triggers an evo `approve` action. */
+export function doesMorningTextApproveEvo(
+  text: string,
+  decisionId?: string,
+  resolution?: string,
+  isRework = false,
+): boolean {
+  if (decisionId !== undefined && (!decisionId.startsWith("evo:") || decisionId.startsWith("evo:retire:"))) {
+    return false;
+  }
+  try {
+    return morningEvolutionAction(text, resolution, isRework, false) === "approve";
+  } catch {
+    return false;
+  }
+}
+
+/** Detect structured high-risk morning actions (high-risk evo proposals or explicit high-risk options) requiring owner gavel confirmation (428 gate). */
 export function isHighRiskInstruction(
   text: string,
   decision?: Pick<MorningCompanionDecision, "category" | "options" | "decisionId">,
-  opts?: { action?: MorningInstructionAction; isHighRiskEvo?: boolean },
+  opts?: {
+    action?: MorningInstructionAction;
+    isHighRiskEvo?: boolean;
+    decisionId?: string;
+    resolution?: string;
+    matchedOption?: Pick<MorningCompanionDecision["options"][number], "requiresHighRiskConfirm" | "resolution">;
+    explicitRequiresHighRiskConfirm?: boolean;
+  },
 ): { highRisk: boolean; reason?: string } {
   const action = opts?.action ?? parseMorningInstructionIntent(text, "instruct", decision);
-  if (action === "defer" || action === "revoke" || action === "acknowledge") return { highRisk: false };
-  if (opts?.isHighRiskEvo) return { highRisk: true, reason: "该自进化提案属于高风险规则或权限变更，须本人二次确认后方可执行" };
-  if (
-    action !== "rework" &&
-    decision?.options?.some((o) => o.requiresHighRiskConfirm && o.resolution !== "rejected" && o.resolution !== "deferred")
-  ) {
-    return { highRisk: true, reason: "该条目涉及费用、权限或高风险操作，需明确确认风险后再提交" };
+  if (action === "defer" || action === "revoke") return { highRisk: false };
+  if (opts?.isHighRiskEvo) {
+    return doesMorningTextApproveEvo(text, decision?.decisionId ?? opts.decisionId, opts.resolution, action === "rework")
+      ? { highRisk: true, reason: "该自进化提案属于高风险规则或权限变更，须本人二次确认后方可执行" }
+      : { highRisk: false };
   }
-  const cleaned = text.trim();
-  for (const match of cleaned.matchAll(HIGH_RISK_TERM_RE)) {
-    const idx = match.index ?? 0;
-    const before = cleaned.slice(0, idx);
-    const clauseStart = Math.max(
-      before.lastIndexOf("，"), before.lastIndexOf(","), before.lastIndexOf("。"),
-      before.lastIndexOf("；"), before.lastIndexOf(";"), before.lastIndexOf("\n"),
-      before.lastIndexOf("！"), before.lastIndexOf("!"),
-    ) + 1;
-    const clausePrefix = before.slice(clauseStart).trim();
-    const negMatches = [...clausePrefix.matchAll(NEGATION_WORD_RE)];
-    if (negMatches.length > 0) {
-      const lastNeg = negMatches[negMatches.length - 1]!;
-      const afterNeg = clausePrefix.slice((lastNeg.index ?? 0) + lastNeg[0].length).trim();
-      if (NEGATION_DIRECT_ADVERB_RE.test(afterNeg)) continue;
-    }
-    return { highRisk: true, reason: `批示包含高危或不可逆操作词「${match[0]}」，需本人明确确认风险后再执行` };
+  if (action === "acknowledge") return { highRisk: false };
+  if (opts?.matchedOption && (opts.matchedOption.resolution === "deferred" || opts.matchedOption.resolution === "rejected")) {
+    return { highRisk: false };
+  }
+  const hasHighRiskOpt = opts?.matchedOption
+    ? Boolean(opts.explicitRequiresHighRiskConfirm || opts.matchedOption.requiresHighRiskConfirm)
+    : Boolean(
+        opts?.explicitRequiresHighRiskConfirm ||
+          decision?.options?.some((o) => o.requiresHighRiskConfirm && o.resolution !== "rejected" && o.resolution !== "deferred"),
+      );
+  if (!hasHighRiskOpt) return { highRisk: false };
+  const explicitConfirmedOpt = Boolean(
+    opts?.matchedOption &&
+      opts.matchedOption.resolution === "confirmed" &&
+      (opts.matchedOption.requiresHighRiskConfirm || opts.explicitRequiresHighRiskConfirm) &&
+      action !== "rework" &&
+      opts.resolution !== "deferred" &&
+      opts.resolution !== "rejected",
+  );
+  if (decision?.category === "authorize_once") {
+    return action === "authorize_once" || explicitConfirmedOpt
+      ? { highRisk: true, reason: "该条目涉及费用、权限或高风险操作，需明确确认风险后再提交" }
+      : { highRisk: false };
+  }
+  if (decision?.category === "accept_artifact") {
+    return isExplicitArtifactAcceptance(text) || explicitConfirmedOpt
+      ? { highRisk: true, reason: "该条目涉及费用、权限或高风险操作，需明确确认风险后再提交" }
+      : { highRisk: false };
+  }
+  if (action !== "rework") {
+    return { highRisk: true, reason: "该条目涉及费用、权限或高风险操作，需明确确认风险后再提交" };
   }
   return { highRisk: false };
 }
@@ -419,8 +449,12 @@ export async function handleMorningInstruct(
   const existingReceipt = readMorningDecisionsLedgerDoc(memory).receipts[req.decisionId];
 
   const routedAction = parseMorningInstructionIntent(ownerVerbatim, req.mode, matchedDecision);
-  const isHighRiskEvo = isHighRiskEvoDecision(ctx.dir, req.decisionId) && routedAction !== "rework";
-  const risk = isHighRiskInstruction(ownerVerbatim, matchedDecision, { action: routedAction, isHighRiskEvo });
+  const isHighRiskEvo = isHighRiskEvoDecision(ctx.dir, req.decisionId);
+  const risk = isHighRiskInstruction(ownerVerbatim, matchedDecision, {
+    action: routedAction,
+    isHighRiskEvo,
+    decisionId: req.decisionId,
+  });
   if (risk.highRisk && opts.gavelApproved !== true) {
     throw Object.assign(httpError(428, risk.reason ?? "该批示涉及高危或不可逆操作，需本人落槌确认"), {
       code: "HIGH_RISK_CONFIRM_REQUIRED", highRiskRequired: true, highRiskReason: risk.reason,

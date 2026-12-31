@@ -1,4 +1,3 @@
-import { guardThreadWorktree } from "../gitWorktree";
 import { defineDomain } from "./domain";
 import type { KernelContext, DomainRequest } from "./context";
 import { redactSecrets } from "../../shared/redaction";
@@ -20,6 +19,8 @@ import * as P from "../../shared/protocol";
 import type { UnifiedConfigCallerRole } from "../../shared/contracts/unifiedConfig";
 import { httpError } from "../db";
 import { assertOwnerPersonalAction } from "../agent/userOriginPolicy";
+import { prepareThreadArchiveScope } from "../domains/sessionsDomain";
+import { assertGavelConfirmAllowedForFrozen } from "./routerGavel";
 import {
   BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE,
   isBotOwnedThread,
@@ -128,7 +129,9 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     }
     const { autoExecute = true, sync } = z.object({ autoExecute: z.boolean().optional(), sync: z.boolean().optional() }).parse(data ?? {});
     if (!autoExecute) {
-      const ticket = gavel.confirmTicket(id, auth.tokenId);
+      const ticket = gavel.confirmTicket(id, auth.tokenId, (frozen) =>
+        assertGavelConfirmAllowedForFrozen(frozen, auth.caller),
+      );
       bus.emit({ type: "gavel-resolved", ticket });
       return ticket;
     }
@@ -145,7 +148,13 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       let rawResult: unknown;
       try {
         if (!ctx.executeFrozenGavel) throw Object.assign(Error("冻结命令执行器尚未就绪"), { code: "GAVEL_EXECUTOR_UNAVAILABLE" });
-        rawResult = await ctx.executeFrozenGavel(claim.frozen, { ticketId: id, actor: auth.tokenId });
+        rawResult = await ctx.executeFrozenGavel(claim.frozen, {
+          ticketId: id,
+          actor: auth.tokenId,
+          confirmCaller: auth.caller,
+          confirmHeaders: req.headers,
+          expectedCategory: claim.ticket.category,
+        });
         const record = rawResult && typeof rawResult === "object" ? rawResult as Record<string, unknown> : {};
         const result = record.result && typeof record.result === "object" ? record.result as Record<string, unknown> : {};
         const actionReceipt = record.receipt && typeof record.receipt === "object" ? record.receipt as Record<string, unknown> :
@@ -415,8 +424,8 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
           if ((isBotOwnedThread(live) && live.originKind !== "room") || isRolloverRetiredThread(live)) {
             throw httpError(409, BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE);
           }
-          if (ctx.engine.busy(key)) throw httpError(409,"对话运行中，不能撤销");
-          await guardThreadWorktree(ctx.engine.meta,key,{cwd:db.project(live.projectId).cwd});
+          if (ctx.engine.busy(key)) throw httpError(409, "对话运行中，不能撤销");
+          await prepareThreadArchiveScope({ db, engine: ctx.engine, dir }, key, { cancelBusy: true, throwOnBusy: true });
           return updateThread(key, { archived: true });
         }
         if (!["projects", "tools", "bots", "schedules"].includes(String(s.section)))
@@ -443,12 +452,8 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     for (const [ws, t] of sockets) if (t === result.tokenId) ws.close(1008, "revoked");
     return { ok: true, revoked: result.revoked, rotated: !!result.rotated };
   }
-  if (section === "commands" && !action) {
-    if (!id && method === "GET") return registry.listCommands();
-    if (id === "invoke" && method === "POST") {
-      const req = P.InvokeCommandRequest.parse(data);
-      return { ok: true, result: await registry.invokeCommand(req.commandId, req.input) };
-    }
+  if (section === "commands" && !id && !action && method === "GET") {
+    return registry.listCommands();
   }
   throw httpError(404, "Not found");
 }

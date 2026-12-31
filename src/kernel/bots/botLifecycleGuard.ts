@@ -43,7 +43,7 @@ export interface RetireBotRolloverThreadDeps {
   };
   prepareArchiveScope?: (
     threadId: string,
-    opts: { throwOnBusy: boolean; throwOnWorktreeError: boolean },
+    opts: { throwOnBusy: boolean; cancelBusy?: boolean },
   ) => Promise<string[] | null>;
   hydrateThread?: (thread: ThreadRecord) => ThreadRecord;
 }
@@ -228,7 +228,6 @@ export async function retireBotRolloverThread(
     try {
       await deps.prepareArchiveScope(threadId, {
         throwOnBusy: false,
-        throwOnWorktreeError: false,
       });
     } catch (error) {
       console.warn(`[botLifecycleGuard] prepareArchiveScope skipped during retire(${threadId}):`, error);

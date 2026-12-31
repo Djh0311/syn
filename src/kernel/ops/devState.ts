@@ -269,6 +269,9 @@ export async function executeDevStateClean(
       if (isSameOrInside(realWt, realCwd)) {
         throw httpError(409, "禁止删除当前运行目录或其祖先 worktree");
       }
+      if (opts.worktreeProtectionsUnreadable === true || opts.unreadable === true) {
+        throw httpError(409, "对话工作副本元数据不可读，为保护已归档或活跃工作副本已拒绝清理");
+      }
 
       const { activeSet, threadMap } = buildWorktreeProtectors(
         opts.activeWorktreePaths,

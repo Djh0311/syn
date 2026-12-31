@@ -328,7 +328,34 @@ export async function worktreeFingerprint(cwd: string, wt: WorktreeMeta) {
   return hash.digest("hex");
 }
 
-/** All archive/delete paths must use this same sidecar guard. */
+/**
+ * Verify a thread's worktree state does not block permanent deletion:
+ * - uncleaned `merged` worktrees must be explicitly cleaned first
+ * - `handed_off` worktrees cannot be removed while a downstream thread holds an active or uncleaned merged worktree
+ */
+export function assertThreadWorktreeDeletable(meta: ConversationMeta, threadId: string): void {
+  const owners = meta.requireReadable().threads;
+  const wt = owners[threadId]?.worktree;
+  if (!wt) return;
+  if (wt.status === "merged" && wt.cleanupStatus !== "cleaned") {
+    throw httpError(409, "该对话的工作副本尚未清理，请先清理工作副本");
+  }
+  if (wt.status === "handed_off") {
+    const visited = new Set<string>([threadId]);
+    let nextId = wt.handedOffTo;
+    while (nextId && !visited.has(nextId)) {
+      visited.add(nextId);
+      const nextWt = owners[nextId]?.worktree;
+      if (!nextWt) break;
+      if (nextWt.status === "active" || (nextWt.status === "merged" && nextWt.cleanupStatus !== "cleaned")) {
+        throw httpError(409, "该对话的工作副本已交接给下游对话，请先处理下游工作副本");
+      }
+      nextId = nextWt.status === "handed_off" ? nextWt.handedOffTo : undefined;
+    }
+  }
+}
+
+/** All permanent delete paths must use this same sidecar guard (archiving freezes worktrees in place). */
 export async function guardThreadWorktree(
   meta: ConversationMeta,
   threadId: string,
@@ -336,12 +363,12 @@ export async function guardThreadWorktree(
 ) {
   const wt = meta.requireReadable().threads[threadId]?.worktree;
   if (wt?.status !== "active") return;
-  if (!cleanup) throw httpError(409, "请先合并或丢弃工作副本，再删除或归档对话");
+  if (!cleanup) throw httpError(409, "请先合并或丢弃工作副本，再删除对话");
   if (fs.existsSync(wt.path)) {
     const assessment = await assessWorktreeCleanupSafety(wt.path, wt);
     if (!assessment.safe) throw httpError(409, assessment.reason + "，请先合并或丢弃工作副本");
   } else if ((await worktreeStatus(cleanup.cwd, wt)).hasUnmergedChanges) {
-    throw httpError(409, "请先合并或丢弃工作副本，再删除或归档对话");
+    throw httpError(409, "请先合并或丢弃工作副本，再删除对话");
   }
   if (cleanup.dryRun) return;
   if (fs.existsSync(wt.path)) await removeOwned(cleanup.cwd, wt, false);

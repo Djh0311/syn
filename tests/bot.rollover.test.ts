@@ -62,11 +62,12 @@ it("retains the session after effective compaction and drains held messages", as
   expect(deps.archiveThread).not.toHaveBeenCalled();
 });
 
+// 2026-12-31 老板拍板：默认 50% 自动压缩 1 次、第二次到 75% 直接换窗（maxNativeCompacts=1, highWaterRolloverRatio=0.75）
 it.each(["heavy", "unchanged", "throw", "exhausted"])("gates rollover on measured post-compact usage (%s)", async kind => {
   const { manager, deps, db, dir, persistent, send, append } = fixture();
   const { thread } = await send("开始");
   const id = thread.threadId;
-  db.updateBot(persistent, { nativeCompactCount: kind === "exhausted" ? 2 : 1 });
+  db.updateBot(persistent, { nativeCompactCount: kind === "exhausted" ? 1 : 0 });
   for (let i = 1; i <= 6; i++) {
     append(id, "user", `问题【${i}】`); append(id, "assistant", `回复【${i}】`);
   }
@@ -96,7 +97,7 @@ it.each(["heavy", "unchanged", "throw", "exhausted"])("gates rollover on measure
 
 it("estimates missing usage and writes a transcript fallback", async () => {
   const { deps, manager, db, persistent, send, append } = fixture();
-  deps.runNativeCompact.mockResolvedValueOnce({ ok: true, afterUsed: 70, usageSize: 100 });
+  deps.runNativeCompact.mockResolvedValueOnce({ ok: true, afterUsed: 75, usageSize: 100 });
   const { thread } = await send("开始");
   append(thread.threadId, "user", "首" + "中".repeat(510000) + "尾");
   deps.summarizeHandoff.mockRejectedValueOnce(Error("不可用"));
@@ -112,7 +113,7 @@ it("estimates missing usage and writes a transcript fallback", async () => {
 
 it("dispatches queued requests to the replacement in order and deduplicates retries", async () => {
   const { manager, deps, db, persistent, send } = fixture();
-  deps.runNativeCompact.mockResolvedValueOnce({ ok: true, afterUsed: 70, usageSize: 100 });
+  deps.runNativeCompact.mockResolvedValueOnce({ ok: true, afterUsed: 75, usageSize: 100 });
   const { thread } = await send("开始");
   const entered = gate(), finish = gate();
   deps.summarizeHandoff.mockImplementationOnce(async () => { entered.release(); await finish.wait; return null; });
@@ -153,10 +154,31 @@ it("creates separate recipe-only oneshots and archives each successful turn", as
   expect(db.bots()).toHaveLength(2);
 });
 
-// v0.3.20 D1 + Opus 5.6 Max R1 B1：旧测压满两次一律留窗，改为 <70% 留窗、>=70% 直接换窗。
-it("uses the high water mark after exhausting both native compacts", async () => {
+// 2026-12-31 老板拍板：默认 50% 自动压缩 1 次，压缩后第二次涨到 75% 直接换新窗（不再二次压缩）；显式配置 2 次压缩仍兼容。
+it("compacts once at 50% by default and rolls directly at 75% on the second rise", async () => {
   const { db, deps, manager, persistent, send } = fixture();
-  manager.update(persistent, { compactTriggerRatio: 0.85, postCompactRolloverRatio: 0.8, fallbackRolloverRatio: 0.85 });
+  const { thread } = await send("开始");
+  const settleAt = (usageUsed: number) =>
+    manager.onThreadSettled(db.update(thread.threadId, { usageUsed, usageSize: 100 }), "ok");
+  await settleAt(49);
+  expect(deps.runNativeCompact).toHaveBeenCalledTimes(0);
+  expect(db.bot(persistent)).toMatchObject({ activeThreadId: thread.threadId, nativeCompactCount: 0 });
+  await settleAt(50);
+  expect(deps.runNativeCompact).toHaveBeenCalledTimes(1);
+  expect(db.bot(persistent)).toMatchObject({ activeThreadId: thread.threadId, nativeCompactCount: 1 });
+  await settleAt(74);
+  expect(deps.runNativeCompact).toHaveBeenCalledTimes(1);
+  expect(db.bot(persistent).activeThreadId).toBe(thread.threadId);
+  expect(db.thread(thread.threadId).archived).toBe(false);
+  await settleAt(75);
+  expect(deps.runNativeCompact).toHaveBeenCalledTimes(1);
+  expect(db.thread(thread.threadId).archived).toBe(true);
+  expect(db.bot(persistent).previousThreadId).toBe(thread.threadId);
+});
+
+it("uses the high water mark after exhausting both native compacts when explicitly configured to 2", async () => {
+  const { db, deps, manager, persistent, send } = fixture();
+  manager.update(persistent, { maxNativeCompacts: 2, compactTriggerRatio: 0.85, postCompactRolloverRatio: 0.8, fallbackRolloverRatio: 0.85 });
   const { thread } = await send("开始");
   const settleAt = (usageUsed: number) =>
     manager.onThreadSettled(db.update(thread.threadId, { usageUsed, usageSize: 100 }), "ok");
@@ -165,19 +187,21 @@ it("uses the high water mark after exhausting both native compacts", async () =>
   expect(db.bot(persistent)).toMatchObject({ activeThreadId: thread.threadId, nativeCompactCount: 1 });
   await settleAt(88);
   expect(db.bot(persistent)).toMatchObject({ activeThreadId: thread.threadId, nativeCompactCount: 2 });
-  await settleAt(65);
+  await settleAt(74);
   expect(db.bot(persistent).activeThreadId).toBe(thread.threadId);
   expect(db.thread(thread.threadId).archived).toBe(false);
-  await settleAt(70);
+  await settleAt(75);
   expect(deps.runNativeCompact).toHaveBeenCalledTimes(2);
   expect(db.thread(thread.threadId).archived).toBe(true);
   expect(db.bot(persistent).previousThreadId).toBe(thread.threadId);
 });
 
-it("rolls directly at 70% when native compaction is unsupported", async () => {
+it("rolls directly at 75% when native compaction is unsupported", async () => {
   const { db, deps, manager, persistent, send } = fixture(false);
   const { thread } = await send("开始");
-  await manager.onThreadSettled(db.update(thread.threadId, { usageUsed: 70, usageSize: 100 }), "ok");
+  await manager.onThreadSettled(db.update(thread.threadId, { usageUsed: 74, usageSize: 100 }), "ok");
+  expect(db.thread(thread.threadId).archived).toBe(false);
+  await manager.onThreadSettled(db.update(thread.threadId, { usageUsed: 75, usageSize: 100 }), "ok");
   expect(deps.runNativeCompact).not.toHaveBeenCalled();
   expect(db.thread(thread.threadId).archived).toBe(true);
   expect(db.thread(db.bot(persistent).activeThreadId!).previousThreadId).toBe(thread.threadId);
@@ -185,7 +209,7 @@ it("rolls directly at 70% when native compaction is unsupported", async () => {
 
 it("bounds rollover context, retains the current thread model and skips an undelivered predecessor", async () => {
   const { manager, db, deps, persistent, send, append } = fixture();
-  deps.runNativeCompact.mockResolvedValueOnce({ ok: true, afterUsed: 70, usageSize: 100 });
+  deps.runNativeCompact.mockResolvedValueOnce({ ok: true, afterUsed: 75, usageSize: 100 });
   manager.update(persistent, { allowedCommands: ["read_thread"] });
   const {thread} = await send("start");
   deps.isThreadBusy.mockReturnValue(true);
@@ -277,7 +301,7 @@ it("第 18 项 助手压缩被新消息打断，维护结束后恢复正确状�
 
 it("第 18 项 交接摘要期间发现用户追加的内容，保留原会话，空闲后仍能发送", async () => {
   const { manager, deps, db, send, persistent, append } = fixture();
-  deps.runNativeCompact.mockResolvedValueOnce({ ok: true, afterUsed: 70, usageSize: 100 });
+  deps.runNativeCompact.mockResolvedValueOnce({ ok: true, afterUsed: 75, usageSize: 100 });
   const { thread } = await send("准备交接");
   const id = thread.threadId;
   deps.summarizeHandoff.mockImplementationOnce(async () => {

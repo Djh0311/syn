@@ -324,12 +324,14 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         if (!matchedOption || (matchedOption.resolution !== "deferred" && matchedOption.resolution !== "rejected")) {
           const combinedText = [parsed.decision, parsed.userVerbatim].filter(Boolean).join("；");
           const intentAction = parseMorningInstructionIntent(combinedText, "instruct", matchedDecision);
-          const decisionForRisk = matchedOption && matchedDecision ? { ...matchedDecision, options: [matchedOption] } : matchedDecision;
-          const risk = isHighRiskInstruction(combinedText, decisionForRisk, { action: intentAction });
-          const highRiskOpt =
-            intentAction !== "defer" && intentAction !== "revoke" && intentAction !== "acknowledge" && intentAction !== "rework" &&
-            Boolean(parsed.requiresHighRiskConfirm || matchedOption?.requiresHighRiskConfirm);
-          if (risk.highRisk || highRiskOpt) {
+          const risk = isHighRiskInstruction(combinedText, matchedDecision, {
+            action: intentAction,
+            decisionId: parsed.decisionId,
+            resolution: parsed.resolution,
+            matchedOption,
+            explicitRequiresHighRiskConfirm: Boolean(parsed.requiresHighRiskConfirm),
+          });
+          if (risk.highRisk) {
             if (!callerCanAuthorize) throw httpError(403, "仅本人可执行高危晨报拍板操作");
             throw Object.assign(httpError(428, risk.reason ?? "该操作涉及费用、权限或高风险操作，须本人落槌确认后方可执行"), {
               code: "HIGH_RISK_CONFIRM_REQUIRED", highRiskRequired: true, highRiskReason: risk.reason,

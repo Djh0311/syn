@@ -16,6 +16,7 @@ import {
   cleanDecisionClause, compareArtifactVersions, deferredNoteToRuntimeReceipt, deliverDecisionToWaitingThread,
   detectArtifactMutation, findDecisionBulletIndex, guardDecisionFiles, isDeferralOnlyAnswer,
   isExplicitRejectionText, isExplicitReproposal, isReceiptBoundToDifferentInstance, localDay, matchesDecisionBullet,
+  MORNING_ACKNOWLEDGE_RE, MORNING_REWORK_RE,
   oneLineDecisionText, parseMorningDecisionsLedgerRaw, parseMorningDeferredLedgerRaw,
   removeBulletFromLines, resolveArtifactKindDecision, resolveArtifactWorkspaceRoots, resolveAuthoritativeTargetIdentity, resolveOverviewClauseScope,
   serializeMorningDecisionsLedger, serializeMorningDeferredLedger, splitAwaiting,
@@ -766,6 +767,8 @@ export function resolveDecisionMeta(
   } else if (!explicitDefer && isAuthorizeOnce) {
     effectiveResolution = input.resolution === "rejected" ? "rejected" : classifyAuthorizeOnceFreeText(input.decision);
     if (effectiveResolution === "deferred") isDeferred = true;
+  } else if (!explicitDefer && !isDeferred && (input.resolution === "rejected" || matchedOption?.resolution === "rejected" || input.intent === "rework" || isExplicitRejectionText(input.userVerbatim ?? input.decision) || (!matchedOption && MORNING_REWORK_RE.test((input.userVerbatim ?? input.decision).trim())))) {
+    effectiveResolution = "rejected";
   }
 
   // P1-10: Cross-entry revoke/amend targets the active backing receipt when direct decisionId is absent/mirrored.
@@ -877,8 +880,9 @@ export function resolveDecisionMeta(
   );
   const changesApproval = isAuthorizeOnce && (effectiveResolution === "confirmed" || effectiveResolution === "rejected");
   if (!idempotentHit && !isDeferred && changesApproval && opts?.callerCanAuthorize !== undefined && opts.callerCanAuthorize !== true) throw httpError(403, "请由本人在桌面端审批");
+  const isDirectionAckRecordOnly = !isAuthorizeOnce && !matchedOption && input.intent === "record" && MORNING_ACKNOWLEDGE_RE.test((input.userVerbatim ?? input.decision).trim());
   const highRiskApproved = opts?.gavelApproved !== undefined ? opts.gavelApproved === true : input.highRiskConfirmed === true;
-  if (!idempotentHit && !isDeferred && !opts?.fromThreadSync && effectiveKind !== "revoke" && effectiveKind !== "reject_artifact" && effectiveResolution !== "rejected" && requiresHighRiskConfirm && (!isAuthorizeOnce || effectiveResolution === "confirmed") && !highRiskApproved) {
+  if (!idempotentHit && !isDeferred && !isDirectionAckRecordOnly && !opts?.fromThreadSync && effectiveKind !== "revoke" && effectiveKind !== "reject_artifact" && effectiveResolution !== "rejected" && requiresHighRiskConfirm && (!isAuthorizeOnce || effectiveResolution === "confirmed") && !highRiskApproved) {
     throw Object.assign(httpError(opts?.gavelApproved !== undefined ? 428 : 409, "该单次授权涉及费用或高风险操作，需本人落槌确认后再提交"), {
       code: "HIGH_RISK_CONFIRM_REQUIRED",
       ...(opts?.gavelApproved !== undefined ? { highRiskRequired: true } : {}),

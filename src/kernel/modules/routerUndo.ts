@@ -194,6 +194,9 @@ export async function handleCustomAuditUndo(
         if (isBotOwnedThread(child) && child.originKind !== "room") {
           throw httpError(409, BOT_THREAD_DELETE_FORBIDDEN_MESSAGE);
         }
+        if (child.archived) {
+          throw httpError(409, "子对话已归档，请先取消归档恢复后再撤销交接");
+        }
         if (ctx.engine.busy(childId) || child.acpSessionId || ctx.engine.items(childId).length || child.queuedCount) {
           throw httpError(409, "子对话已有消息或运行记录，不能撤销");
         }

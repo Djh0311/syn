@@ -28,7 +28,7 @@ import type {
 } from "../rooms/roomSubchannelTypes";
 import type { TranscriptStore } from "../transcriptStore";
 import { buildRoomSubchannelBootstrap, HANDOFF_PROMPT, collectRecentTurns } from "./botContextBuilder";
-import { automationAllowed, DEFAULT_COMPACT_TRIGGER_RATIO, measureThreadUsage, stillHighAfterCompact } from "./botMaintenance";
+import { automationAllowed, measureThreadUsage, readBotMaintenanceConfig, stillHighAfterCompact } from "./botMaintenance";
 import type { BotMemoryStore } from "./botMemoryStore";
 
 export interface BotSubchannelDeps {
@@ -667,7 +667,7 @@ export class BotSubchannelService implements RoomSubchannelExecutor {
       return null;
     }
     const { used, size } = measureThreadUsage(this.deps.store, this.deps.getEntry, thread, bot);
-    if (size <= 0 || used / size < (bot?.compactTriggerRatio ?? DEFAULT_COMPACT_TRIGGER_RATIO)) return null;
+    if (size <= 0 || used / size < (bot?.compactTriggerRatio ?? readBotMaintenanceConfig(this.deps.dir).compactTriggerRatio)) return null;
 
     const entry = this.deps.getEntry(thread.entryId);
     const canAutomate = Boolean(entry && automationAllowed(entry, this.deps.dir));

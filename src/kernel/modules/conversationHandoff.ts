@@ -17,6 +17,7 @@ import { isBotOwnedThread, retireBotRolloverThread } from "../bots/botLifecycleG
 import { entryModelId, splitModelEffort } from "../claudeAdapter";
 import { assertNewThreadModelAllowed } from "../agent/sensitiveReferenceGuard";
 import { httpError, now } from "../db";
+import { assertProjectRunnable } from "../projectLifecycle";
 import { resolveTrustedInboundSource } from "../agent/userOriginPolicy";
 import type { DomainRequest, KernelContext } from "./context";
 import { buildHandoffContext } from "./handoffContextBuilder";
@@ -418,6 +419,10 @@ async function executeForkOrHandoff(params: {
   if (engine.busy(id)) throw httpError(409, "Thread busy");
   const wt = engine.meta.requireReadable().threads[id]?.worktree;
   if (wt?.status === "handed_off") throw httpError(409, "工作副本已交给子对话，请在子对话中继续");
+  if (wt?.status === "active" && thread.archived)
+    throw httpError(409, "对话已归档，请先取消归档恢复后再交接工作副本");
+  if (wt?.status === "active")
+    assertProjectRunnable(db, thread.projectId, undefined, "交接工作副本");
   if (wt?.status === "active" && worktreeOperations.has(db.project(thread.projectId).cwd))
     throw httpError(409, "工作副本操作正在执行");
   if (wt?.status === "active" && action === "fork")

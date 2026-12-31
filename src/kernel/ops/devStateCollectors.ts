@@ -90,6 +90,8 @@ export interface DevStateConfig {
   aiCacheDirs?: DevStateAiCacheDirSpec[];
   activeWorktreePaths?: string[];
   synWorktreeThreads?: Record<string, DevStateSynThreadInfo>;
+  unreadable?: boolean;
+  worktreeProtectionsUnreadable?: boolean;
   idleWorktreeMs?: number;
   now?: () => Date;
   currentCwd?: string;
@@ -104,6 +106,8 @@ export interface DevStateCleanOptions {
   runner?: Runner;
   activeWorktreePaths?: string[];
   synWorktreeThreads?: Record<string, DevStateSynThreadInfo>;
+  unreadable?: boolean;
+  worktreeProtectionsUnreadable?: boolean;
   currentCwd?: string;
   now?: () => Date;
 }
@@ -528,6 +532,8 @@ export async function collectReposAndWorktrees(
         protectedReason = "当前运行目录";
       } else if (stanza.locked) {
         protectedReason = "已锁定 (locked)";
+      } else if (opts.worktreeProtectionsUnreadable === true || opts.unreadable === true) {
+        protectedReason = "对话工作副本元数据不可读";
       } else if (activeSet.has(resolvedWt) || activeSet.has(realWt)) {
         protectedReason = "活跃工作树";
       } else if (

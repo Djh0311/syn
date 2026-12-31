@@ -38,7 +38,8 @@ import {
 } from "./botContextBuilder";
 import { enqueuePendingCallback, writePendingCallbacks } from "./pendingCallbacksStore";
 
-export const DEFAULT_COMPACT_TRIGGER_RATIO = 0.35;
+export const DEFAULT_COMPACT_TRIGGER_RATIO = resolveBotMaintenanceHotConfig().compactTriggerRatio;
+export const DEFAULT_MAX_NATIVE_COMPACTS = resolveBotMaintenanceHotConfig().maxNativeCompacts;
 export const DEFAULT_ROLLOVER_RATIO = resolveBotMaintenanceHotConfig().highWaterRolloverRatio;
 
 export function readBotMaintenanceConfig(dir = defaultDataDir()) {
@@ -894,14 +895,15 @@ export function createBotRecordInStore(opts: {
   const effectiveEffort = effort !== undefined ? effort : parsedModel?.effort;
   fs.mkdirSync(path.join(root, "recipes"), { recursive: true });
   const bindings = readBindings();
+  const maintenance = readBotMaintenanceConfig(path.dirname(root));
   let bot!: BotRecord;
   db.transaction(() => {
     bot = db.createBot({
       allowedCommands: [],
-      maxNativeCompacts: 2,
-      compactTriggerRatio: DEFAULT_COMPACT_TRIGGER_RATIO,
-      postCompactRolloverRatio: DEFAULT_ROLLOVER_RATIO,
-      fallbackRolloverRatio: DEFAULT_ROLLOVER_RATIO,
+      maxNativeCompacts: maintenance.maxNativeCompacts,
+      compactTriggerRatio: maintenance.compactTriggerRatio,
+      postCompactRolloverRatio: maintenance.highWaterRolloverRatio,
+      fallbackRolloverRatio: maintenance.highWaterRolloverRatio,
       ...req,
       ...(req.modelId !== undefined ? { modelId: normalizedModelId } : {}),
       nativeCompactCount: 0,

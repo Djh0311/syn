@@ -294,15 +294,17 @@ test("F12 independent sidecar fields and unreadable files never fall back to mai
   fs.writeFileSync(file,JSON.stringify(raw));
 });
 
+// [旧预期：撤销新建对话时直接调用 guardThreadWorktree 删除干净 worktree（status=discarded）并对脏 worktree 抛 409 → 新预期：撤销新建对话统一归档原地冻结保留 active worktree（无论干净还是脏都不删目录也不抛 409），永久删除护盘 guardThreadWorktree 仍 409 拦截未合并改动，且 fork 后代引用撤销仍返回 409 → 依据：2026-12-31 13:43 老板拍板（v0.3.27 归档原地冻结保留 worktree，永久删除仍 409 拦截）+ Codex R1 B12 裁决]
 test("F14/F23 undo respects active worktrees and descendant references",async()=>{
   const {f,c,create}=await repo(),clean=await create(),cleanAudit=c.lastReceipt!.auditId;
   await c.undoAudit(cleanAudit);
-  expect((await c.getThreadDetail(clean.threadId)).thread).toMatchObject({archived:true,worktree:{status:"discarded"}});
-  expect(fs.existsSync(clean.worktree!.path)).toBe(false);
+  expect((await c.getThreadDetail(clean.threadId)).thread).toMatchObject({archived:true,worktree:{status:"active"}});
+  expect(fs.existsSync(clean.worktree!.path)).toBe(true);
   const dirty=await create(),dirtyAudit=c.lastReceipt!.auditId;
   fs.writeFileSync(path.join(dirty.worktree!.path,"note.md"),"keep this");
-  await expect(c.undoAudit(dirtyAudit)).rejects.toMatchObject({status:409});
-  expect((await c.getThreadDetail(dirty.threadId)).thread.archived).toBe(false);
+  await c.undoAudit(dirtyAudit);
+  expect((await c.getThreadDetail(dirty.threadId)).thread).toMatchObject({archived:true,worktree:{status:"active"}});
+  expect(fs.readFileSync(path.join(dirty.worktree!.path,"note.md"),"utf8")).toBe("keep this");
   await expect(guardThreadWorktree(new ConversationMeta(f.dataDir),dirty.threadId)).rejects.toThrow("请先合并或丢弃");
   const root=await f.thread(),child=await c.forkThread(root.threadId),audit=c.lastReceipt!.auditId;
   await c.forkThread(child.threadId);
@@ -374,16 +376,17 @@ test("F17 short MCP values and builtin paths never corrupt routing or correlatio
   expect(frames.find(m=>m.method==="session/request_permission")).toMatchObject({id:approvalId,params:{sessionId:sid,toolCall:{rawInput:{value:secret}}}});
 });
 
-test("F14 scheduled completion skips auto-archive for an active worktree",async()=>{
+// [旧预期：定时任务完成后若对话有活跃脏 worktree 则跳过自动归档（archived=false 并 warn）→ 新预期：自动归档与单条归档统一原地冻结保留活跃 worktree（archived=true 且 worktree.status=active、dirty.txt 完好无损），仅永久删除仍 409 拦截 → 依据：2026-12-31 13:43 老板拍板（v0.3.27 归档单条对话与自动归档原地冻结保留 worktree，永久删除仍 409 拦截）]
+test("F14 scheduled completion auto-archives while preserving an active worktree in place",async()=>{
   const {f,c,p}=await repo();
   const schedule=await c.createSchedule({projectId:p.projectId,name:"fixture",cron:"0 0 * * *",entryId:"mock",prompt:"hi",enabled:false,autoArchiveOnSuccess:true});
   const t=await c.createThread({projectId:p.projectId,entryId:"mock",originKind:"schedule",originId:schedule.scheduleId,useWorktree:true});
   fs.writeFileSync(path.join(t.worktree!.path,"dirty.txt"),"uncommitted\n");
-  const warn=vi.spyOn(console,"warn");onTestFinished(()=>warn.mockRestore());
   await f.message(t.threadId,"hi");await f.done(t.threadId);
-  await expect.poll(()=>warn.mock.calls.some(args=>String(args[0]).includes("跳过自动归档"))).toBe(true);
-  expect((await c.getThreadDetail(t.threadId)).thread.archived).toBe(false);
-  expect(fs.existsSync(t.worktree!.path)).toBe(true);
+  await expect.poll(async()=>(await c.getThreadDetail(t.threadId)).thread.archived).toBe(true);
+  expect((await c.getThreadDetail(t.threadId)).thread.worktree?.status).toBe("active");
+  expect(fs.readFileSync(path.join(t.worktree!.path,"dirty.txt"),"utf8")).toBe("uncommitted\n");
+  await expect(c.deleteThread(t.threadId)).rejects.toMatchObject({status:409});
 });
 
 test("F25 Claude terminal resume carries the thread worktree cwd",async()=>{
@@ -739,14 +742,18 @@ test("仅忽略附件不造成额外 Git 提交，正常的同名同内容允许
   expect(fs.readFileSync(target).equals(image)).toBe(true);
 });
 
-test("只有聊天附件尚未保存时归档不能丢图，合并后照常归档和恢复",async()=>{
+// [旧预期：未迁移聊天附件时归档抛 409 拦截 → 新预期：归档原地冻结保留工作副本与聊天附件绝不丢图，永久删除 deleteThread 仍 409 拦截未迁移附件，恢复并合并后原图完好保留 → 依据：2026-12-31 13:43 老板拍板（v0.3.27 归档单条对话与自动归档原地冻结保留 worktree，永久删除仍 409 拦截）]
+test("只有聊天附件尚未保存时归档原地冻结不丢图、永久删除拦住防丢图，恢复合并后照常归档和恢复",async()=>{
   const {c,t,cwd,source,p,image,relPath}=await ignoredUpload();
   fs.unlinkSync(path.join(source,"交接.md"));
   const head=git(cwd,"rev-parse","HEAD");
   const kid=await c.handoffThread(t.threadId,{agentId:"mock"});
-  await expect.soft(c.updateThread(kid.threadId,{archived:true})).rejects.toMatchObject({status:409,message:expect.stringContaining("附件")});
-  expect.soft((await c.getThreadDetail(kid.threadId)).thread.archived).toBe(false);
+  expect((await c.updateThread(kid.threadId,{archived:true})).archived).toBe(true);
+  expect((await c.getThreadDetail(kid.threadId)).thread.worktree?.status).toBe("active");
   expect(fs.readFileSync(path.join(source,relPath)).equals(image)).toBe(true);
+  await expect(c.deleteThread(kid.threadId)).rejects.toMatchObject({status:409,message:expect.stringContaining("附件")});
+  expect(fs.readFileSync(path.join(source,relPath)).equals(image)).toBe(true);
+  expect((await c.updateThread(kid.threadId,{archived:false})).archived).toBe(false);
   expect(await c.mergeThreadWorktree(kid.threadId)).toMatchObject({ok:true,cleanupStatus:"cleaned"});
   expect(git(cwd,"rev-parse","HEAD")).toBe(head);
   expect((await c.updateThread(kid.threadId,{archived:true})).archived).toBe(true);
@@ -755,12 +762,16 @@ test("只有聊天附件尚未保存时归档不能丢图，合并后照常归�
     expect(Buffer.from((await c.getFileRaw(p.projectId,relPath,undefined,id)).data).equals(image)).toBe(true);
 });
 
-test("忽略的普通缓存不会拦住干净工作副本的归档",async()=>{
+// [旧预期：干净工作副本（仅含忽略缓存）归档时顺带删除工作树目录 → 新预期：归档原地冻结保留工作树（fs.existsSync(source)===true 且 status==="active"），永久删除 deleteThread 时仍自动清理干净工作树 → 依据：2026-12-31 13:43 老板拍板（v0.3.27 归档单条对话与自动归档原地冻结保留 worktree，永久删除仍 409 拦截）]
+test("忽略的普通缓存不会拦住干净工作副本的归档（原地保留）与永久删除（自动清理）",async()=>{
   const {c,t,source,relPath}=await ignoredUpload();
   fs.unlinkSync(path.join(source,"交接.md"));
   fs.unlinkSync(path.join(source,relPath));
   fs.writeFileSync(path.join(source,".syn","attachments","cache.tmp"),"cache");
   expect((await c.updateThread(t.threadId,{archived:true})).archived).toBe(true);
+  expect(fs.existsSync(source)).toBe(true);
+  expect((await c.getThreadDetail(t.threadId)).thread.worktree?.status).toBe("active");
+  expect(await c.deleteThread(t.threadId)).toMatchObject({ok:true});
   expect(fs.existsSync(source)).toBe(false);
 });
 
@@ -821,14 +832,18 @@ test.each([false, true])("未配置忽略规则时，合并工作副本默认排
   expect(git(cwd, "ls-files")).not.toContain(".syn/attachments/");
 });
 
-test("未配置忽略规则且只有聊天图片时：不产生多余提交、归档前先拦住、合并后保留原图且非受管文件照常提交", async () => {
+// [旧预期：未配置忽略规则且仅含聊天图片时归档抛 409 拦截 → 新预期：归档原地冻结保留工作副本与聊天图片不丢图，永久删除 deleteThread 仍 409 拦住未迁移聊天附件，恢复并合并后原图留本机且非受管文件照常提交 → 依据：2026-12-31 13:43 老板拍板（v0.3.27 归档单条对话与自动归档原地冻结保留 worktree，永久删除仍 409 拦截）]
+test("未配置忽略规则且只有聊天图片时：不产生多余提交、归档原地保留不丢图、永久删除先拦住、合并后保留原图且非受管文件照常提交", async () => {
   const { c, cwd, p, t, dest, source, image, relPath, target } = await unignoredUpload();
   fs.unlinkSync(path.join(source, "交接.md"));
   const head = git(cwd, "rev-parse", "HEAD");
-  await expect(c.updateThread(t.threadId, { archived: true })).rejects.toMatchObject({
+  expect((await c.updateThread(t.threadId, { archived: true })).archived).toBe(true);
+  expect(fs.readFileSync(path.join(source, relPath)).equals(image)).toBe(true);
+  await expect(c.deleteThread(t.threadId)).rejects.toMatchObject({
     status: 409,
     message: expect.stringContaining("附件"),
   });
+  expect((await c.updateThread(t.threadId, { archived: false })).archived).toBe(false);
   expect(await c.mergeThreadWorktree(t.threadId, true)).toMatchObject({ ok: true, cleanupStatus: "cleaned" });
   expect(git(cwd, "rev-parse", "HEAD")).toBe(head);
   expect(fs.readFileSync(target).equals(image)).toBe(true);

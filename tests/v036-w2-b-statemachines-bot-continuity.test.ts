@@ -320,9 +320,10 @@ describe("Syn v0.3.6 W2-B: Bot continuity (70% high water, no idle rollover)", (
     return { dir, db, store, deps, manager, getMemory: () => memContent };
   }
 
-  it("keeps compact at 35%, defaults high water to 70%, and preserves custom ratios", async () => {
+  // 2026-12-31 老板拍板：默认 50% 自动压缩 1 次，第二次到 75% 直接换新窗
+  it("defaults compact to 50% (1x) and high water to 75%, preserving custom ratios", async () => {
     const { db, store, manager, deps } = createBotFixture({ nativeCompact: true });
-    expect(DEFAULT_ROLLOVER_RATIO).toBe(0.7);
+    expect(DEFAULT_ROLLOVER_RATIO).toBe(0.75);
 
     // Seed legacy 0.5/0.55 and custom 0.72/0.78 bots before initDefaults
     const legacy = db.createBot({
@@ -366,23 +367,27 @@ describe("Syn v0.3.6 W2-B: Bot continuity (70% high water, no idle rollover)", (
 
     const bot = manager.create({ name: "连续助手", mode: "persistent", entryId: "agy", recipeContent: "持续值守" });
     expect(bot).toMatchObject({
-      compactTriggerRatio: 0.35,
-      postCompactRolloverRatio: 0.70,
-      fallbackRolloverRatio: 0.70,
+      compactTriggerRatio: 0.5,
+      maxNativeCompacts: 1,
+      postCompactRolloverRatio: 0.75,
+      fallbackRolloverRatio: 0.75,
     });
 
     const { thread: t1 } = await manager.sendMessage(bot.botId, { requestId: randomUUID(), text: "第一轮" });
     store.append({ itemId: randomUUID(), threadId: t1.threadId, type: "user", text: "请总结进展", createdAt: now() });
     store.append({ itemId: randomUUID(), threadId: t1.threadId, type: "assistant", status: "completed", text: "已梳理 4 个状态机", createdAt: now() });
 
-    // Below 70% (69%) -> does NOT rollover
-    await manager.onThreadSettled(db.update(t1.threadId, { usageUsed: 69_000, usageSize: 100_000 }), "ok");
+    // Below 50% (49%) -> does NOT compact or rollover; after 1st compact at 50%, 74% does NOT rollover
+    await manager.onThreadSettled(db.update(t1.threadId, { usageUsed: 49_000, usageSize: 100_000 }), "ok");
+    expect(db.bot(bot.botId).nativeCompactCount).toBe(0);
+    await manager.onThreadSettled(db.update(t1.threadId, { usageUsed: 52_000, usageSize: 100_000 }), "ok");
+    expect(db.bot(bot.botId).nativeCompactCount).toBe(1);
+    await manager.onThreadSettled(db.update(t1.threadId, { usageUsed: 74_000, usageSize: 100_000 }), "ok");
     expect(db.bot(bot.botId).activeThreadId).toBe(t1.threadId);
     expect(db.thread(t1.threadId).archived).toBe(false);
 
-    // At 70% -> rolls over seamlessly with handoff summary, botMemory, and previousThreadId chain
-    vi.mocked(deps.runNativeCompact).mockResolvedValueOnce({ ok: true, afterUsed: 70_000, usageSize: 100_000 });
-    await manager.onThreadSettled(db.update(t1.threadId, { usageUsed: 85_000, usageSize: 100_000 }), "ok");
+    // At 75% on second rise -> rolls over directly without a 2nd compact
+    await manager.onThreadSettled(db.update(t1.threadId, { usageUsed: 75_000, usageSize: 100_000 }), "ok");
     expect(db.thread(t1.threadId).archived).toBe(true);
     const updatedBot = db.bot(bot.botId);
     expect(updatedBot.previousThreadId).toBe(t1.threadId);

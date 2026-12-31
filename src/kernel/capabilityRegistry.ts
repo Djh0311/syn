@@ -21,9 +21,13 @@ export type Permission = "normal" | "gavel" | "redline";
 export interface InvocationContext {
   consumedGavel?:boolean;
   authCaller?: string;
+  desktopUiAuthorized?: boolean;
+  directRoute?: boolean;
+  ownerActionDenied?: boolean;
   preConsumedGavelTicket?: boolean;
   expectedGavelArgsDigest?: string;
   expectedGavelCapabilityId?: string;
+  expectedGavelCategory?: GavelCategory;
   expectedGavelMethod?: string;
   expectedGavelUrlPath?: string;
   /** Server-evaluated binding for side effects which must stay on the approved instance. */
@@ -206,20 +210,27 @@ export class CapabilityRegistry {
           throw Object.assign(Error("确认单对应的高危策略已变化，请重新发起"), { status: 409, statusCode: 409, code: "GAVEL_PAYLOAD_TAMPERED" });
         const category = d.gavelCategory ?? policy?.gavelCategory;
         if (!category) throw Error("Missing gavelCategory");
+        if (ctx.expectedGavelCategory && ctx.expectedGavelCategory !== category)
+          throw Object.assign(Error("确认单对应的高危策略类别已变化，请重新发起"), {
+            status: 409,
+            statusCode: 409,
+            code: "GAVEL_PAYLOAD_TAMPERED",
+          });
         consumedGavel = true;
         return;
       }
       if (d.permission !== "gavel" && policy?.permission !== "gavel") return;
       const category = d.gavelCategory ?? policy?.gavelCategory;
       if (!category) throw Error("Missing gavelCategory");
-      if (!ctx.gavelTicketId)
+      if (!ctx.gavelTicketId) {
+        const ticketSummary = policy?.summary ?? d.title;
         throw new GavelRequiredError(
           this.gavelGate.requestTicket({
             capabilityId: id,
             args,
             caller: ctx.caller,
             category,
-            summary: policy?.summary ?? d.title,
+            summary: ticketSummary,
             frozenInvocation: {
               kind: "capability",
               capabilityId: id,
@@ -228,10 +239,16 @@ export class CapabilityRegistry {
               argsDigest: digest,
               originalCaller: ctx.authCaller ?? ctx.caller,
               originalTokenId: ctx.caller,
+              ...(ctx.desktopUiAuthorized !== undefined ? { originalDesktopUiAuthorized: ctx.desktopUiAuthorized } : {}),
+              ...(ctx.directRoute !== undefined ? { originalDirectRoute: ctx.directRoute } : {}),
+              ...(ctx.ownerActionDenied !== undefined ? { originalOwnerActionDenied: ctx.ownerActionDenied } : {}),
+              ticketSummary,
+              ticketCategory: category,
               ...(typeof policy?.bind?.target === "string" ? { accountTarget: policy.bind.target } : {}),
             } satisfies FrozenGavelInvocation,
           }),
         );
+      }
       const ticket = this.gavelGate.consumeConfirmedTicket(ctx.gavelTicketId, {
         capabilityId: id,
         argsDigest: digest,

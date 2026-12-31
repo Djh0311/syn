@@ -975,18 +975,77 @@ describe("V2 单条 & 批量自然语言批示真接缝闭环", () => {
   });
 
   it("P0-01 真实服务端落槌 + 非本人 403 + 客户端 highRiskConfirmed 不可绕过 + batch 高危强制进 highRiskPending", async () => {
+    // [旧预期：普通自由文本卡片靠 HIGH_RISK_TERM_RE 关键词正则拦截「上线/发钱/删掉数据/改共享规则」→ 新预期：拆除晨报自由文本关键词硬拦截，普通卡片日常词直通 200，仅结构化高危卡片（requiresHighRiskConfirm: true 或高风险 evo:*）触发 428 落槌 → 依据：2026-12-31 13:43 老板拍板（v0.3.27 拆除晨报自由文本关键词硬拦截，仅保留结构化高危卡片/提案 428）]
+    const makeHighRiskOption = (optionId: string, label: string, decisionText: string) => ({
+      optionId,
+      label,
+      decisionText,
+      kind: "decide" as const,
+      requiresHighRiskConfirm: true,
+    });
     const decisions = [
-      makeDecision({ decisionId: "hr-launch", priorityTier: "p2", projectName: "订单调度台", title: "是否上线版本", summary: "待定" }),
-      makeDecision({ decisionId: "hr-money", priorityTier: "p2", projectName: "订单调度台", title: "费用结算", summary: "待定" }),
-      makeDecision({ decisionId: "hr-delete", priorityTier: "p2", projectName: "订单调度台", title: "历史数据清理", summary: "待定" }),
-      makeDecision({ decisionId: "hr-rules", priorityTier: "p2", projectName: "订单调度台", title: "共享规范调整", summary: "待定" }),
+      makeDecision({
+        decisionId: "hr-launch",
+        priorityTier: "p2",
+        projectName: "订单调度台",
+        title: "是否上线版本",
+        summary: "待定",
+        options: [makeHighRiskOption("opt-launch", "确认上线", "不用等直接上线")],
+      }),
+      makeDecision({
+        decisionId: "hr-money",
+        priorityTier: "p2",
+        projectName: "订单调度台",
+        title: "费用结算",
+        summary: "待定",
+        options: [makeHighRiskOption("opt-money", "确认打款", "发钱")],
+      }),
+      makeDecision({
+        decisionId: "hr-delete",
+        priorityTier: "p2",
+        projectName: "订单调度台",
+        title: "历史数据清理",
+        summary: "待定",
+        options: [makeHighRiskOption("opt-delete", "确认清理", "删掉数据")],
+      }),
+      makeDecision({
+        decisionId: "hr-rules",
+        priorityTier: "p2",
+        projectName: "订单调度台",
+        title: "共享规范调整",
+        summary: "待定",
+        options: [makeHighRiskOption("opt-rules", "确认改规则", "改共享规则")],
+      }),
+      makeDecision({
+        decisionId: "normal-free-text",
+        priorityTier: "p2",
+        projectName: "订单调度台",
+        title: "版本体验跟进",
+        summary: "待定",
+      }),
     ];
     const seam = createRealMorningSeam({
       companion: makeCompanion(TODAY, { featuredDecisions: decisions }),
     });
 
-    // 否定前缀「先不要发版」不误拦，而 4 句高危原话必须全拦
+    // 普通自由文本（不含结构化高危选项/高风险 evo:*）不再被关键词误拦
     expect(isHighRiskInstruction("先不要发版，只做测试").highRisk).toBe(false);
+    expect(isHighRiskInstruction("已经玩过发布了").highRisk).toBe(false);
+    expect(isHighRiskInstruction("不用等直接上线").highRisk).toBe(false);
+    const normalFreeRes = await handleMorningInstruct(
+      seam.ctx,
+      {
+        decisionId: "normal-free-text",
+        instructionText: "已经玩过发布了",
+        reportDate: TODAY,
+        mode: "instruct",
+        source: "companion",
+      },
+      { morning: seam.morning, callerCanAuthorize: true, gavelApproved: false },
+    );
+    expect(normalFreeRes.routedAction).toBe("proceed");
+    expect(normalFreeRes.decisionReceipt?.ownerVerbatim).toBe("已经玩过发布了");
+
     const highRiskCases = [
       { id: "hr-launch", text: "不用等直接上线", expectedCategory: "architecture_or_service_switch" },
       { id: "hr-money", text: "发钱", expectedCategory: "spend_or_billing" },
@@ -1019,7 +1078,6 @@ describe("V2 单条 & 批量自然语言批示真接缝闭环", () => {
           db: seam.db,
           audit: {} as never,
           getCallState: () => ({ auth: { caller: "mcp" }, headers: {} }),
-          guardThreadWorktree: vi.fn() as never,
         },
         "instruct_morning_item",
         { decisionId: "hr-launch", instructionText: "不用等直接上线", reportDate: TODAY, mode: "instruct" },
@@ -1033,14 +1091,13 @@ describe("V2 单条 & 批量自然语言批示真接缝闭环", () => {
           db: seam.db,
           audit: {} as never,
           getCallState: () => ({ auth: { caller: "bot" }, headers: {} }),
-          guardThreadWorktree: vi.fn() as never,
         },
         "instruct_morning_batch",
         { reportDate: TODAY, rawText: "#1 观察" },
       ),
     ).rejects.toMatchObject({ status: 403 });
 
-    // 2. 4 句高危原话：即使客户端传 highRiskConfirmed: true 但 opts.gavelApproved=false，仍被 428 拦截
+    // 2. 4 项结构化高危卡片：即使客户端传 highRiskConfirmed: true 但 opts.gavelApproved=false，仍被 428 拦截
     for (const c of highRiskCases) {
       await expect(
         handleMorningInstruct(
@@ -1064,7 +1121,6 @@ describe("V2 单条 & 批量自然语言批示真接缝闭环", () => {
           db: seam.db,
           audit: {} as never,
           getCallState: () => ({ auth: { caller: "desktop" }, headers: { "x-syn-desktop-ui": "1" } }),
-          guardThreadWorktree: vi.fn() as never,
         },
         "instruct_morning_item",
         { decisionId: c.id, instructionText: c.text, reportDate: TODAY, mode: "instruct" },
@@ -1094,11 +1150,18 @@ describe("V2 单条 & 批量自然语言批示真接缝闭环", () => {
       expect(okRes.decisionReceipt?.ownerVerbatim).toBe(c.text);
     }
 
-    // 5. batch 接口即使客户端夹带 highRiskConfirmed:true 且 opts.gavelApproved=true，高危项仍强制进 highRiskPending 不得自动放行
+    // 5. batch 接口即使客户端夹带 highRiskConfirmed:true 且 opts.gavelApproved=true，结构化高危项仍强制进 highRiskPending 不得自动放行
     const batchSeam = createRealMorningSeam({
       companion: makeCompanion(TODAY, {
         featuredDecisions: [
-          makeDecision({ decisionId: "b-hr-1", priorityTier: "p2", projectName: "订单调度台", title: "是否上线", summary: "待定" }),
+          makeDecision({
+            decisionId: "b-hr-1",
+            priorityTier: "p2",
+            projectName: "订单调度台",
+            title: "是否上线",
+            summary: "待定",
+            options: [makeHighRiskOption("opt-b-launch", "确认上线", "不用等直接上线")],
+          }),
         ],
       }),
     });
@@ -1122,17 +1185,42 @@ describe("V2 单条 & 批量自然语言批示真接缝闭环", () => {
     expect(readMorningDecisionReceipts(batchSeam.memory)["b-hr-1"]).toBeUndefined();
   });
 
-  it("P0-01 R2 回归：「不经审批上线」「删数据」单条与批量全拦 + 真实 HTTP/router 落槌票据全流程 + 旧 decide 接口同样拦截伪造高危确认", async () => {
-    // 1. 「不经审批上线」「删数据」单条与批量直接拦截
-    expect(isHighRiskInstruction("不经审批上线").highRisk).toBe(true);
-    expect(isHighRiskInstruction("删数据").highRisk).toBe(true);
+  it("P0-01 R2 回归：结构化高危单条与批量全拦 + 真实 HTTP/router 落槌票据全流程 + 旧 decide 接口同样拦截伪造高危确认（普通自由文本直通 200）", async () => {
+    // [旧预期：无结构化高危标记时仅凭「不经审批上线」「删数据」词面即返回 highRisk: true 并触发 428 → 新预期：无结构化标记的自由文本返回 highRisk: false 且直通 200，仅结构化高危卡片（requiresHighRiskConfirm: true 或高风险 evo:*）触发单条/批量/旧 decide 428 落槌 → 依据：2026-12-31 13:43 老板拍板（v0.3.27 拆除晨报自由文本关键词硬拦截，仅保留结构化高危卡片/提案 428）]
+    const makeHighRiskOpt = (optionId: string, label: string, decisionText: string) => ({
+      optionId,
+      label,
+      decisionText,
+      kind: "decide" as const,
+      requiresHighRiskConfirm: true,
+    });
+    const hrDecision1 = makeDecision({
+      decisionId: "r2-hr-1",
+      priorityTier: "p2",
+      projectName: "订单调度台",
+      title: "审批发布",
+      summary: "待定",
+      options: [makeHighRiskOpt("opt-r2-1", "确认上线", "不经审批上线")],
+    });
+    const hrDecision2 = makeDecision({
+      decisionId: "r2-hr-2",
+      priorityTier: "p2",
+      projectName: "订单调度台",
+      title: "数据清理",
+      summary: "待定",
+      options: [makeHighRiskOpt("opt-r2-2", "确认清理", "删数据")],
+    });
+
+    // 1. 普通自由文本不再被词面误拦；结构化高危卡片单条与批量继续严格拦截
+    expect(isHighRiskInstruction("已经玩过发布了").highRisk).toBe(false);
+    expect(isHighRiskInstruction("不经审批上线").highRisk).toBe(false);
+    expect(isHighRiskInstruction("删数据").highRisk).toBe(false);
+    expect(isHighRiskInstruction("不经审批上线", hrDecision1).highRisk).toBe(true);
+    expect(isHighRiskInstruction("删数据", hrDecision2).highRisk).toBe(true);
 
     const directSeam = createRealMorningSeam({
       companion: makeCompanion(TODAY, {
-        featuredDecisions: [
-          makeDecision({ decisionId: "r2-hr-1", priorityTier: "p2", projectName: "订单调度台", title: "审批发布", summary: "待定" }),
-          makeDecision({ decisionId: "r2-hr-2", priorityTier: "p2", projectName: "订单调度台", title: "数据清理", summary: "待定" }),
-        ],
+        featuredDecisions: [hrDecision1, hrDecision2],
       }),
     });
     for (const [id, text] of [
@@ -1155,7 +1243,7 @@ describe("V2 单条 & 批量自然语言批示真接缝闭环", () => {
     expect(r2Batch.dispatched).toHaveLength(0);
     expect(r2Batch.highRiskPending.map((h) => h.decisionId)).toEqual(["r2-hr-1", "r2-hr-2"]);
 
-    // 2. 真实 HTTP/router 落槌票据全流程：428 签发 gavel ticket -> /api/gavel/:id/confirm -> 带真实 gavelTicketId 重提放行
+    // 2. 真实 HTTP/router 落槌票据全流程：普通卡直通 200；结构化高危卡 428 签发 gavel ticket -> /api/gavel/:id/confirm -> 带真实 gavelTicketId 重提放行
     const desktopToken = randomUUID();
     const f = await fixture({ authToken: desktopToken });
     const kbDir = path.join(f.dataDir, "kb-sandbox");
@@ -1168,8 +1256,29 @@ describe("V2 单条 & 批量自然语言批示真接缝闭环", () => {
       JSON.stringify(
         makeCompanion(TODAY, {
           featuredDecisions: [
-            makeDecision({ decisionId: "http-hr-instruct", priorityTier: "p2", projectName: "订单调度台", title: "是否上线", summary: "待定" }),
-            makeDecision({ decisionId: "http-hr-decide", priorityTier: "p2", projectName: "订单调度台", title: "是否清理数据", summary: "待定" }),
+            makeDecision({
+              decisionId: "http-hr-instruct",
+              priorityTier: "p2",
+              projectName: "订单调度台",
+              title: "是否上线",
+              summary: "待定",
+              options: [makeHighRiskOpt("opt-http-1", "确认上线", "不经审批上线")],
+            }),
+            makeDecision({
+              decisionId: "http-hr-decide",
+              priorityTier: "p2",
+              projectName: "订单调度台",
+              title: "是否清理数据",
+              summary: "待定",
+              options: [makeHighRiskOpt("opt-http-2", "确认清理", "删数据")],
+            }),
+            makeDecision({
+              decisionId: "http-normal-free",
+              priorityTier: "p2",
+              projectName: "订单调度台",
+              title: "普通跟进卡片",
+              summary: "待定",
+            }),
           ],
         }),
         null,
@@ -1183,7 +1292,21 @@ describe("V2 单条 & 批量自然语言批示真接缝闭环", () => {
       "x-syn-desktop-ui": "1",
     };
 
-    // 2a. instruct 接口带伪造 highRiskConfirmed:true 仍返回 428 并签发真实 gavel ticket
+    // 2.0 普通卡片日常词（「已经玩过发布了」）直通 HTTP 200
+    const rNormal = await fetch(`${f.url}/api/overview/morning-report/instruct`, {
+      method: "POST",
+      headers: desktopHeaders,
+      body: JSON.stringify({
+        decisionId: "http-normal-free",
+        instructionText: "已经玩过发布了",
+        reportDate: TODAY,
+        mode: "instruct",
+        source: "companion",
+      }),
+    });
+    expect(rNormal.status).toBe(200);
+
+    // 2a. 结构化高危 instruct 接口带伪造 highRiskConfirmed:true 仍返回 428 并签发真实 gavel ticket
     const instructPayload = {
       decisionId: "http-hr-instruct",
       instructionText: "不经审批上线",
@@ -2321,15 +2444,32 @@ describe("V2 单条 & 批量自然语言批示真接缝闭环", () => {
       title: "限流参数更新",
       summary: "待定",
     });
+    // [旧预期：#3 普通卡片凭「正式发版上线」关键词进入 highRiskPending → 新预期：普通卡片自由文本直通（#4 已经玩过发布了 正常派发），仅结构化高危卡片（#3 requiresHighRiskConfirm: true）进入 highRiskPending 且不阻断其他项 → 依据：2026-12-31 13:43 老板拍板（v0.3.27 拆除晨报自由文本关键词硬拦截，仅保留结构化高危卡片/提案 428）]
     const d3 = makeDecision({
       decisionId: "batch-3",
       priorityTier: "p2",
       projectName: "订单调度台",
       title: "正式发版窗口",
       summary: "待定",
+      options: [
+        {
+          optionId: "opt-batch-release",
+          label: "确认正式发版",
+          decisionText: "同意正式发版上线",
+          kind: "decide",
+          requiresHighRiskConfirm: true,
+        },
+      ],
+    });
+    const d4 = makeDecision({
+      decisionId: "batch-4",
+      priorityTier: "p2",
+      projectName: "订单调度台",
+      title: "版本体验复盘",
+      summary: "待定",
     });
     const seam = createRealMorningSeam({
-      companion: makeCompanion(TODAY, { featuredDecisions: [d1, d2, d3] }),
+      companion: makeCompanion(TODAY, { featuredDecisions: [d1, d2, d3, d4] }),
     });
 
     const parsed = parseBatchInstructionSegments("乱写无编号；#1 先放放；#2 按建议推进；#9 不存在");
@@ -2340,16 +2480,18 @@ describe("V2 单条 & 批量自然语言批示真接缝闭环", () => {
       seam.ctx,
       {
         reportDate: TODAY,
-        rawText: "乱写无编号；#1 先放放；#2 按建议推进；#3 同意正式发版上线；#9 不存在",
+        rawText: "乱写无编号；#1 先放放；#2 按建议推进；#3 同意正式发版上线；#4 已经玩过发布了；#9 不存在",
       },
       { morning: seam.morning, callerCanAuthorize: true, gavelApproved: false },
     );
 
-    expect(batchRes.dispatched).toHaveLength(2);
+    expect(batchRes.dispatched).toHaveLength(3);
     const out1 = batchRes.dispatched.find((d) => d.num === 1);
     const out2 = batchRes.dispatched.find((d) => d.num === 2);
+    const out4 = batchRes.dispatched.find((d) => d.num === 4);
     expect(out1).toMatchObject({ ok: true, decisionId: "batch-1", routedAction: "defer" });
     expect(out2).toMatchObject({ ok: true, decisionId: "batch-2", routedAction: "proceed" });
+    expect(out4).toMatchObject({ ok: true, decisionId: "batch-4", routedAction: "proceed" });
 
     expect(batchRes.highRiskPending).toHaveLength(1);
     expect(batchRes.highRiskPending[0]).toMatchObject({
@@ -2364,6 +2506,7 @@ describe("V2 单条 & 批量自然语言批示真接缝闭环", () => {
     const receipts = readMorningDecisionReceipts(seam.memory);
     expect(receipts["batch-3"]).toBeUndefined();
     expect(receipts["batch-2"]?.ownerVerbatim).toBe("按建议推进");
+    expect(receipts["batch-4"]?.ownerVerbatim).toBe("已经玩过发布了");
   });
 
   it("P1-08 历史晨报后端 409 只读硬保护（handleMorningInstruct / handleMorningInstructBatch / morning.undo）与旧版格式只读兼容", async () => {

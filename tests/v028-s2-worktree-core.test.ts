@@ -118,13 +118,14 @@ describe("v0.2.8-S2 U4 worktree guard & core fixes", () => {
     await expect(f.client.discardThreadWorktree(tDead.threadId)).resolves.toMatchObject({ ok: true });
     expect((await f.client.getThreadDetail(tDead.threadId)).thread.worktree?.status).toBe("discarded");
 
-    // 2) 0-change active worktree -> archive auto-cleans worktree & succeeds
+    // [旧预期：0 改动 worktree 归档时自动删除目录并置为 discarded，脏 worktree 归档抛 409 → 新预期：归档无论干净还是脏 worktree 一律原地冻结保留（status=active、目录和未提交改动原封不动），仅永久删除（deleteThread / deleteProject）保持 0 改动自动清理与脏改动 409 护盘 → 依据：2026-12-31 13:43 老板拍板（v0.3.27 归档单条对话原地冻结保留 worktree，永久删除仍 409 护盘）]
+    // 2) 0-change active worktree -> archive freezes worktree in place & succeeds
     const tCleanArch = await f.client.createThread({ projectId: project.projectId, entryId: "mock", useWorktree: true });
     const cleanArchPath = tCleanArch.worktree!.path;
     const archived = await f.client.updateThread(tCleanArch.threadId, { archived: true });
     expect(archived.archived).toBe(true);
-    expect(fs.existsSync(cleanArchPath)).toBe(false);
-    expect((await f.client.getThreadDetail(tCleanArch.threadId)).thread.worktree?.status).toBe("discarded");
+    expect(fs.existsSync(cleanArchPath)).toBe(true);
+    expect((await f.client.getThreadDetail(tCleanArch.threadId)).thread.worktree?.status).toBe("active");
 
     // 3) 0-change active worktree -> thread delete auto-cleans & succeeds
     const tCleanDel = await f.client.createThread({ projectId: project.projectId, entryId: "mock", useWorktree: true });
@@ -132,10 +133,12 @@ describe("v0.2.8-S2 U4 worktree guard & core fixes", () => {
     await expect(f.client.deleteThread(tCleanDel.threadId)).resolves.toMatchObject({ ok: true });
     expect(fs.existsSync(cleanDelPath)).toBe(false);
 
-    // 4) Dirty uncommitted file -> archive, delete thread, and delete project ALL blocked with 409
+    // 4) Dirty uncommitted file -> archive freezes worktree in place; permanent delete thread and delete project remain blocked with 409
     const tDirty = await f.client.createThread({ projectId: project.projectId, entryId: "mock", useWorktree: true });
     fs.writeFileSync(path.join(tDirty.worktree!.path, "dirty.txt"), "uncommitted\n");
-    await expect(f.client.updateThread(tDirty.threadId, { archived: true })).rejects.toMatchObject({ status: 409 });
+    const dirtyArchived = await f.client.updateThread(tDirty.threadId, { archived: true });
+    expect(dirtyArchived.archived).toBe(true);
+    expect(fs.readFileSync(path.join(tDirty.worktree!.path, "dirty.txt"), "utf8")).toBe("uncommitted\n");
     await expect(f.client.deleteThread(tDirty.threadId)).rejects.toMatchObject({ status: 409 });
     await expect(f.client.deleteProject(project.projectId)).rejects.toMatchObject({ status: 409 });
 
@@ -143,6 +146,7 @@ describe("v0.2.8-S2 U4 worktree guard & core fixes", () => {
     fs.rmSync(path.join(tDirty.worktree!.path, "dirty.txt"));
     await expect(f.client.deleteProject(project.projectId)).resolves.toMatchObject({ ok: true });
     expect(fs.existsSync(tDirty.worktree!.path)).toBe(false);
+    expect(fs.existsSync(cleanArchPath)).toBe(false);
   });
 
   it("U5: startup invalidates stale-version probe-cache.json and re-probes with current APP_VERSION", async () => {
@@ -493,19 +497,22 @@ describe("v0.2.8-S2 U4 worktree guard & core fixes", () => {
     expect(fs.existsSync(gavelWtPath)).toBe(true);
     expect((await f.client.getThreadDetail(tGavel.threadId)).thread.worktree?.status).toBe("active");
 
-    // (b) Busy thread archive & delete do NOT destroy active worktree (including parent when child is busy)
+    // [旧预期：运行中对话及含运行中子代理的父对话手动归档返回 409 → 新预期：手动归档主动取消运行中轮次并返回 200，同时原地保留 active worktree（不销毁目录）；永久删除运行中对话（deleteThread）仍返回 409 并保留 worktree → 依据：2026-12-31 13:43 老板拍板（v0.3.27 归档原地冻结保留 worktree，永久删除仍 409 护盘）+ Codex R1 B10 裁决]
+    // (b) Busy thread delete still blocks with 409; manual archive actively cancels running turns (including busy child) and preserves active worktrees in place
     const tBusy = await f.client.createThread({ projectId: project.projectId, entryId: "mock", useWorktree: true });
     const busyWtPath = tBusy.worktree!.path;
     await f.message(tBusy.threadId, "segments");
-    await expect(f.client.updateThread(tBusy.threadId, { archived: true })).rejects.toMatchObject({ status: 409 });
-    expect(fs.existsSync(busyWtPath)).toBe(true);
-    expect((await f.client.getThreadDetail(tBusy.threadId)).thread.worktree?.status).toBe("active");
 
     await expect(f.client.deleteThread(tBusy.threadId)).rejects.toMatchObject({ status: 409 });
     expect(fs.existsSync(busyWtPath)).toBe(true);
     expect((await f.client.getThreadDetail(tBusy.threadId)).thread.worktree?.status).toBe("active");
 
-    // Parent has clean active worktree while child is busy -> archiving parent returns 409 and keeps parent worktree!
+    const busyArchived = await f.client.updateThread(tBusy.threadId, { archived: true });
+    expect(busyArchived.archived).toBe(true);
+    expect(fs.existsSync(busyWtPath)).toBe(true);
+    expect((await f.client.getThreadDetail(tBusy.threadId)).thread.worktree?.status).toBe("active");
+
+    // Parent has clean active worktree while child is busy -> archiving parent cancels child, returns 200, and keeps both worktrees active in place!
     const tParent = await f.client.createThread({ projectId: project.projectId, entryId: "mock", useWorktree: true });
     const tChild = await f.client.createThread({
       projectId: project.projectId,
@@ -514,13 +521,15 @@ describe("v0.2.8-S2 U4 worktree guard & core fixes", () => {
       parentThreadId: tParent.threadId,
     });
     await f.message(tChild.threadId, "segments");
-    await expect(f.client.updateThread(tParent.threadId, { archived: true })).rejects.toMatchObject({ status: 409 });
+    const parentArchived = await f.client.updateThread(tParent.threadId, { archived: true });
+    expect(parentArchived.archived).toBe(true);
     expect(fs.existsSync(tParent.worktree!.path)).toBe(true);
     expect((await f.client.getThreadDetail(tParent.threadId)).thread.worktree?.status).toBe("active");
+    expect((await f.client.getThreadDetail(tChild.threadId)).thread.archived).toBe(true);
     expect(fs.existsSync(tChild.worktree!.path)).toBe(true);
+    expect((await f.client.getThreadDetail(tChild.threadId)).thread.worktree?.status).toBe("active");
 
-    // Finish running turns cleanly
-    fs.writeFileSync(path.join(f.root, "finish"), "1");
+    // Ensure cancelled turns settled to idle
     await f.done(tBusy.threadId);
     await f.done(tChild.threadId);
 

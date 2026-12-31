@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import type * as P from "../shared/protocol";
+import { setPureLaborWorkspaceArchived } from "./agent/pureLaborReviewStore";
 import { minuteSlot } from "./cron";
 import { httpError, now, type IndexDb } from "./db";
 
@@ -13,6 +15,7 @@ export interface ProjectArchiveInfo {
 }
 
 export interface ProjectLifecycleContext {
+  dir?: string;
   db: IndexDb;
   engine: {
     cancel(id: string, preserveQueue?: boolean): Promise<void>;
@@ -52,6 +55,28 @@ export interface ProjectLifecycleContext {
 }
 
 export function getProjectArchiveInfo(db: IndexDb, projectId: string): ProjectArchiveInfo | null {
+  if (!db.sql) {
+    try {
+      const project = db.project(projectId);
+      const archiveState: P.ProjectArchiveState =
+        project.archiveState === "archived" || project.archiveState === "archiving"
+          ? project.archiveState
+          : project.archived
+            ? "archived"
+            : "active";
+      return {
+        projectId: project.projectId,
+        name: project.name,
+        archiveState,
+        archiveEpoch: typeof project.archiveEpoch === "number" ? project.archiveEpoch : 0,
+        archiveBatchId: project.archiveBatchId ?? null,
+        archived: archiveState !== "active",
+      };
+    } catch (err) {
+      if ((err as { status?: number })?.status === 404) return null;
+      throw err;
+    }
+  }
   const row = db.sql
     .prepare("SELECT project_id, name, archive_state, archive_epoch, archive_batch_id FROM projects WHERE project_id=?")
     .get(projectId) as
@@ -197,6 +222,19 @@ function orderThreadsByLineage(
     const diff = depthOf(a) - depthOf(b);
     return direction === "child-first" ? -diff : diff;
   });
+}
+
+function resolveLifecycleDir(ctx: ProjectLifecycleContext): string | undefined {
+  if (ctx.dir) return ctx.dir;
+  try {
+    const file =
+      ctx.db.sql?.location?.() ??
+      (ctx.db.sql?.prepare("PRAGMA database_list").get() as { file?: unknown } | undefined)?.file;
+    if (typeof file === "string" && file && file !== ":memory:") return path.dirname(file);
+  } catch (err) {
+    console.warn("[projectLifecycle] resolveLifecycleDir fallback failed:", err);
+  }
+  return undefined;
 }
 
 function readMetaThreadsSafe(ctx: ProjectLifecycleContext): Record<string, { parentThreadId?: string | null }> {
@@ -401,6 +439,10 @@ export async function archiveProjectCascade(
       }
     }
     const cancelOrder = orderThreadsByLineage([...drainThreadIds], metaThreads, "child-first");
+    const dataDir = resolveLifecycleDir(ctx);
+    if (dataDir && drainThreadIds.size > 0) {
+      setPureLaborWorkspaceArchived(dataDir, [...drainThreadIds], true);
+    }
     for (const tid of cancelOrder) {
       if (!ctx.db.sql.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(tid)) continue;
       await ctx.engine.cancel(tid, false);
@@ -479,6 +521,9 @@ export async function archiveProjectCascade(
       return ctx.engine.meta.project(ctx.db.project(projectId));
     }
 
+    if (dataDir && archivedThreadIds.length > 0) {
+      setPureLaborWorkspaceArchived(dataDir, archivedThreadIds, true);
+    }
     syncMetaArchiveMirror(ctx, projectId, true);
 
     const hydratedProject = ctx.engine.meta.project(ctx.db.project(projectId));
@@ -625,6 +670,10 @@ export async function unarchiveProjectCascade(
       return ctx.engine.meta.project(ctx.db.project(projectId));
     }
 
+    const dataDir = resolveLifecycleDir(ctx);
+    if (dataDir && restoredThreadIds.length > 0) {
+      setPureLaborWorkspaceArchived(dataDir, restoredThreadIds, false);
+    }
     syncMetaArchiveMirror(ctx, projectId, false);
 
     const hydratedProject = ctx.engine.meta.project(ctx.db.project(projectId));

@@ -43,8 +43,9 @@ import {
 } from "./routerCapabilities";
 import { isWslPathNegativelyCached } from "../nodeFileLocator";
 import {
-  attachVerifiedCommandDigest, fixedCapabilityGavelCategory, hasProtectedMemoryRevertFile, isDesktopDirectPersonalEdit,
-  isProfileOnlyMemoryRevert, isReadOnlyOpsCapabilityCall, resolveHarnessVerifyRunTarget, resolveRouterGavelDecision,
+  attachVerifiedCommandDigest, buildFrozenGavelReplayContext, fixedCapabilityGavelCategory,
+  hasProtectedMemoryRevertFile, isDesktopDirectPersonalEdit, isProfileOnlyMemoryRevert,
+  isReadOnlyOpsCapabilityCall, resolveHarnessVerifyRunTarget, resolveOriginalDesktopGavelFlags, resolveRouterGavelDecision,
 } from "./routerGavel";
 import { readGatewayStorageId } from "../gateway/ownGatewayBackend";
 import { buildPatchRowUndoSpec, handleCustomAuditUndo } from "./routerUndo";
@@ -142,11 +143,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
   }
   const local = new KernelActions("http://localhost");
   const resolveGavelDecision = (id: string, input: Record<string, unknown>) =>
-    resolveRouterGavelDecision(
-      { ctx, db, audit, getCallState: () => calls.getStore(), guardThreadWorktree },
-      id,
-      input,
-    );
+    resolveRouterGavelDecision({ ctx, db, audit, getCallState: () => calls.getStore() }, id, input);
   const category = async (id: string, input: Record<string, unknown>) =>
     (await resolveGavelDecision(id, input))?.category;
   const definitions = ctx.definitions;
@@ -257,9 +254,9 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
             manusConnection: z.string().max(128).optional().parse(headers["x-syn-manus-connection"]),
           }
         : undefined;
-      const response = await capabilities.invoke(id, input, id === "ops_service_logs"
-        ? { ...call.options, authCaller: call.options.authCaller ?? call.auth.caller, idempotencyKey: undefined, ...manusContext }
-        : { ...call.options, authCaller: call.options.authCaller ?? call.auth.caller, ...manusContext });
+      const { originalDesktopUiAuthorized, originalDirectRoute, originalOwnerActionDenied } = resolveOriginalDesktopGavelFlags(call);
+      const invokeCtx = { ...call.options, authCaller: call.options.authCaller ?? call.auth.caller, ...manusContext, ...(id === "ops_service_logs" ? { idempotencyKey: undefined } : {}), desktopUiAuthorized: originalDesktopUiAuthorized, directRoute: originalDirectRoute, ownerActionDenied: originalOwnerActionDenied };
+      const response = await capabilities.invoke(id, input, invokeCtx);
       let result = response.result as Record<string, unknown>;
       if (id === "issue_token" && call.issued) result = { ...result, token: call.issued };
       if (id === "list_capabilities") return { ...response, result: capabilities.listCapabilities() };
@@ -339,8 +336,9 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
     delete data.gavelTicketId;
     delete data.idempotencyKey;
     const match = method === "POST" && /^\/api\/capabilities\/([^/]+)\/invoke$/.exec(url.pathname);
-    const isWork = hasBody && !match && !(method === "POST" && /^\/api\/gavel\/[^/]+\/(?:confirm|reject)$/.test(url.pathname))
-      && !["/api/ws-ticket", "/api/threads/wait", "/api/commands/invoke"].includes(url.pathname) && !readOnlyFileResolve(url, method);
+    const isCommandInvoke = method === "POST" && /^\/api\/commands\/invoke\/?$/.test(url.pathname);
+    const isWork = hasBody && !match && !isCommandInvoke && !(method === "POST" && /^\/api\/gavel\/[^/]+\/(?:confirm|reject)$/.test(url.pathname))
+      && !["/api/ws-ticket", "/api/threads/wait"].includes(url.pathname) && !readOnlyFileResolve(url, method);
     const finishWrite = isWork ? ctx.switchGuard.beginWrite() : undefined;
     const requestAbort = new AbortController();
     const onClose = () => {
@@ -368,7 +366,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
           current().headers = stripDesktopUiHeader(current().headers ?? {});
           return invoke(id, data.input ?? {});
         }
-        if (url.pathname === "/api/commands/invoke" && method === "POST") {
+        if (isCommandInvoke) {
           res.setHeader("cache-control", "no-store");
           current().headers = stripDesktopUiHeader(current().headers ?? {});
           return (await invoke("invoke_command", data)).result;
@@ -732,8 +730,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
       schedule: scheduled && { ...scheduled, ...data },
       gateway: section === "gateway" && id !== "claude" ? { operation: id } : undefined,
     });
-    if ((section === "threads" && (method === "DELETE" || data.archived === true)) ||
-        (section === "projects" && method === "DELETE")) {
+    if ((section === "threads" || section === "projects") && method === "DELETE" && !action) {
       const metaSnapshot = ctx.engine.meta.requireReadable();
       const targets =
         section === "threads"
@@ -841,24 +838,25 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
           ? { ...baseArgs, bind: gated.bind }
           : baseArgs;
       current().originInput = { projectId, ...gavelInput };
-      if (!options.gavelTicketId)
+      if (!options.gavelTicketId) {
+        const flags = resolveOriginalDesktopGavelFlags({ ...current(), headers });
+        const ticketSummary = gated.summary ?? gavelId;
         throw new GavelRequiredError(
           gavel.requestTicket({
-            args,
-            category: gated.category,
-            caller: auth.tokenId,
-            capabilityId: gavelId,
-            summary: gated.summary ?? gavelId,
+            args, category: gated.category, caller: auth.tokenId, capabilityId: gavelId, summary: ticketSummary,
             frozenInvocation: {
               kind: "http", capabilityId: gavelId, args, argsDigest: digestArgs(args),
-              originalCaller: auth.caller, originalTokenId: auth.tokenId,
+              originalCaller: auth.caller, originalTokenId: auth.tokenId, ...flags,
+              ticketSummary, ticketCategory: gated.category,
               method, urlPath: url.pathname + url.search, body: data,
             },
           }),
         );
+      }
       if (options.preConsumedGavelTicket) {
         const mismatch = options.expectedGavelArgsDigest !== digestArgs(args) ||
           (options.expectedGavelCapabilityId !== undefined && options.expectedGavelCapabilityId !== gavelId) ||
+          (options.expectedGavelCategory !== undefined && options.expectedGavelCategory !== gated.category) ||
           (options.expectedGavelMethod !== undefined && options.expectedGavelMethod !== method) ||
           (options.expectedGavelUrlPath !== undefined && options.expectedGavelUrlPath !== url.pathname + url.search);
         if (mismatch) throw Object.assign(httpError(409, "确认单冻结命令与当前路由参数不匹配"), { code: "GAVEL_PAYLOAD_TAMPERED" });
@@ -1142,27 +1140,23 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
       return response;
     }
   }
-  ctx.executeFrozenGavel = async (frozen, { ticketId }) => {
-    const parentHeaders = calls.getStore()?.headers;
+  ctx.executeFrozenGavel = async (frozen, { ticketId, confirmCaller, confirmHeaders, expectedCategory }) => {
+    const { forwardedHeaders, directRoute } = buildFrozenGavelReplayContext(frozen, { confirmCaller, confirmHeaders, fallbackCall: calls.getStore() });
     const run = async () => {
-      const forwardedHeaders: http.IncomingHttpHeaders = {};
-      if (frozen.originalCaller === "desktop" && parentHeaders) {
-        if (parentHeaders["x-syn-desktop-ui"] !== undefined) forwardedHeaders["x-syn-desktop-ui"] = parentHeaders["x-syn-desktop-ui"];
-        if (parentHeaders.authorization !== undefined) forwardedHeaders.authorization = parentHeaders.authorization;
-      }
       const options: RouterCallContext["options"] = {
         caller: frozen.originalTokenId, authCaller: frozen.originalCaller, preConsumedGavelTicket: true,
         gavelTicketId: ticketId, expectedGavelArgsDigest: frozen.argsDigest, expectedGavelCapabilityId: frozen.capabilityId,
-        expectedGavelMethod: frozen.method, expectedGavelUrlPath: frozen.urlPath, idempotencyKey: "gavel-exec:" + ticketId,
+        expectedGavelCategory: expectedCategory, expectedGavelMethod: frozen.method, expectedGavelUrlPath: frozen.urlPath, idempotencyKey: "gavel-exec:" + ticketId,
       };
       const auth: RouterCallContext["auth"] = {
         caller: frozen.originalCaller as RouterCallContext["auth"]["caller"], tokenId: frozen.originalTokenId, label: frozen.originalTokenId,
       };
-      return calls.run({ auth, options, headers: forwardedHeaders, capabilityId: undefined, consumedGavel: false, directRoute: frozen.kind === "http" }, async () => {
+      return calls.run({ auth, options, headers: forwardedHeaders, capabilityId: undefined, consumedGavel: false, directRoute }, async () => {
         if (frozen.kind === "capability") {
           if (!frozen.rawInput || typeof frozen.rawInput !== "object" || Array.isArray(frozen.rawInput))
             throw Object.assign(Error("冻结能力参数格式无效"), { status: 409, statusCode: 409, code: "GAVEL_PAYLOAD_TAMPERED" });
-          return invoke(frozen.capabilityId, frozen.rawInput as Record<string, unknown>);
+          const finishCapWrite = directRoute && frozen.capabilityId !== "fleet_upgrade_execute" ? ctx.switchGuard.beginWrite() : undefined;
+          try { return await invoke(frozen.capabilityId, frozen.rawInput as Record<string, unknown>); } finally { finishCapWrite?.(); }
         }
         if (frozen.capabilityId === "gateway_mcp_service_delete") {
           const parsed = z.object({ serviceId: z.string().min(1) }).safeParse(frozen.args);

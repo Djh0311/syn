@@ -12,7 +12,7 @@ import { migrateArchivedProjectsFromMeta, resumePendingProjectArchives } from ".
 import { clearDoctorCaches } from "../doctor";
 import { EventBus } from "../eventBus";
 import { stampTranscriptItemOrigin } from "../fileLinkCrossResolve";
-import type { FrozenGavelInvocation, GavelGate } from "../gavelGate";
+import type { FrozenGavelInvocation, GavelCategory, GavelGate } from "../gavelGate";
 import type { GatewayService } from "../gateway/gatewayService";
 import type { UpgradeOptions, UpgradeService } from "../gateway/upgradeService";
 import { type DistillModelRunner, type ReadOnlyShelf } from "../memory";
@@ -705,7 +705,7 @@ export async function assemble(
     wss: sessionsDomain.wss,
     upgradeHealth: systemDomain.upgradeHealth,
     send: (ws: WebSocket, frame: P.WsServerMessage) => sessionsDomain.send(ws, frame),
-    executeFrozenGavel: undefined as ((frozen: FrozenGavelInvocation, options: { ticketId: string; actor: string }) => Promise<unknown>) | undefined,
+    executeFrozenGavel: undefined as ((frozen: FrozenGavelInvocation, options: { ticketId: string; actor: string; confirmCaller?: string; confirmHeaders?: http.IncomingHttpHeaders; expectedCategory?: GavelCategory }) => Promise<unknown>) | undefined,
     setBaseUrl(url: string) {
       baseUrl = url;
       manus.start();

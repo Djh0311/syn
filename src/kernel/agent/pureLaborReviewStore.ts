@@ -15,6 +15,7 @@ const workspaceRecord = z.strictObject({
   containerName: z.string().regex(/^syn-pure-labor-[a-f0-9-]{36}$/),
   phase: z.enum(["stopped", "may_be_running"]),
   engineId: z.string().regex(/^[a-zA-Z0-9:_-]{1,128}$/).optional(),
+  archivedFrozen: z.boolean().optional(),
 });
 type WorkspaceRecord = z.infer<typeof workspaceRecord>;
 type Workspace = ReturnType<typeof openPureLaborWorkspace>;
@@ -29,6 +30,7 @@ type PendingReview = {
 const cached = new Map<string, PendingReview>();
 const starting = new Set<string>();
 const deleting = new Set<string>();
+const archivedFrozenFiles = new Set<string>();
 const runtime = (dir: string) => path.resolve(dir, "runtime", "labor");
 const reviewFile = (dir: string, threadId: string) =>
   path.join(runtime(dir), createHash("sha256").update(threadId).digest("hex") + ".json");
@@ -60,8 +62,18 @@ function readPending(file: string): PendingReview | undefined {
 }
 
 function setPhase(file: string, entry: PendingReview, phase: WorkspaceRecord["phase"], engineId = entry.record.engineId) {
-  if (entry.record.phase === phase && entry.record.engineId === engineId) return;
-  const record = { ...entry.record, phase, engineId };
+  const archivedFrozen = archivedFrozenFiles.has(file) ? true : entry.record.archivedFrozen;
+  if (
+    entry.record.phase === phase &&
+    entry.record.engineId === engineId &&
+    entry.record.archivedFrozen === archivedFrozen
+  ) return;
+  const record: WorkspaceRecord = {
+    ...entry.record,
+    phase,
+    ...(engineId !== undefined ? { engineId } : {}),
+    ...(archivedFrozen ? { archivedFrozen: true } : {}),
+  };
   saveRecord(file, record);
   entry.record = record;
 }
@@ -70,13 +82,56 @@ function removePending(file: string, entry: PendingReview) {
   entry.workspace.close();
   fs.rmSync(file, { force: true });
   cached.delete(file);
+  archivedFrozenFiles.delete(file);
+}
+
+/**
+ * Mark pure-labor workspace(s) as frozen while owning thread/project is archived,
+ * preventing `workerStopped` / `cleanupOrphanPureLaborContainers` from dropping clean copies.
+ */
+export function setPureLaborWorkspaceArchived(
+  dir: string,
+  threadIds: readonly string[],
+  archived: boolean,
+): void {
+  for (const threadId of new Set(threadIds)) {
+    if (!threadId) continue;
+    const file = reviewFile(dir, threadId);
+    if (archived) {
+      archivedFrozenFiles.add(file);
+    } else {
+      archivedFrozenFiles.delete(file);
+    }
+    try {
+      const entry = readPending(file);
+      if (!entry) continue;
+      const nextFrozen = archived ? true : undefined;
+      if (entry.record.archivedFrozen === nextFrozen) continue;
+      const nextRecord: WorkspaceRecord = archived
+        ? { ...entry.record, archivedFrozen: true }
+        : (() => {
+            const { archivedFrozen: _removed, ...rest } = entry.record;
+            return rest;
+          })();
+      saveRecord(file, nextRecord);
+      entry.record = nextRecord;
+    } catch (error) {
+      console.warn(`[pure-labor] 更新归档冻结标记失败 (archived=${archived}):`, threadId, error);
+    }
+  }
+}
+
+function isArchivedFrozen(file: string, entry: PendingReview): boolean {
+  return archivedFrozenFiles.has(file) || entry.record.archivedFrozen === true;
 }
 
 async function dropEmpty(file: string, entry: PendingReview) {
+  if (isArchivedFrozen(file, entry)) return false;
   if (entry.inUse || entry.finishing || entry.record.phase !== "stopped") return false;
   entry.finishing = true;
   try {
     if (!await entry.workspace.isEmpty()) return false;
+    if (isArchivedFrozen(file, entry)) return false;
     removePending(file, entry);
     return true;
   } catch {
@@ -147,6 +202,7 @@ export async function reservePureLaborWorkspace(dir: string, threadId: string, c
     const workspace = await createPureLaborWorkspace(cwd, root, kbDir);
     const record: WorkspaceRecord = {
       version: 1, workspace: workspace.reference, containerName: "syn-pure-labor-" + randomUUID(), phase: "stopped",
+      ...(archivedFrozenFiles.has(file) ? { archivedFrozen: true } : {}),
     };
     try {
       saveRecord(file, record, true);

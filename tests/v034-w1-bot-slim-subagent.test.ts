@@ -238,10 +238,12 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
       entryId: "agy",
       recipeContent: "只聊规划",
     });
+    // 2026-12-31 老板拍板：新助手默认 50% 自动压缩 1 次，第二次到 75% 直接换窗
     expect(created).toMatchObject({
-      compactTriggerRatio: 0.35,
-      postCompactRolloverRatio: 0.7,
-      fallbackRolloverRatio: 0.7,
+      compactTriggerRatio: 0.5,
+      maxNativeCompacts: 1,
+      postCompactRolloverRatio: 0.75,
+      fallbackRolloverRatio: 0.75,
     });
   });
 
@@ -503,7 +505,7 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
   it("6. subagent settlement writes 0-token done.md (source=subagent) and appends callback to rolled-over bot activeThread", async () => {
     const botMemory = createBotMemorySpy();
     const { db, store, manager, deps } = createUnitFixture({ botMemory, nativeCompact: true });
-    vi.mocked(deps.runNativeCompact).mockResolvedValueOnce({ ok: true, afterUsed: 72_000, usageSize: 100_000 });
+    vi.mocked(deps.runNativeCompact).mockResolvedValueOnce({ ok: true, afterUsed: 76_000, usageSize: 100_000 });
     manager.initDefaults();
     const userProject = db.createProject("machine-example", "工作仓", path.join(os.tmpdir(), "work-repo-example"), false);
     const bot = manager.create({ name: "调度员", mode: "persistent", entryId: "agy", recipeContent: "调度" });
@@ -633,7 +635,7 @@ describe("v0.3.4 W-1 bot slimming, AGY compact, /new reset, and subagent decoupl
     });
     vi.mocked(deps.runNativeCompact).mockResolvedValue({ ok: true, afterUsed: 72_000, usageSize: 100_000 });
     manager.initDefaults();
-    const bot = manager.create({ name: "值守助手", mode: "persistent", entryId: "agy", recipeContent: "R" });
+    const bot = manager.create({ name: "值守助手", mode: "persistent", entryId: "agy", recipeContent: "R", maxNativeCompacts: 2 });
     const manualPrefix = "# 手写长期记忆\n- 核心规范\n\n";
     botMemory.writeMemory(bot.botId, manualPrefix + "A".repeat(7900));
     const t1 = (await manager.sendMessage(bot.botId, { requestId: randomUUID(), text: "task" })).thread;

@@ -2,7 +2,7 @@ import { isPureLaborThreadModel } from "../agent/pureLaborSession";
 import { runPureLaborPreflightForProject } from "../agent/pureLaborPreflight";
 import { randomUUID } from "node:crypto";
 import { isOfficialAccountEntry } from "../../shared/contracts/officialAccounts";
-import { cleanupWorktree, createWorktree, guardThreadWorktree, worktreeStatus, mergeWorktree, discardWorktree, abortWorktreeMerge } from "../gitWorktree";
+import { assertThreadWorktreeDeletable, cleanupWorktree, createWorktree, guardThreadWorktree, worktreeStatus, mergeWorktree, discardWorktree, abortWorktreeMerge } from "../gitWorktree";
 import { OperationFailure, defineDomain } from "./domain";
 import type { KernelContext, DomainRequest } from "./context";
 import { redactExactAndInternalTokens, redactSecrets } from "../../shared/redaction";
@@ -12,7 +12,7 @@ import { isSensitivePath } from "../nodeFileLocator";
 import { isPureLaborCatalogModel } from "../gateway/modelEnablementGuard";
 import { assertNewThreadModelAllowed, assertThreadNotBypassingSensitivity, evaluateThreadSensitivity, lockThreadSensitivityBeforeParentChange } from "../agent/sensitiveReferenceGuard";
 import { CLEANUP_FAILED_MESSAGE } from "../acpEngine";
-import { closeAndReviewPureLaborWorkspace, finishPureLaborReview, guardPureLaborWorkspaceDeletion, hasPureLaborWorkspace } from "../agent/pureLaborReviewStore";
+import { closeAndReviewPureLaborWorkspace, finishPureLaborReview, guardPureLaborWorkspaceDeletion, hasPureLaborWorkspace, setPureLaborWorkspaceArchived } from "../agent/pureLaborReviewStore";
 import { startLennySessionProxy, type LennySessionProxy } from "../agent/lennySessionProxy";
 import { pureLaborRequestPolicy } from "../agent/pureLaborProxyPolicy";
 import { splitLegacyModelEffort } from "../../shared/modelIdentity";
@@ -560,16 +560,19 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       return handleProjectHarnessRoute(ctx, req, project);
     }
     if (!action && method === "DELETE") {
+      if (worktreeOperations.has(project.cwd)) throw httpError(409, "工作副本操作正在执行");
       deleting.add(id);
       let releaseLaborGuard: (() => void) | undefined;
       try {
         const threads = db.threads().filter((t) => t.projectId === id);
-        releaseLaborGuard = await guardPureLaborWorkspaceDeletion(ctx.dir, threads.map(t => t.threadId), tid => engine.busy(tid));
         for (const t of threads) {
+          assertThreadWorktreeDeletable(engine.meta, t.threadId);
           await guardThreadWorktree(engine.meta, t.threadId, { cwd: project.cwd, dryRun: true });
         }
+        releaseLaborGuard = await guardPureLaborWorkspaceDeletion(ctx.dir, threads.map(t => t.threadId), tid => engine.busy(tid));
         for (const t of threads) await engine.cancel(t.threadId, false);
         for (const t of threads) {
+          assertThreadWorktreeDeletable(engine.meta, t.threadId);
           await guardThreadWorktree(engine.meta, t.threadId, { cwd: project.cwd });
         }
         const closed = await Promise.allSettled(
@@ -729,6 +732,8 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
     if (deleting.has(thread.projectId)) throw httpError(409, "Project being deleted");
     if (id && action === "labor-review" && method === "GET" && !sub) return { pending: hasPureLaborWorkspace(ctx.dir, id) };
     if (id && action === "labor-review" && method === "POST") {
+      if (thread.archived) throw httpError(409, "对话已归档，请先取消归档恢复后再审阅或操作苦力工作副本");
+      assertProjectRunnable(db, thread.projectId, undefined, "操作苦力工作副本");
       if (engine.busy(id)) throw httpError(409, "对话运行中，暂不能审阅苦力工作副本");
       if (sub === "apply" || sub === "discard") {
         if (typeof data?.id !== "string" || !/^[a-f0-9]{64}$/.test(data.id)) throw httpError(400, "工作副本审核编号无效");
@@ -753,6 +758,8 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       if (!wt) throw httpError(404, "此对话没有工作副本");
       const cwd = db.project(thread.projectId).cwd;
       if (method === "GET" && !sub) return worktreeStatus(cwd,wt);
+      if (thread.archived) throw httpError(409, "对话已归档，请先取消归档恢复后再操作工作副本");
+      assertProjectRunnable(db, thread.projectId, undefined, "操作工作副本");
       if (wt.status === "handed_off") throw httpError(409,"工作副本已交给子对话，请在子对话中继续");
       if (engine.busy(id)) throw httpError(409, "对话运行中，不能操作工作副本");
       let owner = path.basename(wt.path);
@@ -847,13 +854,6 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       if (patch.archived === false) {
         assertProjectRunnable(db, thread.projectId, undefined, "解档对话");
       }
-      if (patch.archived) {
-        verifiedArchiveChildIds = await prepareThreadArchiveScope(
-          { db, engine, dir: ctx.dir },
-          id,
-          { throwOnBusy: true, throwOnWorktreeError: true },
-        );
-      }
       if (patch.entryId) {
         const nextEntry = entry(patch.entryId);
         if (thread.originKind === "bot" && (!automationAllowed(nextEntry) || isOfficialDevinEntry(nextEntry)))
@@ -872,39 +872,62 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       if (patch.parentThreadId !== undefined && patch.parentThreadId !== null) {
         ctx.validateParentThreadLink(id, thread.projectId, thread.originKind, thread.botId, patch.parentThreadId);
       }
-      if (patch.parentThreadId !== undefined) {
-        lockThreadSensitivityBeforeParentChange(ctx, thread);
+      if (patch.archived) {
+        verifiedArchiveChildIds = await prepareThreadArchiveScope(
+          { db, engine, dir: ctx.dir },
+          id,
+          { cancelBusy: true, throwOnBusy: true },
+        );
       }
-      const { permissionMode, ...fields } = patch;
-      if (
-        permissionMode === undefined &&
-        patch.parentThreadId === undefined &&
-        patch.pinned === undefined &&
-        patch.favorited === undefined
-      ) {
-        if (patch.archived && verifiedArchiveChildIds !== null) {
-          req.setUndo({
-            kind: "thread-unarchive",
-            threadId: id,
-            previousArchived: thread.archived,
-            ...(verifiedArchiveChildIds.length ? { childThreadIds: verifiedArchiveChildIds } : {}),
-          });
+      try {
+        if (patch.parentThreadId !== undefined) {
+          lockThreadSensitivityBeforeParentChange(ctx, thread);
         }
-        return updateThread(id, fields);
+        const { permissionMode, ...fields } = patch;
+        if (
+          permissionMode === undefined &&
+          patch.parentThreadId === undefined &&
+          patch.pinned === undefined &&
+          patch.favorited === undefined
+        ) {
+          if (patch.archived && verifiedArchiveChildIds !== null) {
+            req.setUndo({
+              kind: "thread-unarchive",
+              threadId: id,
+              previousArchived: thread.archived,
+              ...(verifiedArchiveChildIds.length ? { childThreadIds: verifiedArchiveChildIds } : {}),
+            });
+          }
+          return updateThread(id, fields);
+        }
+        const before = engine.meta.thread(thread);
+        const previous = Object.fromEntries(Object.keys(patch).map((key) => [key, Reflect.get(before, key) ?? null]));
+        for (const [key, value] of Object.entries(previous))
+          if (typeof value === "string" && redactSecrets(value) !== value) delete previous[key];
+        req.setUndo({
+          kind: "custom",
+          section: "conversation-thread",
+          id,
+          previous,
+          applied: patch,
+          ...(patch.archived && verifiedArchiveChildIds?.length ? { childThreadIds: verifiedArchiveChildIds } : {}),
+        });
+        return updateThread(id, patch);
+      } catch (err) {
+        if (patch.archived && verifiedArchiveChildIds !== null) {
+          const rollbackIds = [id, ...verifiedArchiveChildIds].filter((tid) => {
+            try { return !db.thread(tid).archived; }
+            catch (lookupErr) {
+              if ((lookupErr as { status?: number })?.status !== 404) {
+                console.warn("[conversations] rollback pure-labor freeze lookup failed:", tid, lookupErr);
+              }
+              return false;
+            }
+          });
+          if (rollbackIds.length > 0) setPureLaborWorkspaceArchived(ctx.dir, rollbackIds, false);
+        }
+        throw err;
       }
-      const before = engine.meta.thread(thread);
-      const previous = Object.fromEntries(Object.keys(patch).map((key) => [key, Reflect.get(before, key) ?? null]));
-      for (const [key, value] of Object.entries(previous))
-        if (typeof value === "string" && redactSecrets(value) !== value) delete previous[key];
-      req.setUndo({
-        kind: "custom",
-        section: "conversation-thread",
-        id,
-        previous,
-        applied: patch,
-        ...(patch.archived && verifiedArchiveChildIds?.length ? { childThreadIds: verifiedArchiveChildIds } : {}),
-      });
-      return updateThread(id, patch);
     }
     if (!action && method === "DELETE") {
       if (isBotOwnedThread(thread) && thread.originKind !== "room") {
@@ -916,27 +939,11 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       }
       if (engine.busy(id)) throw httpError(409, "对话运行中，不能删除");
       if (worktreeOperations.has(project.cwd)) throw httpError(409, "工作副本操作正在执行");
+      assertThreadWorktreeDeletable(engine.meta, id);
+      await guardThreadWorktree(engine.meta, id, { cwd: project.cwd, dryRun: true });
       const releaseLaborGuard = await guardPureLaborWorkspaceDeletion(ctx.dir, [id], tid => engine.busy(tid));
       try {
-        await guardThreadWorktree(engine.meta, id, { cwd: project.cwd, dryRun: true });
-        const owners = engine.meta.requireReadable().threads;
-        const wt = owners[id]?.worktree;
-        if (wt?.status === "merged" && wt.cleanupStatus !== "cleaned") {
-          throw httpError(409, "该对话的工作副本尚未清理，请先清理工作副本");
-        }
-        if (wt?.status === "handed_off") {
-          const visited = new Set<string>([id]);
-          let nextId = wt.handedOffTo;
-          while (nextId && !visited.has(nextId)) {
-            visited.add(nextId);
-            const nextWt = owners[nextId]?.worktree;
-            if (!nextWt) break;
-            if (nextWt.status === "active" || (nextWt.status === "merged" && nextWt.cleanupStatus !== "cleaned")) {
-              throw httpError(409, "该对话的工作副本已交接给下游对话，请先处理下游工作副本");
-            }
-            nextId = nextWt.status === "handed_off" ? nextWt.handedOffTo : undefined;
-          }
-        }
+        assertThreadWorktreeDeletable(engine.meta, id);
         await guardThreadWorktree(engine.meta, id, { cwd: project.cwd });
         await engine.cancel(id, false);
         const closed = await Promise.allSettled(

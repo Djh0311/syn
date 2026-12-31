@@ -31,6 +31,11 @@ const frozenInvocationSchema = z.object({
   secretsRedacted: z.literal(true).optional(),
   originalCaller: z.string(),
   originalTokenId: z.string(),
+  originalDesktopUiAuthorized: z.boolean().optional(),
+  originalDirectRoute: z.boolean().optional(),
+  originalOwnerActionDenied: z.boolean().optional(),
+  ticketSummary: z.string().optional(),
+  ticketCategory: category.optional(),
   targetNode: z.string().optional(),
   accountTarget: z.string().optional(),
   originThreadId: z.string().optional(),
@@ -64,6 +69,11 @@ export function digestFrozenInvocation(frozen: Omit<FrozenGavelInvocation, "froz
     urlPath: frozen.urlPath ?? null,
     body: normalizeFrozenJson(frozen.body),
     ...(frozen.secretsRedacted ? { secretsRedacted: true } : {}),
+    ...(frozen.originalDesktopUiAuthorized !== undefined ? { originalDesktopUiAuthorized: frozen.originalDesktopUiAuthorized } : {}),
+    ...(frozen.originalDirectRoute !== undefined ? { originalDirectRoute: frozen.originalDirectRoute } : {}),
+    ...(frozen.originalOwnerActionDenied !== undefined ? { originalOwnerActionDenied: frozen.originalOwnerActionDenied } : {}),
+    ...(frozen.ticketSummary !== undefined ? { ticketSummary: frozen.ticketSummary } : {}),
+    ...(frozen.ticketCategory !== undefined ? { ticketCategory: frozen.ticketCategory } : {}),
   });
 }
 
@@ -309,6 +319,8 @@ export class GavelGate {
         args: sanitizedFrozenArgs,
         ...(sanitizedRawInput !== undefined ? { rawInput: sanitizedRawInput } : {}),
         ...(sanitizedBody !== undefined ? { body: sanitizedBody } : {}),
+        ticketSummary: redactSecrets(parsedFrozen.ticketSummary ?? input.summary),
+        ticketCategory: parsedFrozen.ticketCategory ?? input.category,
         ...(hasSecretRedaction ? { secretsRedacted: true as const } : {}),
       };
       frozenInvocation = { ...sanitizedFrozen, frozenIntegrityDigest: digestFrozenInvocation(sanitizedFrozen) };
@@ -321,6 +333,8 @@ export class GavelGate {
     });
     return this.transaction((rows) => {
       const pending = rows.find((t) => t.status === "pending" && t.caller === ticket.caller && t.capabilityId === ticket.capabilityId && t.category === ticket.category && t.argsDigest === ticket.argsDigest &&
+        t.summary === ticket.summary &&
+        t.frozenInvocation?.frozenIntegrityDigest === ticket.frozenInvocation?.frozenIntegrityDigest &&
         t.originThreadId === ticket.originThreadId && t.originProjectId === ticket.originProjectId && t.originNodeId === ticket.originNodeId);
       if (pending) return toPublicGavelTicket(pending);
       rows.push(ticket);
@@ -373,7 +387,65 @@ export class GavelGate {
       return toPublicGavelTicket(t);
     });
   }
-  confirmTicket(id: string, actor?: string) { return this.transition(id, "pending", (t) => Object.assign(t, { status: "confirmed", actor })); }
+  private verifyTicketFrozenIntegrity(ticket: StoredGavelTicket): void {
+    const frozen = ticket.frozenInvocation;
+    if (!frozen) return;
+    let payloadMatches = false;
+    try {
+      const digest = digestArgs(frozen.args);
+      const integrityMatches =
+        typeof frozen.frozenIntegrityDigest === "string" &&
+        frozen.frozenIntegrityDigest === digestFrozenInvocation(frozen);
+      let httpBindingMatches = true;
+      if (frozen.kind === "http") {
+        httpBindingMatches =
+          typeof frozen.method === "string" &&
+          frozen.method.trim().length > 0 &&
+          typeof frozen.urlPath === "string" &&
+          frozen.urlPath.startsWith("/");
+        if (httpBindingMatches && frozen.args && typeof frozen.args === "object" && !Array.isArray(frozen.args)) {
+          const argsObj = frozen.args as Record<string, unknown>;
+          const parsedUrl = new URL(frozen.urlPath!, "http://localhost");
+          if (typeof argsObj.path === "string" && parsedUrl.pathname !== argsObj.path) {
+            httpBindingMatches = false;
+          }
+          if (httpBindingMatches && Object.hasOwn(argsObj, "data")) {
+            httpBindingMatches = digestArgs(argsObj.data) === digestArgs(normalizeFrozenJson(frozen.body ?? {}));
+          }
+        }
+      }
+      const summaryMatches = frozen.ticketSummary === undefined || ticket.summary === frozen.ticketSummary;
+      const categoryMatches = frozen.ticketCategory === undefined || ticket.category === frozen.ticketCategory;
+      payloadMatches =
+        (frozen.secretsRedacted === true || digest === ticket.argsDigest) &&
+        (frozen.secretsRedacted === true || digest === frozen.argsDigest) &&
+        frozen.capabilityId === ticket.capabilityId &&
+        frozen.originalTokenId === ticket.caller &&
+        frozen.originThreadId === ticket.originThreadId &&
+        frozen.originProjectId === ticket.originProjectId &&
+        frozen.originNodeId === ticket.originNodeId &&
+        integrityMatches &&
+        httpBindingMatches &&
+        summaryMatches &&
+        categoryMatches;
+    } catch {
+      payloadMatches = false;
+    }
+    if (!payloadMatches) {
+      throw Object.assign(Error("确认单冻结命令校验失败"), { status: 409, statusCode: 409, code: "GAVEL_PAYLOAD_TAMPERED" });
+    }
+  }
+  confirmTicket(
+    id: string,
+    actor?: string,
+    validate?: (frozen: FrozenGavelInvocation | undefined, ticket: GavelTicket) => void,
+  ) {
+    return this.transition(id, "pending", (t) => {
+      this.verifyTicketFrozenIntegrity(t);
+      validate?.(t.frozenInvocation, toPublicGavelTicket(t));
+      Object.assign(t, { status: "confirmed", actor });
+    });
+  }
   rejectTicket(id: string, actor?: string, reason?: string) {
     return this.transition(id, "pending", (t) => Object.assign(t, { status: "rejected", actor, reason: reason && redactSecrets(reason) }));
   }
@@ -384,6 +456,7 @@ export class GavelGate {
         (binding.caller !== undefined && binding.caller !== t.caller) ||
         (binding.category !== undefined && binding.category !== t.category)
       ) throw Object.assign(Error("确认单与当前调用不匹配"), { status: 409, statusCode: 409, code: "GAVEL_INVALID" });
+      this.verifyTicketFrozenIntegrity(t);
       t.status = "consumed";
     });
   }
@@ -404,47 +477,8 @@ export class GavelGate {
         };
         return { mode: "legacy", ticket: toPublicGavelTicket(ticket) };
       }
+      this.verifyTicketFrozenIntegrity(ticket);
       const frozen = ticket.frozenInvocation;
-      let payloadMatches = false;
-      try {
-        const digest = digestArgs(frozen.args);
-        const integrityMatches =
-          typeof frozen.frozenIntegrityDigest === "string" &&
-          frozen.frozenIntegrityDigest === digestFrozenInvocation(frozen);
-        let httpBindingMatches = true;
-        if (frozen.kind === "http") {
-          httpBindingMatches =
-            typeof frozen.method === "string" &&
-            frozen.method.trim().length > 0 &&
-            typeof frozen.urlPath === "string" &&
-            frozen.urlPath.startsWith("/");
-          if (httpBindingMatches && frozen.args && typeof frozen.args === "object" && !Array.isArray(frozen.args)) {
-            const argsObj = frozen.args as Record<string, unknown>;
-            const parsedUrl = new URL(frozen.urlPath!, "http://localhost");
-            if (typeof argsObj.path === "string" && parsedUrl.pathname !== argsObj.path) {
-              httpBindingMatches = false;
-            }
-            if (httpBindingMatches && Object.hasOwn(argsObj, "data")) {
-              httpBindingMatches = digestArgs(argsObj.data) === digestArgs(normalizeFrozenJson(frozen.body ?? {}));
-            }
-          }
-        }
-        payloadMatches =
-          (frozen.secretsRedacted === true || digest === ticket.argsDigest) &&
-          (frozen.secretsRedacted === true || digest === frozen.argsDigest) &&
-          frozen.capabilityId === ticket.capabilityId &&
-          frozen.originalTokenId === ticket.caller &&
-          frozen.originThreadId === ticket.originThreadId &&
-          frozen.originProjectId === ticket.originProjectId &&
-          frozen.originNodeId === ticket.originNodeId &&
-          integrityMatches &&
-          httpBindingMatches;
-      } catch {
-        payloadMatches = false;
-      }
-      if (!payloadMatches) {
-        throw Object.assign(Error("确认单冻结命令校验失败"), { status: 409, statusCode: 409, code: "GAVEL_PAYLOAD_TAMPERED" });
-      }
       if (frozen.secretsRedacted) {
         ticket.status = "confirmed";
         ticket.actor = actor;

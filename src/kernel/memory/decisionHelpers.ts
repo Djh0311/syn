@@ -546,6 +546,11 @@ export function isExplicitRejectionText(text: string): boolean {
   return Boolean(trimmed) && EXPLICIT_REJECT_LITERAL_RE.test(trimmed);
 }
 
+export const MORNING_REWORK_RE =
+  /(?:重做|退回|打回|不行|不要这样|改成|重写|还要改|太差|不对|改一下|返工|重新|不同意|不批准|不允许|不放行|不要放行|禁止放行|严禁放行|不得放行|不能放行|别放行|先不放行|暂不放行|不要批准|禁止批准|严禁批准|不得批准|不能批准|别批准|先不批准|暂不批准|不要同意|禁止同意|不得同意|不能同意|别同意|先不同意|暂不同意|不要允许|禁止允许|别允许|不要授权|禁止授权|不授权|别授权|驳回|否决|拒绝|不通过|未通过|没通过|通不过|不过关|(?:^|(?<![，,；;。.！!\n]))不过(?=$|[。.！!；;，,]|关)|\b(?:reject|deny|decline)\b)/i;
+export const MORNING_ACKNOWLEDGE_RE =
+  /(?:知道了|不用提醒|以后别提|忽略|已处理|我已处理|已经处理|已手动处理|已看|仅记档|记一下就行|不用动|停掉提醒|停止提醒|不再提醒|已在.*点同意|已点同意|我已.*同意|记账收口|记档收口|已办完|已经办完|已退款|纯知悉)/;
+
 /** Detect deferral-only answers (no affirmative decision segment) across overview & direction replies. */
 export function isDeferralOnlyAnswer(answerText: string): boolean {
   const trimmed = answerText.trim();

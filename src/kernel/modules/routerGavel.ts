@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
+import type http from "node:http";
 import path from "node:path";
-import { isOwnerPersonalActionAuthorized } from "../agent/userOriginPolicy";
-import { listReworkEvolution, morningEvolutionAction } from "../evolution/reworkEvolution";
+import { hasDesktopUiHeader, isOwnerPersonalActionAuthorized } from "../agent/userOriginPolicy";
+import { listReworkEvolution } from "../evolution/reworkEvolution";
 import { hashContent } from "../memory/markdownStore";
 import { fixedCapabilityGavelCategory } from "../../shared/capabilitySummaries";
 import * as P from "../../shared/protocol";
@@ -16,6 +17,7 @@ import {
   assertNotKillingPoracodeHost,
   evaluateOperationalGavel,
   evaluateOpsServiceGavel,
+  type FrozenGavelInvocation,
   type GavelCategory,
   type OperationalGavelMatch,
 } from "../gavelGate";
@@ -31,6 +33,7 @@ import {
   isProtectedRuleDocPath,
 } from "../memory/markdownStorePaths";
 import {
+  doesMorningTextApproveEvo,
   isHighRiskInstruction,
   parseMorningInstructionIntent,
 } from "../memory/morningInstructionRouter";
@@ -205,10 +208,123 @@ export interface RouterGavelDeps {
     auth: { caller: string };
     headers?: Record<string, string | string[] | undefined>;
   } | undefined;
-  guardThreadWorktree: typeof import("../gitWorktree").guardThreadWorktree;
 }
 
-/** True only for direct desktop UI HTTP edits (never capabilities, MCP, CLI, or agent turns). */
+export interface OriginalDesktopGavelFlags {
+  originalDesktopUiAuthorized: boolean;
+  originalDirectRoute: boolean;
+  originalOwnerActionDenied: boolean;
+}
+
+const OWNER_ONLY_LEGACY_REMOTE_CAPABILITIES = new Set([
+  "instruct_morning_item",
+  "overview.instruct.post",
+  "decide_morning_item",
+  "overview.decide.post",
+  "evolution.post",
+  "issue_token",
+  "revoke_token",
+]);
+
+/** Resolve original desktop-UI authorization, direct-route, and owner-denial flags when freezing a gavel ticket (zero privilege escalation). */
+export function resolveOriginalDesktopGavelFlags(call?: {
+  capabilityId?: string;
+  directRoute?: boolean;
+  auth?: { caller?: string };
+  headers?: http.IncomingHttpHeaders;
+}): OriginalDesktopGavelFlags {
+  const caller = call?.auth?.caller ?? "";
+  const isDirect = Boolean(call && (!call.capabilityId || call.directRoute === true));
+  const ownerAuthorized = isOwnerPersonalActionAuthorized({
+    caller,
+    headers: call?.headers,
+    viaCapability: !isDirect,
+  });
+  const originalDesktopUiAuthorized =
+    isDirect &&
+    ["desktop", "desktop_ui", "remote"].includes(caller) &&
+    hasDesktopUiHeader(call?.headers) &&
+    ownerAuthorized;
+  const originalOwnerActionDenied = !ownerAuthorized;
+  return {
+    originalDesktopUiAuthorized,
+    originalDirectRoute: isDirect,
+    originalOwnerActionDenied,
+  };
+}
+
+/** Enforce cross-machine confirm authority and legacy remote ticket checks across both auto-execute and confirm-only paths. */
+export function assertGavelConfirmAllowedForFrozen(
+  frozen: Pick<FrozenGavelInvocation, "originalCaller" | "originalDesktopUiAuthorized" | "capabilityId"> | undefined,
+  confirmCaller: string | undefined,
+): void {
+  if (!frozen || frozen.originalCaller !== "remote") return;
+  if (confirmCaller === "legacy") {
+    throw Object.assign(httpError(403, "旧版访问口令不可确认跨机桌面落槌票据"), {
+      code: "GAVEL_DESKTOP_ONLY",
+      hint: "请前往 Syn 桌面端确认落槌票据",
+    });
+  }
+  if (
+    frozen.originalDesktopUiAuthorized === undefined &&
+    frozen.capabilityId &&
+    OWNER_ONLY_LEGACY_REMOTE_CAPABILITIES.has(frozen.capabilityId)
+  ) {
+    throw Object.assign(httpError(409, "该旧版跨机确认单缺少来源身份记录，请重新发起确认"), {
+      code: "GAVEL_LEGACY_TICKET_REISSUE",
+    });
+  }
+}
+
+/** Build replay headers and directRoute flag for a confirmed frozen gavel command without escalating non-desktop or downgraded callers. */
+export function buildFrozenGavelReplayContext(
+  frozen: Pick<
+    FrozenGavelInvocation,
+    "kind" | "originalCaller" | "originalDesktopUiAuthorized" | "originalDirectRoute" | "originalOwnerActionDenied"
+  > & { capabilityId?: string },
+  confirmCtx: {
+    confirmCaller?: string;
+    confirmHeaders?: http.IncomingHttpHeaders;
+    fallbackCall?: { auth?: { caller?: string }; headers?: http.IncomingHttpHeaders };
+  },
+): { forwardedHeaders: http.IncomingHttpHeaders; directRoute: boolean } {
+  const confirmCaller = confirmCtx.confirmCaller ?? confirmCtx.fallbackCall?.auth?.caller;
+  const confirmHeaders = confirmCtx.confirmHeaders ?? confirmCtx.fallbackCall?.headers;
+  const confirmAuthorized = isOwnerPersonalActionAuthorized({
+    caller: confirmCaller,
+    headers: confirmHeaders,
+  });
+  const confirmCanRestoreRemoteDesktop = confirmAuthorized && confirmCaller !== "legacy";
+  if (
+    frozen.originalDesktopUiAuthorized === undefined &&
+    frozen.originalCaller === "remote" &&
+    frozen.capabilityId &&
+    OWNER_ONLY_LEGACY_REMOTE_CAPABILITIES.has(frozen.capabilityId)
+  ) {
+    throw Object.assign(httpError(409, "该旧版跨机确认单缺少来源身份记录，请重新发起确认"), {
+      code: "GAVEL_LEGACY_TICKET_REISSUE",
+    });
+  }
+  const forwardedHeaders: http.IncomingHttpHeaders = {};
+  if (frozen.originalOwnerActionDenied === true) {
+    forwardedHeaders["x-syn-internal-capability"] = "1";
+  } else {
+    const allowDesktopReplay =
+      frozen.originalDesktopUiAuthorized === true &&
+      (frozen.originalCaller === "remote" ? confirmCanRestoreRemoteDesktop : confirmAuthorized);
+    if (allowDesktopReplay) {
+      forwardedHeaders["x-syn-desktop-ui"] = "1";
+    }
+  }
+  const directRoute =
+    frozen.originalDirectRoute !== undefined ? frozen.originalDirectRoute : frozen.kind === "http";
+  return {
+    forwardedHeaders,
+    directRoute,
+  };
+}
+
+/** True only for direct desktop UI HTTP edits (never capabilities, MCP, CLI, subagent, or agent turns). */
 export function isDesktopDirectPersonalEdit(
   call?: {
     capabilityId?: string;
@@ -219,9 +335,12 @@ export function isDesktopDirectPersonalEdit(
 ): boolean {
   // `/api/kb/doc` and `/api/memory/history/:id/revert` run via `dispatch` (where `directRoute` is unset),
   // while capability/command invocations set `capabilityId` and strip `x-syn-desktop-ui`.
-  // Never trust `legacy`, `remote`, `cli`, `mcp`, `bot`, or `feishu` callers with a client-supplied header.
+  // Never trust `legacy`, `remote`, `cli`, `mcp`, `bot`, `feishu`, or subagent callers with a client-supplied header.
   if (!call || call.capabilityId) return false;
   if (call.auth.caller !== "desktop" && call.auth.caller !== "desktop_ui") return false;
+  if (!isOwnerPersonalActionAuthorized({ caller: call.auth.caller, headers: call.headers, viaCapability: false })) {
+    return false;
+  }
   let hasDesktopUi = false;
   for (const [key, value] of Object.entries(call.headers ?? {})) {
     const lower = key.toLowerCase();
@@ -237,7 +356,7 @@ export async function resolveRouterGavelDecision(
   id: string,
   input: Record<string, unknown>,
 ): Promise<OperationalGavelMatch | undefined> {
-  const { ctx, db, audit, getCallState, guardThreadWorktree } = deps;
+  const { ctx, db, audit, getCallState } = deps;
 
   if (id === "projects.harness-verify.run") {
     const projectId = typeof input.projectId === "string" ? input.projectId : "";
@@ -293,6 +412,9 @@ export async function resolveRouterGavelDecision(
   }
 
   if (id === "discard_thread_worktree" && typeof input.threadId === "string") {
+    let liveThread: P.ThreadRecord | undefined;
+    try { liveThread = db.thread(input.threadId); } catch { /* validated by handler */ }
+    if (liveThread?.archived) throw httpError(409, "对话已归档，请先取消归档恢复后再操作工作副本");
     const wt = ctx.engine.meta.requireReadable().threads[input.threadId]?.worktree;
     if (wt) {
       if (wt.status === "handed_off") throw Object.assign(Error("工作副本已交给子对话，请在子对话中继续"), { status: 409 });
@@ -306,15 +428,6 @@ export async function resolveRouterGavelDecision(
     }
   }
   if (id === "update_thread" && input.archived === true) {
-    if (typeof input.threadId === "string") {
-      let cwd: string | undefined;
-      try {
-        cwd = db.project(db.thread(input.threadId).projectId).cwd;
-      } catch {
-        /* validated by handler */
-      }
-      await guardThreadWorktree(ctx.engine.meta, input.threadId, cwd ? { cwd, dryRun: true } : undefined);
-    }
     const call = getCallState();
     if (call?.directRoute && ["desktop", "remote", "legacy"].includes(call.auth.caller)) return undefined;
     return { category: "archive_item", summary: formatThreadGavelSummary(db, "archive", input.threadId) };
@@ -432,9 +545,10 @@ export async function resolveRouterGavelDecision(
     const rawDecisionId = typeof input.decisionId === "string" ? input.decisionId.trim() : "";
     const rawReportDate = typeof input.reportDate === "string" ? input.reportDate.trim() : undefined;
     const instructionText = typeof input.instructionText === "string" ? input.instructionText.trim() : "";
-    const matchedDecision = rawDecisionId
-      ? findCompanionDecisionContext(ctx.memory, rawDecisionId, rawReportDate)?.decision
-      : undefined;
+    const companionCtx = rawDecisionId
+      ? findCompanionDecisionContext(ctx.memory, rawDecisionId, rawReportDate)
+      : null;
+    const matchedDecision = companionCtx?.decision;
     const existingReceipt = rawDecisionId
       ? readMorningDecisionsLedgerDoc(ctx.memory).receipts[rawDecisionId]
       : undefined;
@@ -451,18 +565,26 @@ export async function resolveRouterGavelDecision(
         (evoEntry.requiresOwnerGavel || evoEntry.riskLevel === "high" || evoEntry.highRiskDomain),
     );
     const action = parseMorningInstructionIntent(instructionText, rawMode, matchedDecision);
+    const matchedOption =
+      matchedDecision?.category === "authorize_once" && action === "authorize_once"
+        ? (matchedDecision.options.find((o) => o.kind === "authorize_once" && o.resolution === "confirmed") ??
+          matchedDecision.options.find((o) => o.resolution === "confirmed"))
+        : undefined;
     const risk = isHighRiskInstruction(instructionText, matchedDecision, {
       action,
-      isHighRiskEvo: isHighRiskEvoCandidate && action !== "rework",
+      isHighRiskEvo: isHighRiskEvoCandidate,
+      decisionId: rawDecisionId,
+      matchedOption,
     });
     if (risk.highRisk) {
+      const categoryHint = [instructionText, matchedDecision?.title ?? ""].join(" ");
       const category: GavelCategory =
-        /(?:付款|发钱|打款|付钱|给钱|退款|转账|扣费|充值|付费)/.test(instructionText) ||
+        /(?:付款|发钱|打款|付钱|给钱|退款|转账|扣费|充值|付费|费用)/.test(categoryHint) ||
         evoEntry?.highRiskDomain === "spend_permission"
           ? "spend_or_billing"
-          : /(?:删库|删除|删掉|删数据|删文件|删记录|清库|销毁|覆盖生产)/.test(instructionText)
+          : /(?:删库|删除|删掉|删数据|删文件|删记录|清库|销毁|覆盖生产)/.test(categoryHint)
             ? "destructive_delete"
-            : /(?:改全局规则|改共享规则|共享规则|修改规则)/.test(instructionText) || isHighRiskEvoCandidate
+            : /(?:改全局规则|改共享规则|共享规则|修改规则|权限|规则)/.test(categoryHint) || isHighRiskEvoCandidate
               ? "identity_or_rules"
               : "architecture_or_service_switch";
       return {
@@ -470,10 +592,20 @@ export async function resolveRouterGavelDecision(
         summary: risk.reason ?? `高危晨报批示（${matchedDecision?.title ?? rawDecisionId}），须本人落槌确认`,
         bind: {
           decisionId: rawDecisionId,
-          reportDate: rawReportDate ?? localDay(new Date()),
+          reportDate: rawReportDate ?? companionCtx?.companion.date ?? localDay(new Date()),
           instructionTextHash: createHash("sha256").update(instructionText).digest("hex"),
           decisionRev: existingReceipt?.decisionRev ?? 0,
-          ...(isHighRiskEvoCandidate && evoEntry ? { issueKey: evoEntry.issueKey, action: "approve" } : {}),
+          gavelCategory: category,
+          approvalId: matchedDecision?.locator.approvalId ?? (typeof input.targetApprovalId === "string" ? input.targetApprovalId : null),
+          optionId: matchedOption?.optionId ?? (typeof input.optionId === "string" ? input.optionId : null),
+          resolution: matchedOption?.resolution ?? (typeof input.resolution === "string" ? input.resolution : null),
+          targetNodeId: matchedDecision?.locator.nodeId ?? null,
+          targetThreadId: matchedDecision?.locator.threadId ?? null,
+          targetItemId: matchedDecision?.locator.itemId ?? null,
+          companionFinalizedAt: companionCtx?.companion.finalizedAt ?? null,
+          ...(isHighRiskEvoCandidate && evoEntry
+            ? { issueKey: evoEntry.issueKey, action: "approve", evoUpdatedAt: evoEntry.updatedAt }
+            : {}),
         },
       };
     }
@@ -496,9 +628,10 @@ export async function resolveRouterGavelDecision(
     const rawReportDate = typeof input.reportDate === "string" ? input.reportDate.trim() : undefined;
     const decisionText = typeof input.decision === "string" ? input.decision.trim() : "";
     const verbatimText = typeof input.userVerbatim === "string" ? input.userVerbatim.trim() : "";
-    const matchedDecision = rawDecisionId
-      ? findCompanionDecisionContext(ctx.memory, rawDecisionId, rawReportDate)?.decision
-      : undefined;
+    const companionCtx = rawDecisionId
+      ? findCompanionDecisionContext(ctx.memory, rawDecisionId, rawReportDate)
+      : null;
+    const matchedDecision = companionCtx?.decision;
     const matchedOption =
       typeof input.optionId === "string" && matchedDecision
         ? matchedDecision.options.find((o) => o.optionId === input.optionId)
@@ -506,17 +639,14 @@ export async function resolveRouterGavelDecision(
     if (!matchedOption || (matchedOption.resolution !== "deferred" && matchedOption.resolution !== "rejected")) {
       const combinedText = [decisionText, verbatimText].filter(Boolean).join("；");
       const action = parseMorningInstructionIntent(combinedText, "instruct", matchedDecision);
-      const decisionForRisk = matchedOption && matchedDecision
-        ? { ...matchedDecision, options: [matchedOption] }
-        : matchedDecision;
-      const risk = isHighRiskInstruction(combinedText, decisionForRisk, { action });
-      const highRiskOpt =
-        action !== "defer" &&
-        action !== "revoke" &&
-        action !== "acknowledge" &&
-        action !== "rework" &&
-        Boolean(input.requiresHighRiskConfirm || matchedOption?.requiresHighRiskConfirm);
-      if (risk.highRisk || highRiskOpt) {
+      const risk = isHighRiskInstruction(combinedText, matchedDecision, {
+        action,
+        decisionId: rawDecisionId,
+        resolution: typeof input.resolution === "string" ? input.resolution : undefined,
+        matchedOption,
+        explicitRequiresHighRiskConfirm: Boolean(input.requiresHighRiskConfirm),
+      });
+      if (risk.highRisk) {
         const call = getCallState();
         if (!isOwnerPersonalActionAuthorized({ caller: call?.auth?.caller, headers: call?.headers })) {
           throw httpError(403, "仅本人可执行高危晨报拍板操作");
@@ -524,12 +654,13 @@ export async function resolveRouterGavelDecision(
         const existingReceipt = rawDecisionId
           ? readMorningDecisionsLedgerDoc(ctx.memory).receipts[rawDecisionId]
           : undefined;
+        const categoryHint = [combinedText, matchedDecision?.title ?? ""].join(" ");
         const category: GavelCategory =
-          /(?:付款|发钱|打款|付钱|给钱|退款|转账|扣费|充值|付费)/.test(combinedText)
+          /(?:付款|发钱|打款|付钱|给钱|退款|转账|扣费|充值|付费|费用)/.test(categoryHint)
             ? "spend_or_billing"
-            : /(?:删库|删除|删掉|删数据|删文件|删记录|清库|销毁|覆盖生产)/.test(combinedText)
+            : /(?:删库|删除|删掉|删数据|删文件|删记录|清库|销毁|覆盖生产)/.test(categoryHint)
               ? "destructive_delete"
-              : /(?:改全局规则|改共享规则|共享规则|修改规则)/.test(combinedText)
+              : /(?:改全局规则|改共享规则|共享规则|修改规则|权限|规则)/.test(categoryHint)
                 ? "identity_or_rules"
                 : "architecture_or_service_switch";
         return {
@@ -537,9 +668,17 @@ export async function resolveRouterGavelDecision(
           summary: risk.reason ?? `高危晨报拍板（${matchedDecision?.title ?? rawDecisionId}），须本人落槌确认`,
           bind: {
             decisionId: rawDecisionId,
-            reportDate: rawReportDate ?? localDay(new Date()),
+            reportDate: rawReportDate ?? companionCtx?.companion.date ?? localDay(new Date()),
             decisionTextHash: createHash("sha256").update(combinedText).digest("hex"),
             decisionRev: existingReceipt?.decisionRev ?? 0,
+            gavelCategory: category,
+            approvalId: matchedDecision?.locator.approvalId ?? (typeof input.targetApprovalId === "string" ? input.targetApprovalId : null),
+            optionId: matchedOption?.optionId ?? (typeof input.optionId === "string" ? input.optionId : null),
+            resolution: matchedOption?.resolution ?? (typeof input.resolution === "string" ? input.resolution : null),
+            targetNodeId: matchedDecision?.locator.nodeId ?? null,
+            targetThreadId: matchedDecision?.locator.threadId ?? null,
+            targetItemId: matchedDecision?.locator.itemId ?? null,
+            companionFinalizedAt: companionCtx?.companion.finalizedAt ?? null,
           },
         };
       }
@@ -560,20 +699,54 @@ export async function resolveRouterGavelDecision(
     }
     const entry = listReworkEvolution(ctx.dir, Date.now(), true).entries.find(item => item.issueKey === issueKey);
     if (entry && (entry.requiresOwnerGavel || entry.riskLevel === "high" || entry.highRiskDomain)) {
+      const rawReportDate = typeof input.reportDate === "string" ? input.reportDate.trim() : undefined;
+      const companionCtx = decisionId
+        ? findCompanionDecisionContext(ctx.memory, decisionId, rawReportDate)
+        : null;
+      const matchedDecision = companionCtx?.decision;
+      const matchedOption =
+        typeof input.optionId === "string" && matchedDecision
+          ? matchedDecision.options.find((o) => o.optionId === input.optionId)
+          : undefined;
       if (decisionId) {
         if (entry.status !== "candidate") return;
         if (
-          morningEvolutionAction(
-            String(input.decision ?? ""), String(input.resolution ?? ""), input.intent === "rework" || input.kind === "reject_artifact",
-          ) !== "approve"
+          !doesMorningTextApproveEvo(
+            String(input.decision ?? ""),
+            decisionId,
+            typeof input.resolution === "string" ? input.resolution : undefined,
+            input.intent === "rework" || input.kind === "reject_artifact",
+          )
         ) {
           return;
         }
       }
+      const evoCategory: GavelCategory = entry.highRiskDomain === "spend_permission" ? "spend_or_billing" : "identity_or_rules";
+      const existingReceipt = decisionId
+        ? readMorningDecisionsLedgerDoc(ctx.memory).receipts[decisionId]
+        : undefined;
       return {
-        category: entry.highRiskDomain === "spend_permission" ? "spend_or_billing" : "identity_or_rules",
+        category: evoCategory,
         summary: `批准高风险自进化提案（${entry.title}），须本人落槌确认`,
-        bind: { ...(decisionId ? { decisionId } : {}), issueKey: entry.issueKey, action: "approve" },
+        bind: {
+          ...(decisionId ? { decisionId } : {}),
+          issueKey: entry.issueKey,
+          action: "approve",
+          gavelCategory: evoCategory,
+          evoUpdatedAt: entry.updatedAt,
+          ...(decisionId
+            ? {
+                decisionRev: existingReceipt?.decisionRev ?? 0,
+                approvalId: matchedDecision?.locator.approvalId ?? null,
+                optionId: matchedOption?.optionId ?? (typeof input.optionId === "string" ? input.optionId : null),
+                resolution: matchedOption?.resolution ?? (typeof input.resolution === "string" ? input.resolution : null),
+                targetNodeId: matchedDecision?.locator.nodeId ?? null,
+                targetThreadId: matchedDecision?.locator.threadId ?? null,
+                targetItemId: matchedDecision?.locator.itemId ?? null,
+                companionFinalizedAt: companionCtx?.companion.finalizedAt ?? null,
+              }
+            : {}),
+        },
       };
     }
   }

@@ -342,7 +342,7 @@ describe("v0.3.8 Pkg 3: Cross-machine Archive Consistency & Discussion Rooms", (
     const verifiedChildren = await prepareThreadArchiveScope(
       { db, engine: domain.engine },
       parent.threadId,
-      { throwOnBusy: true, throwOnWorktreeError: true },
+      { throwOnBusy: true },
     );
     expect(lateChildId).toBeTruthy();
     expect(verifiedChildren).toContain(child.threadId);

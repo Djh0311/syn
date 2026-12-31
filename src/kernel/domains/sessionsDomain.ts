@@ -1,7 +1,8 @@
+import path from "node:path";
 import { getKbRecallStatus, KB_RECALL_CITE_HINT, OPENING_NOTE_MIN_SCORE, recordProactiveClipRecall } from "../memory/kbRecallPolicy";
 import { reconcileInterruptedQueues } from "../agent/queueJournal";
+import { setPureLaborWorkspaceArchived } from "../agent/pureLaborReviewStore";
 import { isReadOnlyToolKind } from "../agent/types";
-import { hasPureLaborWorkspace } from "../agent/pureLaborReviewStore";
 import { ConversationMeta, isPermissionModeExceeding } from "../conversationMeta";
 import {
   readLegacyThreadContextSafe,
@@ -18,7 +19,6 @@ import { isReadOnlyMachine } from "../config";
 import { httpError, now, type IndexDb } from "../db";
 import { assertProjectRunnable } from "../projectLifecycle";
 import type { EventBus } from "../eventBus";
-import { guardThreadWorktree } from "../gitWorktree";
 import type { MarkdownStore } from "../memory";
 import type { ModuleHost } from "../moduleHost";
 import { TerminalManager } from "../terminalManager";
@@ -93,76 +93,129 @@ function orderThreadsTopDown<T extends P.ThreadRecord>(
   return ordered;
 }
 
+function resolveArchiveDir(deps: { db: IndexDb; dir?: string }): string | undefined {
+  if (deps.dir) return deps.dir;
+  try {
+    const file =
+      deps.db.sql?.location?.() ??
+      (deps.db.sql?.prepare("PRAGMA database_list").get() as { file?: unknown } | undefined)?.file;
+    if (typeof file === "string" && file && file !== ":memory:") return path.dirname(file);
+  } catch (err) {
+    console.warn("[sessionsDomain] resolveArchiveDir fallback failed:", err);
+  }
+  return undefined;
+}
+
+/**
+ * Prepare a thread (and its unarchived non-bot descendants) for archival.
+ *
+ * - When `cancelBusy` is true (manual archive), freezes pure-labor workspaces first and actively
+ *   cancels running turns child-first (aligned with `archiveProjectCascade`), re-verifying until
+ *   the scope converges.
+ * - When `cancelBusy` is falsy (auto-archive / bot rollover), skips busy threads without interrupting.
+ *
+ * Archiving always freezes Git worktrees and pure-labor workspaces in place without deleting them.
+ */
 export async function prepareThreadArchiveScope(
   deps: { db: IndexDb; engine: AcpEngine; dir?: string },
   id: string,
-  opts: { throwOnBusy: boolean; throwOnWorktreeError: boolean },
+  opts: {
+    cancelBusy?: boolean;
+    throwOnBusy: boolean;
+  },
 ): Promise<string[] | null> {
   const { db, engine } = deps;
-  const cleaned = new Set<string>();
+  const resolvedDir = resolveArchiveDir(deps);
   const cancelled = new Set<string>();
+  const frozenInScope = new Set<string>();
 
-  for (let pass = 0; pass < 5; pass++) {
-    const root = db.thread(id);
-    const isBotThread = root.originKind === "bot" || Boolean(root.botId);
-    const childIds = isBotThread
-      ? []
-      : collectDescendantSubagents(db, engine.meta.read(), id).filter((cid) => !db.thread(cid).archived);
-    const targetIds = [id, ...childIds];
-
-    if (targetIds.some((tid) => engine.busy(tid))) {
-      if (opts.throwOnBusy) throw httpError(409, "Thread busy");
-      return null;
+  const freezeTargets = (targetIds: readonly string[]) => {
+    if (!resolvedDir) return;
+    const newlyAdded: string[] = [];
+    for (const tid of targetIds) {
+      if (frozenInScope.has(tid)) continue;
+      frozenInScope.add(tid);
+      newlyAdded.push(tid);
     }
-
-    const { dir } = deps;
-    if (dir && targetIds.some((tid) => hasPureLaborWorkspace(dir, tid))) {
-      if (opts.throwOnWorktreeError) throw httpError(409, "请先审阅或丢弃纯苦力工作副本再归档");
-      return null;
+    if (newlyAdded.length > 0) {
+      setPureLaborWorkspaceArchived(resolvedDir, newlyAdded, true);
     }
+  };
 
-    const uncleanedIds = targetIds.filter((tid) => !cleaned.has(tid));
-    if (uncleanedIds.length > 0) {
+  const rollbackFrozen = () => {
+    if (!resolvedDir || frozenInScope.size === 0) return;
+    const toUnfreeze: string[] = [];
+    for (const tid of frozenInScope) {
       try {
-        for (const tid of uncleanedIds) {
-          await guardThreadWorktree(engine.meta, tid, {
-            cwd: db.project(db.thread(tid).projectId).cwd,
-            dryRun: true,
-          });
+        if (!db.thread(tid).archived) toUnfreeze.push(tid);
+      } catch (err) {
+        if ((err as { status?: number })?.status !== 404) {
+          console.warn("[sessionsDomain] rollbackFrozen thread lookup failed:", tid, err);
         }
-        for (const tid of uncleanedIds) {
-          await guardThreadWorktree(engine.meta, tid, {
-            cwd: db.project(db.thread(tid).projectId).cwd,
-          });
-          cleaned.add(tid);
-        }
-      } catch (error) {
-        if (opts.throwOnWorktreeError) throw error;
-        console.warn("跳过自动归档：工作副本仍在使用或对话设置无法读取", { threadId: id, error });
-        return null;
       }
     }
+    if (toUnfreeze.length > 0) {
+      setPureLaborWorkspaceArchived(resolvedDir, toUnfreeze, false);
+    }
+  };
 
-    const cancelOrder = [...childIds].reverse().concat(id);
-    for (const tid of cancelOrder) {
-      if (cancelled.has(tid)) continue;
-      await engine.cancel(tid, false);
-      cancelled.add(tid);
-    }
+  let lastStillBusy = false;
+  try {
+    for (let pass = 0; pass < 5; pass++) {
+      const root = db.thread(id);
+      const isBotThread = root.originKind === "bot" || Boolean(root.botId);
+      const childIds = isBotThread
+        ? []
+        : collectDescendantSubagents(db, engine.meta.read(), id).filter((cid) => !db.thread(cid).archived);
+      const targetIds = [id, ...childIds];
 
-    const freshRoot = db.thread(id);
-    const freshIsBot = freshRoot.originKind === "bot" || Boolean(freshRoot.botId);
-    const verifiedChildIds = freshIsBot
-      ? []
-      : collectDescendantSubagents(db, engine.meta.read(), id).filter((cid) => !db.thread(cid).archived);
-    const verifiedTargets = [id, ...verifiedChildIds];
-    if (verifiedTargets.some((tid) => engine.busy(tid))) {
-      if (opts.throwOnBusy) throw httpError(409, "Thread busy");
-      return null;
+      if (!opts.cancelBusy && targetIds.some((tid) => engine.busy(tid))) {
+        rollbackFrozen();
+        if (opts.throwOnBusy) throw httpError(409, "Thread busy");
+        return null;
+      }
+
+      // Freeze pure-labor workspaces BEFORE cancelling so closing idle/active workers never drops clean copies.
+      freezeTargets(targetIds);
+
+      const cancelOrder = [...childIds].reverse().concat(id);
+      for (const tid of cancelOrder) {
+        if (cancelled.has(tid) && !(opts.cancelBusy && engine.busy(tid))) continue;
+        await engine.cancel(tid, false);
+        cancelled.add(tid);
+      }
+
+      const freshRoot = db.thread(id);
+      const freshIsBot = freshRoot.originKind === "bot" || Boolean(freshRoot.botId);
+      const verifiedChildIds = freshIsBot
+        ? []
+        : collectDescendantSubagents(db, engine.meta.read(), id).filter((cid) => !db.thread(cid).archived);
+      const verifiedTargets = [id, ...verifiedChildIds];
+      freezeTargets(verifiedTargets);
+
+      const anyBusy = verifiedTargets.some((tid) => engine.busy(tid));
+      lastStillBusy = anyBusy;
+      if (anyBusy) {
+        if (!opts.cancelBusy) {
+          rollbackFrozen();
+          if (opts.throwOnBusy) throw httpError(409, "Thread busy");
+          return null;
+        }
+        continue;
+      }
+      if (verifiedTargets.every((tid) => cancelled.has(tid))) {
+        return verifiedChildIds;
+      }
     }
-    if (verifiedTargets.every((tid) => cleaned.has(tid) && cancelled.has(tid))) {
-      return verifiedChildIds;
-    }
+  } catch (err) {
+    rollbackFrozen();
+    throw err;
+  }
+
+  rollbackFrozen();
+  if (lastStillBusy) {
+    if (opts.throwOnBusy) throw httpError(409, "Thread busy");
+    return null;
   }
   if (opts.throwOnBusy) throw httpError(409, "归档范围在清理期间持续变化，请重试");
   return null;
@@ -598,6 +651,7 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
         }
         rootRow = db.update(id, { ...fields, archived: true });
       });
+      setPureLaborWorkspaceArchived(dir, [id, ...childRows.map((row) => row.threadId)], true);
       if (modelOrEntryChanged) {
         engine.invalidateContextUsage(id, "model_switched", rootRow.modelId ?? null);
         rootRow = db.thread(id);
@@ -637,6 +691,9 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
             bus.emit({ type: "thread-updated", thread: hydrated });
             return hydrated;
           })();
+    if (fields.archived === false) {
+      setPureLaborWorkspaceArchived(dir, [id], false);
+    }
     if (modelOrEntryChanged) {
       engine.invalidateContextUsage(id, "model_switched", thread.modelId ?? null);
       thread = engine.meta.thread(db.thread(id));
@@ -703,6 +760,7 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
         childRows.push(db.update(childId, { archived: false, archiveBatchId: null }));
       }
     });
+    setPureLaborWorkspaceArchived(dir, [rootId, ...childRows.map((row) => row.threadId)], false);
     applyThreadMetaPatch(rootId, { permissionMode, parentThreadId, effort, pinned, favorited });
     if (modelOrEntryChanged) {
       engine.invalidateContextUsage(rootId, "model_switched", rootRow.modelId ?? null);
@@ -741,7 +799,8 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
           db,
           bus,
           engine,
-          prepareArchiveScope: (tid, opts) => prepareThreadArchiveScope({ db, engine, dir }, tid, opts),
+          prepareArchiveScope: (tid, opts) =>
+            prepareThreadArchiveScope({ db, engine, dir }, tid, { throwOnBusy: opts.throwOnBusy }),
         },
         id,
       );
@@ -750,7 +809,7 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
     const verified = await prepareThreadArchiveScope(
       { db, engine, dir },
       id,
-      { throwOnBusy: false, throwOnWorktreeError: false },
+      { throwOnBusy: false },
     );
     if (verified === null) return;
     updateThread(id, { archived: true });

@@ -3,11 +3,12 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MorningBriefingView } from "../src/renderer/features/memory/morning/MorningBriefingView";
+import { localTodayDate } from "../src/renderer/features/memory/morning/morningAdapter";
 import * as wb from "../src/renderer/store/workbenchStore";
 import type { MorningReport } from "../src/shared/protocol";
 import { ensureTestStorage } from "./testStorage";
 
-const date = "2026-12-30";
+const date = localTodayDate();
 const at = date + "T08:00:00+08:00";
 const lead = "零售订单已恢复，今天先确认样片字幕。";
 const highlight = "三家分店完成库存核对。";

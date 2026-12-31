@@ -326,8 +326,8 @@ describe("Phase 1 Wave-C clean audit regressions (P0-01, P1-01..04, P1-10, P2-09
           decisionId: "dec-vid-open",
           status: "revoked",
           decisionText: "撤回决定",
-          decidedAt: `${today}T08:05:00.000Z`,
-          revokedAt: `${today}T08:15:00.000Z`,
+          decidedAt: `${today}T00:05:00.000Z`,
+          revokedAt: `${today}T00:15:00.000Z`,
         },
       })
       // 2) Artifact rework via inline predict annotator
@@ -344,7 +344,7 @@ describe("Phase 1 Wave-C clean audit regressions (P0-01, P1-01..04, P1-10, P2-09
           status: "artifact_rejected",
           decisionText: "字幕太小，调大一点",
           ownerVerbatim: "字幕太小，调大一点",
-          decidedAt: `${today}T08:16:00.000Z`,
+          decidedAt: `${today}T00:16:00.000Z`,
         },
       });
     const decideSpy = vi.spyOn(wb, "decideMorningItem")
@@ -360,7 +360,7 @@ describe("Phase 1 Wave-C clean audit regressions (P0-01, P1-01..04, P1-10, P2-09
           decisionId: "ov-high-risk",
           status: "authorized_once",
           decisionText: "同意执行",
-          decidedAt: `${today}T08:17:00.000Z`,
+          decidedAt: `${today}T00:17:00.000Z`,
         },
       });
 
@@ -372,7 +372,7 @@ describe("Phase 1 Wave-C clean audit regressions (P0-01, P1-01..04, P1-10, P2-09
       companion: {
         schemaVersion: 1,
         date: today,
-        finalizedAt: `${today}T08:00:00.000Z`,
+        finalizedAt: `${today}T00:00:00.000Z`,
         editorModel: "gpt-6.3-astra",
         projectBriefCount: 1,
         featuredDecisions: [
@@ -414,7 +414,7 @@ describe("Phase 1 Wave-C clean audit regressions (P0-01, P1-01..04, P1-10, P2-09
           status: "artifact_accepted",
           decisionText: "片头片尾均通过",
           coveredSubQuestionIds: ["opening", "ending"],
-          decidedAt: `${today}T08:05:00.000Z`,
+          decidedAt: `${today}T00:05:00.000Z`,
         },
       },
       artifactMutations: {

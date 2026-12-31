@@ -319,7 +319,9 @@ export type PromptsHotConfig = z.infer<typeof PromptsHotConfigSchema>;
 export const BotMaintenanceHotConfigSchema = z.object({
   idleRolloverEnabled: z.boolean().default(false),
   autoSummaryOverwriteMemory: z.boolean().default(false),
-  highWaterRolloverRatio: z.number().min(0.4).max(0.95).default(0.7),
+  compactTriggerRatio: z.number().min(0.1).max(0.95).default(0.5),
+  maxNativeCompacts: z.number().int().min(0).max(2).default(1),
+  highWaterRolloverRatio: z.number().min(0.4).max(0.95).default(0.75),
   maxPrevThreadWindows: z.number().int().min(0).max(500).default(0),
 });
 export type BotMaintenanceHotConfig = z.infer<typeof BotMaintenanceHotConfigSchema>;
