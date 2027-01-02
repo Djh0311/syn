@@ -1,4 +1,6 @@
 import { ChevronLeft, MessageSquare, RefreshCw } from "lucide-react";
+import type { MorningMissingSource } from "../../../../shared/protocol";
+import { formatMorningMissingSource } from "../../../../shared/morningMissingSource";
 
 export interface MorningMastheadProps {
   greeting: string;
@@ -11,6 +13,7 @@ export interface MorningMastheadProps {
   switchingDate: boolean;
   activeChangesCount: number;
   missingSourcesCount: number;
+  missingSources?: readonly MorningMissingSource[];
   chatBusy: boolean;
   hasAskWithDoc: boolean;
   onPrevDay: () => void;
@@ -32,6 +35,7 @@ export function MorningMasthead({
   switchingDate,
   activeChangesCount,
   missingSourcesCount,
+  missingSources = [],
   chatBusy,
   hasAskWithDoc,
   onPrevDay,
@@ -44,7 +48,7 @@ export function MorningMasthead({
   return (
     <header
       data-testid="morning-masthead"
-      className="flex items-center justify-between gap-3 border-b border-[#1c1b18]/[0.09] pb-4 dark:border-[#edeae3]/[0.09]"
+      className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1c1b18]/[0.09] pb-4 dark:border-[#edeae3]/[0.09]"
     >
       <div className="flex min-w-0 flex-1 items-baseline gap-2.5 overflow-hidden whitespace-nowrap">
         <h1 className="m-0 shrink-0 text-[22px] font-semibold tracking-tight text-[#1c1b18] dark:text-[#edeae3]">
@@ -132,6 +136,20 @@ export function MorningMasthead({
           </button>
         )}
       </div>
+      {missingSources.length > 0 && (
+        <div
+          data-testid="morning-masthead-missing-sources"
+          className="w-full space-y-1 break-words rounded-lg bg-[#9a6515]/[0.06] px-3 py-2 text-xs leading-5 text-[#9a6515] dark:bg-[#e2b05a]/[0.1] dark:text-[#e2b05a]"
+        >
+          {missingSources.map((source, index) => (
+            <p key={`${source.sourceKind}:${source.nodeId ?? ""}:${source.projectId ?? ""}:${source.label}:${index}`}>
+              {source.nodeId || source.sourceKind === "remote_node" || source.sourceKind === "project_assistant"
+                ? formatMorningMissingSource(source)
+                : `${source.label} · 局部缺项 · ${source.reason}（未查到不代表没干活）`}
+            </p>
+          ))}
+        </div>
+      )}
     </header>
   );
 }

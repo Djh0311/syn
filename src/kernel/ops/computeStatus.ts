@@ -7,7 +7,7 @@ import { loadRuntimeSettings } from "../config";
 import { resolveUserEnvConfig } from "../userEnvConfig";
 import { execCommandDetailed, isIsolatedTestRuntime, type DetailedRunner, type Runner } from "./io";
 import { assertSafeTarget } from "./opsSanitizeGuard";
-import { inspectG4InstancesPayload, isSafeCloudCliPath, parseExplicitUnmanagedCount, parseG4DescribePayload, resolveG4CallBin, resolveInstaboxBin } from "./cloudComputeAdapters";
+import { inspectG4InstancesPayload, isSafeCloudCliPath, parseExplicitUnmanagedCount, parseG4DescribePayload, parseG4LeaseList, resolveG4CallBin, resolveInstaboxBin } from "./cloudComputeAdapters";
 import { listCloudTasks } from "./cloudTaskLedger";
 import type { OpsComputePool, OpsComputeStatusResponse } from "./types";
 
@@ -87,7 +87,40 @@ async function fetchJsonWithTimeout(
   };
 }
 
-function normalizeG4Pool(raw: unknown, idx: number, fallbackKey?: string): OpsComputePool | null {
+function latestTimestamp(values: ReadonlyArray<string | null | undefined>): string | null {
+  let best: { ms: number; iso: string } | undefined;
+  for (const v of values) {
+    if (!v) continue;
+    const ms = Date.parse(v);
+    if (Number.isFinite(ms) && (!best || ms > best.ms)) best = { ms, iso: v };
+  }
+  return best?.iso ?? null;
+}
+
+function extractLastCompletedByPool(events: unknown): Map<string, string> {
+  const byPool = new Map<string, string>();
+  if (!Array.isArray(events)) return byPool;
+  for (const raw of events) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const ev = raw as Record<string, unknown>;
+    const kind = optStr(ev.kind ?? ev.type)?.toLowerCase();
+    if (kind !== "completed" && kind !== "job_completed") continue;
+    const pool = optStr(ev.pool ?? ev.poolId ?? ev.pool_id);
+    const time = optStr(ev.time ?? ev.timestamp ?? ev.completed_at ?? ev.completedAt);
+    if (!pool || !time) continue;
+    const prev = byPool.get(pool);
+    const latest = latestTimestamp([prev, time]);
+    if (latest) byPool.set(pool, latest);
+  }
+  return byPool;
+}
+
+function normalizeG4Pool(
+  raw: unknown,
+  idx: number,
+  fallbackKey?: string,
+  lastCompletedByPool?: ReadonlyMap<string, string>,
+): OpsComputePool | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
   const id = optStr(r.id) ?? optStr(r.pool) ?? optStr(r.name) ?? optStr(fallbackKey) ?? `pool-${idx}`;
@@ -99,6 +132,26 @@ function normalizeG4Pool(raw: unknown, idx: number, fallbackKey?: string): OpsCo
       : Array.isArray(r.running)
         ? r.running.length
         : null);
+  const queuedJobs =
+    finiteNum(r.queuedJobs ?? r.queued_jobs ?? r.queue_length ?? r.queueLength ?? r.queued) ??
+    (Array.isArray(r.queued) ? r.queued.length : null);
+  const leases = parseG4LeaseList(r.leases ?? r.lease);
+  const held = typeof r.held === "boolean" ? r.held : leases && leases.length > 0 ? true : undefined;
+  const workerLastActive = Array.isArray(r.workers)
+    ? latestTimestamp(
+        r.workers.map((w) =>
+          w && typeof w === "object" && !Array.isArray(w)
+            ? optStr((w as Record<string, unknown>).last_active_at ?? (w as Record<string, unknown>).lastActiveAt)
+            : null,
+        ),
+      )
+    : null;
+  const lastActiveAt = latestTimestamp([optStr(r.lastActiveAt ?? r.last_active_at), workerLastActive]);
+  const lastCompletedAt =
+    optStr(r.lastCompletedAt ?? r.last_completed_at) ??
+    lastCompletedByPool?.get(id) ??
+    lastCompletedByPool?.get(name) ??
+    null;
   return {
     id,
     name,
@@ -111,7 +164,11 @@ function normalizeG4Pool(raw: unknown, idx: number, fallbackKey?: string): OpsCo
     vramUsedGb: finiteNum(r.vramUsedGb ?? r.vram_used_gb),
     activeJobs,
     concurrencyLimit: finiteNum(r.concurrency_limit ?? r.concurrencyLimit),
-    queuedJobs: finiteNum(r.queuedJobs ?? r.queued_jobs ?? r.queue_length ?? r.queueLength ?? r.queued),
+    queuedJobs,
+    ...(held !== undefined ? { held } : {}),
+    ...(leases !== undefined ? { leases } : {}),
+    ...(lastCompletedAt ? { lastCompletedAt } : {}),
+    ...(lastActiveAt ? { lastActiveAt } : {}),
   };
 }
 
@@ -139,8 +196,9 @@ function parseG4Payload(
       : nested.gpus !== undefined
         ? nested.gpus
         : rec.pools;
+  const lastCompletedByPool = extractLastCompletedByPool(nested.events ?? rec.events);
   const pools = extractRawPools(poolSource)
-    .map(({ raw, key }, idx) => normalizeG4Pool(raw, idx, key))
+    .map(({ raw, key }, idx) => normalizeG4Pool(raw, idx, key, lastCompletedByPool))
     .filter((p): p is OpsComputePool => p !== null);
   const balance = finiteNum(nested.balance ?? nested.credit ?? rec.balance);
   const described = parseG4DescribePayload(data);

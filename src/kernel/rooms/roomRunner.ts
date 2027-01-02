@@ -41,17 +41,10 @@ import {
 } from "../../shared/contracts/rooms";
 import { buildQuotedDiscussionPrompt } from "./roomQuoteBuilder";
 import {
-  buildSeatHistory,
-  serializeRoomTask,
-  buildJudgePrompt,
-  buildLightweightHistoryContext,
-  buildSeatPromptText,
-  buildUnrevealedBlindStreams,
-  findReadyToRevealBlindRoundIds,
-  getRoundTargetMemberIds,
-  hasUnresolvedStagedBlindSeats,
-  resolveAutoApprovalTargetRound,
-  resolveRoundRetryTargets,
+  attachAttendanceAndSummaryHash,
+  buildSeatHistory, serializeRoomTask, buildJudgePrompt, buildLightweightHistoryContext, buildSeatPromptText,
+  buildUnrevealedBlindStreams, findReadyToRevealBlindRoundIds, getRoundTargetMemberIds,
+  hasUnresolvedStagedBlindSeats, resolveAutoApprovalTargetRound, resolveRoundRetryTargets, summarizeRoundAttendance,
 } from "./roomRoundHelpers";
 export { buildLightweightHistoryContext };
 import {
@@ -960,7 +953,9 @@ export class RoomRunner {
 
     const userQuestion = roundMsgs.find((m) => m.kind === "user")?.content ?? "";
     const mode: RoomMode = roundMsgs.find((m) => m.kind === "user")?.mode ?? "blind";
-    const judgePrompt = buildJudgePrompt(room, judge, userQuestion, answers, input.prompt);
+    const seatKind: "blind_answer" | "mention_reply" = mode === "blind" ? "blind_answer" : "mention_reply";
+    const attendance = summarizeRoundAttendance({ room, meta: this.roomService.getRoomMeta(roomId), roundId: input.roundId, activeSeatIds: this.collectActiveSeatIdsForRound(roomId, input.roundId, seatKind) });
+    const judgePrompt = buildJudgePrompt(room, judge, userQuestion, answers, input.prompt, attendance.headerLine);
     const streams = this.registerRoundStreams(roomId, input.roundId, "judge_summary", [judge], false);
     this.transitionRound(roomId, { type: "START_JUDGE", roundId: input.roundId, judgeMemberId: judge.memberId });
     this.emitRoundStarted(room, input.roundId, streams);
@@ -972,10 +967,7 @@ export class RoomRunner {
         fallbackError: "裁判综合生成失败", messageId: stream.attemptId, retryRelation: "initial",
         fixedPrompt: judgePrompt, userPrompt: userQuestion,
       });
-      const finalReplyMsg: RoomMessage =
-        replyMsg.status === "ok"
-          ? { ...replyMsg, summaryHash: computeRoomSummaryHash(replyMsg) }
-          : replyMsg;
+      const finalReplyMsg = attachAttendanceAndSummaryHash(replyMsg, attendance.headerLine, computeRoomSummaryHash);
       const { room: savedRoom, appended } = await this.roomService.appendMessages(roomId, [finalReplyMsg]);
       const finalMsg = appended[0] ?? replyMsg;
       this.removeStreamState(stream);
@@ -1090,9 +1082,12 @@ export class RoomRunner {
         quotedMessageIds: opts.quotedMessageIds ?? roundUserMsg?.quotedMessageIds,
         quotedRoundId: opts.quotedRoundId ?? roundUserMsg?.quotedRoundId,
       });
+      const seatKind: "blind_answer" | "mention_reply" = mode === "blind" ? "blind_answer" : "mention_reply";
+      const attendance = summarizeRoundAttendance({ room, meta, roundId: opts.roundId, activeSeatIds: this.collectActiveSeatIdsForRound(roomId, opts.roundId, seatKind) });
       const stewardPrompt = buildStewardSynthesisPrompt({
         room, roundId: opts.roundId, userQuestion, answers, partial: opts.partial,
         lateUpdatedFromSeats: opts.lateUpdatedFromSeats, extraPrompt: opts.extraPrompt, referencedContext,
+        attendanceHeader: attendance.headerLine,
       });
       const streams = this.registerRoundStreams(roomId, opts.roundId, "steward_summary", [host], false);
       this.emitRoundStarted(room, opts.roundId, streams);
@@ -1113,15 +1108,7 @@ export class RoomRunner {
         const parsed = rawMsg.status === "ok"
           ? parseStewardStructuredSummary(rawMsg.content, room.members, { isPartial: opts.partial, lateUpdatedFromSeats: mergedLateSeats })
           : undefined;
-        const baseDraft: RoomMessage = {
-          ...rawMsg,
-          kind: "steward_summary",
-          ...(parsed ? { content: parsed.displayContent, steward: parsed.summary } : {}),
-        };
-        const finalDraft: RoomMessage =
-          baseDraft.status === "ok"
-            ? { ...baseDraft, summaryHash: computeRoomSummaryHash(baseDraft) }
-            : baseDraft;
+        const finalDraft = attachAttendanceAndSummaryHash({ ...rawMsg, kind: "steward_summary" }, attendance.headerLine, computeRoomSummaryHash, parsed);
         const res = await this.roomService.appendMessages(roomId, [finalDraft]);
         const finalMsg = res.appended[0] ?? finalDraft;
 

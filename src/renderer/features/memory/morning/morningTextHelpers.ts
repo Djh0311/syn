@@ -215,7 +215,7 @@ export function formatFollowUpDestination(followUp?: MorningDecisionFollowUp, pr
       if (followUp.target?.mode === "assistant_handoff") return `已交给 ${proj} 助手处理`;
       return "已派工继续处理";
     case "blocked":
-      return followUp.blockedReason?.trim() || "暂无法派工，仅已记档";
+      return followUp.blockedReason?.trim() || "已记录，未送达（暂无法派工）";
     case "pending_sync":
       return "已暂存，等待远端同步确认";
     case "awaiting_confirmation":
@@ -232,11 +232,11 @@ export function formatFollowUpDestination(followUp?: MorningDecisionFollowUp, pr
 export function formatThreadDeliveryNote(delivery?: MorningThreadDeliveryReceipt): string | null {
   if (!delivery) return null;
   if (delivery.delivered) return "已送达原等待会话继续执行";
-  if (delivery.skippedReason === "unauthorized") return "对端拒绝审批授权，请前往目标机器桌面端确认";
-  if (delivery.skippedReason === "offline") return "原对话所在机器离线，已仅记档";
-  if (delivery.skippedReason === "archived") return "原对话已归档，已仅记档";
-  if (delivery.skippedReason === "no_thread") return "未关联活跃原对话，已仅记档";
-  return "原对话未在等待回答，已记档";
+  if (delivery.skippedReason === "unauthorized") return "已记录，未送达（对端拒绝审批授权，请前往目标机器桌面端确认）";
+  if (delivery.skippedReason === "offline") return "已记录，未送达（原对话所在机器离线）";
+  if (delivery.skippedReason === "archived") return "已记录，未送达（原对话已归档）";
+  if (delivery.skippedReason === "no_thread") return "已记录，未送达（未关联活跃原对话）";
+  return "已记录，未送达（原对话未在等待回答）";
 }
 
 export function fallbackLinesFromMarkdown(markdownContent: string): string[] {

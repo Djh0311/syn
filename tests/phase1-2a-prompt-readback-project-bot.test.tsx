@@ -394,7 +394,8 @@ describe("Phase 1-2a: prompt truncation readback & project assistant switch", ()
       const recipe = await client.getBotRecipe(assistant!.botId);
       expect(recipe.content).toContain("每日晨报");
       expect(recipe.content).toContain("itemId");
-      expect(recipe.content).toContain("空闲自动交接");
+      // v0.3.28 W2-4 需求变更：旧文案「2 小时空闲自动交接」已清理，改为「真实压缩次数驱动自动换窗交接」
+      expect(recipe.content).toContain("自动换窗交接");
       // C2 项目助手固定配方 v2 变更：旧文案「不主动派工」→ 新文案明确区分「禁止主动派工（不准擅自开新任务） vs 授权内可以分工」
       expect(recipe.content).toContain("禁止主动派工");
       expect(recipe.content).toContain("授权内可以分工");

@@ -31,6 +31,12 @@ import {
   buildExternalProjectToolCatalogEntries,
   deduplicateCatalogEntriesByOriginKey,
 } from "./harness/projectHarnessTools";
+import type { SkillSummary } from "../shared/contracts/skills";
+import {
+  buildGlobalSkillCatalogEntries,
+  buildToolboxCatalogEntry,
+  matchesQuery,
+} from "./capabilityCatalogExtras";
 
 export type { RemoteCatalogFetchResult, RemoteNodeDescriptor };
 
@@ -92,6 +98,7 @@ export interface CapabilityCatalogDeps {
   machineReachability?: Record<string, { reachable: boolean; reason?: string }>;
   listCapabilities: () => LocalCapabilityItem[];
   listTools?: () => P.ToolRecord[];
+  listGlobalSkills?: () => SkillSummary[];
   listProjects?: () => Array<{ projectId: string; name: string; cwd: string; archived?: boolean; isSystem?: boolean }>;
   listDistilledCapabilities?: () => DistilledCapabilityRecord[];
   listMcpConnections?: () => LocalSynMcpItem[];
@@ -358,30 +365,6 @@ function gatewayConnectionAvailability(conn: P.GatewayMcpConnection): {
   return { available: true };
 }
 
-function matchesQuery(entry: P.CapabilityCatalogEntry, tokens: readonly string[]): boolean {
-  if (tokens.length === 0) return true;
-  const preset = entry.presetArgs;
-  const haystacks: string[] = [
-    entry.id,
-    entry.invokeCapabilityId,
-    entry.title,
-    entry.description,
-    entry.kind,
-    entry.moduleId,
-    entry.machine,
-    ...(entry.machineId ? [entry.machineId] : []),
-    ...(entry.projectId ? [entry.projectId] : []),
-    ...(entry.toolKey ? [entry.toolKey] : []),
-    ...(entry.node ? [entry.node] : []),
-    ...(entry.source ? [entry.source] : []),
-    ...(typeof preset?.serverId === "string" ? [preset.serverId] : []),
-    ...(typeof preset?.serviceId === "string" ? [preset.serviceId] : []),
-    ...(typeof preset?.toolName === "string" ? [preset.toolName] : []),
-    ...(entry.tags ?? []),
-  ].map((value) => value.toLowerCase());
-  return tokens.every((token) => haystacks.some((value) => value.includes(token)));
-}
-
 function enrichMcpDescription(
   id: string,
   name: string,
@@ -439,33 +422,15 @@ export async function buildCapabilityCatalog(
     });
   }
 
-  // 2. Toolbox tools
+  // 2. Toolbox tools, project external tools & global skills
   for (const tool of deps.listTools?.() ?? []) {
-    const isError = tool.status === "error";
-    items.push({
-      id: `tool:${tool.toolId}`,
-      invokeCapabilityId: tool.kind === "daemon" ? "start_tool" : "run_tool",
-      presetArgs: { toolId: tool.toolId },
-      node: deps.localNodeId,
-      machine: deps.localMachine,
-      ...(deps.localMachineId ? { machineId: deps.localMachineId } : {}),
-      ...(tool.projectId ? { projectId: tool.projectId } : {}),
-      ...(tool.originKey ? { originKey: tool.originKey } : {}),
-      toolKey: tool.toolId,
-      kind: "tool",
-      moduleId: "toolbox",
-      title: tool.name,
-      description: tool.purpose
-        ? `${tool.purpose}（${tool.kind} · ${tool.status}）`
-        : `${tool.kind} 工具（${tool.status}）`,
-      mutating: true,
-      permission: "normal",
-      available: !isError,
-      ...(isError ? { unavailableReason: tool.errorMessage || "工具箱条目当前处于异常状态" } : {}),
-      callable: true,
-      source: "toolbox",
-      tags: ["tool", tool.kind, tool.status],
-    });
+    items.push(
+      buildToolboxCatalogEntry(tool, {
+        localNodeId: deps.localNodeId,
+        localMachine: deps.localMachine,
+        localMachineId: deps.localMachineId,
+      }),
+    );
   }
   if (deps.listProjects) {
     items.push(
@@ -478,8 +443,25 @@ export async function buildCapabilityCatalog(
       }),
     );
   }
+  let skillScanFailed = false;
+  if (deps.listGlobalSkills) {
+    try {
+      items.push(
+        ...buildGlobalSkillCatalogEntries({
+          localNodeId: deps.localNodeId,
+          localMachine: deps.localMachine,
+          localMachineId: deps.localMachineId,
+          skills: deps.listGlobalSkills(),
+        }),
+      );
+    } catch {
+      skillScanFailed = true;
+      warnings.push("本机全局 Skill 目录扫描失败，已降级忽略。");
+    }
+  }
 
-  // 3. Non-blocking MCP snapshot (Syn McpRegistry + Gateway connections + cachedTools)
+  // 3. Non-blocking MCP snapshot (skipped upfront when skipExternalMcp=true to prevent gateway loop)
+  if (!query.skipExternalMcp) {
   for (const conn of deps.listMcpConnections?.() ?? []) {
     const locked = "locked" in conn && conn.locked === true;
     const enabled = conn.enabled !== false;
@@ -581,6 +563,7 @@ export async function buildCapabilityCatalog(
       tags: ["mcp", "cached-tool", ...(tool.serverId ? [tool.serverId] : [])],
     });
   }
+  }
 
   // 4. First-batch cross-machine remote services
   const availFor = (machine: string) => resolveMachineAvailability(machine, deps);
@@ -652,9 +635,9 @@ export async function buildCapabilityCatalog(
   // 6. Optional multi-node remote capability merge (1500ms short timeout)
   let remoteNodesQueried: string[] | undefined;
   let remoteNodeStatuses: P.CapabilityCatalogRemoteNodeStatus[] | undefined;
-  let incomplete: boolean | undefined;
+  let incomplete: boolean | undefined = skillScanFailed ? true : undefined;
   if (
-    query.includeRemoteNodes === true &&
+    query.includeRemoteNodes !== false &&
     deps.nodes?.length &&
     (deps.fetchRemoteCatalog || deps.fetchRemoteCapabilities)
   ) {
@@ -669,7 +652,7 @@ export async function buildCapabilityCatalog(
     warnings.push(...remote.warnings);
     remoteNodesQueried = remote.remoteNodesQueried;
     remoteNodeStatuses = remote.remoteNodeStatuses;
-    incomplete = remote.incomplete;
+    incomplete = Boolean(incomplete || remote.incomplete);
   }
 
   if (deps.readOnlyObserver) {
@@ -1059,9 +1042,13 @@ for (const [name, method] of [
   ["delete_tool", "deleteTool"],
   ["read_tool_logs", "readToolLogs"],
 ] as const) {
-  bindHandler<ToolboxTarget>(name, async ({ client }, a) => {
+  bindHandler<ToolboxTarget & { action?: string; args?: Record<string, unknown>; targetNode?: string }>(name, async ({ client }, a) => {
     const id = name === "delete_tool" ? z.string().parse(a.toolId)
       : await resolveToolboxId(a, () => client.listTools());
+    if (method === "runTool" || method === "startTool") {
+      const hasReq = a.action !== undefined || (a.args !== undefined && Object.keys(a.args).length > 0);
+      return hasReq ? client[method](id, { action: a.action, args: a.args }) : client[method](id);
+    }
     return client[method](id);
   });
 }

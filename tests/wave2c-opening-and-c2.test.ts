@@ -368,7 +368,9 @@ describe("Wave 2C — 开场白双开关全矩阵、6类会话、Codex 隔离与
       parentThreadId: normalThread.threadId,
       openingDocs: { whoamiEnabled: true, agentsMdEnabled: true },
     });
-    const [pSubOn] = await sendAndCapture(subagentExplicitOn.threadId, "子代理显式开启执行");
+    const subOnPrompts = await sendAndCapture(subagentExplicitOn.threadId, "子代理显式开启执行");
+    // v0.3.28 W2-1: preceding subagent settlement may concurrently emit a parent wakeup turn; select the prompt for this subagent turn.
+    const pSubOn = subOnPrompts.find((p) => p.includes("子代理显式开启执行")) ?? subOnPrompts[0]!;
     expect(pSubOn).toContain(WHOAMI_SENTINEL);
     expect(pSubOn).toContain(AGENTS_MD_SENTINEL);
     expect(pSubOn).not.toContain("[Syn 项目计划索引");
@@ -658,9 +660,8 @@ describe("Wave 2C — 开场白双开关全矩阵、6类会话、Codex 隔离与
     });
     await f.done(firstTurn.thread.threadId);
 
-    // 写入薄记忆本（真实 update_bot_memory 能力接缝，按 D1 要求带日期与出处）与待接收子代理完工回传
-    await f.client.invokeCapability("update_bot_memory", {
-      botId: bot.botId,
+    // 写入薄记忆本（2027-01-02 v0.3.28 W2-4 B02：桌面端编辑改走 PUT /api/bots/:id/memory 个人动作路由，AI 无来源调用 update_bot_memory 已被安全收紧拦截）与待接收子代理完工回传
+    await f.client.updateBotMemory(bot.botId, {
       content: "# 薄记忆本\n- [2026-12-16] 核心记忆锚点：BOT_THIN_MEMORY_882（来源：测试初始化）\n",
     });
     const botsRoot = path.join(f.dataDir, "bots");

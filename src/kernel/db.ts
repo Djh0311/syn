@@ -11,10 +11,19 @@ export const now = () => new Date().toISOString();
 const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
 const snake = (s: string) => s.replace(/[A-Z]/g, (c) => "_" + c.toLowerCase());
 const booleanColumns = new Set(["archived", "rollover_retired", "is_system", "enabled", "auto_archive_on_success", "resolved"]);
+const jsonColumns = new Map<string, string>([
+  ["allowed_commands_json", "allowedCommands"],
+  ["aliases_json", "aliases"],
+  ["action_schema_json", "actionSchema"],
+]);
 function record(row: Record<string, unknown>) {
   const entries = Object.entries(row).map(([key, value]) => {
     if (key === "max_native_compacts") return ["maxNativeCompacts", Math.min(2, Math.max(0, Number(value)))];
-    if (key === "allowed_commands_json") return ["allowedCommands", JSON.parse(String(value))];
+    const jsonField = jsonColumns.get(key);
+    if (jsonField) {
+      if (value == null || value === "") return [jsonField, undefined];
+      return [jsonField, JSON.parse(String(value))];
+    }
     if (booleanColumns.has(key)) return [camel(key), Boolean(value)];
     if ((key === "run_id" || (key === "model_id" && "thread_id" in row)) && value === null)
       return [camel(key), undefined];
@@ -32,12 +41,17 @@ export type ThreadPatch = Partial<Omit<ThreadRecord, "modelId">> & {
   rolloverRetired?: boolean;
 };
 type ModuleTable = "schedules" | "toolbox_items" | "bots" | "notifications";
-const column = (key: string) => key === "allowedCommands" ? "allowed_commands_json" : snake(key);
+const fieldToJsonColumn = new Map<string, string>([
+  ["allowedCommands", "allowed_commands_json"],
+  ["aliases", "aliases_json"],
+  ["actionSchema", "action_schema_json"],
+]);
+const column = (key: string) => fieldToJsonColumn.get(key) ?? snake(key);
 function sqlValue(value: unknown) {
   if (value == null) return null;
   if (typeof value === "boolean") return Number(value);
   if (typeof value === "string" || typeof value === "number") return value;
-  if (Array.isArray(value)) return JSON.stringify(value);
+  if (Array.isArray(value) || typeof value === "object") return JSON.stringify(value);
   throw new TypeError("Unsupported index value");
 }
 export const CURRENT_DB_SCHEMA_VERSION = 1;
@@ -122,17 +136,25 @@ const ADDITIVE_TABLE_COLUMNS: Readonly<Record<string, Readonly<Record<string, st
     queued_count: "INTEGER NOT NULL DEFAULT 0",
     archive_batch_id: "TEXT",
     rollover_retired: "INTEGER NOT NULL DEFAULT 0",
+    binding_epoch: "TEXT",
   },
   bots: {
     archived: "INTEGER NOT NULL DEFAULT 0",
     archive_batch_id: "TEXT",
     suspended_thread_id: "TEXT",
+    parent_bot_id: "TEXT",
+    binding_epoch: "TEXT",
   },
   schedules: {
     paused_by_batch: "TEXT",
     schedule_rev: "INTEGER NOT NULL DEFAULT 1",
   },
-  toolbox_items: { origin_key: "TEXT" },
+  toolbox_items: {
+    origin_key: "TEXT",
+    aliases_json: "TEXT",
+    action_schema_json: "TEXT",
+    shared_fact_id: "TEXT",
+  },
   touched_files: { run_id: "TEXT" },
 };
 
@@ -320,7 +342,7 @@ export class IndexDb {
     return this.project(id);
   }
   createThread(p: string, entry: string, title: string, model?: string | null,
-    meta: Omit<CreateThreadRequest, "projectId" | "entryId" | "modelId" | "title"> = {}) {
+    meta: Omit<CreateThreadRequest, "projectId" | "entryId" | "modelId" | "title"> & { bindingEpoch?: string | null } = {}) {
     const proj = this.project(p);
     if (proj.archiveState && proj.archiveState !== "active") {
       throw httpError(409, `项目「${proj.name}」已归档或正在归档中，无法新建对话`, { code: "PROJECT_ARCHIVED" });
@@ -329,10 +351,10 @@ export class IndexDb {
       at = now();
     this.sql
       .prepare(
-        "INSERT INTO threads(thread_id,project_id,title,entry_id,model_id,status,last_activity_at,created_at,updated_at,origin_kind,origin_id,bot_id,previous_thread_id,bootstrap_context) VALUES(?,?,?,?,?,'idle',?,?,?,?,?,?,?,?)",
+        "INSERT INTO threads(thread_id,project_id,title,entry_id,model_id,status,last_activity_at,created_at,updated_at,origin_kind,origin_id,bot_id,previous_thread_id,bootstrap_context,binding_epoch) VALUES(?,?,?,?,?,'idle',?,?,?,?,?,?,?,?,?)",
       )
       .run(id, p, title, entry, model ?? null, at, at, at, meta.originKind ?? "user",
-        meta.originId ?? null, meta.botId ?? null, meta.previousThreadId ?? null, meta.bootstrapContext ?? null);
+        meta.originId ?? null, meta.botId ?? null, meta.previousThreadId ?? null, meta.bootstrapContext ?? null, meta.bindingEpoch ?? null);
     return this.thread(id);
   }
   getThreadBootstrapContext(id: string) {
@@ -393,13 +415,17 @@ export class IndexDb {
 
   tools() { return this.list("toolbox_items", ToolRecord); }
   tool(id: string) { return this.get("toolbox_items", "tool_id", id, ToolRecord); }
-  createTool(values: Omit<ToolRecord, "toolId" | "createdAt" | "updatedAt">) {
+  createTool(values: Omit<ToolRecord, "toolId" | "createdAt" | "updatedAt" | "execution" | "sharedFactSync">) {
     const at = now(), id = randomUUID();
-    this.insert("toolbox_items", ToolRecord.parse({ ...values, toolId: id, createdAt: at, updatedAt: at }));
+    const { execution: _exec, sharedFactSync: _sync, ...parsed } = ToolRecord.parse({ ...values, toolId: id, createdAt: at, updatedAt: at });
+    this.insert("toolbox_items", parsed);
     return this.tool(id);
   }
-  updateTool(id: string, values: Partial<Omit<ToolRecord, "toolId" | "createdAt" | "updatedAt">>) {
-    const patch = ToolRecord.extend({ purpose: z.string() }).omit({ toolId: true, createdAt: true, updatedAt: true }).partial().parse(values);
+  updateTool(id: string, values: Partial<Omit<ToolRecord, "toolId" | "createdAt" | "updatedAt" | "execution" | "sharedFactSync">>) {
+    const { execution: _exec, sharedFactSync: _sync, ...patch } = ToolRecord.extend({ purpose: z.string() })
+      .omit({ toolId: true, createdAt: true, updatedAt: true })
+      .partial()
+      .parse(values);
     this.patch("toolbox_items", "tool_id", id, { ...patch, updatedAt: now() });
     return this.tool(id);
   }

@@ -300,3 +300,157 @@ export function reconcileGatewayRenewals(opts: {
     },
   };
 }
+
+export interface GatewayRenewalLookupAccount {
+  provider: string;
+  accountId: string;
+  alias?: string;
+  planLabel?: string;
+  planTier?: string;
+  poolRemoved?: boolean;
+  state?: string;
+}
+
+export interface GatewayRenewalLookupResult {
+  subscriptionExpiresAt: string | null;
+  subscriptionExpiryStatus: "known" | "unknown" | "ambiguous";
+  renewalName: string | null;
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Strictly read-only attribution matching gateway accounts against existing rows in
+ * `续费与成本台账.md`. Never writes or mutates the renewal ledger, never guesses
+ * Claude Team or unverified annual expiries, and reports ambiguous/multi-account
+ * collisions as unknown/ambiguous with `subscriptionExpiresAt: null`.
+ */
+export function matchGatewayAccountsToRenewals(
+  accounts: readonly GatewayRenewalLookupAccount[],
+  renewalItems: readonly RenewalItem[],
+): Map<string, GatewayRenewalLookupResult> {
+  const results = new Map<string, GatewayRenewalLookupResult>();
+  if (!accounts.length) return results;
+
+  type Normalized = {
+    acc: GatewayRenewalLookupAccount;
+    canonical: string;
+    label: string;
+    accountId: string;
+    alias?: string;
+    anchor: string;
+  };
+
+  const normalized: Normalized[] = [];
+  const activeAnchorsByProvider = new Map<string, Set<string>>();
+  const aliasCounts = new Map<string, number>();
+  const providerAliasCounts = new Map<string, number>();
+  const seen = new Set<string>();
+
+  for (const acc of accounts) {
+    const { canonical, label } = normalizeGatewayProvider(acc.provider);
+    const accountId = acc.accountId.trim();
+    if (!canonical || !accountId) continue;
+    const anchor = `${canonical}/${accountId.toLowerCase()}`;
+    if (seen.has(anchor)) continue;
+    seen.add(anchor);
+
+    if (
+      !isAllowedAccount(
+        {
+          provider: acc.provider,
+          accountId,
+          alias: acc.alias,
+          planLabel: acc.planLabel,
+          planTier: acc.planTier as PassiveGatewayAccount["planTier"],
+          poolRemoved: acc.poolRemoved,
+          state: acc.state,
+        },
+        canonical,
+      )
+    ) {
+      results.set(anchor, { subscriptionExpiresAt: null, subscriptionExpiryStatus: "unknown", renewalName: null });
+      continue;
+    }
+
+    if (acc.poolRemoved !== true && acc.state !== "off") {
+      let set = activeAnchorsByProvider.get(canonical);
+      if (!set) {
+        set = new Set<string>();
+        activeAnchorsByProvider.set(canonical, set);
+      }
+      set.add(anchor);
+    }
+
+    const alias = acc.alias?.trim() || undefined;
+    if (alias && alias.toLowerCase() !== accountId.toLowerCase()) {
+      const key = alias.toLowerCase();
+      const providerKey = `${canonical}/${key}`;
+      aliasCounts.set(key, (aliasCounts.get(key) ?? 0) + 1);
+      providerAliasCounts.set(providerKey, (providerAliasCounts.get(providerKey) ?? 0) + 1);
+    }
+    normalized.push({ acc, canonical, label, accountId, alias, anchor });
+  }
+
+  const matchedByAnchor = new Map<string, RenewalItem[]>();
+  const anchorsByRowId = new Map<string, Set<string>>();
+
+  for (const item of normalized) {
+    const activeProviderCount = activeAnchorsByProvider.get(item.canonical)?.size ?? 0;
+    const aliasKey = item.alias?.toLowerCase() ?? "";
+    const matched = renewalItems.filter((row) =>
+      matchesExistingRow(row, {
+        anchor: item.anchor,
+        accountId: item.accountId,
+        alias: item.alias,
+        providerLabel: item.label,
+        canonicalProvider: item.canonical,
+        planLabel: item.acc.planLabel,
+        planTier: item.acc.planTier,
+        activeProviderCount,
+        aliasCount: aliasKey ? (aliasCounts.get(aliasKey) ?? 0) : 0,
+        providerAliasCount: aliasKey ? (providerAliasCounts.get(`${item.canonical}/${aliasKey}`) ?? 0) : 0,
+      }),
+    );
+    matchedByAnchor.set(item.anchor, matched);
+    for (const row of matched) {
+      let owners = anchorsByRowId.get(row.id);
+      if (!owners) {
+        owners = new Set<string>();
+        anchorsByRowId.set(row.id, owners);
+      }
+      owners.add(item.anchor);
+    }
+  }
+
+  for (const item of normalized) {
+    const matched = matchedByAnchor.get(item.anchor) ?? [];
+    if (matched.length === 0) {
+      results.set(item.anchor, { subscriptionExpiresAt: null, subscriptionExpiryStatus: "unknown", renewalName: null });
+      continue;
+    }
+    if (matched.length > 1) {
+      results.set(item.anchor, { subscriptionExpiresAt: null, subscriptionExpiryStatus: "ambiguous", renewalName: null });
+      continue;
+    }
+    const row = matched[0]!;
+    const sharedBy = anchorsByRowId.get(row.id)?.size ?? 0;
+    if (sharedBy > 1) {
+      results.set(item.anchor, { subscriptionExpiresAt: null, subscriptionExpiryStatus: "ambiguous", renewalName: null });
+      continue;
+    }
+    const due = row.nextDueDate.trim();
+    const hasReliableDate =
+      ISO_DATE_RE.test(due) &&
+      !isStoppedRenewal(row) &&
+      row.pendingConfirm !== true &&
+      row.cycle.trim() !== "待确认";
+    results.set(item.anchor, {
+      subscriptionExpiresAt: hasReliableDate ? due : null,
+      subscriptionExpiryStatus: hasReliableDate ? "known" : "unknown",
+      renewalName: row.name.trim() || null,
+    });
+  }
+
+  return results;
+}

@@ -99,6 +99,7 @@ export function isNormalChatThread(thread: ThreadRecord | undefined, project?: P
       thread.originKind !== "bot" &&
       thread.originKind !== "schedule" &&
       thread.originKind !== "room" &&
+      thread.originKind !== "sidechat" &&
       !project?.isSystem &&
       !project?.archived,
   );
@@ -120,11 +121,12 @@ export function collectUserThreads(nodes: Record<string, NodeView>): IndexedThre
 export function collectBotThreads(nodes: Record<string, NodeView>): IndexedThread[] {
   return Object.values(nodes)
     .filter((n) => n.status === "online" && n.snapshot)
-    .flatMap((n) =>
-      (n.snapshot?.threads ?? [])
-        .filter((t) => !t.archived && isBotThread(t))
-        .map((thread) => ({ nodeId: n.config.nodeId, threadId: thread.threadId, thread })),
-    )
+    .flatMap((n) => {
+      const expertBotIds = new Set((n.snapshot?.bots ?? []).filter((b) => Boolean(b.parentBotId)).map((b) => b.botId));
+      return (n.snapshot?.threads ?? [])
+        .filter((t) => !t.archived && isBotThread(t) && !(t.botId && expertBotIds.has(t.botId)))
+        .map((thread) => ({ nodeId: n.config.nodeId, threadId: thread.threadId, thread }));
+    })
     .sort((a, b) => b.thread.lastActivityAt.localeCompare(a.thread.lastActivityAt));
 }
 

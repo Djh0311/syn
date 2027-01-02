@@ -408,11 +408,11 @@ describe("Round 4 fixes & UX polish", () => {
         ),
       ),
     );
-    const botBtn = document.querySelector<HTMLButtonElement>('[data-testid="top-right-mode-bot"]')!;
-    expect(botBtn).toBeTruthy();
-    expect(botBtn.getAttribute("aria-label")).toBe("助理");
-    await click(botBtn);
-    expect(openRightMode).toHaveBeenCalledWith("bot");
+    const expertsBtn = document.querySelector<HTMLButtonElement>('[data-testid="top-right-mode-experts"]')!;
+    expect(expertsBtn).toBeTruthy();
+    expect(expertsBtn.getAttribute("aria-label")).toBe("专家");
+    await click(expertsBtn);
+    expect(openRightMode).toHaveBeenCalledWith("experts");
   });
 
   it("5. Computes and renders average tok/s next to ContextUsage in ChatView", async () => {

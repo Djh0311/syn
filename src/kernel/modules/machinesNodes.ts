@@ -16,6 +16,7 @@ import { getPeerBridge } from "../peerBridge";
 import * as O from "../ops";
 import { isWsl, type OpsMachineId } from "../ops/io";
 import { collectAllowedOpsHosts, resolveUserEnvConfig } from "../userEnvConfig";
+import { createSkillCatalog } from "../skills/skillCatalog";
 import type { KernelContext } from "./context";
 
 /** Create the local and paired remote node configuration and status probing service. */
@@ -198,14 +199,24 @@ export function createNodeService(
         const checked = P.KernelNodeStatus.safeParse(row);
         return checked.success ? [checked.data] : [];
       });
+      // Merge subset probes with existing cached node statuses so probing one node never wipes other peers.
+      const configuredIds = new Set(nodeConfigs().map((c) => c.nodeId));
+      const mergedById = new Map<string, P.KernelNodeStatus>();
+      for (const prev of lastNodeStatus) {
+        if (configuredIds.has(prev.nodeId)) mergedById.set(prev.nodeId, prev);
+      }
+      for (const next of validated) {
+        mergedById.set(next.nodeId, next);
+      }
+      const merged = [...mergedById.values()];
       withModuleFileLock(cacheStorage, "probe-cache.json", () => {
         fs.mkdirSync(path.dirname(cacheFile), { recursive: true, mode: 0o700 });
         saveJson(
           cacheFile,
-          validated.map((n) => ({ ...n, lastProbedAt: n.lastProbedAt ?? null })),
+          merged.map((n) => ({ ...n, lastProbedAt: n.lastProbedAt ?? null })),
         );
       });
-      lastNodeStatus = validated;
+      lastNodeStatus = merged;
     }
     return {
       localNodeId: configs[0].nodeId,
@@ -321,11 +332,20 @@ export async function readCapabilityCatalog(
       configuredMachines,
       listCapabilities: () => ctx.capabilities.listCapabilities(),
       listTools: () => ctx.toolbox.list(),
+      listGlobalSkills: () => {
+        const catalog = createSkillCatalog({
+          machineId: ctx.machine.machineId,
+          machineName: ctx.machine.displayName || ctx.machine.hostname || ctx.machine.machineId,
+          userHome: (ctx.control as { selectorClosureOptions?: { userHome?: string } } | undefined)?.selectorClosureOptions
+            ?.userHome,
+        });
+        return catalog.listSkills().items;
+      },
       listProjects: () => ctx.db.projects(),
       listDistilledCapabilities: () => ctx.memory?.listDistilledCapabilities?.() ?? [],
-      listMcpConnections: () => ctx.mcp.list(),
+      listMcpConnections: () => (rawQuery.skipExternalMcp ? [] : ctx.mcp.list()),
       listGatewayMcpConnections: async () => {
-        if (ctx.gatewayInitError) return [];
+        if (rawQuery.skipExternalMcp || ctx.gatewayInitError) return [];
         const rows = await withShortTimeout<unknown[]>(ctx.listGatewayConnections());
         return rows.flatMap((row) => {
           const parsed = P.GatewayMcpConnection.safeParse(row);
@@ -333,7 +353,7 @@ export async function readCapabilityCatalog(
         });
       },
       listCachedMcpTools: async () => {
-        if (ctx.gatewayInitError) return [];
+        if (rawQuery.skipExternalMcp || ctx.gatewayInitError) return [];
         const gw = ctx.gateway as {
           listCachedMcpTools?: (signal?: AbortSignal) => Promise<CachedMcpToolSnapshot[]>;
           accountGateway?: { listCachedMcpTools?: (signal?: AbortSignal) => Promise<CachedMcpToolSnapshot[]> };
@@ -363,6 +383,7 @@ export async function readCapabilityCatalog(
           nodeLabel: target.label,
           fallbackMachine,
           localMachineId: ctx.machine.machineId,
+          skipExternalMcp: rawQuery.skipExternalMcp,
           client: getPeerBridge(ctx.dir).createClient(target),
           signal,
         });

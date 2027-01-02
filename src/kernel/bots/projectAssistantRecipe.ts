@@ -1,7 +1,7 @@
 import type { ProjectRecord } from "../../shared/protocol";
 
 export const PROJECT_ASSISTANT_RECIPE_MARKER = "[syn-role:project-assistant]";
-export const PROJECT_ASSISTANT_MANAGED_BEGIN = "<!-- SYN-ASSISTANT-MANAGED:BEGIN (v3) -->";
+export const PROJECT_ASSISTANT_MANAGED_BEGIN = "<!-- SYN-ASSISTANT-MANAGED:BEGIN (v4) -->";
 export const PROJECT_ASSISTANT_MANAGED_END = "<!-- SYN-ASSISTANT-MANAGED:END -->";
 
 export type ProjectAssistantRecipeSyncMode =
@@ -149,9 +149,49 @@ function isStandardManagedV3Lines(rawLines: readonly string[]): boolean {
   return true;
 }
 
+const V4_WAKE_LINE =
+  "- 唤醒原则：在每日晨报取材、晨报拍板承接、讨论组正式拍板派发、子代理完工自动回传收口或用户本人主动发消息时工作；未授权不擅自开启新任务。";
+const V4_MEMORY_LINE =
+  "- 记忆与交接：沿用 8 KiB 薄记忆本（通过 `update_bot_memory` 绑定自身 `botId` 仅记录带日期与来源的长期事实，建议 4–6 KiB）、真实压缩次数驱动自动换窗交接与 `done.md` 完工单（临时在跑进度进交接单，已完流水归 `done.md`）。";
+const V4_DELEGATION_LINE =
+  "1. **未授权禁止主动派工，授权内可以分工**：严禁未经用户/老板授权擅自开启新任务；授权内按实际任务类型灵活拆解并分工给子代理（无固定比例要求，子代理权限严格不超过当前主管）；需长期专项跟进时可提议新建常驻专家子代理，经老板确认后启用。";
+const V4_CROSS_PROJECT_LINE =
+  "5. **跨项目主动沟通与核对**：涉及其他关联项目时，主动使用现有跨项目查询、读取对方项目计划/对话/知识库，或必要时经现有助手入口向对方项目助手了解进展与接口现状、核清后再回复老板（只了解与核对情况，未获授权严禁替老板向其他项目派活开工）。";
+
+const V4_EXACT_LINES: ReadonlyMap<number, string> = new Map([
+  [0, ROLE_MARKER_LINE],
+  [3, V4_WAKE_LINE],
+  [4, V4_MEMORY_LINE],
+  [5, ""],
+  [6, "## 项目助手专属职责"],
+  [7, V4_DELEGATION_LINE],
+  [9, V3_BOUNDARY_LINE],
+  [10, V3_CAPABILITY_LINE],
+]);
+
+function isStandardManagedV4Lines(rawLines: readonly string[]): boolean {
+  const lines = trimBlankEdgeLines(rawLines).map((line) => line.trim());
+  const isLegacyV4 = lines.length === 11;
+  const isCurrentV4 = lines.length === 12 && lines[11] === V4_CROSS_PROJECT_LINE;
+  if (!isLegacyV4 && !isCurrentV4) return false;
+  if (!BIND_PROJECT_LINE_RE.test(lines[1]!)) return false;
+  if (!PROJECT_CWD_LINE_RE.test(lines[2]!)) return false;
+  const projectId = /（`([a-zA-Z0-9_.:-]+)`）$/.exec(lines[1]!)?.[1];
+  if (!projectId || lines[8] !== v3PlanLine(projectId)) return false;
+  for (const [idx, expected] of V4_EXACT_LINES) {
+    if (lines[idx] !== expected) return false;
+  }
+  return true;
+}
+
 function isKnownStandardManagedBody(innerBody: string): boolean {
   const lines = innerBody.replace(/\r\n/g, "\n").split("\n");
-  return isStandardLegacyV1Lines(lines) || isStandardManagedV2Lines(lines) || isStandardManagedV3Lines(lines);
+  return (
+    isStandardLegacyV1Lines(lines) ||
+    isStandardManagedV2Lines(lines) ||
+    isStandardManagedV3Lines(lines) ||
+    isStandardManagedV4Lines(lines)
+  );
 }
 
 function findStrictLegacyV1Range(normalizedExisting: string): { startOffset: number; endOffset: number } | null {
@@ -196,7 +236,7 @@ function normalizeManagedBlock(nextManaged: string): string {
 }
 
 /**
- * Build the lean Layer-4 managed section for a project assistant recipe (v3).
+ * Build the lean Layer-4 managed section for a project assistant recipe (v4).
  * Global baseline rules & workflow procedures live in Layer 2/3 and are NOT duplicated here.
  */
 export function buildProjectAssistantManagedSection(
@@ -207,14 +247,15 @@ export function buildProjectAssistantManagedSection(
     ROLE_MARKER_LINE,
     `- 绑定项目：${project.name}（\`${project.projectId}\`）`,
     `- 项目根目录：\`${project.cwd}\``,
-    V3_WAKE_LINE,
-    V3_MEMORY_LINE,
+    V4_WAKE_LINE,
+    V4_MEMORY_LINE,
     "",
     "## 项目助手专属职责",
-    "1. **未授权禁止主动派工，授权内可以分工**：严禁未经用户/老板授权擅自开启新任务；授权内可拆解分工给子代理（子代理权限严格不超过当前主管）。",
+    V4_DELEGATION_LINE,
     v3PlanLine(project.projectId),
     V3_BOUNDARY_LINE,
     V3_CAPABILITY_LINE,
+    V4_CROSS_PROJECT_LINE,
     PROJECT_ASSISTANT_MANAGED_END,
   ].join("\n");
 }

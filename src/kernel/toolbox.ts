@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { CreateToolRequest, UpdateToolRequest, type DiscoveredToolCandidate, type ToolLogsResponse, type ToolRecord } from "../shared/protocol";
+import { CreateToolRequest, UpdateToolRequest, type DiscoveredToolCandidate, type ToolLogsResponse, type ToolRecord, type RunToolRequest } from "../shared/protocol";
 import { httpError, IndexDb, now } from "./db";
 import { EventBus } from "./eventBus";
 import { ModuleRegistry } from "./moduleRegistry";
@@ -14,6 +14,7 @@ import { assertNotKillingPoracodeHost } from "./gavelGate";
 import { resolveUserEnvConfig } from "./userEnvConfig";
 import { reviewToolInstall } from "../shared/externalInstallReview";
 import { assertProjectRunnable } from "./projectLifecycle";
+import { executeDeclarativeToolAction, resolveAndValidateToolAction } from "./toolboxActionRunner";
 import { extractDescription, markProjectToolPromoted } from "./harness/projectHarnessTools";
 
 export { extractDescription };
@@ -35,6 +36,7 @@ export class ToolboxManager {
   private directory: string;
   private logs = new Map<string, LogTail>();
   private runs = new Map<string, Run>();
+  private readOnlyRuns = new Map<AbortController, { id: string; done: Promise<ToolRecord> }>();
   private deleting = new Set<string>();
   private disposed = false;
   private pendingLogs = new Map<string, { lines: string[]; bytes: number; timer: ReturnType<typeof setTimeout> }>();
@@ -63,7 +65,7 @@ export class ToolboxManager {
         mutating: true,
         handler: (input: Record<string, unknown>) => {
           if (typeof input.toolId !== "string") throw httpError(400, "Expected toolId");
-          return this[action](input.toolId);
+          return action === "stop" ? this.stop(input.toolId) : this[action](input.toolId, input as RunToolRequest);
         },
       })),
     ]);
@@ -194,9 +196,21 @@ export class ToolboxManager {
   get(id: string) { return this.db.tool(id); }
   private validate(req: CreateToolRequest, reviewed = false) {
     validateToolCommand(req.command);
-    if (!reviewed) {
-      const review = reviewToolInstall(req);
-      if (review.blockers.length) throw httpError(403, review.blockers.join("；"));
+    const reviewPlan = (cmd: string) => {
+      validateToolCommand(cmd);
+      if (!reviewed) {
+        const review = reviewToolInstall({ command: cmd, cwd: req.cwd });
+        if (review.blockers.length) throw httpError(403, review.blockers.join("；"));
+      }
+    };
+    reviewPlan(req.command);
+    if (req.actionSchema) {
+      reviewPlan(req.actionSchema.program);
+      for (const action of Object.values(req.actionSchema.actions)) {
+        const prog = action.program ?? req.actionSchema.program;
+        const planCmd = [prog, ...(action.fixedArgs ?? [])].join(" ").trim();
+        if (planCmd) reviewPlan(planCmd);
+      }
     }
     if (!fs.statSync(req.cwd, { throwIfNoEntry: false })?.isDirectory()) throw httpError(400, "Invalid tool cwd");
     if (req.projectId != null) this.db.project(req.projectId);
@@ -237,7 +251,8 @@ export class ToolboxManager {
     const tool = this.get(id);
     const patch = UpdateToolRequest.parse(request);
     const next = { ...tool, ...patch };
-    this.validate(next, next.command === tool.command && next.cwd === tool.cwd);
+    const schemaUnchanged = JSON.stringify(next.actionSchema ?? null) === JSON.stringify(tool.actionSchema ?? null);
+    this.validate(next, next.command === tool.command && next.cwd === tool.cwd && schemaUnchanged);
     if (this.runs.has(id) && (tool.command !== next.command || tool.cwd !== next.cwd || tool.kind !== next.kind))
       throw httpError(409, "Stop the tool before editing its process settings");
     const updated = this.updated(this.db.updateTool(id, patch));
@@ -305,8 +320,48 @@ export class ToolboxManager {
     const state = createRedactLineState();
     return { tool, lines: tail.lines.map(line => redactLine(line, state)), truncated: tail.truncated };
   }
-  start(id: string) { return this.launch(id, "daemon"); }
-  run(id: string) { return this.launch(id, "oneshot"); }
+  start(id: string): ToolRecord;
+  start(id: string, req?: RunToolRequest): ToolRecord | Promise<ToolRecord>;
+  start(id: string, req?: RunToolRequest) { return this.launchRequested(id, "daemon", req); }
+  run(id: string): ToolRecord;
+  run(id: string, req?: RunToolRequest): ToolRecord | Promise<ToolRecord>;
+  run(id: string, req?: RunToolRequest) { return this.launchRequested(id, "oneshot", req); }
+  private launchRequested(id: string, kind: ToolRecord["kind"], req?: RunToolRequest): ToolRecord | Promise<ToolRecord> {
+    const tool = this.get(id);
+    if (tool.kind !== kind) throw httpError(400, "Unexpected tool kind");
+    const resolved = resolveAndValidateToolAction(tool, req);
+    if (!resolved) return this.launch(id, kind);
+    if (this.disposed || this.deleting.has(id) || (!resolved.actionSpec.readOnly && this.runs.has(id))) {
+      throw httpError(409, "Tool unavailable or running");
+    }
+    if (tool.projectId != null) assertProjectRunnable(this.db, tool.projectId);
+    if (!fs.statSync(tool.cwd, { throwIfNoEntry: false })?.isDirectory()) throw httpError(400, "Invalid tool cwd");
+    const controller = new AbortController();
+    const execute = () => executeDeclarativeToolAction(tool, resolved, { cwd: tool.cwd, machine: os.hostname(), signal: controller.signal });
+    if (resolved.actionSpec.readOnly) {
+      const done = Promise.resolve().then(execute).then(execution => ({ ...tool, execution }))
+        .finally(() => this.readOnlyRuns.delete(controller));
+      this.readOnlyRuns.set(controller, { id, done });
+      return done;
+    }
+    this.updated(this.db.updateTool(id, { status: "running", lastRunAt: now(),
+      errorMessage: null, lastDurationMs: null, lastExitCode: null }));
+    const done = Promise.resolve().then(execute).then(execution => {
+      const updated = this.updated(this.db.updateTool(id, {
+        status: execution.ok || this.runs.get(id)?.stopRequested ? "stopped" : "error",
+        lastDurationMs: execution.durationMs, lastExitCode: execution.exitCode,
+        errorMessage: execution.ok || this.runs.get(id)?.stopRequested ? null
+          : execution.stderrTail || `Process exited with ${execution.exitCode}`,
+      }));
+      return { ...updated, execution };
+    }).catch(error => {
+      this.updated(this.db.updateTool(id, { status: "error", errorMessage: redactSecrets(String(error)) }));
+      throw error;
+    }).finally(() => this.runs.delete(id));
+    const kill = async () => { controller.abort(); await done; };
+    this.runs.set(id, { stopRequested: false, kill, done });
+    return done;
+  }
   private launch(id: string, kind: ToolRecord["kind"]) {
     const tool = this.get(id);
     if (this.disposed || this.deleting.has(id) || this.runs.has(id)) throw httpError(409, "Tool unavailable or running");
@@ -401,6 +456,9 @@ export class ToolboxManager {
     this.deleting.add(id);
     try {
       await this.stop(id);
+      const reads = [...this.readOnlyRuns].filter(([, run]) => run.id === id);
+      for (const [controller] of reads) controller.abort();
+      await Promise.all(reads.map(([, run]) => run.done));
       fs.rmSync(this.file(id), { force: true });
       this.db.deleteTool(id);
       this.logs.delete(id);
@@ -410,6 +468,7 @@ export class ToolboxManager {
   async dispose() {
     this.disposed = true;
     this.registry.unregisterModule("toolbox");
-    await Promise.all(Array.from(this.runs.keys(), id => this.stop(id)));
+    for (const controller of this.readOnlyRuns.keys()) controller.abort();
+    await Promise.all([...Array.from(this.runs.keys(), id => this.stop(id)), ...Array.from(this.readOnlyRuns.values(), run => run.done)]);
   }
 }

@@ -146,6 +146,7 @@ export function buildJudgePrompt(
   userQuestion: string,
   answers: readonly RoomMessage[],
   extraPrompt?: string,
+  attendanceHeader?: string,
 ): string {
   const blocks = answers.map((a, idx) => {
     const tag = `${idx + 1}. ${a.memberLabel ?? a.memberId ?? "成员"} (${a.entryId ?? ""}${a.modelId ? ` / ${a.modelId}` : ""})`;
@@ -155,6 +156,7 @@ export function buildJudgePrompt(
     `你现在担任多模型讨论组「${room.title}」的综合裁判（${judge.label}）。`,
     judge.roleHint ? `你的裁判视角：${judge.roleHint}` : "",
     room.topic ? `讨论背景：${room.topic}` : "",
+    attendanceHeader?.trim() ? `本轮出勤情况（如实保留，勿脑补缺席席位观点）：\n${attendanceHeader.trim()}` : "",
     `原始问题：\n${userQuestion}`,
     `各成员有效回答如下：\n\n${blocks.join("\n\n")}`,
     "请输出结构化的裁判综合结论，至少包含：\n1. 共识要点（各方一致认可的结论）\n2. 核心分歧（不同方案或判断的差异与原因）\n3. 建议行动（面向执行者的明确优先级建议与风险提示）",
@@ -543,6 +545,130 @@ export function resolveRoundRetryTargets(params: {
   }
   if (!targets.length) throw httpError(409, "没有可重试的失败成员");
   return { question, kind, targets };
+}
+
+export interface RoundAttendanceSeatIssue {
+  memberId: string;
+  label: string;
+  reason: string;
+}
+
+export interface RoundAttendanceSummary {
+  expectedCount: number;
+  answeredCount: number;
+  answeredLabels: string[];
+  absentSeats: RoundAttendanceSeatIssue[];
+  isUnrevealed: boolean;
+  headerLine: string;
+}
+
+/**
+ * Summarize round attendance from target seat list and latest per-seat outcome.
+ * - A seat retried to success is counted once.
+ * - Unrevealed blind rounds never leak member identities or staged outcomes.
+ */
+export function summarizeRoundAttendance(params: {
+  room: DiscussionRoom;
+  meta: RoomMetaFile;
+  roundId: string;
+  activeSeatIds: ReadonlySet<string>;
+}): RoundAttendanceSummary {
+  const { room, meta, roundId, activeSeatIds } = params;
+  const progress = analyzeRoundSeatProgress({ room, meta, roundId, activeSeatIds });
+  const isUnrevealed = meta.unrevealedRoundIds.includes(roundId);
+  const memberById = new Map(room.members.map((m) => [m.memberId, m]));
+  const publicReplies = room.messages.filter(
+    (m) => m.roundId === roundId && (m.kind === "blind_answer" || m.kind === "mention_reply"),
+  );
+  const latestPublicByMember = new Map<string, RoomMessage>();
+  for (const msg of publicReplies) {
+    if (msg.memberId) latestPublicByMember.set(msg.memberId, msg);
+  }
+
+  const expectedIds: string[] = [];
+  const seen = new Set<string>();
+  for (const id of progress.targetMemberIds) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      expectedIds.push(id);
+    }
+  }
+  if (expectedIds.length === 0 && !isUnrevealed) {
+    for (const [memberId, msg] of latestPublicByMember.entries()) {
+      if (msg.status === "ok" && msg.content.trim() && !seen.has(memberId)) {
+        seen.add(memberId);
+        expectedIds.push(memberId);
+      }
+    }
+  }
+
+  const expectedCount = expectedIds.length;
+  if (expectedCount === 0) {
+    return { expectedCount: 0, answeredCount: 0, answeredLabels: [], absentSeats: [], isUnrevealed, headerLine: "" };
+  }
+  if (isUnrevealed) {
+    return {
+      expectedCount,
+      answeredCount: 0,
+      answeredLabels: [],
+      absentSeats: [],
+      isUnrevealed: true,
+      headerLine: `> 本轮盲答尚未揭晓，暂不披露席位名单（本轮应答 ${expectedCount} 席）`,
+    };
+  }
+
+  const answeredLabels: string[] = [];
+  const absentSeats: RoundAttendanceSeatIssue[] = [];
+  for (const memberId of expectedIds) {
+    const latest = latestPublicByMember.get(memberId);
+    const label = memberById.get(memberId)?.label ?? latest?.memberLabel ?? memberId;
+    if (latest && latest.status === "ok" && latest.content.trim()) {
+      answeredLabels.push(label);
+    } else if (activeSeatIds.has(memberId)) {
+      absentSeats.push({ memberId, label, reason: "作答中" });
+    } else if (latest && latest.status === "error") {
+      absentSeats.push({ memberId, label, reason: "报错" });
+    } else {
+      absentSeats.push({ memberId, label, reason: "缺席未答" });
+    }
+  }
+
+  const absentText = absentSeats.length
+    ? absentSeats.map((s) => `${s.label}（${s.reason}）`).join("、")
+    : "无";
+  return {
+    expectedCount,
+    answeredCount: answeredLabels.length,
+    answeredLabels,
+    absentSeats,
+    isUnrevealed: false,
+    headerLine: `> 本轮应答 ${expectedCount} 席、实答 ${answeredLabels.length} 席、缺席/报错席位：${absentText}`,
+  };
+}
+
+export function prependRoundAttendanceHeader(content: string, headerLine: string): string {
+  const cleanHeader = headerLine.trim();
+  if (!cleanHeader) return content;
+  const trimmed = content.trimStart();
+  if (trimmed.startsWith(cleanHeader)) return trimmed;
+  return `${cleanHeader}\n\n${trimmed}`;
+}
+
+export function attachAttendanceAndSummaryHash(
+  msg: RoomMessage,
+  headerLine: string,
+  computeHash: (draft: Pick<RoomMessage, "kind" | "content" | "steward">) => string,
+  parsed?: { displayContent: string; summary: NonNullable<RoomMessage["steward"]> },
+): RoomMessage {
+  const base: RoomMessage = {
+    ...msg,
+    ...(parsed
+      ? { content: prependRoundAttendanceHeader(parsed.displayContent, headerLine), steward: parsed.summary }
+      : msg.status === "ok"
+        ? { content: prependRoundAttendanceHeader(msg.content, headerLine) }
+        : {}),
+  };
+  return base.status === "ok" ? { ...base, summaryHash: computeHash(base) } : base;
 }
 
 // A failed operation rejects its own caller, but must not poison later writes.

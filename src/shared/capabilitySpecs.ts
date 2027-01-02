@@ -60,6 +60,11 @@ const project = z.object({ projectId: id });
 const schedule = z.object({ scheduleId: id });
 const toolId = z.object({ toolId: id });
 const toolboxTarget = z.object({ toolId: id.optional(), name: id.optional() });
+const toolboxRunTarget = toolboxTarget.extend({
+  action: z.string().min(1).max(64).optional(),
+  args: z.record(z.string(), z.unknown()).optional(),
+  targetNode: z.string().min(1).max(128).optional(),
+});
 const message = z
   .object(P.SendMessageRequest.shape)
   .omit({ creationSource: true })
@@ -237,8 +242,25 @@ export const readThreadInputSchema = thread.extend({
     maxChars: z.number().int().positive().optional(),
 });
 defineSpec("read_thread", readThreadInputSchema);
-defineSpec("create_thread", P.CreateThreadRequest);
-defineSpec("spawn_subagent", SpawnSubagentRequest, {
+export const createThreadDispatchSchema = P.CreateThreadRequest.extend({
+  firstMessage: z.object(P.SendMessageRequest.shape).omit({ creationSource: true }).extend({
+    requestId: z.uuid().optional().default(() => randomUUID()),
+  }).optional(),
+});
+
+export function initialDispatchHint(text: string | undefined, pureLabor: boolean): { dispatchHint?: string } {
+  if (!text || Array.from(text).length <= 5000) return {};
+  return {
+    dispatchHint: pureLabor
+      ? "首条派工超过 5,000 字，已完整投递。建议主管改传工作副本内可读的相对路径 + 脱敏必要任务事实，隔离纯苦力容器没有宿主工具权限。"
+      : "首条派工超过 5,000 字，已完整投递。建议改传文件路径 + 原对话编号，普通子代理可用 read_thread 按需回查。",
+  };
+}
+
+defineSpec("create_thread", createThreadDispatchSchema);
+defineSpec("spawn_subagent", SpawnSubagentRequest.extend({
+  task: z.string().min(1).refine((text) => !!text.trim(), "派工任务不能为空"),
+}), {
   moduleId: "conversations", permission: "normal", mutating: true,
 });
 defineSpec("send_message", message.extend({ delivery: z.enum(["auto", "queue", "steer"]).optional() }));
@@ -267,9 +289,9 @@ defineSpec("delete_schedule", schedule);
 defineSpec("list_tools", empty);
 defineSpec("create_tool", P.CreateToolRequest);
 defineSpec("update_tool", P.UpdateToolRequest.extend(toolId.shape));
-defineSpec("start_tool", toolboxTarget);
+defineSpec("start_tool", toolboxRunTarget, { mutating: true });
 defineSpec("stop_tool", toolboxTarget);
-defineSpec("run_tool", toolboxTarget);
+defineSpec("run_tool", toolboxRunTarget, { mutating: true });
 defineSpec("delete_tool", toolId);
 defineSpec("read_tool_logs", toolboxTarget);
 defineSpec("list_bots", empty);

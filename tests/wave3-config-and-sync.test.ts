@@ -1327,7 +1327,8 @@ describe("Wave 3B: Unified Config Layer, Backup Whitelist, Multi-Kernel Single-P
     }));
 
     // 1) Incoming older-peer deleted:true WITHOUT explicit:true MUST NOT wipe live local items OR disabled non-custom service overrides/vault headers (R2 #2)!
-    const implicitTs = "2027-01-01T00:00:00.000Z";
+    const futureBaseMs = Date.now() + 86_400_000;
+    const implicitTs = new Date(futureBaseMs).toISOString();
     const implicitMerge = mergeCredentialSyncEnvelope(dirRecv, {
       version: 1,
       sourceMachineId: "old-peer",
@@ -1351,7 +1352,7 @@ describe("Wave 3B: Unified Config Layer, Backup Whitelist, Multi-Kernel Single-P
     expect(vaultRecv.get("disabled-builtin")?.headers?.Authorization).toBe("Bearer builtin-keep-secret");
 
     // 2) Incoming deleted:true WITH explicit:true DOES delete all 3 AND clears stale overrides.allowWrite["live-svc"] (P2-04)!
-    const explicitTs = "2027-01-02T00:00:00.000Z";
+    const explicitTs = new Date(futureBaseMs + 86_400_000).toISOString();
     const explicitMerge = mergeCredentialSyncEnvelope(dirRecv, {
       version: 1,
       sourceMachineId: "new-peer",
@@ -1381,7 +1382,7 @@ describe("Wave 3B: Unified Config Layer, Backup Whitelist, Multi-Kernel Single-P
     expect(afterExplicitOv.allowWrite?.["live-svc"]).toBeUndefined();
 
     // P2-04: Recreating the same service ID does NOT inherit stale allowWrite:true!
-    const recreateTs = "2027-01-03T00:00:00.000Z";
+    const recreateTs = new Date(futureBaseMs + 2 * 86_400_000).toISOString();
     mergeCredentialSyncEnvelope(dirRecv, {
       version: 1,
       sourceMachineId: "new-peer",

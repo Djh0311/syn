@@ -216,13 +216,18 @@ export interface PermissionAccessDecision {
 export function deriveTurnCallerRole(input: {
   originKind?: string | null;
   parentThreadId?: string | null;
+  parentBotId?: string | null;
   creationSource?: string | null;
 }): SynHubCallerRole {
   const source = (input.creationSource ?? "").trim().toLowerCase();
   const origin = (input.originKind ?? "").trim().toLowerCase();
   if (source === "room" || origin === "room") return "room";
   if (source === "schedule" || origin === "schedule") return "schedule";
-  if (typeof input.parentThreadId === "string" && input.parentThreadId.trim().length > 0) {
+  if (source === "sidechat" || origin === "sidechat") return "subagent";
+  if (
+    (typeof input.parentThreadId === "string" && input.parentThreadId.trim().length > 0) ||
+    (typeof input.parentBotId === "string" && input.parentBotId.trim().length > 0)
+  ) {
     return "subagent";
   }
   return "main";

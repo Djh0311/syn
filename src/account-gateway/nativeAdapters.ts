@@ -75,7 +75,28 @@ export type NativeAdapterOptions = {
   fetch?: typeof fetch;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
+  readQuota?: (provider: string, accountId: string) => QuotaEntry | undefined;
 };
+
+const PERMANENT_AUTH_FAILURE_CODE_RE =
+  /^(?:invalid_grant|refresh_token_reused|refresh_token_expired|refresh_token_invalidated|invalid_refresh_token|token_revoked|auth_expired|account_suspended|relogin_required)$/i;
+const PERMANENT_AUTH_FAILURE_MSG_RE =
+  /\b(?:invalid_grant|refresh_token_reused|refresh_token_expired|refresh_token_invalidated|invalid_refresh_token|token_revoked|auth_expired|account_suspended|relogin_required)\b|不支持无交互静默刷新/i;
+
+export function isNativeAuthFailure(error: unknown): boolean {
+  if (error instanceof TransientRenewalError) return false;
+  if (error instanceof InvalidGrantError) return true;
+  if (!isRow(error)) return false;
+  const status = error.statusCode ?? error.status;
+  if (typeof status === "number" && status >= 500) return false;
+  if (error.signIn === "expired") return true;
+  const codes = [error.code, error.cause?.code, error.error?.code];
+  if (codes.some((code) => typeof code === "string" && PERMANENT_AUTH_FAILURE_CODE_RE.test(code))) {
+    return true;
+  }
+  const msg = typeof error.message === "string" ? error.message : "";
+  return PERMANENT_AUTH_FAILURE_MSG_RE.test(msg);
+}
 type OAuthClient = { clientId: string; clientSecret: string };
 class NativeTimeoutError extends TransientRenewalError {
   override readonly statusCode = 504;
@@ -487,8 +508,13 @@ export class NativeAdapters {
             "refresh_token_reused",
             "refresh_token_expired",
             "refresh_token_invalidated",
+            "invalid_refresh_token",
+            "token_revoked",
+            "auth_expired",
+            "account_suspended",
+            "relogin_required",
           ]);
-          const codexTokenErrorRe = /\b(refresh_token_reused|refresh_token_expired|refresh_token_invalidated)\b/i;
+          const codexTokenErrorRe = /\b(refresh_token_reused|refresh_token_expired|refresh_token_invalidated|invalid_refresh_token|token_revoked|account_suspended|relogin_required)\b/i;
           const extractInvalidGrantCode = (payload: unknown, rawText: string): string | undefined => {
             // Accept structured OAuth / Codex error codes from a definitive 4xx token response,
             // plus unambiguous Codex refresh_token_* string codes; prose invalid_grant and all 5xx remain transient.
@@ -610,15 +636,33 @@ export class NativeAdapters {
   clearNeedsReauth(provider: string, accountId: string): void {
     this.invalidatedAuthEpochs.delete(accountKey(provider, accountId));
   }
+  reauthQuotaFields(provider: string, accountId: string) {
+    const snap = this.readAuthWithEpoch(provider, accountId);
+    return {
+      authState: "expired" as const,
+      needsReauth: true,
+      lastErrorCode: "auth_expired" as const,
+      ...(snap
+        ? {
+            expiredAuthEpoch: snap.authEpoch,
+            expiredAuthFingerprint: this.credentialFingerprint(snap.auth),
+          }
+        : {}),
+    };
+  }
   isReauthPaused(
     provider: string,
     accountId: string,
-    quotaEntry?: Pick<QuotaEntry, "needsReauth" | "authState" | "expiredAuthEpoch" | "lastAttemptAt" | "readAt">,
+    quotaEntry?: Pick<
+      QuotaEntry,
+      "needsReauth" | "authState" | "expiredAuthEpoch" | "expiredAuthFingerprint" | "lastAttemptAt" | "readAt"
+    >,
   ): boolean {
     const key = accountKey(provider, accountId);
     const snap = this.readAuthWithEpoch(provider, accountId);
     if (!snap) return false;
     const fp = this.credentialFingerprint(snap.auth);
+    quotaEntry ??= this.options.readQuota?.(provider, accountId);
     const recorded = this.invalidatedAuthEpochs.get(key);
     if (recorded) {
       if (recorded.authEpoch === snap.authEpoch && recorded.fingerprint === fp) return true;
@@ -626,6 +670,7 @@ export class NativeAdapters {
       return false;
     }
     if (quotaEntry?.needsReauth === true || quotaEntry?.authState === "expired") {
+      if (quotaEntry.expiredAuthFingerprint !== undefined && quotaEntry.expiredAuthFingerprint !== fp) return false;
       if (quotaEntry.expiredAuthEpoch !== undefined) {
         if (quotaEntry.expiredAuthEpoch === snap.authEpoch) {
           this.invalidatedAuthEpochs.set(key, { authEpoch: snap.authEpoch, fingerprint: fp });
@@ -664,12 +709,17 @@ export class NativeAdapters {
         try {
           await renewExtraNativeProvider(provider, this.extraContext(provider), account.accountId, leadMs);
         } catch (err) {
-          if (err instanceof InvalidGrantError) {
+          if (isNativeAuthFailure(err)) {
             const latestSnap = this.vault.getAccountAuthWithEpoch(provider, account.accountId);
             if (!latestSnap || latestSnap.authEpoch !== snap.authEpoch || (beforeEpoch !== undefined && latestSnap.authEpoch !== beforeEpoch)) {
               throw new TransientRenewalError("账号凭据已更新，已丢弃旧请求的认证失效结果");
             }
             this.markNeedsReauth(provider, account.accountId, snap.authEpoch, auth);
+            if (!(err instanceof InvalidGrantError)) {
+              const rawCode = isRow(err) && typeof err.code === "string" && err.code.trim() ? err.code.trim() : "auth_expired";
+              const msg = err instanceof Error && err.message ? err.message : `${provider} OAuth refresh failed (${rawCode})`;
+              throw new InvalidGrantError(msg, rawCode);
+            }
           }
           throw err;
         }
@@ -720,7 +770,7 @@ export class NativeAdapters {
         });
         this.clearNeedsReauth(provider, accountId);
       } catch (error) {
-        if (error instanceof InvalidGrantError) {
+        if (isNativeAuthFailure(error)) {
           const latestSnap = this.vault.getAccountAuthWithEpoch(provider, account.accountId);
           if (!latestSnap || latestSnap.authEpoch !== op.authEpoch || (beforeEpoch !== undefined && latestSnap.authEpoch !== beforeEpoch)) {
             throw new TransientRenewalError("账号凭据已更新，已丢弃旧请求的认证失效结果");
@@ -738,6 +788,11 @@ export class NativeAdapters {
                 nativeEnv: this.env,
               }),
             });
+          }
+          if (!(error instanceof InvalidGrantError)) {
+            const rawCode = isRow(error) && typeof error.code === "string" && error.code.trim() ? error.code.trim() : "auth_expired";
+            const msg = error instanceof Error && error.message ? error.message : `${provider} OAuth refresh failed (${rawCode})`;
+            throw new InvalidGrantError(msg, rawCode);
           }
         }
         throw error;
@@ -915,14 +970,16 @@ export class NativeAdapters {
   async collect(provider: string, accountId: string): Promise<QuotaEntry> {
     this.allowed(provider, accountId);
     return this.flight(this.collections, accountKey(provider, accountId), async () => {
+      if (this.isReauthPaused(provider, accountId)) {
+        throw new InvalidGrantError(`${provider} account requires manual re-login (auth_expired)`, "auth_expired");
+      }
       const limited = provider === "antigravity";
       if (limited) {
         if (this.agyCollections >= 3) await new Promise<void>(ready => this.waitingCollections.push(ready));
         else this.agyCollections++;
       }
       if (this.closing) throw Error("Native adapters closed");
-      const beforeSnap = this.readAuthWithEpoch(provider, accountId);
-      const beforeFp = beforeSnap ? this.credentialFingerprint(beforeSnap.auth) : undefined;
+      let beforeSnap = this.readAuthWithEpoch(provider, accountId);
       try {
         let entry: QuotaEntry;
         if (isExtraNativeProvider(provider)) {
@@ -938,6 +995,7 @@ export class NativeAdapters {
               (error as { statusCode?: number; status?: number })?.status;
             if (status !== 401 || !canRenew) throw error;
             await this.renew(provider, accountId, Infinity);
+            beforeSnap = this.readAuthWithEpoch(provider, accountId);
             entry = await this.collectOnce(provider, accountId, true);
           }
         }
@@ -947,16 +1005,31 @@ export class NativeAdapters {
             beforeSnap &&
             (!currentSnap ||
               currentSnap.authEpoch !== beforeSnap.authEpoch ||
-              (beforeFp !== undefined && this.credentialFingerprint(currentSnap.auth) !== beforeFp)),
+              this.credentialFingerprint(currentSnap.auth) !== this.credentialFingerprint(beforeSnap.auth)),
           );
           if (rotated) {
             throw new TransientRenewalError("账号凭据已更新，已丢弃旧请求的认证失效结果");
           }
           this.markNeedsReauth(provider, accountId, currentSnap?.authEpoch ?? beforeSnap?.authEpoch, currentSnap?.auth ?? beforeSnap?.auth);
+          entry = { ...entry, ...this.reauthQuotaFields(provider, accountId) };
         } else if (entry.needsReauth === false && entry.authState === "ok") {
           this.clearNeedsReauth(provider, accountId);
         }
         return entry;
+      } catch (error) {
+        if (error instanceof InvalidGrantError) {
+          const currentSnap = this.readAuthWithEpoch(provider, accountId);
+          if (
+            beforeSnap &&
+            (!currentSnap ||
+              currentSnap.authEpoch !== beforeSnap.authEpoch ||
+              this.credentialFingerprint(currentSnap.auth) !== this.credentialFingerprint(beforeSnap.auth))
+          ) {
+            throw new TransientRenewalError("账号凭据已更新，已丢弃旧请求的认证失效结果");
+          }
+          this.markNeedsReauth(provider, accountId, beforeSnap?.authEpoch, beforeSnap?.auth);
+        }
+        throw error;
       } finally {
         if (limited) {
           const next = this.waitingCollections.shift();

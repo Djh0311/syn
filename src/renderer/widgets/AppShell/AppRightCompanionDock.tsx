@@ -1,22 +1,28 @@
 import { useEffect, useState, type ComponentProps } from "react";
 import { Maximize2, Minimize2, X } from "lucide-react";
 import type { ThreadRecord } from "../../../shared/protocol";
+import type { MainThreadStatus } from "../../store/sideChatClient";
 import type { NodeView } from "../../store/workbenchStore";
 import { BotShortcut } from "./BotShortcut";
 import { BrowserPanel } from "../BrowserPanel/BrowserPanel";
+import { ExpertsPanel } from "./ExpertsPanel";
+import { SideChatPanel } from "./SideChatPanel";
 import { FileDrawer } from "../FileDrawer";
 import { FloatingActionCard } from "./FloatingActionCard";
 import { ProjectPanel } from "../ProjectPanel/ProjectPanel";
 import { SubagentPanel, type RequestedSubagentTarget } from "./SubagentPanel";
+import { readBindingEpoch, type ActiveExpertContext } from "./expertHelpers";
 import type { RightProjectContextState } from "./useRightProjectContext";
 import { Btn, ResizableHandle, type useResizableWidth, type RightPanelMode } from "../../ui";
 
 const RIGHT_PANEL_TITLES: Record<RightPanelMode, string> = {
   files: "项目文件",
+  experts: "常驻专家",
   bot: "总控助理",
   project: "项目后续",
   subagent: "子代理",
   browser: "内置浏览器",
+  sidechat: "侧边对话",
 };
 
 export interface AppRightCompanionDockProps {
@@ -53,6 +59,8 @@ export interface AppRightCompanionDockProps {
   onManageWorkflows: (nodeId: string) => void;
   onOpenThread: (nodeId: string, threadId: string) => void;
   rightProjectContext?: RightProjectContextState;
+  activeExpertContext?: ActiveExpertContext;
+  pendingExpertProposals?: number;
 }
 
 export function AppRightCompanionDock({
@@ -89,6 +97,8 @@ export function AppRightCompanionDock({
   onManageWorkflows,
   onOpenThread,
   rightProjectContext,
+  activeExpertContext,
+  pendingExpertProposals,
 }: AppRightCompanionDockProps) {
   const [requestedSubagent, setRequestedSubagent] = useState<RequestedSubagentTarget>();
   const isFilesExpanded = Boolean(filesExpanded && rightDockVisible && rightOpen && shownMode === "files");
@@ -240,6 +250,124 @@ export function AppRightCompanionDock({
                 expanded={isFilesExpanded}
                 onClose={() => setRightOpen(false)}
               />
+            </div>
+          )}
+          {visitedModes.has("experts") && (
+            <div hidden={shownMode !== "experts"} className={shownMode === "experts" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+              {(() => {
+                const expertNode = activeExpertContext?.nodeId ? nodes[activeExpertContext.nodeId] : node;
+                const parentBot = activeExpertContext?.parentBot;
+                const expertEpoch = readBindingEpoch(parentBot) ?? "";
+                const resolvedProjectName =
+                  activeExpertContext?.projectName ??
+                  (parentBot?.projectId
+                    ? expertNode?.snapshot?.projects.find((p) => p.projectId === parentBot.projectId)?.name ??
+                      parentBot.projectId
+                    : undefined);
+                return (
+                  <ExpertsPanel
+                    key={`${activeExpertContext?.nodeId ?? "none"}:${parentBot?.projectId ?? "global"}:${parentBot?.botId ?? "none"}:${expertEpoch}`}
+                    active={rightDockVisible && rightOpen && shownMode === "experts"}
+                    nodeId={activeExpertContext?.nodeId}
+                    node={expertNode}
+                    parentBot={parentBot}
+                    projectName={resolvedProjectName}
+                    fallbackExperts={activeExpertContext?.experts}
+                    refreshSignal={pendingExpertProposals}
+                    onOpenThread={onOpenThread}
+                  />
+                );
+              })()}
+            </div>
+          )}
+          {visitedModes.has("sidechat") && (
+            <div hidden={shownMode !== "sidechat"} className={shownMode === "sidechat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+              {(() => {
+                const sideNode = activeExpertContext?.nodeId ? nodes[activeExpertContext.nodeId] : node;
+                const parentBot = activeExpertContext?.parentBot;
+                const sideEpoch = readBindingEpoch(parentBot) ?? "";
+                const isNodeOnline = sideNode?.status === "online";
+                const snap = isNodeOnline ? sideNode?.snapshot : undefined;
+                const mainTid = parentBot?.activeThreadId ?? null;
+                const mainTh = mainTid && snap ? snap.threads.find((t) => t.threadId === mainTid) : undefined;
+                const resolvedProjectName =
+                  activeExpertContext?.projectName ??
+                  (parentBot?.projectId
+                    ? snap?.projects.find((p) => p.projectId === parentBot.projectId)?.name ??
+                      parentBot.projectId
+                    : undefined);
+
+                let liveMainStatus: MainThreadStatus | undefined;
+                let liveMainBusy: boolean | undefined;
+                let liveMainWaitingApproval: boolean | undefined;
+                let liveMainError: string | null | undefined;
+
+                if (sideNode && !isNodeOnline) {
+                  liveMainStatus = "offline";
+                } else if (isNodeOnline && (mainTh || parentBot?.status)) {
+                  const hasPendingApproval = Boolean(
+                    mainTh &&
+                      (mainTh.status === "waiting_approval" ||
+                        mainTh.waitingQuestion ||
+                        snap?.pendingApprovals?.some((a) => a.threadId === mainTh.threadId)),
+                  );
+                  const isMaintaining = parentBot?.status === "maintaining";
+                  const isError =
+                    mainTh?.status === "error" ||
+                    mainTh?.status === "load_error" ||
+                    parentBot?.status === "error";
+                  const isRunning = mainTh?.status === "running" || parentBot?.status === "running";
+
+                  if (hasPendingApproval) {
+                    liveMainStatus = "waiting_approval";
+                    liveMainWaitingApproval = true;
+                    liveMainBusy = true;
+                  } else if (isMaintaining) {
+                    liveMainStatus = "maintaining";
+                    liveMainWaitingApproval = false;
+                    liveMainBusy = true;
+                  } else if (isError) {
+                    liveMainStatus = "error";
+                    liveMainWaitingApproval = false;
+                    liveMainBusy = false;
+                    liveMainError = mainTh?.errorMessage ?? parentBot?.lastError ?? null;
+                  } else if (isRunning) {
+                    liveMainStatus = "running";
+                    liveMainWaitingApproval = false;
+                    liveMainBusy = true;
+                  } else if (mainTh && mainTh.status === "idle") {
+                    liveMainStatus = "idle";
+                    liveMainWaitingApproval = false;
+                    liveMainBusy = false;
+                  } else if (!mainTid && parentBot?.status === "idle") {
+                    liveMainStatus = "idle";
+                    liveMainWaitingApproval = false;
+                    liveMainBusy = false;
+                  }
+                  // When mainTid exists but mainTh is absent from snapshot, leave liveMain* undefined
+                  // so SideChatPanel never masks missing state as idle.
+                }
+
+                const liveMainSignal = mainTh
+                  ? `${mainTh.threadId}:${mainTh.status}:${mainTh.updatedAt}:${mainTh.lastActivityAt}:${mainTh.errorMessage ?? ""}`
+                  : undefined;
+
+                return (
+                  <SideChatPanel
+                    key={`${activeExpertContext?.nodeId ?? "none"}:${parentBot?.projectId ?? "global"}:${parentBot?.botId ?? "none"}:${sideEpoch}`}
+                    active={rightDockVisible && rightOpen && shownMode === "sidechat"}
+                    nodeId={activeExpertContext?.nodeId}
+                    node={sideNode}
+                    parentBot={parentBot}
+                    projectName={resolvedProjectName}
+                    liveMainStatus={liveMainStatus}
+                    liveMainBusy={liveMainBusy}
+                    liveMainWaitingApproval={liveMainWaitingApproval}
+                    liveMainError={liveMainError}
+                    liveMainSignal={liveMainSignal}
+                  />
+                );
+              })()}
             </div>
           )}
           {visitedModes.has("bot") && (

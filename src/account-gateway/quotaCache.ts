@@ -18,13 +18,25 @@ export const quotaModelId = (value: unknown) => {
 };
 const quotaEntry = z.object({ provider: z.string().regex(/^[a-z][a-z0-9-]{0,60}$/), accountId: publicText.nullable(),
   resetCards: z.object({ count: z.int().nonnegative(), until: z.iso.datetime().optional(), cards: z.array(z.object({ id: publicText.optional(), until: z.iso.datetime().optional() })) }).optional(),
-  readAt: z.iso.datetime(), plan: publicText.optional(), windows: z.array(windowRow), models: z.array(publicText.refine(id => quotaModelId(id) === id)).optional(),
+  readAt: z.iso.datetime(), sampledAt: z.iso.datetime().optional(), plan: publicText.optional(), windows: z.array(windowRow), models: z.array(publicText.refine(id => quotaModelId(id) === id)).optional(),
   authState: AccountAuthStateSchema.optional(), lastErrorCode: QuotaErrorCodeSchema.optional(), needsReauth: z.boolean().optional(),
   expiredAuthEpoch: z.number().int().positive().optional(),
+  expiredAuthFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   lastAttemptAt: z.iso.datetime().optional(), lastError: publicText.optional() });
 const schema = z.object({ version: z.literal(1), revision: z.int().nonnegative(), updatedAt: z.iso.datetime().nullable(), entries: z.array(quotaEntry) });
 export type QuotaEntry = z.infer<typeof quotaEntry>;
 export type QuotaState = z.infer<typeof schema>;
+
+/** Return last successful sample timestamp; undefined if an entry only ever recorded failure attempts. */
+export function quotaEntrySampledAt(
+  entry: Pick<QuotaEntry, "readAt" | "sampledAt" | "windows" | "lastErrorCode" | "authState" | "needsReauth"> | undefined,
+): string | undefined {
+  if (!entry) return undefined;
+  if (entry.sampledAt) return entry.sampledAt;
+  if (entry.windows.length > 0) return entry.readAt;
+  if (entry.lastErrorCode || entry.authState === "expired" || entry.needsReauth) return undefined;
+  return entry.readAt;
+}
 const empty: QuotaState = { version: 1, revision: 0, updatedAt: null, entries: [] };
 const percent = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) ? Math.min(100, Math.max(0, v)) : undefined;
 const publicString = (v: unknown) => { const r = publicText.safeParse(v); return r.success ? r.data : undefined; };
@@ -127,7 +139,7 @@ export function normalizePluginQuota(provider: string, data: Row, attributedAcco
     if (!windows.length && !plan) return [];
     const ts = quotaTimestamp(row.readAt ?? quota.readAt ?? row.at) ?? now;
     const entry = quotaEntry.safeParse({ provider, accountId: accountId ?? null,
-      readAt: ts, lastAttemptAt: now, plan, windows,
+      readAt: ts, ...(windows.length ? { sampledAt: ts } : {}), lastAttemptAt: now, plan, windows,
       ...(windows.length ? { authState: "ok" as const, needsReauth: false } : {}) });
     return entry.success ? [entry.data] : [];
   });
@@ -205,7 +217,8 @@ export class QuotaCache {
         if (current && !next.plan && current.plan) next.plan = current.plan;
         if (current && !devinPlanChanged && next.resetCards === undefined && current.resetCards !== undefined) next.resetCards = current.resetCards;
         if (isExpired) {
-          entries.set(k, {
+          const prevSampledAt = next.windows.length ? (next.sampledAt ?? next.readAt) : quotaEntrySampledAt(current);
+          const merged: QuotaEntry = {
             ...(current ?? {}),
             ...next,
             readAt: current?.readAt ?? next.readAt,
@@ -213,14 +226,20 @@ export class QuotaCache {
             plan: next.plan ?? current?.plan,
             models: next.models ?? current?.models,
             resetCards: next.resetCards ?? current?.resetCards,
+            expiredAuthEpoch: next.expiredAuthEpoch ?? current?.expiredAuthEpoch,
+            expiredAuthFingerprint: next.expiredAuthFingerprint ?? current?.expiredAuthFingerprint,
             lastAttemptAt: next.lastAttemptAt ?? next.readAt,
             authState: "expired",
             lastErrorCode: next.lastErrorCode ?? "auth_expired",
             needsReauth: true,
-          });
+          };
+          if (prevSampledAt) merged.sampledAt = prevSampledAt;
+          else delete merged.sampledAt;
+          entries.set(k, merged);
         } else if (isAttemptErrorOnly) {
-          // Retain the last valid quota windows & readAt; for Devin also keep verified plan instead of stale error plan.
-          entries.set(k, {
+          // Retain the last valid quota windows & sampledAt; never promote first-failure timestamp to sampledAt.
+          const prevSampledAt = quotaEntrySampledAt(current);
+          const merged: QuotaEntry = {
             ...(current ?? next),
             readAt: current?.readAt ?? next.readAt,
             windows: current?.windows ?? [],
@@ -230,7 +249,10 @@ export class QuotaCache {
             lastAttemptAt: next.lastAttemptAt ?? next.readAt,
             ...(next.lastErrorCode !== undefined ? { lastErrorCode: next.lastErrorCode } : {}),
             ...(next.lastError !== undefined ? { lastError: next.lastError } : {}),
-          });
+          };
+          if (prevSampledAt) merged.sampledAt = prevSampledAt;
+          else delete merged.sampledAt;
+          entries.set(k, merged);
         } else if (current && !next.windows.length && !devinPlanChanged && hadExplicitModels && next.models !== undefined) {
           // Model-only responses update routing metadata without resetting the age of known quota.
           entries.set(k, {
@@ -249,9 +271,17 @@ export class QuotaCache {
               next.windows = current.windows;
             }
           }
-          if (next.windows.length > 0 && next.authState === undefined) {
+          if (next.windows.length > 0) {
+            next.sampledAt = next.sampledAt ?? next.readAt;
+          } else {
+            const prevSampledAt = quotaEntrySampledAt(current);
+            if (prevSampledAt) next.sampledAt = prevSampledAt;
+          }
+          if (next.windows.length > 0 && (next.authState === undefined || next.authState === "ok")) {
             next.authState = "ok";
             next.needsReauth = false;
+            delete next.expiredAuthEpoch;
+            delete next.expiredAuthFingerprint;
             delete next.lastErrorCode;
             delete next.lastError;
           }

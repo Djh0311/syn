@@ -1,12 +1,13 @@
 import { useState, type ReactNode } from "react";
 import { AlertTriangle, Bell, Check, MessageSquarePlus, Shield, X } from "lucide-react";
 import { formatTime } from "../../../../shared/format";
+import { projectGavelTwoColumnStatus } from "../../../../shared/gavelStatus";
 import type { GavelTicket, KbSyncPublishResult } from "../../../../shared/protocol";
 import type { NodeEntry, UnifiedInboxItem } from "../../../store/unifiedInbox";
 import * as wb from "../../../store/workbenchStore";
 import { correctionSourceRef, OwnerCorrectionControl } from "../../../widgets/OwnerCorrectionControl";
 import { ApprovalCard } from "../../../widgets/ChatCore/ChatTranscript";
-import { callerLabel, gavelTitle } from "../../../widgets/GavelModal";
+import { callerLabel, gavelTitle, GavelTwoColumnBadges } from "../../../widgets/GavelModal";
 import { readAgeLabel } from "../../../store/gatewayLabels";
 import { InboxDetailQuickBar } from "../InboxDetailQuickBar";
 import { Btn, Card, Dot, Tag } from "../../../ui";
@@ -99,15 +100,28 @@ function GavelDetail({
               ? "会直接改写助理遵守的身份设定或红线规则，请确认变更符合你的意图。"
               : "这项操作影响较大且不可轻易撤销，请确认后再执行。";
 
-  if (executionTicket?.execution) {
+  if (executionTicket?.execution || executionTicket.status !== "pending") {
     const execution = executionTicket.execution;
-    const title = execution.status === "running" ? "后台执行中，可继续处理其他事项" : execution.status === "succeeded" ? "已自动执行成功"
-      : execution.status === "failed" ? "自动执行失败" : "旧版确认单已确认";
+    const proj = projectGavelTwoColumnStatus(executionTicket, now);
+    const title =
+      proj.executionStatus === "running"
+        ? "后台执行中，可继续处理其他事项"
+        : proj.executionStatus === "succeeded"
+          ? "确认后已执行成功"
+          : proj.executionStatus === "failed"
+            ? "确认后执行失败"
+            : proj.executionStatus === "unknown"
+              ? "确认单已批，执行结果未知"
+              : execution?.status === "skipped_legacy"
+                ? "旧版确认单已批，尚未执行"
+                : `确认状态：${proj.confirmationLabel} · 执行结果：${proj.executionLabel}`;
+    const detailText = execution?.error ?? execution?.summary ?? proj.executionDetail ?? "";
     return <Card data-testid="gavel-execution-receipt" className="space-y-3.5 p-4 text-sm">
-      <h3 className={execution.status === "failed" ? "font-medium text-destructive" : "font-medium"}>{title}</h3>
-      {(execution.error || execution.summary) && <p className="break-words text-xs leading-5 text-muted-foreground">{humanizeAlertText(execution.error ?? execution.summary ?? "")}</p>}
-      {execution.durationMs !== undefined && <p className="text-xs text-muted-foreground">执行耗时：{execution.durationMs} ms</p>}
-      {execution.auditId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(execution.auditId) && (
+      <GavelTwoColumnBadges ticket={executionTicket} now={now} />
+      <h3 className={proj.executionStatus === "failed" ? "font-medium text-destructive" : "font-medium"}>{title}</h3>
+      {detailText && <p className="break-words text-xs leading-5 text-muted-foreground">{humanizeAlertText(detailText)}</p>}
+      {execution?.durationMs !== undefined && <p className="text-xs text-muted-foreground">执行耗时：{execution.durationMs} ms</p>}
+      {execution?.auditId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(execution.auditId) && (
         <p className="break-all text-xs text-muted-foreground">审计编号：{execution.auditId}</p>
       )}
       <div className="flex justify-end"><Btn variant="solid" onClick={() => onHandled(item, `${title}：${shortInboxTitle(humanizeAlertText(gavelTitle(ticket)))}`, { undoable: false })}>关闭</Btn></div>
@@ -128,6 +142,7 @@ function GavelDetail({
           {seconds ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")} 后失效` : "已失效"}
         </Tag>
       </div>
+      <GavelTwoColumnBadges ticket={ticket} now={now} />
       <h3 className="font-medium leading-6 text-foreground">{gavelTitle(ticket)}</h3>
       {ticket.capabilityId === "gateway_account_delete" ? (
         <div data-testid="gateway-delete-consequences">
@@ -155,13 +170,13 @@ function GavelDetail({
               async () => {
                 const maybeTicket = (await wb.confirmGavelTicket(item.nodeId, ticket.id)) as GavelTicket | undefined;
                 const confirmed =
-                  maybeTicket && typeof maybeTicket === "object" && "execution" in maybeTicket
+                  maybeTicket && typeof maybeTicket === "object" && "status" in maybeTicket
                     ? maybeTicket
                     : wb.useWorkbench.getState().gavelReceipts?.[item.nodeId + ":" + ticket.id];
-                if (confirmed?.execution) {
+                if (confirmed) {
                   setExecutionTicket(confirmed);
                 } else {
-                  onHandled(item, `已批准执行：${shortInboxTitle(gavelTitle(ticket))}`, { undoable: false });
+                  onHandled(item, `已批确认（执行结果待核实）：${shortInboxTitle(gavelTitle(ticket))}`, { undoable: false });
                 }
               },
               { reload: false },

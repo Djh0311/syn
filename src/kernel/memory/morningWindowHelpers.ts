@@ -3,6 +3,7 @@ import { KbRecallMetricsDocSchema } from "../../shared/contracts/kbRecall";
 import { DEFAULT_RECOMMENDED_SCHEDULE_MODEL } from "../../shared/protocol";
 import { loadMorningPromptBundle } from "./morningPromptStore";
 import { PROJECT_FACT_STATUS_LABELS } from "../../shared/contracts/projectFact";
+import { isExpertSubagentBot } from "../../shared/contracts/botLifecycle";
 import { defaultDataDir } from "../config";
 import { projectToolBrief } from "../harness/projectHarnessTools";
 import { isHumanDirectTranscriptItem } from "../agent/userOriginPolicy";
@@ -755,7 +756,7 @@ export async function gatherBusinessBotsAndScheduleSummaries(params: {
   ) => {
     const projMap = new Map(projects.map((p) => [p.projectId, p]));
     const standaloneBots = bots.filter(
-      (b) => !b.archived && !isMasterControlBot(b) && !isMorningEditorBot(b) && !isDedicatedProjectAssistantBot(b, b.projectId ? projMap.get(b.projectId) : undefined),
+      (b) => !b.archived && !isExpertSubagentBot(b) && !isMasterControlBot(b) && !isMorningEditorBot(b) && !isDedicatedProjectAssistantBot(b, b.projectId ? projMap.get(b.projectId) : undefined),
     );
     const seenThreadIds = new Set<string>();
     for (const bot of standaloneBots) {
@@ -917,6 +918,7 @@ export function registerMorningReaders(key: ReadonlySet<string>, readers: Mornin
 }
 
 function includeTranscript(result: Evidence, thread: ThreadRecord, items: TranscriptItem[]) {
+  if (thread.originKind === "room" || thread.originKind === "sidechat") return;
   for (const [itemIndex, item] of items.entries()) {
     result.times.set(thread.threadId + ":" + item.itemId, item.createdAt);
     if (!isHumanDirectTranscriptItem(item, { thread, itemIndex, prevItem: items[itemIndex - 1] })) continue;
@@ -929,13 +931,19 @@ function includeTranscript(result: Evidence, thread: ThreadRecord, items: Transc
 }
 
 export async function collectRemoteMorningEvidence(key: object, remotes: readonly {
-  nodeId: string; client: FleetClientLike; snapshot: Pick<KernelSnapshot, "threads">; activeProjectIds: ReadonlySet<string>;
+  nodeId: string; client: FleetClientLike; snapshot: Pick<KernelSnapshot, "threads"> & { bots?: readonly BotRecord[] }; activeProjectIds: ReadonlySet<string>;
 }[], cutoffMs: number) {
   const byProject = new Map<string, Evidence>();
   remoteInputs.set(key, byProject);
   for (const remote of remotes) {
-    const candidates = remote.snapshot.threads.filter(t => remote.activeProjectIds.has(t.projectId)
-      && t.originKind !== "room" && Date.parse(t.lastActivityAt) >= cutoffMs);
+    const expertBotIds = new Set((remote.snapshot.bots ?? []).filter((b) => isExpertSubagentBot(b)).map((b) => b.botId));
+    const candidates = remote.snapshot.threads.filter((t) => {
+      if (!remote.activeProjectIds.has(t.projectId)) return false;
+      if (t.originKind === "room" || t.originKind === "sidechat") return false;
+      const tidBotId = t.botId ?? (t.originKind === "bot" ? t.originId : undefined);
+      if (tidBotId && expertBotIds.has(tidBotId)) return false;
+      return Date.parse(t.lastActivityAt) >= cutoffMs;
+    });
     if (!candidates.length) continue;
     const signal = AbortSignal.timeout(8000);
     const timeout = new Promise<never>((_, reject) =>
@@ -967,8 +975,12 @@ function projectEvidence(run: MorningRun, projectId: string, nodeId?: string): E
   const { db, store } = run.readers;
   if (!db || !store) return result;
   try {
+    const botList = (db as { bots?: () => readonly BotRecord[] }).bots?.() ?? [];
+    const expertBotIds = new Set(botList.filter((b) => isExpertSubagentBot(b)).map((b) => b.botId));
     for (const thread of db.threads()) {
-      if (thread.projectId !== projectId || thread.originKind === "room") continue;
+      if (thread.projectId !== projectId || thread.originKind === "room" || thread.originKind === "sidechat") continue;
+      const tidBotId = thread.botId ?? (thread.originKind === "bot" ? thread.originId : undefined);
+      if (tidBotId && expertBotIds.has(tidBotId)) continue;
       includeTranscript(result, thread, store.read(thread.threadId));
     }
   } catch (error) {

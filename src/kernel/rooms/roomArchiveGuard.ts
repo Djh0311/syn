@@ -1,3 +1,4 @@
+import { isExpertSubagentBot } from "../../shared/contracts/botLifecycle";
 import type { DiscussionRoom, RoomMember, SkippedArchivedRoomMember } from "../../shared/contracts/rooms";
 import type { BotRecord } from "../../shared/protocol";
 import { httpError, type IndexDb } from "../db";
@@ -51,6 +52,7 @@ function getArchivedMemberReason(
   if (deps.findBot) {
     const bot = deps.findBot(member.botId);
     if (!bot) return null;
+    if (isExpertSubagentBot(bot)) return "常驻专家不可加入讨论组";
     if (bot.archived) {
       const projInfo = bot.projectId && deps.db ? getProjectArchiveInfo(deps.db, bot.projectId) : undefined;
       if (projInfo?.archived) {

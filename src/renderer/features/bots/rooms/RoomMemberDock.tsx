@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Pencil, Plus, Sparkles, Trash2, UserPlus, X } from "lucide-react";
 import { toast } from "sonner";
+import { isExpertSubagentBot } from "../../../../shared/contracts/botLifecycle";
 import { ROOM_MAX_MEMBERS, ROOM_MIN_MEMBERS, type RoomMember } from "../../../../shared/contracts/rooms";
 import { OfficialAccountList } from "../../../../shared/contracts/officialAccounts";
 import { isClaudeTeamProvider } from "../../../../shared/gatewayProviderPolicy";
@@ -220,7 +221,7 @@ export function RoomMemberDock({
 
   const availableBots = useMemo(() => {
     const usedBotIds = new Set(members.map((m) => m.botId).filter(Boolean));
-    return bots.filter((b) => b.enabled !== false && !usedBotIds.has(b.botId));
+    return bots.filter((b) => b.enabled !== false && !isExpertSubagentBot(b) && !usedBotIds.has(b.botId));
   }, [bots, members]);
 
   function isBotBlockedBySensitivity(bot: BotRecord): boolean {

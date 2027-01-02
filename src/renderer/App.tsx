@@ -42,6 +42,8 @@ import { GavelModal } from "./widgets/GavelModal";
 import { MachineModal } from "./widgets/MachineModal";
 import type { UsageTab } from "./features/usage/UsageView";
 import { BotDraftChatView, ChatView, DraftChatView } from "./features/chat/ChatView";
+import { isExpertSubagentBot } from "../shared/contracts/botLifecycle";
+import { deriveActiveExpertContext, usePendingExpertProposalCount } from "./widgets/AppShell/expertHelpers";
 import { deriveRightDockThreadMeta, useRightProjectContext } from "./widgets/AppShell/useRightProjectContext";
 import type { KbJumpTarget } from "./features/memory/MemoryView";
 import { FloatingActionCard } from "./widgets/AppShell/FloatingActionCard";
@@ -174,8 +176,9 @@ function Workbench() {
   const [terminalTarget,setTerminalTarget] = useState<{nodeId:string;projectId:string;selection:string}>();
   const [rightMode, setRightMode] = usePersistedState<RightPanelMode>(
     "syn-ui:right-mode",
-    "bot",
-    (v): v is RightPanelMode => v === "files" || v === "bot" || v === "project" || v === "subagent" || v === "browser",
+    "experts",
+    (v): v is RightPanelMode =>
+      v === "files" || v === "experts" || v === "bot" || v === "project" || v === "subagent" || v === "browser" || v === "sidechat",
   );
   const [visitedModes, setVisitedModes] = useState<Set<RightPanelMode>>(() =>
     rightOpen ? new Set<RightPanelMode>([rightMode]) : new Set<RightPanelMode>(),
@@ -648,7 +651,9 @@ function Workbench() {
     if (curThread && isBotThread(curThread)) return;
     const restoredBot = resolveRestoredBotThread(threadMemory.current(), selected, collectBotThreads(nodes));
     if (restoredBot) { void selectThread(restoredBot.nodeId, restoredBot.threadId); return; }
-    const allBots = Object.values(nodes).filter((n) => n.status === "online" && n.snapshot).flatMap((n) => (n.snapshot?.bots ?? []).map((b) => ({ nodeId: n.config.nodeId, bot: b })));
+    const allBots = Object.values(nodes)
+      .filter((n) => n.status === "online" && n.snapshot)
+      .flatMap((n) => (n.snapshot?.bots ?? []).filter((b) => !b.archived && !isExpertSubagentBot(b)).map((b) => ({ nodeId: n.config.nodeId, bot: b })));
     const firstBot = allBots.find((r) => r.bot.mode === "persistent") ?? allBots[0];
     if (firstBot) void openBotChat(firstBot.nodeId, firstBot.bot.botId);
   }, [view, nodes, selected, draftBotChat, selectedSchedule, selectedRoom]);
@@ -686,7 +691,12 @@ function Workbench() {
     (view === "bots" && Boolean(selectedRoom || draftBotChat)) ||
     (view === "schedules" && Boolean(selectedSchedule));
   const filesAvailable = (view === "chat" || view === "bots" || view === "schedules") && (Boolean(preview) || (!viewBlockedForFiles && Boolean(node && thread)));
-  const shownMode = rightMode === "files" && !filesAvailable ? "bot" : rightMode;
+  const shownMode = rightMode === "files" && !filesAvailable ? "experts" : rightMode;
+  const activeExpertContext = deriveActiveExpertContext({ nodes, node, thread, draftBotChat });
+  const pendingExpertProposals = usePendingExpertProposalCount(activeExpertContext.nodeId, activeExpertContext.parentBot?.botId, Boolean(activeExpertContext.nodeId && nodes[activeExpertContext.nodeId]?.status === "online"), `${activeExpertContext.parentBot?.updatedAt ?? ""}:${activeExpertContext.projectId ?? ""}:${activeExpertContext.bindingEpoch ?? ""}:${activeExpertContext.experts.map((e) => `${e.botId}:${e.updatedAt}`).join(",")}`, activeExpertContext.parentBot ? { projectId: activeExpertContext.projectId, bindingEpoch: activeExpertContext.bindingEpoch } : undefined);
+  const sideChatAvailable = Boolean((view === "chat" || view === "bots") && !(view === "bots" && selectedRoom) && activeExpertContext.nodeId && activeExpertContext.parentBot);
+  const showingSideChat = effectiveRightOpen && shownMode === "sidechat";
+  const toggleSideChat = () => { if (!sideChatAvailable) return; if (floatingPrefCollapsed) setFloatingPrefCollapsed(false); openRightMode("sidechat"); };
   const showingFiles = effectiveRightOpen && shownMode === "files";
   const showingBot = effectiveRightOpen && shownMode === "bot";
   const activeTab = useRef<HTMLButtonElement>(null);
@@ -779,7 +789,7 @@ function Workbench() {
           const selThread = nodes[selected.nodeId]?.snapshot?.threads.find((t) => t.threadId === selected.threadId);
           const selArchived = Boolean(selThread?.archived || useWorkbench.getState().optimisticArchivedIds[`${selected.nodeId}:${selected.threadId}`]);
           if (selThread && isBotThread(selThread) && selArchived) {
-            if (selThread.botId && nodes[selected.nodeId]?.snapshot?.bots.some((b) => b.botId === selThread.botId)) {
+            if (selThread.botId && nodes[selected.nodeId]?.snapshot?.bots.some((b) => b.botId === selThread.botId && !isExpertSubagentBot(b))) {
               void openBotChat(selected.nodeId, selThread.botId, { targetView: "bots" });
             } else {
               useWorkbench.setState({ selected: undefined, items: [], userPrompts: [], loading: false, detailError: false, rebuildError: false });
@@ -894,6 +904,12 @@ function Workbench() {
         toggleBot: toggleBotDrawer,
         botOpen: showingBot,
         botRunning,
+        expertCount: activeExpertContext.expertCount,
+        expertRunning: activeExpertContext.expertRunning,
+        pendingExpertProposals,
+        sideChatOpen: showingSideChat,
+        sideChatAvailable,
+        toggleSideChat,
         subagentCount,
         subagentRunning,
         subagentError,
@@ -1145,6 +1161,8 @@ function Workbench() {
           }}
           onOpenThread={openThread}
           rightProjectContext={rightProjectContext}
+          activeExpertContext={activeExpertContext}
+          pendingExpertProposals={pendingExpertProposals}
         />
 
         {palette && <CommandPalette close={()=>setPalette(false)} openThread={openThread} newChat={handleNewChat}

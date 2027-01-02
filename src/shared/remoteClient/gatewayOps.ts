@@ -155,7 +155,122 @@ export class RemoteKernelGatewayOpsClient extends RemoteKernelTransportBase {
   ackNotificationDeliveries(consumerId: string, cursor: number) { return this.request("/api/notifications/deliveries/ack", z.object({ consumerId: z.string(), ackedCursor: z.int(), latestCursor: z.int() }), { method: "POST", body: JSON.stringify({ consumerId, cursor }) }); }
   dispatchNotification(input: z.input<typeof M3.DispatchNotificationRequest>) { return this.request("/api/notifications/deliveries/dispatch", M3.NotificationDelivery, { method: "POST", body: JSON.stringify(input) }); }
 
-  listCapabilities(signal?: AbortSignal) { return this.request("/api/capabilities", M3.CapabilityDescriptor.array(), { signal }); }
+  private peerBuildFingerprint: string | null = null;
+  private peerEpoch: string | null = null;
+  private toolActionCapabilitySupport?: Map<string, boolean>;
+
+  invalidateCapabilityCache(): void {
+    this.toolActionCapabilitySupport?.clear();
+  }
+
+  protected observePeerIdentity(info: {
+    epoch?: string | null;
+    version?: string | null;
+    activeVersion?: string | null;
+    entrySha256?: string | null;
+    pid?: number | null;
+    machineId?: string | null;
+  }): boolean {
+    const epoch = info.epoch?.trim() || null;
+    const version = info.version?.trim() || "";
+    const activeVersion = info.activeVersion?.trim() || "";
+    const entrySha256 = info.entrySha256?.trim() || "";
+    const pid = info.pid != null ? String(info.pid) : "";
+    const machineId = info.machineId?.trim() || "";
+    const hasSignal = Boolean(epoch || version || activeVersion || entrySha256 || pid || machineId);
+    let changed = false;
+    if (epoch && this.peerEpoch !== null && this.peerEpoch !== epoch) {
+      changed = true;
+    }
+    if (epoch) this.peerEpoch = epoch;
+    if (hasSignal) {
+      const fingerprint = JSON.stringify([version, activeVersion, entrySha256, pid, epoch ?? "", machineId]);
+      if (this.peerBuildFingerprint !== null && this.peerBuildFingerprint !== fingerprint) {
+        changed = true;
+      }
+      this.peerBuildFingerprint = fingerprint;
+    }
+    if (changed) this.invalidateCapabilityCache();
+    return changed;
+  }
+
+  protected shouldInvalidateCapabilityCacheOnError(error: unknown): boolean {
+    if (error instanceof RemoteHttpError) {
+      return error.status === 404 || error.status === 409 || error.code === "REMOTE_TOOL_ARGS_UNSUPPORTED";
+    }
+    // Network/transport resets may indicate the peer restarted or changed version at the same address.
+    return true;
+  }
+
+  private recordCapabilityDescriptors(caps: readonly M3.CapabilityDescriptor[]): void {
+    if (!this.toolActionCapabilitySupport) this.toolActionCapabilitySupport = new Map();
+    for (const capId of ["run_tool", "start_tool"] as const) {
+      const props = caps.find((c) => c.id === capId)?.inputSchema.properties;
+      const supported = Boolean(
+        props &&
+          typeof props === "object" &&
+          Object.hasOwn(props, "action") &&
+          Object.hasOwn(props, "args"),
+      );
+      this.toolActionCapabilitySupport.set(capId, supported);
+    }
+  }
+
+  private async probePeerBuildFingerprint(signal?: AbortSignal): Promise<{ known: boolean; changed: boolean }> {
+    const looseHealthSchema = z.object({
+      version: z.string().optional(),
+      activeVersion: z.string().nullish(),
+      entrySha256: z.string().optional(),
+      pid: z.number().optional(),
+      epoch: z.string().optional(),
+      machine: z.object({ machineId: z.string().optional() }).passthrough().optional(),
+    }).passthrough();
+    try {
+      const info = await this.request("/api/health", looseHealthSchema, {
+        signal: signal ?? AbortSignal.timeout(3000),
+      });
+      const hasIdentity = Boolean(
+        info.epoch?.trim() ||
+          info.version?.trim() ||
+          info.activeVersion?.trim() ||
+          info.entrySha256?.trim() ||
+          info.pid != null ||
+          info.machine?.machineId?.trim(),
+      );
+      if (!hasIdentity) {
+        this.invalidateCapabilityCache();
+        return { known: false, changed: true };
+      }
+      const changed = this.observePeerIdentity({
+        epoch: info.epoch,
+        version: info.version,
+        activeVersion: info.activeVersion,
+        entrySha256: info.entrySha256,
+        pid: info.pid,
+        machineId: info.machine?.machineId,
+      });
+      return { known: true, changed };
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      // Peer health unavailable or incompatible; invalidate cache so we always probe /api/capabilities fresh.
+      this.invalidateCapabilityCache();
+      return { known: false, changed: true };
+    }
+  }
+
+  override async openSocket(epoch: string, seq: number, signal: AbortSignal) {
+    if (this.peerEpoch !== null && this.peerEpoch !== epoch) {
+      this.invalidateCapabilityCache();
+    }
+    this.peerEpoch = epoch;
+    return super.openSocket(epoch, seq, signal);
+  }
+
+  async listCapabilities(signal?: AbortSignal) {
+    const caps = await this.request("/api/capabilities", M3.CapabilityDescriptor.array(), { signal });
+    this.recordCapabilityDescriptors(caps);
+    return caps;
+  }
   listCapabilityCatalog(query: M3.CapabilityCatalogQuery = {}, signal?: AbortSignal): Promise<M3.CapabilityCatalogResponse> {
     const params = new URLSearchParams();
     for (const [key, value] of Object.entries(M3.CapabilityCatalogQuery.parse(query))) {
@@ -164,16 +279,74 @@ export class RemoteKernelGatewayOpsClient extends RemoteKernelTransportBase {
     const qs = params.toString();
     return this.request(`/api/capabilities/catalog${qs ? `?${qs}` : ""}`, M3.CapabilityCatalogResponse, { signal });
   }
-  invokeCapability(id: string, input: Record<string, unknown> = {}, options: {
+
+  protected unwrapNestedToolActionCall(
+    capabilityOrCommandId: string,
+    input: Record<string, unknown>,
+  ): { capabilityId: "run_tool" | "start_tool"; body: M3.RunToolRequest } | undefined {
+    let active = capabilityOrCommandId;
+    let inner: Record<string, unknown> = input;
+    for (let depth = 0; depth < 8 && (active === "invoke_capability" || active === "invoke_command"); depth++) {
+      const nextId = active === "invoke_capability" ? inner.id : inner.commandId;
+      if (typeof nextId !== "string") return undefined;
+      active = nextId;
+      inner = (inner.input && typeof inner.input === "object" && !Array.isArray(inner.input) ? inner.input : {}) as Record<string, unknown>;
+    }
+    const normalized = active === "toolbox.run" ? "run_tool" : active === "toolbox.start" ? "start_tool" : active;
+    if (normalized !== "run_tool" && normalized !== "start_tool") return undefined;
+    const hasArgs = inner.action !== undefined || Boolean(inner.args && typeof inner.args === "object" && Object.keys(inner.args).length);
+    if (!hasArgs) return undefined;
+    return {
+      capabilityId: normalized,
+      body: M3.RunToolRequest.parse({ action: inner.action, args: inner.args }),
+    };
+  }
+
+  protected async assertToolActionArgsSupported(
+    capabilityId: "run_tool" | "start_tool",
+    body: M3.RunToolRequest | undefined,
+    signal?: AbortSignal,
+  ) {
+    if (!body || (body.action === undefined && (!body.args || Object.keys(body.args).length === 0))) return;
+    if (!this.toolActionCapabilitySupport) this.toolActionCapabilitySupport = new Map();
+    // Always verify peer version/build identity before trusting a cached capability flag so
+    // an in-place upgrade or downgrade at the same address never reuses stale support state.
+    await this.probePeerBuildFingerprint(signal);
+    let supported = this.toolActionCapabilitySupport.get(capabilityId);
+    if (supported === undefined) {
+      const caps = await this.listCapabilities(signal ?? AbortSignal.timeout(5000));
+      this.recordCapabilityDescriptors(caps);
+      supported = this.toolActionCapabilitySupport.get(capabilityId) ?? false;
+    }
+    if (!supported) {
+      throw Object.assign(
+        new Error("目标节点版本过旧，不支持受限参数模板，已拒绝丢参执行默认动作"),
+        { code: "REMOTE_TOOL_ARGS_UNSUPPORTED", status: 409, statusCode: 409 },
+      );
+    }
+  }
+
+  async invokeCapability(id: string, input: Record<string, unknown> = {}, options: {
     idempotencyKey?: string; gavelTicketId?: string; manusOriginProof?: string; manusTargetOrigin?: string; manusTargetNode?: string; manusConnection?: string;
   } = {}) {
+    const nested = this.unwrapNestedToolActionCall(id, input);
+    if (nested) {
+      await this.assertToolActionArgsSupported(nested.capabilityId, nested.body);
+    }
     const { manusOriginProof, manusTargetOrigin, manusTargetNode, manusConnection, ...body } = options;
     const headers: Record<string, string> = {};
     if (manusOriginProof) headers["x-syn-manus-origin"] = manusOriginProof;
     if (manusTargetOrigin) headers["x-syn-manus-target"] = manusTargetOrigin;
     if (manusTargetNode) headers["x-syn-manus-node"] = manusTargetNode;
     if (manusConnection) headers["x-syn-manus-connection"] = manusConnection;
-    return this.request("/api/capabilities/" + encodeURIComponent(id) + "/invoke", z.object({ result: z.unknown(), idempotentReplay: z.boolean(), receipt: M3.ActionReceipt.optional() }), { method: "POST", headers, body: JSON.stringify({ input, ...body }) });
+    try {
+      return await this.request("/api/capabilities/" + encodeURIComponent(id) + "/invoke", z.object({ result: z.unknown(), idempotentReplay: z.boolean(), receipt: M3.ActionReceipt.optional() }), { method: "POST", headers, body: JSON.stringify({ input, ...body }) });
+    } catch (error) {
+      if (this.shouldInvalidateCapabilityCacheOnError(error)) {
+        this.invalidateCapabilityCache();
+      }
+      throw error;
+    }
   }
   listGavelTickets() { return this.request(`/api/gavel`, M3.GavelTicket.array()); }
   confirmGavelTicket(id: string, options?: { autoExecute?: boolean; sync?: boolean }, opts?: { desktopUiAuthorized?: boolean }) {
@@ -623,8 +796,17 @@ export class RemoteKernelGatewayOpsClient extends RemoteKernelTransportBase {
     return this.request("/api/nodes/" + encodeURIComponent(nodeId), M3.KernelNodesResponse, { method: "DELETE", signal });
   }
 
-  health(signal?: AbortSignal) {
-    return this.request("/api/health", KernelHealth, { signal });
+  async health(signal?: AbortSignal) {
+    const health = await this.request("/api/health", KernelHealth, { signal });
+    this.observePeerIdentity({
+      epoch: health.epoch,
+      version: health.version,
+      activeVersion: health.activeVersion,
+      entrySha256: health.entrySha256,
+      pid: health.pid,
+      machineId: health.machine.machineId,
+    });
+    return health;
   }
 
   listDirs(dirPath?: string, signal?: AbortSignal) {
@@ -637,8 +819,14 @@ export class RemoteKernelGatewayOpsClient extends RemoteKernelTransportBase {
     });
   }
 
-  snapshot(signal?: AbortSignal) {
-    return this.request("/api/snapshot", KernelSnapshot, { signal });
+  async snapshot(signal?: AbortSignal) {
+    const snap = await this.request("/api/snapshot", KernelSnapshot, { signal });
+    this.observePeerIdentity({
+      epoch: snap.epoch,
+      version: snap.version,
+      machineId: snap.machine.machineId,
+    });
+    return snap;
   }
 
   entries(signal?: AbortSignal) {

@@ -972,9 +972,11 @@ export class MorningService {
         !scopeNoteEff?.trim() &&
         !input.userVerbatim?.trim();
       const isArtifactVerdict =
-        effectiveKind === "accept_artifact" ||
-        effectiveKind === "reject_artifact" ||
-        (effectiveKind === "amend" && Boolean(meta.isAcceptArtifact));
+        !meta.isArtifactReviewOpinion && (
+          effectiveKind === "accept_artifact" ||
+          effectiveKind === "reject_artifact" ||
+          (effectiveKind === "amend" && Boolean(meta.isAcceptArtifact))
+        );
       const isArtifactRejected =
         effectiveKind === "reject_artifact" ||
         (effectiveKind === "amend" && Boolean(meta.isAcceptArtifact) && Boolean(meta.isArtifactRejectIntent));
@@ -1075,23 +1077,23 @@ export class MorningService {
       }
     }
 
-    const isArtifactVerdictStatus = effectiveKind === "accept_artifact" || effectiveKind === "reject_artifact" ||
-      (effectiveKind === "amend" && Boolean(meta.isAcceptArtifact));
+    const isArtifactVerdictStatus = !meta.isArtifactReviewOpinion && (effectiveKind === "accept_artifact" || effectiveKind === "reject_artifact" || (effectiveKind === "amend" && Boolean(meta.isAcceptArtifact)));
     const isArtifactRejectedStatus =
-      effectiveKind === "reject_artifact" ||
-      (effectiveKind === "amend" && Boolean(meta.isAcceptArtifact) && Boolean(meta.isArtifactRejectIntent));
+      !meta.isArtifactReviewOpinion && (effectiveKind === "reject_artifact" || (effectiveKind === "amend" && Boolean(meta.isAcceptArtifact) && Boolean(meta.isArtifactRejectIntent)));
     const nextStatus: P.MorningPersistedDecisionReceipt["status"] = isAuthorizeOnce
       ? meta.effectiveResolution === "confirmed"
         ? "authorized_once"
         : "decided"
       : isArtifactVerdictStatus
         ? (isArtifactRejectedStatus ? "artifact_rejected" : "artifact_accepted")
-        : effectiveKind === "amend" &&
-            meta.existingDirect?.status &&
-            meta.existingDirect.status !== "revoked" &&
-            meta.existingDirect.status !== "deferred"
-          ? meta.existingDirect.status
-          : "decided";
+        : meta.isArtifactReviewOpinion
+          ? "decided"
+          : effectiveKind === "amend" &&
+              meta.existingDirect?.status &&
+              meta.existingDirect.status !== "revoked" &&
+              meta.existingDirect.status !== "deferred"
+            ? meta.existingDirect.status
+            : "decided";
     const resolvedThreadDelivery =
       threadDelivery ??
       (!(input.targetThreadId ?? meta.sourceThreadId)

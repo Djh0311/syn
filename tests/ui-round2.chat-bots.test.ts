@@ -227,7 +227,7 @@ it("只开卡片、切换面板和折叠重开共用唯一把手，窄窗不改�
   expect(width(panel)).toBe(386);
   await act(async () => { handle.dispatchEvent(new KeyboardEvent("keydown", {key:"ArrowLeft",bubbles:true})); });
   expect(localStorage.getItem("syn-work-panel-width")).toBe("394");
-  await click(panel.querySelector('[data-testid="top-right-mode-bot"]'));
+  await click(panel.querySelector('[data-testid="top-right-mode-experts"]'));
   expect(handles()).toHaveLength(1);
   expect(width(panel)).toBe(394);
   await click(panel.querySelector('[aria-label="收起右侧栏"]'));

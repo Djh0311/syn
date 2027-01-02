@@ -42,19 +42,7 @@ import { applyRuntimeUpdate, ensureStrictHostControlledPermission } from "./conf
 import { invalidateContextUsage, recordMeasuredContextUsage } from "./contextUsageState";
 import { clearThreadCommandWait, noteTurnToolLifecycle, syncThreadBackgroundWait } from "./threadStatusProjector";
 import { negotiateTurnModelAndEffort, resolveManagedModelStep } from "./modelCatalog";
-import {
-  appendPromotedAssistantImage,
-  buildToolCallItem,
-  cleanupStagedSet,
-  emitTurnOutput,
-  finalizeTurnReplay,
-  flushTurnOutput,
-  handleTurnReplayUpdate,
-  resetTurnStreamingOutput,
-  safeItem,
-  startTurnReplay,
-  trustedRetryOf,
-} from "./replayProjector";
+import { appendPromotedAssistantImage, buildToolCallItem, cleanupStagedSet, emitTurnOutput, finalizeTurnReplay, flushTurnOutput, handleTurnReplayUpdate, resetTurnStreamingOutput, safeItem, startTurnReplay, trustedRetryOf } from "./replayProjector";
 import { claudeRouteAttribution, devinRouteAttribution, reconcileTurnOutcomeWithGateway, resolveTurnRouteAttribution } from "./routeAttribution";
 import {
   finalizeAsyncContinuation,
@@ -82,9 +70,9 @@ import {
 } from "../harness/closeoutEvaluator";
 import { beginTurnAttribution, finishTurnAttribution, handleToolCallAttribution } from "./workspaceAttribution";
 import {
-  MAX_PROMPT_RPC_MS, MAX_REPLAY_TEXT_BYTES, assertTurnIdentitySynced, buildTurnCallerIdentity, captureTurnUsage,
-  clipToolInput, isHarnessRestrictedCreatedBy, isStickyAgyEntry, resolveLockedManualSelectedTarget, safePublicText,
-  syncTurnIdentityBestEffort, toolMayHaveSideEffect,
+  MAX_PROMPT_RPC_MS, MAX_REPLAY_TEXT_BYTES, assertTurnIdentitySynced, buildSettledMetaForTurn, buildTurnCallerIdentity, captureTurnUsage,
+  clipToolInput, estimateTranscriptUsed, isHarnessRestrictedCreatedBy, isSteeredCancelRpcError, isStickyAgyEntry, resolveLockedManualSelectedTarget,
+  safePublicText, snapshotTurnSettledMeta, syncTurnIdentityBestEffort, toolMayHaveSideEffect,
   type EngineHost, type InternalResult, type Item, type LaunchOptions, type Session, type Turn, type TurnRequest,
 } from "./types";
 
@@ -191,7 +179,7 @@ export function dispatchTurn(host: EngineHost, id: string, req: TurnRequest, run
   if (thread.parentThreadId) syncThreadBackgroundWait(host, thread.parentThreadId);
   host.bus.emit({ type: "transcript-item", item });
   for (const fn of host.startCallbacks) {
-    try { fn(thread); } catch { /* ignore start hook failures */ }
+    try { fn(thread, { runId, requestId: req.requestId }); } catch { /* ignore start hook failures */ }
   }
   void host.launch(
     thread,
@@ -370,7 +358,7 @@ export async function steerMessage(host: EngineHost, id: string, input: QueueMes
     }
     const replacing = host.busy(id) || s!.rpc instanceof ClaudeCliRunner;
     if (replacing) await host.cancel(id, true);
-    else settleSessionTurnOnce(host, s!.turnStateRef, host.db.thread(id), "cancelled");
+    else settleSessionTurnOnce(host, s!.turnStateRef, host.db.thread(id), "cancelled", s!.lastSettledMeta ? snapshotTurnSettledMeta({ ...s!.lastSettledMeta, outcome: "cancelled" }) : undefined);
     if (!s!.steering) {
       await clearCancelledQueue(host, id, true);
       clearQueue(host, id);
@@ -389,17 +377,6 @@ export async function steerMessage(host: EngineHost, id: string, input: QueueMes
 }
 
 const DEFAULT_INTERNAL_COMPACT_TIMEOUT_MS = 90_000;
-
-function estimateTranscriptUsed(host: EngineHost, id: string): number | null {
-  const chars = host.store
-    .read(id)
-    .reduce(
-      (n, item) =>
-        n + ("text" in item ? item.text.length : "message" in item ? item.message.length : JSON.stringify(item).length),
-      0,
-    );
-  return chars > 0 ? Math.ceil(chars / 3) : null;
-}
 
 async function runInternalTurn(host: EngineHost, id: string, text: string, timeoutMs = 60000) {
   const thread = host.db.thread(id);
@@ -445,14 +422,15 @@ export async function runInternalCompact(
     typeof options === "number" ? options : (options?.timeoutMs ?? DEFAULT_INTERNAL_COMPACT_TIMEOUT_MS);
   const rawBeforeUsed = host.db.thread(id).usageUsed;
   const beforeUsed = rawBeforeUsed ?? estimateTranscriptUsed(host, id);
-  const measured = (r: InternalResult) => rawBeforeUsed != null && r.used != null && r.used < rawBeforeUsed;
   invalidateContextUsage(host, id, "compacted");
   const result = await runInternalTurn(host, id, "/compact", timeoutMs);
-  const afterUsed = result.used ?? undefined;
+  // Treat zero (`used <= 0`) or missing usage strictly as missing measurement, never as a valid drop or proof of compaction.
+  const afterUsed = typeof result.used === "number" && Number.isFinite(result.used) && result.used > 0 ? result.used : undefined;
   const usageSize = result.size ?? host.db.thread(id).usageSize ?? undefined;
+  const measured = rawBeforeUsed != null && rawBeforeUsed > 0 && afterUsed != null && afterUsed < rawBeforeUsed;
   if (afterUsed != null) recordMeasuredContextUsage(host, id, { used: afterUsed, size: result.size ?? null, modelId: host.sessions?.get?.(id)?.model });
   const turnCompleted = !result.error && result.stopReason === "end_turn";
-  const ok = turnCompleted && (result.compacted === true || measured(result));
+  const ok = turnCompleted && (result.compacted === true || measured);
   return {
     ok,
     turnCompleted,
@@ -579,8 +557,9 @@ export function handleIncomingRpcMessage(host: EngineHost, id: string, s: Sessio
     const usageUsed = used.data;
     const usageSize = size.data;
     if (turn) captureTurnUsage(turn, u.usage, u, u._meta, p._meta);
-    if (turn?.internal) Object.assign(turn.internal, { used: usageUsed, size: usageSize });
-    recordMeasuredContextUsage(host, id, { used: usageUsed, size: usageSize, modelId: turn?.actualModel ?? s.model });
+    const effectiveUsed = usageUsed !== null && usageUsed > 0 ? usageUsed : null;
+    if (turn?.internal) Object.assign(turn.internal, { used: effectiveUsed, size: usageSize });
+    if (effectiveUsed !== null || !turn?.internal) recordMeasuredContextUsage(host, id, { used: effectiveUsed, size: usageSize, modelId: turn?.actualModel ?? s.model });
     if (isAsyncContinuationTurn(turn)) noteAsyncContinuationUpdate(host, id, s, u);
     return;
   }
@@ -698,10 +677,15 @@ export function launchSession(
   s.taskText = opts.attachments?.length
     ? [opts.rawText, ...opts.attachments.map((a) => a.relPath)].filter(Boolean).join("\n")
     : opts.rawText ?? text;
+  const launchSeed = !internal && text
+    ? { ...(opts.runId ? { runId: opts.runId } : {}), ...(opts.requestId ? { requestId: opts.requestId } : {}), userText: opts.rawText ?? text, ...(opts.createdBy ? { createdBy: opts.createdBy } : {}), startedAt: now() }
+    : undefined;
   const runToken = Symbol(opts.runId ?? "turn");
   const turnStateRef = !internal && text ? { current: transitionTurnState(createInitialTurnState(), { type: "START", runId: opts.runId }) } : undefined;
   s.activeRunToken = runToken;
   s.turnStateRef = turnStateRef;
+  s.activeTurnSeed = launchSeed;
+  s.lastSettledMeta = undefined;
   s.steeredUserCancel = false;
   s.task = executeTurn(host, lifecycle, probeFlights, thread, entry, s, runToken, text, fresh, opts, internal).finally(() => {
     if (s.activeRunToken !== runToken) return;
@@ -710,17 +694,20 @@ export function launchSession(
     queueMicrotask(() => { void reclaimIdle(host, lifecycle).catch(() => {}); });
     s.userTask = false;
     if (!text || internal || s.steering || (s.stopping && s.closing)) return;
+    const outcome = s.outcome ?? "error";
+    const settledMeta = snapshotTurnSettledMeta(
+      s.lastSettledMeta ?? buildSettledMetaForTurn({ host, threadId: id, outcome, seed: launchSeed, launchOpts: opts, fallbackText: text }),
+    );
     const autoResume = host.getAutoResume();
     if (s.pendingRetry && autoResume) {
       const retry = s.pendingRetry;
       delete s.pendingRetry;
       void autoResume.exhausted(retry).catch(() => {
         discardQueueOnFailure(host, id);
-        settleSessionTurnOnce(host, turnStateRef, host.update(id, { status: "error", errorMessage: "无法自动续跑，请检查同来源账号状态" }), "error");
+        settleSessionTurnOnce(host, turnStateRef, host.update(id, { status: "error", errorMessage: "无法自动续跑，请检查同来源账号状态" }), "error", settledMeta);
       });
       return;
     }
-    const outcome = s.outcome ?? "error";
     const next = outcome === "ok" && host.queues.get(id)?.shift();
     const settled = next ? host.db.update(id, { status: "idle" }) : host.db.thread(id);
     if (next) {
@@ -728,22 +715,9 @@ export function launchSession(
       catch (error) { discardQueueOnFailure(host, id, next); reportFailure(host, id, false, error); }
       persistQueue(host.dir, id, host.queues.get(id) ?? []);
     } else if (outcome === "error") discardQueueOnFailure(host, id);
-    settleSessionTurnOnce(host, turnStateRef, settled, outcome);
+    settleSessionTurnOnce(host, turnStateRef, settled, outcome, settledMeta);
   });
   return s.task;
-}
-
-function isSteeredCancelRpcError(s: Session, error: unknown): boolean {
-  if (!s.steering) return false;
-  const err = error as { code?: unknown; upstreamMessage?: unknown; errorEnvelope?: { category?: unknown }; message?: unknown } | null;
-  const code = err?.code;
-  const category = err?.errorEnvelope?.category;
-  if (code === "process-exit" || code === "oversized-frame" || code === "timeout" || category === "process_exit") return false;
-  if (s.rpc.child?.exitCode != null || s.rpc.child?.signalCode != null) return false;
-  const rawMessage = String(err?.upstreamMessage ?? (error instanceof Error ? error.message : error ?? ""));
-  const fullMessage = error instanceof Error ? error.message : String(error ?? "");
-  if (/process[-_ ]?exit|epipe|broken pipe|err_stream_destroyed|socket hang up|premature close|\beof\b/i.test(fullMessage)) return false;
-  return code === -32800 || code === "-32800" || /cancel|abort/i.test(rawMessage) || /cancel|abort/i.test(fullMessage);
 }
 
 async function executeTurn(
@@ -931,7 +905,7 @@ async function runTurnPrompt(
     ...(roomLedger ? { roomLedger } : {}),
     ...(restrictedWriteScope ? { restrictedWriteScope } : {}),
     ...(opts.createdBy ? { createdBy: opts.createdBy } : {}),
-    runId: turnRunId,
+    runId: turnRunId, ...(opts.requestId ? { requestId: opts.requestId } : {}),
     turnId,
     turnIdentity,
     ...(manualSelectedTarget ? { manualSelectedTarget } : {}),
@@ -939,6 +913,7 @@ async function runTurnPrompt(
     parentTurnId: opts.retryOf?.turnId ?? opts.resume?.failedTurnId,
     callIds: new Set(),
     prompt: text,
+    userText: userPrompt,
     internal, agentCommand: Boolean(agentCommand),
     start: turnStartMs,
     price: turnPrice(s.model ?? thread.modelId),
@@ -1095,12 +1070,23 @@ function finalizeExecutedTurn(
         s.turn.assistant.routeAttribution = host.routeBinding.recordTurnRoute(id, entry.id, route, s.sid ?? thread.acpSessionId, config);
       }
       const roomLedger = (s.turn as Turn & { roomLedger?: RoomLedgerTag }).roomLedger;
+      const failText = [incomplete, failure instanceof Error ? failure.message : typeof failure === "string" ? failure : ""].filter(Boolean).join(" ");
+      const failCode = typeof (failure as { code?: unknown } | undefined)?.code === "string" ? String((failure as { code: string }).code) : undefined;
+      const turnCancelReason =
+        /idle.?timeout|timed.?out|timeout|deadline/i.test(`${failCode ?? ""} ${failText}`)
+          ? "caller_timeout"
+          : s.outcome === "cancelled"
+            ? "user_stopped"
+            : undefined;
       s.turn.assistant.turnUsage = recordTurn(
         host.dir,
         {
           id: s.turn.runId, turnId: s.turn.turnId, callIds: [...new Set([...s.turn.callIds, ...receiptCallIds])],
           synCallId: receiptCallIds[0], requestIds: receiptRequestIds, threadId: id, projectId: thread.projectId, entryId: entry.id, model,
           effort: s.effort ?? null, durationMs: elapsed, status: s.outcome, retryCount: opts.resume?.retryCount ?? 0,
+          ...(turnCancelReason ? { cancelReason: turnCancelReason } : {}),
+          ...(failCode ? { errorCode: failCode } : {}),
+          ...(failText ? { error: safePublicText(failText).slice(0, 240) } : {}),
           ...(roomLedger
             ? {
                 ...(roomLedger.roomId ? { roomId: roomLedger.roomId } : {}),
@@ -1153,10 +1139,21 @@ function finalizeExecutedTurn(
       host.item({ type: "system_error", threadId: id, itemId: randomUUID(), createdAt: now(), message: "本轮已取消" });
     }
     s.lastSettledRunId = capturedTurn.runId;
+    s.lastSettledMeta = buildSettledMetaForTurn({ host, threadId: id, outcome: s.outcome, turn: capturedTurn, seed: s.activeTurnSeed, launchOpts: opts, fallbackText: text, failure });
+    host.recordSettledRunId?.(id, capturedTurn.runId);
     s.turn = undefined;
     void syncTurnIdentityBestEffort(host, null, id, capturedTurn.turnId, mountedHubUrl);
-  } else if (s.closing && status !== "error" && text) {
-    host.item({ type: "system_error", threadId: id, itemId: randomUUID(), createdAt: now(), message: "本轮已取消" });
+  } else {
+    if (!internal && text) {
+      s.lastSettledMeta = buildSettledMetaForTurn({ host, threadId: id, outcome: s.outcome, seed: s.activeTurnSeed, launchOpts: opts, fallbackText: text, failure });
+      if (s.lastSettledMeta.runId) {
+        s.lastSettledRunId = s.lastSettledMeta.runId;
+        host.recordSettledRunId?.(id, s.lastSettledMeta.runId);
+      }
+    }
+    if (s.closing && status !== "error" && text) {
+      host.item({ type: "system_error", threadId: id, itemId: randomUUID(), createdAt: now(), message: "本轮已取消" });
+    }
   }
   if (internal) {
     if (failure) { internal.error = "internal"; host.sessions.delete(id); }

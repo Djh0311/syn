@@ -25,6 +25,9 @@ type TurnContext = Pick<
 > &
   Partial<Pick<TurnUsageRecord, "roomId" | "roundId" | "memberId" | "machineId" | "retryRelation">> & {
     roomAccount?: string | null;
+    cancelReason?: string;
+    errorCode?: string;
+    error?: string;
   };
 export function meterIdentity(event: Row): string | undefined {
   const session = event.session ?? event.session_id;
@@ -55,6 +58,19 @@ export type LedgerRow = TurnUsageRecord & Correlation & { source?: "account-gate
 
 export function commonReceiptIds(row: Row): string[] {
   return callIdsOf([row.synCallId, row.callId, row.requestId, ...callIdsOf(row.callIds), ...callIdsOf(row.requestIds)]);
+}
+
+export const knownBillingMode = (raw: unknown): NonNullable<TurnUsageRecord["billingMode"]> =>
+  raw === "free" || raw === "subscription" || raw === "metered" ? raw : "unknown";
+
+// Legacy lenny-pool subscription values were inferred from accessMode. Trust
+// explicit receipts or a single, identified free route instead of that default.
+export function turnBillingMode(row: Row, reported = false): NonNullable<TurnUsageRecord["billingMode"]> {
+  const mode = knownBillingMode(row.billingMode);
+  if (reported || row.billingModeReported === true || mode === "free" || mode === "metered") return mode;
+  if ((row.accountWhy ?? row.why) === "apikey-pure-labor-pool" && !(row.retryCount > 0)) return "free";
+  if (row.accessMode === "lenny-pool") return "unknown";
+  return mode;
 }
 
 function publicReceiptFields(row: Row) {
@@ -100,11 +116,12 @@ export function recordTurn(
     cacheWriteTokens = channel(
       "cacheWriteTokens",
       "cachedWriteTokens",
+      "cacheCreationTokens",
       "cacheCreationInputTokens",
       "cache_creation_input_tokens",
       "cache_write_input_tokens",
     ),
-    reasoningTokens = channel("reasoningTokens", "thoughtTokens", "reasoning_output_tokens"),
+    reasoningTokens = channel("reasoningTokens", "thoughtTokens", "thinkingTokens", "reasoning_output_tokens"),
     totalTokens = channel("totalTokens", "total_tokens");
   const cache = (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
   const isOpenCode = /^opencode(?:$|[:-])/i.test(ctx.entryId);
@@ -138,7 +155,9 @@ export function recordTurn(
       !(
         "cache_read_input_tokens" in usage ||
         "cache_creation_input_tokens" in usage ||
-        ctx.entryId === "claude"
+        "cacheCreationTokens" in usage ||
+        ctx.entryId === "claude" ||
+        ctx.entryId === "factory"
       )
     ) {
       inputTokens = null;
@@ -165,16 +184,15 @@ export function recordTurn(
   const priceStatus: NonNullable<TurnUsageRecord["priceStatus"]> =
     estimatedUsd !== null || price !== null ? "known" : "unknown";
   const priceKnown = priceStatus === "known";
-  const rawBillingMode = usage.billingMode;
-  const billingMode: NonNullable<TurnUsageRecord["billingMode"]> =
-    rawBillingMode === "free" ||
-    rawBillingMode === "subscription" ||
-    rawBillingMode === "metered" ||
-    rawBillingMode === "unknown"
-      ? rawBillingMode
-      : route?.accessMode === "official-cli" || route?.accessMode === "lenny-pool"
-        ? "subscription"
-        : "unknown";
+  const billingModeReported = usage.billingMode !== undefined;
+  const billingMode = billingModeReported
+    ? knownBillingMode(usage.billingMode)
+    : turnBillingMode({
+        accessMode: route?.accessMode,
+        accountWhy: route?.why,
+        retryCount: ctx.retryCount,
+        billingMode: route?.accessMode === "official-cli" ? "subscription" : "unknown",
+      });
   const rawQuotaStatus = usage.quotaStatus;
   const quotaStatus: NonNullable<TurnUsageRecord["quotaStatus"]> =
     rawQuotaStatus === "reported" || rawQuotaStatus === "stale" || rawQuotaStatus === "unknown"
@@ -242,8 +260,16 @@ export function recordTurn(
   const month = recordedAt.slice(0, 7);
   const fileName = "turns-" + month + ".jsonl";
   const storage = createModuleStorage(dir, "usage");
+  const cancelReason = publicField(ctx.cancelReason ?? usage.cancelReason) ?? undefined;
+  const errorCode = publicField(ctx.errorCode ?? usage.errorCode) ?? undefined;
+  const errorSummary = publicField(ctx.error ?? usage.error) ?? undefined;
   withModuleFileLock(storage, `${fileName}.lock`, () => {
-    fs.appendFileSync(join(root, fileName), JSON.stringify({ ...correlated, callId, sessionKey }) + "\n", {
+    fs.appendFileSync(join(root, fileName), JSON.stringify({
+      ...correlated, callId, sessionKey, billingModeReported,
+      ...(cancelReason ? { cancelReason } : {}),
+      ...(errorCode ? { errorCode } : {}),
+      ...(errorSummary ? { error: errorSummary } : {}),
+    }) + "\n", {
       mode: 0o600,
     });
     const cutoffDate = new Date();
@@ -263,6 +289,9 @@ type CachedTurnRow = {
   row: LedgerRow;
   time: number;
   sessionKey: string | undefined;
+  cancelReason?: string;
+  errorCode?: string;
+  error?: string;
 };
 type CachedDirectRow = {
   raw: Row;
@@ -318,14 +347,24 @@ function readCachedTurnRows(filePath: string): { rows: CachedTurnRow[]; corruptL
           const parsed = TurnUsageRecord.safeParse({ ...raw, ...publicReceiptFields(raw) });
           const time = parsed.success ? Date.parse(parsed.data.recordedAt) : NaN;
           if (parsed.success && Number.isFinite(time)) {
+            const cancelReason =
+              typeof raw.cancelReason === "string" ? raw.cancelReason
+              : typeof raw.abortReason === "string" ? raw.abortReason
+              : undefined;
+            const errorCode = typeof raw.errorCode === "string" ? raw.errorCode : undefined;
+            const error = typeof raw.error === "string" ? raw.error : undefined;
             out.push({
               row: {
                 ...parsed.data,
+                billingMode: turnBillingMode(raw),
                 ...correlationOf(raw.turnId, raw.callIds),
                 callId: callIdOf(raw.callId ?? raw.call_id),
               },
               time,
               sessionKey: sessionKeyOf(raw),
+              ...(cancelReason ? { cancelReason } : {}),
+              ...(errorCode ? { errorCode } : {}),
+              ...(error ? { error } : {}),
             });
           } else {
             corruptLines++;
@@ -353,12 +392,12 @@ export function readCachedDirectRows(filePath: string): { rows: CachedDirectRow[
             const { t, gatewayExecutionId, synCallId, requestId, requestIds, runId, turnId, threadId, sessionKey, sessionId, session_id, session,
               model, upstreamModel, provider, status, requestObserved, complete, usage, unitPrice, account, effort,
               accountKey, why, failoverFrom, durationMs, attempts, chargedUsd, billingMode, quotaStatus, upstreamAttempt,
-              upstreamAttempts, upstreamReceiptId, upstreamReceiptIds } = raw;
+              upstreamAttempts, upstreamReceiptId, upstreamReceiptIds, errorCode, error, cancelReason, abortReason, clientCancelled } = raw;
             out.push({ callId, time, turnId: callIdOf(turnId), raw: {
               t, callId, gatewayExecutionId, synCallId, requestId, requestIds, runId, turnId, threadId, sessionKey, sessionId, session_id, session,
               model, upstreamModel, provider, status, requestObserved, complete, usage, unitPrice, account, effort,
               accountKey, why, failoverFrom, durationMs, attempts, chargedUsd, billingMode, quotaStatus, upstreamAttempt,
-              upstreamAttempts, upstreamReceiptId, upstreamReceiptIds,
+              upstreamAttempts, upstreamReceiptId, upstreamReceiptIds, errorCode, error, cancelReason, abortReason, clientCancelled,
             } });
           } else {
             corruptLines++;
@@ -490,10 +529,10 @@ export function gatewayRow(raw: Row, time: number, callId: string, fallbackPrice
   const priceStatus: NonNullable<TurnUsageRecord["priceStatus"]> =
     cost !== null || price !== null ? "known" : "unknown";
   const priceKnown = priceStatus === "known";
-  const billingMode: NonNullable<TurnUsageRecord["billingMode"]> =
-    raw.billingMode === "free" || raw.billingMode === "subscription" || raw.billingMode === "metered"
-      ? raw.billingMode
-      : "unknown";
+  const billingMode =
+    raw.billingMode === undefined
+      ? turnBillingMode({ accountWhy: raw.why, retryCount: Math.max(0, (tokenCount(raw.attempts) ?? 1) - 1) })
+      : knownBillingMode(raw.billingMode);
   const quotaStatus: NonNullable<TurnUsageRecord["quotaStatus"]> =
     raw.quotaStatus === "reported" || raw.quotaStatus === "stale" ? raw.quotaStatus : "unknown";
   const requestObserved = typeof raw.requestObserved === "boolean" ? raw.requestObserved : true;
@@ -545,7 +584,9 @@ export function readTurnLedgerFiles(dir: string, start: number, now: number) {
   const turns = distinctReceipts([...files].flatMap((month) => {
     const loaded = readCachedTurnRows(join(dir, "modules/usage", "turns-" + month + ".jsonl"));
     corruptLines += loaded.corruptLines;
-    return loaded.rows.filter((entry) => entry.time >= start && entry.time <= now);
+    return loaded.rows
+      .filter((entry) => entry.time >= start && entry.time <= now)
+      .map((entry) => ({ ...entry, row: { ...entry.row } }));
   }));
   return { turns, corruptLines };
 }

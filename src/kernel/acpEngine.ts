@@ -95,6 +95,8 @@ import {
 import {
   ACTIVE_STREAM_WINDOW_MS,
   CLEANUP_FAILED_MESSAGE,
+  buildSettledMetaForTurn,
+  collectTurnTouchedFiles,
   isStickyAgyEntry,
   type EngineHost,
   type InternalResult,
@@ -155,8 +157,10 @@ export class AcpEngine {
   private queues = new Map<string, { req: TurnRequest; runId: string }[]>();
   private listeners = new Set<() => void>();
   private callbacks = new Set<(thread: ThreadRecord, outcome: Outcome, meta?: TurnSettledMeta) => void | Promise<void>>();
-  private startCallbacks = new Set<(thread: ThreadRecord) => void>();
+  private startCallbacks = new Set<(thread: ThreadRecord, meta?: { runId?: string; requestId?: string }) => void>();
+  private lastSettledRunIds = new Map<string, string>();
   private callbacksInFlight = new Set<Promise<void>>();
+  private waitHooks?: { beginWait?: (c: string | undefined, ids: readonly string[]) => (t: boolean, th: readonly ThreadRecord[]) => void; recordImmediateWaitAck?: (c: string | undefined, th: readonly ThreadRecord[]) => void };
   private readonly safeItemsKey = {};
   private readonly host: EngineHost;
 
@@ -311,7 +315,8 @@ export class AcpEngine {
       launch: (thread, entry, text, fresh, opts, internal) => this.launch(thread, entry, text, fresh, opts, internal),
       cancel: (id, preserveQueue) => this.cancel(id, preserveQueue),
       resolve: (id, approvalId, answer, source) => this.resolve(id, approvalId, answer, source),
-      settled: (thread, outcome) => this.settled(thread, outcome),
+      settled: (thread, outcome, meta) => this.settled(thread, outcome, meta),
+      recordSettledRunId: (tid: string, rid: string) => { this.lastSettledRunIds.set(tid, rid); },
       preflightCwd: (id) => this.preflightCwd(id),
       summary: (thread, untilItemId) => this.summary(thread, untilItemId),
     };
@@ -380,7 +385,7 @@ export class AcpEngine {
     this.envProvider = fn;
   }
 
-  onTurnStarted(fn: (thread: ThreadRecord) => void) {
+  onTurnStarted(fn: (thread: ThreadRecord, meta?: { runId?: string; requestId?: string }) => void) {
     this.startCallbacks.add(fn);
     return () => this.startCallbacks.delete(fn);
   }
@@ -390,58 +395,52 @@ export class AcpEngine {
     return () => this.callbacks.delete(fn);
   }
 
-  private settled(thread: ThreadRecord, outcome: Outcome) {
-    // The previous turn can settle after dispatch has already started the next queued message.
+  setWaitHooks(hooks: NonNullable<AcpEngine["waitHooks"]>) { this.waitHooks = hooks; }
+  getLastSettledRunId(threadId: string): string | undefined { const l = this.sessions.get(threadId); return l?.lastSettledMeta?.runId ?? l?.lastSettledRunId ?? l?.turn?.runId ?? this.lastSettledRunIds.get(threadId); }
+  hasPendingAutoResume(threadId: string): boolean { return Boolean(this.autoResume?.pending(threadId)); }
+  private settled(thread: ThreadRecord, outcome: Outcome, directMeta?: TurnSettledMeta) {
     const nextRunning = outcome === "ok" && this.sessions.get(thread.threadId)?.userTask;
     if (!nextRunning && !this.queues.get(thread.threadId)?.length && this.meta.read().threads[thread.threadId]?.runtime?.runStartedAt) {
-      const runtime = this.meta.runtime(thread.threadId, { lastOutcome: outcome }, ["runStartedAt"]);
-      this.bus.emit({ type: "thread-runtime-updated", threadId: thread.threadId, runtime });
+      this.bus.emit({ type: "thread-runtime-updated", threadId: thread.threadId, runtime: this.meta.runtime(thread.threadId, { lastOutcome: outcome }, ["runStartedAt"]) });
     }
     const parentId = this.meta.read().threads[thread.threadId]?.parentThreadId;
     if (parentId) syncThreadBackgroundWait(this.host, parentId);
     const liveSession = this.sessions.get(thread.threadId);
-    const settledRunId = liveSession?.turn?.runId ?? liveSession?.lastSettledRunId;
+    const baseMeta = directMeta ?? liveSession?.lastSettledMeta;
+    const settledRunId = baseMeta?.runId ?? (!nextRunning ? liveSession?.turn?.runId : undefined) ?? liveSession?.lastSettledRunId ?? this.lastSettledRunIds.get(thread.threadId);
+    if (settledRunId) this.lastSettledRunIds.set(thread.threadId, settledRunId);
     const settlementTask = (async () => {
       await awaitPendingAttribution(thread.threadId);
       runHarnessToolsOnChangeBackfill(this.host, thread, outcome, settledRunId);
       const willContinueCloseout = maybeTriggerHarnessCloseout(this, this.host, thread, outcome);
-      const settleMeta: TurnSettledMeta | undefined = willContinueCloseout ? { willContinueCloseout: true } : undefined;
-      const tasks: Promise<void>[] = [];
-      for (const fn of this.callbacks) {
-        tasks.push(
-          Promise.resolve()
-            .then(() => fn(thread, outcome, settleMeta))
-            .catch((err) => {
-              console.error("Turn settlement failed", err);
-            }),
-        );
-      }
-      await Promise.all(tasks);
+      const mergedTouched = settledRunId
+        ? [...new Set([...(baseMeta?.touchedFiles ?? []), ...collectTurnTouchedFiles(this.host, thread.threadId, settledRunId)])].sort()
+        : baseMeta?.touchedFiles ? [...baseMeta.touchedFiles] : undefined;
+      const settleMeta: TurnSettledMeta | undefined =
+        baseMeta || willContinueCloseout || settledRunId || mergedTouched !== undefined
+          ? { ...(baseMeta ?? {}), ...(willContinueCloseout ? { willContinueCloseout: true } : {}), ...(settledRunId ? { runId: settledRunId } : {}), ...(mergedTouched !== undefined ? { touchedFiles: mergedTouched } : {}), outcome: baseMeta?.outcome ?? outcome }
+          : undefined;
+      await Promise.all([...this.callbacks].map((fn) => Promise.resolve().then(() => fn(thread, outcome, settleMeta)).catch((err) => { console.error("Turn settlement failed", err); })));
     })();
     this.callbacksInFlight.add(settlementTask);
     const cleanup = () => this.callbacksInFlight.delete(settlementTask);
     void settlementTask.then(cleanup, cleanup);
   }
-
-  waitForThreads(ids: string[], timeoutMs = 30000) {
+  waitForThreads(ids: string[], timeoutMs = 30000, callerThreadId?: string) {
     const read = (): ThreadRecord[] => ids.map((id) => this.meta.thread(this.db.thread(id)));
     const ready = (threads: ThreadRecord[]) => threads.some((t) => ["idle", "error", "load_error"].includes(t.status));
     const threads = read();
-    if (ready(threads)) return Promise.resolve({ timedOut: false, threads });
+    if (ready(threads)) { this.waitHooks?.recordImmediateWaitAck?.(callerThreadId, threads); return Promise.resolve({ timedOut: false, threads }); }
     const releaseWait = trackWaitForThreads(this.host, ids);
+    const finishHook = this.waitHooks?.beginWait?.(callerThreadId, ids);
     return new Promise<{ timedOut: boolean; threads: ThreadRecord[] }>((resolve, reject) => {
       const finish = (timedOut: boolean) => {
         try {
           const current = read();
           if (!timedOut && !ready(current)) return;
-          releaseWait();
-          resolve({ timedOut, threads: current });
-        } catch (e) {
-          releaseWait();
-          reject(e);
-        }
-        clearTimeout(timer);
-        this.listeners.delete(check);
+          finishHook?.(timedOut, current); releaseWait(); resolve({ timedOut, threads: current });
+        } catch (e) { finishHook?.(true, []); releaseWait(); reject(e); }
+        clearTimeout(timer); this.listeners.delete(check);
       };
       const check = () => finish(false);
       const timer = setTimeout(() => finish(true), timeoutMs);
@@ -759,8 +758,9 @@ export class AcpEngine {
     if (active) return active;
     try {
       const thread = this.meta.thread(this.db.thread(threadId));
+      const parentBotId = thread.botId ? this.db.bots().find((b) => b.botId === thread.botId)?.parentBotId ?? null : null;
       return {
-        role: deriveTurnCallerRole({ originKind: thread.originKind, parentThreadId: thread.parentThreadId }),
+        role: deriveTurnCallerRole({ originKind: thread.originKind, parentThreadId: thread.parentThreadId, ...(parentBotId ? { parentBotId } : {}) }),
         projectId: thread.projectId,
         threadId: thread.threadId,
         ...(thread.botId ? { botId: thread.botId } : {}),
@@ -850,7 +850,7 @@ export class AcpEngine {
             .run(JSON.stringify({ ...JSON.parse(String(row.response_json)), thread: this.meta.thread(this.db.thread(id)), queued: false }), id, opts.runId);
         }
       }
-      if (text) this.settled(this.db.thread(id), "error");
+      if (text) this.settled(this.db.thread(id), "error", buildSettledMetaForTurn({ host: this.host, threadId: id, outcome: "error", launchOpts: opts, fallbackText: text, failure: error }));
       return Promise.resolve();
     }
   }

@@ -152,6 +152,10 @@ export const MorningMissingSource = z.object({
   projectId: z.string().optional(),
   reason: z.string(),
   coveredUntil: z.string().optional(),
+  machineLabel: z.string().optional(),
+  failureKind: z.enum(["unreachable", "unauthorized", "timeout", "partial"]).optional(),
+  lastSuccessAt: z.string().nullable().optional(),
+  unreadSummary: z.array(z.string()).optional(),
 });
 export type MorningMissingSource = z.infer<typeof MorningMissingSource>;
 

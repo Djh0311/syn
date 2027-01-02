@@ -132,7 +132,9 @@ const ZH_TO_EN_CONCEPTS: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
   [/埋点|转化|漏斗|统计|分析/, ["event", "insight", "funnel", "analytics", "person", "posthog"]],
   [/会议|纪要|录音/, ["meeting", "transcript", "note", "granola"]],
   [/余额|额度|用量|账号|网关/, ["quota", "usage", "balance", "credits", "account", "gateway", "openrouter"]],
-  [/工具箱|脚本|本机工具/, ["tool", "toolbox", "script", "run_tool", "list_tools"]],
+  [/工具箱|脚本|本机工具|命令行/, ["tool", "toolbox", "script", "run_tool", "list_tools", "cli"]],
+  [/发片|投稿|存草稿|草稿箱|预检|抖音|小红书|带货/, ["media", "media-pub", "media-publisher", "publish", "draft", "preflight", "douyin", "xiaohongshu", "video"]],
+  [/技能|规程|手册/, ["skill", "global_skill", "workflow", "guide"]],
 ];
 
 export function expandBilingualQueryConceptGroups(query: string): string[][] {

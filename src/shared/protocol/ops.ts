@@ -716,6 +716,11 @@ export const IntelRadarQueryResponse = z.object({
   summary: z.string(),
 });
 
+export const OpsComputeLeaseSchema = z.object({
+  owner: z.string(),
+  acquiredAt: z.string().nullable().optional(),
+  expiresAt: z.string().nullable().optional(),
+});
 export const OpsComputePoolSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -727,6 +732,10 @@ export const OpsComputePoolSchema = z.object({
   activeJobs: z.number().nullable().optional(),
   queuedJobs: z.number().nullable().optional(),
   concurrencyLimit: z.number().nullable().optional(),
+  held: z.boolean().optional(),
+  leases: OpsComputeLeaseSchema.array().optional(),
+  lastCompletedAt: z.string().nullable().optional(),
+  lastActiveAt: z.string().nullable().optional(),
 });
 export const OpsComputeStatusResponse = z.object({
   g4: z.object({
@@ -740,7 +749,7 @@ export const OpsComputeStatusResponse = z.object({
     error: z.string().optional(),
     gatewayVersion: z.string().nullable().optional(),
     accounts: z.array(z.object({ id: z.string(), status: z.string(), balance: z.number().nullable(), currency: z.string().nullable().optional(), allowedGpus: z.array(z.string()).optional(), activeGpus: z.number().nullable().optional(), maxConcurrent: z.number().nullable().optional(), detail: z.string().nullable().optional() })).optional(),
-    instances: z.array(z.object({ endpoint: z.string(), account: z.string().nullable().optional(), pool: z.string().nullable().optional(), gpuType: z.string().nullable().optional(), status: z.string(), managed: z.boolean(), canStop: z.boolean().optional(), idleSeconds: z.number().nullable().optional(), detail: z.string().nullable().optional() })).optional(),
+    instances: z.array(z.object({ endpoint: z.string(), account: z.string().nullable().optional(), pool: z.string().nullable().optional(), gpuType: z.string().nullable().optional(), status: z.string(), managed: z.boolean(), canStop: z.boolean().optional(), idleSeconds: z.number().nullable().optional(), detail: z.string().nullable().optional(), held: z.boolean().optional(), leases: OpsComputeLeaseSchema.array().optional(), lastCompletedAt: z.string().nullable().optional(), lastActiveAt: z.string().nullable().optional() })).optional(),
     unmanagedCount: z.number().nullable().optional(), activeSynTasks: z.number().int().nonnegative().optional(),
   }),
   simularBox: z.object({
@@ -830,6 +839,7 @@ export const OpsRenewalSourcesResponse = z.object({
   cached: z.boolean().optional(),
 });
 
+export type OpsComputeLease = z.infer<typeof OpsComputeLeaseSchema>;
 export type OpsComputePool = z.infer<typeof OpsComputePoolSchema>;
 export type OpsComputeStatusResponse = z.infer<typeof OpsComputeStatusResponse>;
 export type OpsKomariNodeItem = z.infer<typeof OpsKomariNodeItem>;

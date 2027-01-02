@@ -110,7 +110,7 @@ export function useMorningItemActions({
           routedAction: nextReceipt.routedAction ?? result.routedAction,
           routedSummary: nextReceipt.routedSummary ?? result.routedSummary,
           ...(mode === "defer" ? { status: "deferred" as const } : {}),
-          ...(mode === "revoke" ? { status: "revoked" as const, revokedAt: new Date().toISOString() } : {}),
+          ...(mode === "revoke" ? { status: "revoked" as const, revokedAt: nextReceipt.revokedAt ?? new Date().toISOString() } : {}),
         };
 
         setReceiptOverride(reportKey, decisionId, enriched);

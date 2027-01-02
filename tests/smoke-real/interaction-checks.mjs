@@ -162,8 +162,8 @@ async function verifyMatrixProfile(cdp, front, { width, height, scale, label }) 
   await closePopoverWithEscape(cdp, '[role="dialog"] input', `${label}: Ctrl+K command palette`);
 
   // 2b. Verify right floating card 4 primary mode buttons + more-entries toggle + card collapse while on ActiveThreadView (filesAvailable=true)
-  // 2026-12-16 #wave2-b 需求变更：旧预期顶排为 files/bot/subagent/browser 且向下箭头(floating-drawer-toggle)开关右侧抽屉 → 本人新定顶排为 files/bot/project/browser，向下箭头(floating-more-entries-toggle)仅展开“更多入口”露出子代理，右侧抽屉由再点当前激活顶排模式钮收起/展开（出处：syn-evolution-2026-12-13.md#wave2-b）
-  for (const mode of ["files", "bot", "project", "browser"]) {
+  // 2027-01-02 #v0.3.28-w2-2 需求变更：顶排 4 钮改为 files/experts/project/browser（「专家」替换原「助理」），向下箭头(floating-more-entries-toggle)仅展开“更多入口”露出一次性子代理，总控助理仍在左侧「助手」栏直达
+  for (const mode of ["files", "experts", "project", "browser"]) {
     await findUnoccludedRect(cdp, `() => document.querySelector('[data-testid="top-right-mode-${mode}"]')`, `${label}: top-right-mode-${mode}`);
   }
   const moreToggleRect = await findUnoccludedRect(
@@ -434,50 +434,44 @@ async function verifyMatrixProfile(cdp, front, { width, height, scale, label }) 
   );
   await closePopoverWithEscape(cdp, '[role="menu"][aria-label="对话快捷菜单"]', `${label}: Sidebar context menu`);
 
-  // 8. Open right-dock assistant (BotShortcut) -> verify model trigger not clipped & toolbar scrollWidth <= clientWidth + 2
-  const botModeRect = await findUnoccludedRect(
+  // 8. Open right-dock experts panel (top-right-mode-experts replaced top-right-mode-bot in v0.3.28 W2-2) -> verify ExpertsPanel mounted & no horizontal overflow
+  const expertsModeRect = await findUnoccludedRect(
     cdp,
-    `() => document.querySelector('[data-testid="top-right-mode-bot"]')`,
-    `${label}: top-right-mode-bot`,
+    `() => document.querySelector('[data-testid="top-right-mode-experts"]')`,
+    `${label}: top-right-mode-experts`,
   );
-  await cdp.clickRect(botModeRect);
+  await cdp.clickRect(expertsModeRect);
   await waitFor(
     () =>
       cdp.js(`(() => {
         const dock = document.querySelector('[data-testid="chat-right-dock"]');
-        if (!dock) return false;
-        const expand = dock.querySelector('button[title="展开总控助理"]');
-        if (expand) expand.click();
-        return Boolean(dock.querySelector('[data-testid="bot-shortcut-toolbar"]'));
+        return Boolean(dock && dock.querySelector('[data-testid="experts-panel"]'));
       })()`),
-    `${label}: BotShortcut mounted in right dock`,
+    `${label}: ExpertsPanel mounted in right dock`,
     8_000,
   );
   await cdp.frame(3);
   const dockCheck = await cdp.js(`(() => {
     const dock = document.querySelector('[data-testid="chat-right-dock"]');
-    const dockRect = dock?.getBoundingClientRect();
-    const trigger = dock?.querySelector('[data-testid="unified-model-picker-trigger"]');
-    const tr = trigger?.getBoundingClientRect();
-    const bar = dock?.querySelector('[data-testid="composer-bottom-left"]');
-    const br = bar?.getBoundingClientRect();
+    const panel = dock?.querySelector('[data-testid="experts-panel"]');
+    const pr = panel?.getBoundingClientRect();
+    const dr = dock?.getBoundingClientRect();
     return {
-      dockRight: dockRect?.right ?? 0,
-      triggerWidth: tr?.width ?? 0,
-      triggerRight: tr?.right ?? 0,
-      barScrollWidth: bar?.scrollWidth ?? 0,
-      barClientWidth: bar?.clientWidth ?? 0,
-      barWidth: br?.width ?? 0,
+      dockRight: dr?.right ?? 0,
+      panelWidth: pr?.width ?? 0,
+      panelRight: pr?.right ?? 0,
+      panelScrollWidth: panel?.scrollWidth ?? 0,
+      panelClientWidth: panel?.clientWidth ?? 0,
     };
   })()`);
-  assert(dockCheck.triggerWidth > 20, `${label}: Right-dock BotShortcut model button collapsed: ${JSON.stringify(dockCheck)}`);
+  assert(dockCheck.panelWidth > 120, `${label}: Right-dock ExpertsPanel collapsed: ${JSON.stringify(dockCheck)}`);
   assert(
-    dockCheck.triggerRight <= dockCheck.dockRight + 1,
-    `${label}: Right-dock BotShortcut model button overflowed dock: ${JSON.stringify(dockCheck)}`,
+    dockCheck.panelRight <= dockCheck.dockRight + 1,
+    `${label}: Right-dock ExpertsPanel overflowed dock: ${JSON.stringify(dockCheck)}`,
   );
   assert(
-    dockCheck.barScrollWidth <= dockCheck.barClientWidth + 2,
-    `${label}: Right-dock BotShortcut bottom-left toolbar clipped: ${JSON.stringify(dockCheck)}`,
+    dockCheck.panelScrollWidth <= dockCheck.panelClientWidth + 2,
+    `${label}: Right-dock ExpertsPanel horizontally clipped: ${JSON.stringify(dockCheck)}`,
   );
   const closeRightRect = await findUnoccludedRect(
     cdp,

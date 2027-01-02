@@ -33,10 +33,35 @@ export async function updateBotMemory(
   nodeId: string,
   botId: string,
   content: string,
-  signal?: AbortSignal,
+  signalOrOpts?: AbortSignal | { expectedUpdatedAt?: string | null; signal?: AbortSignal },
 ): Promise<BotMemoryDoc> {
-  const input = UpdateBotMemoryInputSchema.parse({ botId, content });
-  const response = await getNodeApiClient(nodeId).invokeCommand(
+  const signal = signalOrOpts instanceof AbortSignal ? signalOrOpts : signalOrOpts?.signal;
+  const expectedUpdatedAt =
+    signalOrOpts && !(signalOrOpts instanceof AbortSignal) ? signalOrOpts.expectedUpdatedAt : undefined;
+  const input = UpdateBotMemoryInputSchema.parse({
+    botId,
+    content,
+    ...(expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}),
+  });
+  const client = getNodeApiClient(nodeId) as ReturnType<typeof getNodeApiClient> & {
+    updateBotMemory?: (
+      id: string,
+      body: { content: string; expectedUpdatedAt?: string | null },
+      sig?: AbortSignal,
+    ) => Promise<BotMemoryDoc>;
+  };
+  if (typeof client.updateBotMemory === "function") {
+    const response = await client.updateBotMemory(
+      input.botId,
+      {
+        content: input.content,
+        ...(input.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: input.expectedUpdatedAt } : {}),
+      },
+      signal,
+    );
+    return BotMemoryDocSchema.parse(response);
+  }
+  const response = await client.invokeCommand(
     { commandId: "update_bot_memory", input },
     signal,
   );

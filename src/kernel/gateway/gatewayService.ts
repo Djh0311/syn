@@ -27,6 +27,7 @@ import {
   type GatewayRealtimeStateResponse,
   type GatewayRoutingResponse,
   type MagpieStatus,
+  type RenewalItem,
   type SetAccountOrderRequest,
   type SetRoutingStrategyRequest,
   type UpdateModelsRequest,
@@ -38,6 +39,8 @@ import { OwnGatewayBackend, readGatewayStorageId } from "./ownGatewayBackend";
 import { inspectSelectorClosure } from "./selectorDiagnostic";
 import { canonicalAgent, readSelector, removed, setAccountAutoSwitchInSelector, setVendorAutoSwitchInSelector, updateSelector, type Selector } from "../../infra/gateway/selector";
 import { publicField } from "../../infra/gateway/publicField";
+import { readPureLaborTurnSummary } from "../usage/requestLedger";
+import { buildRealtimeSourceSummaries } from "./realtimeSourceTimings";
 
 export { LENNY_SOURCES };
 export {
@@ -63,6 +66,7 @@ export interface GatewayOptions extends Locations {
   claudeStatusProvider?: () => ClaudeStatus | ClaudeStatusOverride | Promise<ClaudeStatus | ClaudeStatusOverride>;
   allowClaudeUsageProbe?: boolean;
   onGatewayUpdate?: () => void;
+  readRenewalItems?: () => readonly RenewalItem[];
 }
 export async function auxiliaryAlerts(report: string) {
   const alerts: NonNullable<GatewayRoutingResponse["auxiliaryAlerts"]> = [];
@@ -445,6 +449,8 @@ export class GatewayService {
       includePermissions?: boolean;
       entryId?: string;
       source?: string;
+      renewalItems?: readonly RenewalItem[];
+      nowMs?: number;
     } = {},
   ): Promise<GatewayRealtimeStateResponse> {
     const detail: "summary" | "full" = options.detail === "full" ? "full" : "summary";
@@ -528,73 +534,16 @@ export class GatewayService {
       routingCooldownBySource.set(key, cooldownSet);
     }
 
-    const rawSources = (quotas?.sources ?? []).filter(
-      (s) => !sourceFilter || s.id.toLowerCase() === sourceFilter,
-    );
-    const sources: GatewayRealtimeStateResponse["sources"] = rawSources.map((s) => {
-      const cooldownSet = routingCooldownBySource.get(s.id);
-      let availableAccounts = 0;
-      let cooldownAccounts = 0;
-      let exhaustedAccounts = 0;
-      let firstResetText: string | undefined;
-      const tierBuckets = new Map<string, { count: number; available: number }>();
-
-      for (const acc of s.accounts) {
-        if (acc.available) availableAccounts++;
-        if (acc.state === "cooldown" || cooldownSet?.has(acc.id.toLowerCase())) cooldownAccounts++;
-        if (acc.state === "exhausted") exhaustedAccounts++;
-        if (!firstResetText) {
-          firstResetText = acc.windows?.find((w) => w.resetText?.trim())?.resetText?.trim();
-        }
-
-        const tier = acc.planLabel ?? acc.plan ?? acc.planTier ?? "unknown";
-        const bucket = tierBuckets.get(tier) ?? { count: 0, available: 0 };
-        bucket.count++;
-        if (acc.available) bucket.available++;
-        tierBuckets.set(tier, bucket);
-      }
-
-      const tierBreakdown = tierBuckets.size
-        ? [...tierBuckets.entries()].map(([tier, b]) => ({ tier, count: b.count, available: b.available }))
-        : s.tierBreakdown?.map((t) => ({
-            tier: t.planLabel || t.planTier,
-            count: t.accountCount,
-            available: 0,
-          }));
-
-      let limitReason: string | null = null;
-      if (s.note?.trim()) {
-        limitReason = redactSecrets(s.note.trim()).slice(0, 140);
-      } else if (s.accounts.length > 0 && availableAccounts === 0) {
-        const suffix = firstResetText ? `（${firstResetText}）` : "";
-        if (exhaustedAccounts > 0 && cooldownAccounts > 0) {
-          limitReason = `全部账号已耗尽或冷却中${suffix}`;
-        } else if (exhaustedAccounts > 0) {
-          limitReason = `账号额度已耗尽${suffix}`;
-        } else if (cooldownAccounts > 0) {
-          limitReason = `账号冷却中${suffix}`;
-        } else {
-          limitReason = "暂无可用账号";
-        }
-      } else if (s.stale) {
-        limitReason = "额度快照已过期";
-      }
-
-      return {
-        source: s.id,
-        label: s.name,
-        health: s.health,
-        remainingPct: s.remainingPct,
-        bottleneckPct: s.bottleneckPct ?? s.remainingPct ?? null,
-        stale: Boolean(s.stale),
-        sampledAt: s.readAt ?? null,
-        ...(limitReason ? { limitReason } : {}),
-        totalAccounts: s.accounts.length,
-        availableAccounts,
-        cooldownAccounts,
-        exhaustedAccounts,
-        ...(tierBreakdown?.length ? { tierBreakdown } : {}),
-      };
+    const nowMs = options.nowMs ?? Date.now();
+    const renewalItems: readonly RenewalItem[] = options.renewalItems ?? (() => {
+      try { return this.options.readRenewalItems?.() ?? []; } catch { return []; }
+    })();
+    const sources = buildRealtimeSourceSummaries({
+      allSources: quotas?.sources ?? [],
+      sourceFilter,
+      routingCooldownBySource,
+      renewalItems,
+      nowMs,
     });
 
     const nextPools: Record<string, unknown> = {};
@@ -824,6 +773,15 @@ export class GatewayService {
       note: tier.note,
     }));
 
+    let pureLaborTurnSummary: GatewayRealtimeStateResponse["pureLaborTurnSummary"];
+    if (this.options.dataDir) {
+      try {
+        pureLaborTurnSummary = readPureLaborTurnSummary(this.options.dataDir, nowMs, 7);
+      } catch (error) {
+        addDegradedNote("纯苦力 7 天交卷统计暂不可用（已优雅降级）", error);
+      }
+    }
+
     const parsed = GatewayRealtimeStateResponseSchema.parse({
       generatedAt: new Date().toISOString(),
       detail,
@@ -841,6 +799,7 @@ export class GatewayService {
       modelPermissions: outputModelPermissions,
       modelTags,
       lowCostTestTiers,
+      ...(pureLaborTurnSummary ? { pureLaborTurnSummary } : {}),
       notes,
     });
     return {

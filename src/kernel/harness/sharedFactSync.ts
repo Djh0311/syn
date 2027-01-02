@@ -70,7 +70,7 @@ function splitDepIds(raw: string): string[] {
   return raw
     .split(/[,，、\s]+/)
     .map((s) => s.replace(/^`|`$/g, "").trim().toLowerCase())
-    .filter((s) => s.length > 0 && /^[a-z0-9._-]+$/i.test(s));
+    .filter((s) => s.length > 0 && /^[a-z0-9._:-]+$/i.test(s));
 }
 
 /** Extract declared shared-fact dependency IDs from a Harness markdown document. */

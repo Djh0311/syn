@@ -200,7 +200,7 @@ function derivePredictedInstruction(d: MorningCompanionDecision): string {
   if (firstOpt?.decisionText?.trim()) return stripBriefMarkdown(firstOpt.decisionText);
   const advice = stripBriefMarkdown(d.advice ?? d.recommendation ?? "");
   if (advice) return advice.replace(/^建议[:：]?\s*/, "按建议处理：");
-  if (d.category === "accept_artifact") return "我看过交付物了，先按当前版本推进，细节有问题再单点返工。";
+  if (d.category === "accept_artifact") return "我看过交付物了，先按当前版本推进，细节有问题再单独调整。";
   if (d.category === "authorize_once") return "先只做只读核实，确认清楚风险后再执行。";
   return `同意按「${stripBriefMarkdown(d.title)}」推荐方向推进。`;
 }

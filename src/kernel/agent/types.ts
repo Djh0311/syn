@@ -56,6 +56,15 @@ export type Outcome = "ok" | "error" | "cancelled";
 export type RestrictedWriteScope = "harness_docs_only";
 export interface TurnSettledMeta {
   willContinueCloseout?: boolean;
+  runId?: string;
+  requestId?: string;
+  summary?: string;
+  userText?: string;
+  createdBy?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  touchedFiles?: string[];
+  outcome?: Outcome;
 }
 export const HARNESS_RESTRICTED_CREATED_BY = new Set(["harness_closeout_auto", "harness_align_docs"]);
 export function isHarnessRestrictedCreatedBy(createdBy?: string | null): boolean {
@@ -88,6 +97,7 @@ export type ResumeContext = {
 export type LaunchOptions = Pick<QueueMessageRequest, "creationSource" | "createdBy" | "attachments" | "effort"> & {
   resume?: ResumeContext;
   runId?: string;
+  requestId?: string;
   interruptedTask?: string;
   rawText?: string;
   retryOf?: RetryLineage;
@@ -130,6 +140,7 @@ export interface LoadingHistoryState {
 export interface Turn {
   officialAccounts?: import("./officialAccountCli").OfficialIdentity[];
   prompt: string;
+  userText?: string;
   echo?: string;
   replay?: {
     knownTools: Set<string>;
@@ -149,6 +160,7 @@ export interface Turn {
   restrictedWriteScope?: RestrictedWriteScope;
   createdBy?: string;
   runId: string;
+  requestId?: string;
   turnId: string;
   turnIdentity?: SynHubCallerIdentity;
   manualSelectedTarget?: ManualSelectedApiKeyTarget;
@@ -198,6 +210,8 @@ export interface Session {
   loadingHistory?: LoadingHistoryState;
   turn?: Turn;
   lastSettledRunId?: string;
+  lastSettledMeta?: TurnSettledMeta;
+  activeTurnSeed?: { runId?: string; requestId?: string; userText?: string; createdBy?: string; startedAt: string };
   task?: Promise<void>;
   stopping?: Promise<void>;
   earlyUpdates?: RpcData[];
@@ -287,7 +301,7 @@ export interface EngineHost {
   readonly queues: Map<string, { req: TurnRequest; runId: string }[]>;
   readonly listeners: Set<() => void>;
   readonly callbacks: Set<(thread: ThreadRecord, outcome: Outcome, meta?: TurnSettledMeta) => void | Promise<void>>;
-  readonly startCallbacks: Set<(thread: ThreadRecord) => void>;
+  readonly startCallbacks: Set<(thread: ThreadRecord, meta?: { runId?: string; requestId?: string }) => void>;
   readonly callbacksInFlight: Set<Promise<void>>;
   isDisposed(): boolean;
   lookup(id: string): Entry;
@@ -334,13 +348,110 @@ export interface EngineHost {
   ): Promise<void>;
   cancel(id: string, preserveQueue?: boolean): Promise<void>;
   resolve(id: string, approvalId: string, answer: import("../../shared/protocol").ResolveApprovalRequest, source?: "user" | "system"): ThreadRecord;
-  settled(thread: ThreadRecord, outcome: Outcome): void;
+  settled(thread: ThreadRecord, outcome: Outcome, meta?: TurnSettledMeta): void;
+  recordSettledRunId?(threadId: string, runId: string): void;
   preflightCwd(id: string): string;
   summary(thread: ThreadRecord, untilItemId?: string): string;
 }
 
 export function isStickyAgyEntry(entryId: string): boolean {
   return entryId === "agy" || entryId === "antigravity";
+}
+
+export function extractTurnSettledSummary(turn: Turn | undefined, status: Outcome, failure?: unknown): string | undefined {
+  const text = turn?.assistant?.text?.replace(/\s+/g, " ").trim();
+  if (text) return text.length > 240 ? text.slice(0, 240) + "…" : text;
+  if (status === "error" && failure) {
+    const msg = (failure instanceof Error ? failure.message : String(failure)).replace(/\s+/g, " ").trim();
+    if (msg) return msg.length > 240 ? msg.slice(0, 240) + "…" : msg;
+  }
+  return undefined;
+}
+
+export function collectTurnTouchedFiles(host: EngineHost, threadId: string, runId?: string): string[] {
+  if (!runId) return [];
+  try {
+    return (host.db?.touched?.(threadId) ?? [])
+      .filter((f) => f.runId === runId)
+      .map((f) => f.relPath)
+      .sort();
+  } catch (err) {
+    console.warn("[turnRunner] failed to read touched files for turn:", threadId, runId, err);
+    return [];
+  }
+}
+
+export function snapshotTurnSettledMeta(meta: TurnSettledMeta): TurnSettledMeta {
+  const copy: TurnSettledMeta = {
+    ...(meta.willContinueCloseout ? { willContinueCloseout: true } : {}),
+    ...(meta.runId !== undefined ? { runId: meta.runId } : {}),
+    ...(meta.requestId !== undefined ? { requestId: meta.requestId } : {}),
+    ...(meta.summary !== undefined ? { summary: meta.summary } : {}),
+    ...(meta.userText !== undefined ? { userText: meta.userText } : {}),
+    ...(meta.createdBy !== undefined ? { createdBy: meta.createdBy } : {}),
+    ...(meta.startedAt !== undefined ? { startedAt: meta.startedAt } : {}),
+    ...(meta.finishedAt !== undefined ? { finishedAt: meta.finishedAt } : {}),
+    ...(meta.touchedFiles !== undefined ? { touchedFiles: Object.freeze([...meta.touchedFiles]) as string[] } : {}),
+    ...(meta.outcome !== undefined ? { outcome: meta.outcome } : {}),
+  };
+  return Object.freeze(copy);
+}
+
+export function estimateTranscriptUsed(host: EngineHost, id: string): number | null {
+  const chars = host.store
+    .read(id)
+    .reduce(
+      (n, item) =>
+        n + ("text" in item ? item.text.length : "message" in item ? item.message.length : JSON.stringify(item).length),
+      0,
+    );
+  return chars > 0 ? Math.ceil(chars / 3) : null;
+}
+
+export function isSteeredCancelRpcError(s: Session, error: unknown): boolean {
+  if (!s.steering) return false;
+  const err = error as { code?: unknown; upstreamMessage?: unknown; errorEnvelope?: { category?: unknown }; message?: unknown } | null;
+  const code = err?.code;
+  const category = err?.errorEnvelope?.category;
+  if (code === "process-exit" || code === "oversized-frame" || code === "timeout" || category === "process_exit") return false;
+  if (s.rpc.child?.exitCode != null || s.rpc.child?.signalCode != null) return false;
+  const rawMessage = String(err?.upstreamMessage ?? (error instanceof Error ? error.message : error ?? ""));
+  const fullMessage = error instanceof Error ? error.message : String(error ?? "");
+  if (/process[-_ ]?exit|epipe|broken pipe|err_stream_destroyed|socket hang up|premature close|\beof\b/i.test(fullMessage)) return false;
+  return code === -32800 || code === "-32800" || /cancel|abort/i.test(rawMessage) || /cancel|abort/i.test(fullMessage);
+}
+
+export function buildSettledMetaForTurn(opts: {
+  host: EngineHost;
+  threadId: string;
+  outcome: Outcome;
+  turn?: Turn;
+  seed?: Session["activeTurnSeed"];
+  launchOpts?: Pick<LaunchOptions, "runId" | "requestId" | "rawText" | "createdBy">;
+  fallbackText?: string;
+  failure?: unknown;
+  finishedAt?: string;
+}): TurnSettledMeta {
+  const { host, threadId, outcome, turn, seed, launchOpts, fallbackText, failure } = opts;
+  const runId = turn?.runId ?? seed?.runId ?? launchOpts?.runId;
+  const requestId = turn?.requestId ?? seed?.requestId ?? launchOpts?.requestId;
+  const userText = turn?.userText ?? seed?.userText ?? launchOpts?.rawText ?? fallbackText;
+  const createdBy = turn?.createdBy ?? seed?.createdBy ?? launchOpts?.createdBy;
+  const startedAt = turn ? new Date(turn.start).toISOString() : seed?.startedAt;
+  const finishedAt = opts.finishedAt ?? new Date().toISOString();
+  const summary = extractTurnSettledSummary(turn, outcome, failure);
+  const touchedFiles = collectTurnTouchedFiles(host, threadId, runId);
+  return snapshotTurnSettledMeta({
+    ...(runId ? { runId } : {}),
+    ...(requestId ? { requestId } : {}),
+    ...(summary ? { summary } : {}),
+    ...(userText !== undefined ? { userText } : {}),
+    ...(createdBy ? { createdBy } : {}),
+    ...(startedAt ? { startedAt } : {}),
+    finishedAt,
+    touchedFiles,
+    outcome,
+  });
 }
 
 export function buildTurnCallerIdentity(
@@ -351,12 +462,14 @@ export function buildTurnCallerIdentity(
   creationSource?: string | null,
 ): SynHubCallerIdentity {
   const machineId = host.getMachineId?.();
+  const parentBotId = thread.botId ? host.db.bots().find((b) => b.botId === thread.botId)?.parentBotId ?? null : null;
   return {
     role: deriveTurnCallerRole({
       originKind: thread.originKind,
       parentThreadId: thread.parentThreadId,
+      ...(parentBotId ? { parentBotId } : {}),
       creationSource,
-    }),
+    } as Parameters<typeof deriveTurnCallerRole>[0]),
     projectId: thread.projectId,
     threadId: thread.threadId,
     ...(thread.botId ? { botId: thread.botId } : {}),

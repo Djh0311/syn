@@ -16,6 +16,7 @@ import type { FrozenGavelInvocation, GavelCategory, GavelGate } from "../gavelGa
 import type { GatewayService } from "../gateway/gatewayService";
 import type { UpgradeOptions, UpgradeService } from "../gateway/upgradeService";
 import { type DistillModelRunner, type ReadOnlyShelf } from "../memory";
+import { reconcileQueuedMorningFollowUps } from "../memory/decisionFollowUp";
 import type { ModuleHost } from "../moduleHost";
 import { ensureSynCliShim } from "../nodeRuntime";
 import { readUpgradeState } from "../../shared/selfUpgrade";
@@ -223,6 +224,14 @@ export async function assemble(
           void host.eventBus.emit("nodes.updated", null);
         } else if (event.type === "assistant-delta") {
           void host.eventBus.emit("thread.assistant_delta", event);
+        } else if (event.type === "usage-update") {
+          automationDomain?.bots.observeUsageUpdate(event.threadId, event.usageUsed, event.usageSize);
+        } else if (event.type === "approval-resolved") {
+          void automationDomain?.bots.flushDeferredWakeups(event.threadId);
+          void (automationDomain?.bots as { flushDeferredSideChatHandoffs?: (id: string) => Promise<void> } | undefined)?.flushDeferredSideChatHandoffs?.(event.threadId);
+        } else if (event.type === "question-card-updated" && !event.card) {
+          void automationDomain?.bots.flushDeferredWakeups(event.threadId);
+          void (automationDomain?.bots as { flushDeferredSideChatHandoffs?: (id: string) => Promise<void> } | undefined)?.flushDeferredSideChatHandoffs?.(event.threadId);
         }
       },
       shouldPublishWs(event) {
@@ -456,6 +465,12 @@ export async function assemble(
   });
 
   sessionsDomain.engine.setBotExecutionCheck(id => automationDomain.bots.assertEnabled(id));
+  sessionsDomain.engine.setWaitHooks({
+    beginWait: (callerThreadId, childIds) =>
+      automationDomain.bots.wakeupCoordinator.beginWait(callerThreadId, childIds),
+    recordImmediateWaitAck: (callerThreadId, threads) =>
+      automationDomain.bots.wakeupCoordinator.recordImmediateWaitAck(callerThreadId, threads),
+  });
   if (!readOnly()) {
     const lifecycleCtx = {
       db,
@@ -469,18 +484,69 @@ export async function assemble(
       console.warn("[context] resumePendingProjectArchives failed:", err);
     });
   }
-  sessionsDomain.engine.onTurnStarted((thread) => {
+  const reconcileMorningFollowUpsBestEffort = (filter?: {
+    threadId?: string;
+    requestId?: string;
+    onlyPendingReady?: boolean;
+  }) => {
+    try {
+      reconcileQueuedMorningFollowUps(
+        {
+          memory: knowledgeDomain.memory,
+          db,
+          store: sessionsDomain.store,
+          machine,
+        },
+        filter,
+      );
+    } catch (err) {
+      console.warn("[context] reconcileQueuedMorningFollowUps failed:", err);
+    }
+  };
+  sessionsDomain.engine.onTurnStarted((thread, meta) => {
+    automationDomain.bots.wakeupCoordinator.markQueuedTurnStarted(thread.threadId, meta?.requestId, thread.botId);
+    automationDomain.bots.sideChatService.markQueuedHandoffStarted(thread.threadId, meta?.requestId);
     if (thread.originKind === "bot" && thread.botId) {
-      automationDomain.bots.markRunning(thread.botId, thread.threadId);
+      automationDomain.bots.markRunning(thread.botId, thread.threadId, meta?.runId);
+      reconcileMorningFollowUpsBestEffort({
+        threadId: thread.threadId,
+        ...(meta?.requestId ? { requestId: meta.requestId } : {}),
+        onlyPendingReady: true,
+      });
     }
   });
-  sessionsDomain.engine.onTurnSettled((thread, outcome, meta) =>
-    host.eventBus.emit("thread.settled", {
+  sessionsDomain.engine.onTurnSettled((thread, outcome, meta) => {
+    automationDomain.bots.wakeupCoordinator.reconcileQueuedOnParentSettle(thread.threadId, outcome);
+    automationDomain.bots.sideChatService.reconcileQueuedHandoffsOnParentSettle(thread.threadId, outcome);
+    if (thread.originKind === "bot") {
+      reconcileMorningFollowUpsBestEffort({
+        threadId: thread.threadId,
+        onlyPendingReady: true,
+      });
+    }
+    void (automationDomain.bots as { flushDeferredSideChatHandoffs?: (id: string) => Promise<void> }).flushDeferredSideChatHandoffs?.(thread.threadId);
+    const settled = meta as (typeof meta & {
+      userText?: string;
+      createdBy?: string;
+      startedAt?: string;
+      finishedAt?: string;
+      touchedFiles?: string[];
+      outcome?: "ok" | "error" | "cancelled";
+    }) | undefined;
+    return host.eventBus.emit("thread.settled", {
       thread,
       outcome,
-      ...(meta?.willContinueCloseout ? { willContinueCloseout: true } : {}),
-    }),
-  );
+      ...(settled?.willContinueCloseout ? { willContinueCloseout: true } : {}),
+      ...(settled?.runId ? { runId: settled.runId } : {}),
+      ...(settled?.requestId ? { requestId: settled.requestId } : {}),
+      ...(settled?.summary ? { summary: settled.summary } : {}),
+      ...(settled?.userText !== undefined ? { userText: settled.userText } : {}),
+      ...(settled?.createdBy !== undefined ? { createdBy: settled.createdBy } : {}),
+      ...(settled?.startedAt !== undefined ? { startedAt: settled.startedAt } : {}),
+      ...(settled?.finishedAt !== undefined ? { finishedAt: settled.finishedAt } : {}),
+      ...(settled?.touchedFiles !== undefined ? { touchedFiles: settled.touchedFiles } : {}),
+    });
+  });
 
   const usage =
     options.usageService ??

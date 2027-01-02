@@ -90,7 +90,9 @@ export function BotMemoryDrawer({ open, onClose, nodeId, botId, botName }: BotMe
     setSaving(true);
     setError("");
     try {
-      const updated = await updateBotMemory(nodeId, botId, draft);
+      const updated = await updateBotMemory(nodeId, botId, draft, {
+        expectedUpdatedAt: memoryDoc?.updatedAt ?? null,
+      });
       setMemoryDoc(updated);
       setDraft(updated.content);
       toast.success("已保存助手薄记忆本");

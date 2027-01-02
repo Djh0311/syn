@@ -1,6 +1,6 @@
 import { useContext, useEffect, useRef, useState } from "react";
 import { placeTool, useFloatingToolBounds, type ToolPosition } from "./floatingToolBounds";
-import { ChevronDown, FolderKanban, FolderTree, GitBranch, Globe, GripVertical, PanelRightClose, Sparkles, Wrench, X } from "lucide-react";
+import { ChevronDown, FolderKanban, FolderTree, GitBranch, Globe, GripVertical, PanelRightClose, Users, Wrench, X } from "lucide-react";
 import type { KernelSnapshot, ThreadContextUsageState, ThreadRuntimeInfo, TranscriptItem } from "../../../shared/protocol";
 import { usePersistedState } from "../../store/persistedState";
 import type { P0BlockerSummary } from "../../store/unifiedInbox";
@@ -149,6 +149,9 @@ export function FloatingActionCard({
   }, [collapsed, bounds, savedPillPos, setSavedPillPos]);
 
   const activeRunningCount = runningCount ?? panel?.runningCount ?? 0;
+  const expertCount = panel?.expertCount ?? 0;
+  const expertRunning = panel?.expertRunning === true;
+  const pendingExpertProposals = panel?.pendingExpertProposals ?? 0;
   const subagentCount = panel?.subagentCount ?? 0;
   const subagentRunning = panel?.subagentRunning === true;
   const subagentError = panel?.subagentError === true;
@@ -172,21 +175,27 @@ export function FloatingActionCard({
   ]
     .filter(Boolean)
     .join(" · ");
+  const expertSummary = expertCount > 0
+    ? `当前项目 ${expertCount} 位常驻专家${expertRunning ? "（运行中）" : ""}`
+    : "常驻专家子代理与新建提议（与临时子代理独立）";
   const botSummary = panel?.botRunning ? "总控助理运行中" : "总控助理快捷对话";
   const projectSummary = threadInfo?.projectName ? `${threadInfo.projectName} · 阶段、验收与待办` : "项目阶段、验收与后续清单";
   const subagentSummary = subagentCount > 0
     ? (threadInfo?.isBotThread
-      ? `直属 ${subagentCount} 个子代理（含运行/报错兜底）`
-      : `当前子树 ${subagentCount} 个未归档子代理`)
-    : (threadInfo?.isBotThread ? "查看直属派出的子代理" : "收纳与派生 AI 子对话");
+      ? `直属 ${subagentCount} 个临时子代理（含运行/报错兜底）`
+      : `当前子树 ${subagentCount} 个未归档临时子代理`)
+    : (threadInfo?.isBotThread ? "查看直属派出的一次性子代理" : "收纳与派生一次性 AI 子对话");
   const browserSummary = "多 Space 隔离 · 一键接管";
+  const sideChatSummary = "双窗口并行侧边对话（零污染主窗）";
 
   const descriptions: Record<FloatingPanelMode, string> = {
     files: `文件 · ${filesSummary}`,
+    experts: `专家 · ${expertSummary}`,
     bot: `助理 · ${botSummary}`,
     project: `项目 · ${projectSummary}`,
     subagent: `子代理 · ${subagentSummary}`,
     browser: `浏览器 · ${browserSummary}`,
+    sidechat: `侧边对话 · ${sideChatSummary}`,
   };
 
   const p0Total = p0Summary?.total ?? 0;
@@ -225,12 +234,12 @@ export function FloatingActionCard({
   const p0Title = `${p0Breakdown || "有紧急阻塞"}，点击直接处理`;
   const modeButtons: { mode: FloatingPanelMode; label: string; icon: IconComponent; testId: string; disabled?: boolean }[] = [
     { mode: "files", label: "文件", icon: FolderTree, testId: "top-right-mode-files", disabled: !filesAvailable },
-    { mode: "bot", label: "助理", icon: Sparkles, testId: "top-right-mode-bot" },
+    { mode: "experts", label: "专家", icon: Users, testId: "top-right-mode-experts" },
     { mode: "project", label: "项目", icon: FolderKanban, testId: "top-right-mode-project" },
     { mode: "browser", label: "浏览器", icon: Globe, testId: "top-right-mode-browser" },
   ];
   const showMoreRow = moreEntriesOpen;
-  const hasRunningIndicator = activeRunningCount > 0 || panel?.botRunning === true || subagentRunning;
+  const hasRunningIndicator = activeRunningCount > 0 || panel?.botRunning === true || expertRunning || subagentRunning;
 
   if (collapsed) {
     const effectiveBounds = bounds ?? fallbackToolBounds();
@@ -353,8 +362,25 @@ export function FloatingActionCard({
             >
               <Icon size={14} aria-hidden />
               <span className="whitespace-nowrap text-[10.5px] font-medium leading-none">{label}</span>
-              {mode === "bot" && panel?.botRunning && !active && (
-                <span aria-hidden className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-ok animate-pulse syn-pulse-fast" />
+              {mode === "experts" && (expertRunning || pendingExpertProposals > 0) && !active && (
+                <span
+                  aria-hidden
+                  className={cn(
+                    "absolute right-1.5 top-1.5 size-1.5 rounded-full",
+                    pendingExpertProposals > 0 ? "bg-warn" : "bg-ok animate-pulse syn-pulse-fast",
+                  )}
+                />
+              )}
+              {mode === "experts" && expertCount > 0 && !expertRunning && pendingExpertProposals === 0 && (
+                <span
+                  aria-hidden
+                  className={cn(
+                    "num absolute right-1 top-1 min-w-3.5 rounded-full px-1 text-center text-[8.5px] leading-3.5",
+                    active ? "bg-primary-foreground/20 text-primary-foreground" : "bg-primary/85 text-primary-foreground",
+                  )}
+                >
+                  {expertCount > 9 ? "9+" : expertCount}
+                </span>
               )}
               {mode === "files" && touchedFiles > 0 && !disabled && (
                 <span

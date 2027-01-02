@@ -122,6 +122,7 @@ export class PureLaborSession {
     const policy = this.policy();
     const readOnly = this.readOnly = host.meta.thread(thread).effectivePermissionMode === "ask";
     this.relay = await startLennySessionProxy(url.toString(), {
+      sessionId: `pl-${this.token}`,
       threadId: thread.threadId,
       isSensitiveProject: () => this.closed || this.blocked() || (!readOnly && host.meta.thread(host.db.thread(thread.threadId)).effectivePermissionMode === "ask"),
       getActiveTrace: getActiveTurn,

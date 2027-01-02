@@ -79,11 +79,15 @@ test("stdio tools dispatch, project collision data, schedules, toolbox commands 
   m.initialized();
   const listed = (await m.request("tools/list")).tools;
   expect(listed.map((t: { name: string }) => t.name).sort()).toEqual([...CORE_MCP_TOOL_NAMES].sort());
+  // W3-1: MCP 首查 list_capability_catalog 默认带上在线配对节点（includeRemoteNodes 默认为 true）
   const catalogItems: Array<{ id: string; kind?: string; description: string }> = (await m.call("list_capability_catalog")).items;
   expect(catalogItems.find((t) => t.id === "wait_threads")?.description).toContain("any requested thread");
   const names = catalogItems.filter((t) => t.kind === "capability").map((t) => t.id);
-  expect(names.filter(n => n.includes("terminal")).sort()).toEqual(["list_terminals", "read_terminal"]);
-  expect(names.some(n => n !== "get_project_git_info" && /crossagent|git|pull_request/i.test(n))).toBe(false);
+  expect(names.filter(n => n.includes("terminal")).sort()).toEqual(["list_terminals", "read_terminal", "remote:r:list_terminals", "remote:r:read_terminal"]);
+  const localOnlyItems: Array<{ id: string; kind?: string }> = (await m.call("list_capability_catalog", { includeRemoteNodes: false })).items;
+  const localNames = localOnlyItems.filter((t) => t.kind === "capability").map((t) => t.id);
+  expect(localNames.filter(n => n.includes("terminal")).sort()).toEqual(["list_terminals", "read_terminal"]);
+  expect(localNames.some(n => n !== "get_project_git_info" && /crossagent|git|pull_request/i.test(n))).toBe(false);
   expect(JSON.stringify(await m.call("list_nodes"))).not.toContain(token);
   expect(names).toContain("ops_device_detail");
   fs.writeFileSync(

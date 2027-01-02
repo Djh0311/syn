@@ -60,13 +60,16 @@ import {
 import {
   CLEANUP_FAILED_MESSAGE,
   buildMcpSessionParams,
+  buildSettledMetaForTurn,
   isStickyAgyEntry,
+  snapshotTurnSettledMeta,
   type EngineHost,
   type InternalResult,
   type LaunchOptions,
   type Session,
   type SessionRpc,
   type Turn,
+  type TurnSettledMeta,
 } from "./types";
 
 export type { LennyTurnGatewayReceipt };
@@ -230,16 +233,20 @@ export function settleSessionTurnOnce(
   turnStateRef: { current: TurnState } | undefined,
   thread: ThreadRecord,
   outcome: "ok" | "error" | "cancelled",
+  meta?: TurnSettledMeta,
 ): boolean {
   if (!turnStateRef) {
-    host.settled(thread, outcome);
+    if (meta !== undefined) host.settled(thread, outcome, meta);
+    else host.settled(thread, outcome);
     return true;
   }
   if (isTurnTerminal(turnStateRef.current)) return false;
   const step = stepTurnState(turnStateRef.current, { type: "SETTLE", outcome });
   turnStateRef.current = step.state;
   if (!step.transitioned) return false;
-  host.settled(thread, isTurnTerminal(step.state) ? step.state.outcome : outcome);
+  const finalOutcome = isTurnTerminal(step.state) ? step.state.outcome : outcome;
+  if (meta !== undefined) host.settled(thread, finalOutcome, meta);
+  else host.settled(thread, finalOutcome);
   return true;
 }
 
@@ -1065,6 +1072,8 @@ async function stopSession(host: EngineHost, id: string, s: Session | undefined,
   resetTurnStreamingOutput(host, s.turn, false);
   const notifyCancel = !!s.userTask;
   const cancellingTurnRef = s.turnStateRef;
+  const preCancelTurn = s.turn;
+  const preCancelSeed = s.activeTurnSeed;
   if (cancellingTurnRef) {
     cancellingTurnRef.current = transitionTurnState(cancellingTurnRef.current, { type: "CANCEL", reason: "user" });
   }
@@ -1104,7 +1113,14 @@ async function stopSession(host: EngineHost, id: string, s: Session | undefined,
     clearThreadCommandWait(host, id);
     const parentId = host.meta?.read?.()?.threads[id]?.parentThreadId;
     if (parentId) syncThreadBackgroundWait(host, parentId);
-    if (notifyCancel) settleSessionTurnOnce(host, cancellingTurnRef, host.db.thread(id), "cancelled");
+    if (notifyCancel) {
+      const cancelMeta = s.lastSettledMeta
+        ? snapshotTurnSettledMeta({ ...s.lastSettledMeta, outcome: "cancelled" })
+        : (preCancelTurn || preCancelSeed)
+          ? buildSettledMetaForTurn({ host, threadId: id, outcome: "cancelled", turn: preCancelTurn, seed: preCancelSeed, fallbackText: s.taskText })
+          : undefined;
+      settleSessionTurnOnce(host, cancellingTurnRef, host.db.thread(id), "cancelled", cancelMeta);
+    }
   }
 }
 

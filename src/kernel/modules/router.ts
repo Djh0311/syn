@@ -255,7 +255,11 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
           }
         : undefined;
       const { originalDesktopUiAuthorized, originalDirectRoute, originalOwnerActionDenied } = resolveOriginalDesktopGavelFlags(call);
-      const invokeCtx = { ...call.options, authCaller: call.options.authCaller ?? call.auth.caller, ...manusContext, ...(id === "ops_service_logs" ? { idempotencyKey: undefined } : {}), desktopUiAuthorized: originalDesktopUiAuthorized, directRoute: originalDirectRoute, ownerActionDenied: originalOwnerActionDenied };
+      const originThreadId =
+        (typeof headers["x-syn-origin-thread-id"] === "string" && headers["x-syn-origin-thread-id"].trim()) ||
+        (typeof headers["x-syn-thread-id"] === "string" && headers["x-syn-thread-id"].trim()) ||
+        undefined;
+      const invokeCtx = { ...call.options, authCaller: call.options.authCaller ?? call.auth.caller, ...(originThreadId ? { originThreadId } : {}), ...manusContext, ...(id === "ops_service_logs" ? { idempotencyKey: undefined } : {}), desktopUiAuthorized: originalDesktopUiAuthorized, directRoute: originalDirectRoute, ownerActionDenied: originalOwnerActionDenied };
       const response = await capabilities.invoke(id, input, invokeCtx);
       let result = response.result as Record<string, unknown>;
       if (id === "issue_token" && call.issued) result = { ...result, token: call.issued };
@@ -1078,7 +1082,7 @@ export async function createRouter(ctx: KernelContext, host: ModuleHost<KernelCo
     }
     return { ...result, ...extraFields, receipt: actionReceipt };
     async function execute(): Promise<any> {
-      if (rest.length && !(section==="gateway" && id==="accounts" && action==="login" && rest.length===1 && (rest[0]==="cancel" || rest[0]==="complete")) && !(section === "memory" && id === "whoami") && !(section === "memory" && id === "distill" && action === "items" && sub && rest.length === 1 && rest[0] === "resolve") && !(section === "threads" && action === "worktree" && sub === "merge" && rest.length === 1 && rest[0] === "abort") && !(section === "projects" && action === "harness-verify" && (sub === "commands" || sub === "logs") && rest.length === 1)) throw httpError(404, "Not found");
+      if (rest.length && !(section==="gateway" && id==="accounts" && action==="login" && rest.length===1 && (rest[0]==="cancel" || rest[0]==="complete")) && !(section === "memory" && id === "whoami") && !(section === "memory" && id === "distill" && action === "items" && sub && rest.length === 1 && rest[0] === "resolve") && !(section === "threads" && action === "worktree" && sub === "merge" && rest.length === 1 && rest[0] === "abort") && !(section === "projects" && action === "harness-verify" && (sub === "commands" || sub === "logs") && rest.length === 1) && !(section === "bots" && action === "experts" && sub === "proposals" && rest.length === 2 && (rest[1] === "approve" || rest[1] === "reject"))) throw httpError(404, "Not found");
       const request: DomainRequest = {
         morningConfirmed:current().morningConfirmed,discardConfirmed:current().discardConfirmed,consumedGavel:current().consumedGavel,
         get auditMeta() {

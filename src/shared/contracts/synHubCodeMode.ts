@@ -288,6 +288,10 @@ export const SYN_LOCAL_SINGLE_STEP_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "probe_mcp_connection",
   "agent_updates_check",
   "ops_scan_run",
+  "run_tool",
+  "start_tool",
+  "toolbox.run",
+  "toolbox.start",
 ]);
 
 function normalizeServiceFamily(serviceId: string): string {

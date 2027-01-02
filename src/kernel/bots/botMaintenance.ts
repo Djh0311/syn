@@ -37,6 +37,13 @@ import {
   safeId,
 } from "./botContextBuilder";
 import { enqueuePendingCallback, writePendingCallbacks } from "./pendingCallbacksStore";
+import {
+  createInitialBindingEpoch,
+  createRebindBindingEpoch,
+  matchesBindingEpoch,
+  type BotTurnSettledMeta,
+} from "./botBindingEpoch";
+import { decideBotMaintenanceAction, type BotCompactTracker } from "./realCompactTracker";
 
 export const DEFAULT_COMPACT_TRIGGER_RATIO = resolveBotMaintenanceHotConfig().compactTriggerRatio;
 export const DEFAULT_MAX_NATIVE_COMPACTS = resolveBotMaintenanceHotConfig().maxNativeCompacts;
@@ -240,10 +247,10 @@ export function stillHighAfterCompact(
   result: BotCompactResult, size: number, dir?: string,
 ): boolean {
   return (result.ok || result.turnCompleted === true) && result.afterUsed != null && Number.isFinite(result.afterUsed) &&
-    size > 0 && result.afterUsed / size >= readBotMaintenanceConfig(dir).highWaterRolloverRatio;
+    result.afterUsed > 0 && size > 0 && result.afterUsed / size >= readBotMaintenanceConfig(dir).highWaterRolloverRatio;
 }
 
-/** 返回 true 仅表示压缩正常结束且水位仍需换窗。 */
+/** 返回 true 仅表示压缩正常结束且水位或真实压缩次数仍需换窗。 */
 export async function performBotCompact(opts: {
   dir?: string;
   bot: BotRecord;
@@ -253,8 +260,10 @@ export async function performBotCompact(opts: {
     threadId: string,
   ) => Promise<BotCompactResult>;
   patchBot: (id: string, values: Partial<BotRecord>) => void;
+  compactTracker?: BotCompactTracker;
+  turnRunId?: string | null;
 }): Promise<boolean> {
-  const { bot, thread, getEntry, runNativeCompact, patchBot } = opts;
+  const { bot, thread, getEntry, runNativeCompact, patchBot, compactTracker, turnRunId } = opts;
   let result;
   try {
     result = await runNativeCompact(thread.threadId);
@@ -270,16 +279,37 @@ export async function performBotCompact(opts: {
     patchBot(bot.botId, { lastError: `原生压缩未完成: ${detail}` });
     return false;
   }
-  // 正常结束但未确认压缩生效时，缺少回报则沿用当前会话的水位。
-  const afterUsed = result.afterUsed ?? (!result.ok ? thread.usageUsed : undefined);
+  // 0 读数视为缺测，绝不作为压缩成功或下降证据，也不覆写有效水位。
+  const zeroMissing = result.afterUsed === 0;
+  const effectiveOk = result.ok === true && !zeroMissing;
+  const afterUsed = zeroMissing ? undefined : (result.afterUsed ?? (!effectiveOk ? thread.usageUsed : undefined));
   const size = result.usageSize || thread.usageSize || resolveContextWindow(getEntry, thread, bot);
-  const measured = afterUsed != null && Number.isFinite(afterUsed) && afterUsed >= 0 && size > 0;
+  const measured = afterUsed != null && Number.isFinite(afterUsed) && afterUsed > 0 && size > 0;
+  const nextCompactCount =
+    effectiveOk
+      ? compactTracker
+        ? compactTracker.recordExplicitCompact({
+            thread,
+            bot,
+            afterUsed: measured ? afterUsed : null,
+            usageSize: measured ? size : null,
+            turnRunId: turnRunId ?? null,
+          })
+        : bot.nativeCompactCount + 1
+      : bot.nativeCompactCount;
   patchBot(bot.botId, {
-    nativeCompactCount: bot.nativeCompactCount + 1,
-    lastError: measured ? null : "压缩后未取得有效水位，已保留当前会话",
+    nativeCompactCount: nextCompactCount,
+    lastError: zeroMissing
+      ? "压缩后读数为 0（缺测），未计入压缩成功，已保留当前会话"
+      : effectiveOk
+        ? measured
+          ? null
+          : "压缩后未取得有效水位，已保留当前会话"
+        : "压缩命令已返回但未确认压缩生效",
     ...(measured ? { lastUsed: afterUsed, lastSize: size, lastRatio: Math.min(2, afterUsed / size) } : {}),
   });
-  return measured && stillHighAfterCompact({ ...result, afterUsed }, size, opts.dir);
+  if (effectiveOk && nextCompactCount >= Math.max(0, bot.maxNativeCompacts) + 1) return true;
+  return measured && stillHighAfterCompact({ ...result, ok: effectiveOk, afterUsed }, size, opts.dir);
 }
 
 export async function performBotRollover<T extends {
@@ -363,9 +393,24 @@ export function cleanupDeletedBotFiles(root: string, id: string, recipeFile: str
   }
   try {
     writePendingCallbacks(root, id, { items: [], overflowCount: 0 });
+    const memRoot = path.join(root, "memory");
+    if (fs.existsSync(memRoot)) {
+      const prefix = `${safeId(id)}__rebind-`;
+      for (const entry of fs.readdirSync(memRoot, { withFileTypes: true })) {
+        if (entry.isDirectory() && entry.name.startsWith(prefix)) {
+          fs.rmSync(path.join(memRoot, entry.name), { recursive: true, force: true });
+        }
+      }
+    }
   } catch (error) {
     console.warn(`[BotManager] cleanup pending-callbacks failed for bot=${id}:`, error);
   }
+}
+
+function normalizeTaskSummary(raw: string | undefined): string | undefined {
+  const clean = raw?.trim().replace(/\s+/g, " ");
+  if (!clean) return undefined;
+  return clean.length > 200 ? clean.slice(0, 199) + "…" : clean;
 }
 
 export function recordBotDoneEntry(opts: {
@@ -378,28 +423,103 @@ export function recordBotDoneEntry(opts: {
   outcome: "ok" | "error" | "cancelled";
   source: "bot" | "subagent";
   parentThreadId?: string;
+  summary?: string;
+  taskText?: string;
+  runId?: string;
+  userText?: string;
+  createdBy?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  touchedFiles?: string[];
 }): string {
-  const { db, store, botMemory, getTouchedFilesCount, botId, thread, outcome, source, parentThreadId } = opts;
-  const conclusion = extractThreadConclusion(store, thread, outcome);
+  const {
+    db,
+    store,
+    botMemory,
+    getTouchedFilesCount,
+    botId,
+    thread,
+    outcome,
+    source,
+    parentThreadId,
+    summary,
+    taskText,
+    runId,
+    userText,
+    createdBy,
+    startedAt,
+    finishedAt,
+    touchedFiles,
+  } = opts;
+  const conclusion = summary?.trim() || extractThreadConclusion(store, thread, outcome);
   if (!botMemory || outcome === "cancelled") return conclusion;
+  if (source === "bot") {
+    const dbBot = db.bots().find((b) => b.botId === botId);
+    if (dbBot && !matchesBindingEpoch(dbBot.bindingEpoch, thread.bindingEpoch)) return conclusion;
+  }
+
   const items = store.read(thread.threadId);
-  const userIndex = items.findLastIndex((item) => item.type === "user");
-  const latestUser = items[userIndex];
-  const files = db.touched(thread.threadId);
-  // touched_files 是整窗快照，上一轮的文件不能作为本轮交付凭据。
-  const touchedFilesCount = files.length && latestUser
-    ? files.filter((file) => Date.parse(file.updatedAt) >= Date.parse(latestUser.createdAt)).length
-    : getTouchedFilesCount?.(thread.threadId) ?? files.length;
+  const lastUserIndex = items.findLastIndex((item) => item.type === "user");
+  const lastAssistantIndex = items.findLastIndex(
+    (item) => item.type === "assistant" && !item.text.startsWith("[子代理完工回传]"),
+  );
+  // 严禁把“下一单已开启的最后一条 user 消息”冒充成上一单的任务/改动/来源！
+  const nextTurnAlreadyStarted = lastUserIndex > lastAssistantIndex && lastAssistantIndex >= 0;
+  const safeLegacyUser = !nextTurnAlreadyStarted && lastUserIndex >= 0 ? items[lastUserIndex] : undefined;
+
+  let touchedFilesCount: number;
+  if (Array.isArray(touchedFiles)) {
+    touchedFilesCount = touchedFiles.length;
+  } else {
+    const files = db.touched(thread.threadId);
+    if (runId && files.some((file) => file.runId === runId)) {
+      touchedFilesCount = files.filter((file) => file.runId === runId).length;
+    } else if (startedAt && Number.isFinite(Date.parse(startedAt))) {
+      const startMs = Date.parse(startedAt);
+      const endMs = finishedAt && Number.isFinite(Date.parse(finishedAt)) ? Date.parse(finishedAt) : Number.POSITIVE_INFINITY;
+      touchedFilesCount = files.filter((file) => {
+        const ts = Date.parse(file.updatedAt);
+        return Number.isFinite(ts) && ts >= startMs && ts <= endMs;
+      }).length;
+    } else if (safeLegacyUser) {
+      touchedFilesCount = files.length
+        ? files.filter((file) => Date.parse(file.updatedAt) >= Date.parse(safeLegacyUser.createdAt)).length
+        : (getTouchedFilesCount?.(thread.threadId) ?? 0);
+    } else if (nextTurnAlreadyStarted) {
+      touchedFilesCount = 0;
+    } else {
+      touchedFilesCount = getTouchedFilesCount?.(thread.threadId) ?? files.length;
+    }
+  }
+
   if (source === "bot" && !touchedFilesCount) {
     if (outcome !== "ok" || !DELIVERY.test(conclusion)) return conclusion;
-    if (latestUser && classifyUserTranscriptItem(latestUser, {
-      prevItem: items[userIndex - 1] ?? null, itemIndex: userIndex,
-    })?.kind === "automated") return conclusion;
+    if (createdBy !== undefined) {
+      const syntheticUser: Extract<TranscriptItem, { type: "user" }> = {
+        itemId: runId ?? "settled-turn",
+        threadId: thread.threadId,
+        createdAt: startedAt ?? now(),
+        type: "user",
+        text: userText ?? taskText ?? "",
+        createdBy,
+      };
+      if (classifyUserTranscriptItem(syntheticUser)?.kind === "automated") return conclusion;
+    } else if (
+      safeLegacyUser &&
+      classifyUserTranscriptItem(safeLegacyUser, {
+        prevItem: items[lastUserIndex - 1] ?? null,
+        itemIndex: lastUserIndex,
+      })?.kind === "automated"
+    ) {
+      return conclusion;
+    }
   }
-  const task = extractLatestTask(store, thread.threadId);
+
+  const explicitTask = normalizeTaskSummary(taskText ?? userText);
+  const task = explicitTask ?? (!nextTurnAlreadyStarted ? extractLatestTask(store, thread.threadId) : undefined);
   try {
     botMemory.appendDoneEntry(botId, {
-      timestamp: now(),
+      timestamp: finishedAt?.trim() || now(),
       threadId: thread.threadId,
       botId,
       title: thread.title,
@@ -414,113 +534,6 @@ export function recordBotDoneEntry(opts: {
     console.warn(`[BotManager] appendDoneEntry (${source}) failed for bot=${botId}:`, error);
   }
   return conclusion;
-}
-
-export function resolveParentBotThread(opts: {
-  thread: ThreadRecord;
-  findThread: (id?: string | null) => ThreadRecord | undefined;
-  findBot: (id?: string | null) => BotRecord | undefined;
-  getParentThreadId?: (threadId: string) => string | null | undefined;
-}): { bot: BotRecord; parentThread: ThreadRecord } | undefined {
-  const { thread, findThread, findBot, getParentThreadId } = opts;
-  const visited = new Set<string>([thread.threadId]);
-  let cursor = thread.parentThreadId ?? getParentThreadId?.(thread.threadId);
-  while (cursor && !visited.has(cursor)) {
-    visited.add(cursor);
-    const parent = findThread(cursor);
-    if (!parent) return undefined;
-    if (parent.originKind === "bot" && parent.botId) {
-      const bot = findBot(parent.botId);
-      return bot ? { bot, parentThread: parent } : undefined;
-    }
-    cursor = parent.parentThreadId ?? getParentThreadId?.(parent.threadId);
-  }
-  return undefined;
-}
-
-export async function handleBotSubagentSettled(opts: {
-  root: string;
-  db: IndexDb;
-  store: TranscriptStore;
-  bus: EventBus;
-  botMemory?: BotMemoryStoreApi;
-  getTouchedFilesCount?: (threadId: string) => number;
-  findBot: (id?: string | null) => BotRecord | undefined;
-  findThread: (id?: string | null) => ThreadRecord | undefined;
-  serialBotState: <T>(botId: string, action: () => Promise<T>) => Promise<T>;
-  bot: BotRecord;
-  parentThread: ThreadRecord;
-  subagentThread: ThreadRecord;
-  outcome: "ok" | "error" | "cancelled";
-}): Promise<void> {
-  const {
-    root,
-    db,
-    store,
-    bus,
-    botMemory,
-    getTouchedFilesCount,
-    findBot,
-    findThread,
-    serialBotState,
-    bot,
-    parentThread,
-    subagentThread,
-    outcome,
-  } = opts;
-  const conclusion = recordBotDoneEntry({
-    db,
-    store,
-    botMemory,
-    getTouchedFilesCount,
-    botId: bot.botId,
-    thread: subagentThread,
-    outcome,
-    source: "subagent",
-    parentThreadId: parentThread.threadId,
-  });
-  await serialBotState(bot.botId, async () => {
-    const latestBot = findBot(bot.botId);
-    if (
-      !latestBot ||
-      latestBot.archived ||
-      latestBot.mode !== "persistent" ||
-      (latestBot.projectId && isProjectArchived(db, latestBot.projectId)) ||
-      isProjectArchived(db, subagentThread.projectId)
-    ) {
-      return;
-    }
-    const statusLabel = outcome === "ok" ? "完成" : outcome === "cancelled" ? "已取消" : "失败";
-    const activeThread = latestBot.activeThreadId ? findThread(latestBot.activeThreadId) : undefined;
-    if (!activeThread || activeThread.archived) {
-      enqueuePendingCallback(root, latestBot.botId, {
-        subagentThreadId: subagentThread.threadId,
-        title: subagentThread.title,
-        statusLabel,
-        conclusion,
-        settledAt: now(),
-      });
-      return;
-    }
-    const originProjectId = subagentThread.projectId || activeThread.projectId;
-    const originProject = db.projects().find((p) => p.projectId === originProjectId);
-    const completedAt = now();
-    const callbackItem: TranscriptItem = {
-      itemId: randomUUID(),
-      threadId: activeThread.threadId,
-      createdAt: completedAt,
-      type: "assistant",
-      status: "completed",
-      text: `[子代理完工回传] 「${subagentThread.title}」(${statusLabel})：${conclusion}`,
-      sourceOrigin: {
-        machineId: originProject?.machineId ?? "local",
-        projectId: originProject?.projectId ?? originProjectId,
-        threadId: subagentThread.threadId,
-      },
-    };
-    store.append(callbackItem);
-    bus.emit({ type: "transcript-item", item: callbackItem });
-  });
 }
 
 export async function runIdleSweepCycle(opts: {
@@ -649,7 +662,7 @@ export async function settleBotPrimaryThread(opts: {
   getBot: (id: string) => BotRecord;
   findBot: (id?: string | null) => BotRecord | undefined;
   patchBot: (id: string, values: Partial<BotRecord>) => void;
-  recordDone: (botId: string, thread: ThreadRecord, outcome: "ok" | "error" | "cancelled") => void;
+  recordDone: (botId: string, thread: ThreadRecord, outcome: "ok" | "error" | "cancelled", meta?: BotTurnSettledMeta) => void;
   retireThread?: (threadId: string) => Promise<void>;
   archiveThread?: (threadId: string) => Promise<void>;
   isThreadBusy: (threadId: string) => boolean;
@@ -664,6 +677,10 @@ export async function settleBotPrimaryThread(opts: {
   queues: Map<string, { thread: ThreadRecord; deliveries: Map<string, Promise<void>> }>;
   serialThread: <T>(threadId: string, action: () => Promise<T>) => Promise<T>;
   willContinueCloseout?: boolean;
+  compactTracker?: BotCompactTracker;
+  getThreadRuntimeAccount?: (threadId: string) => string | null | undefined;
+  turnRunId?: string | null;
+  settledMeta?: BotTurnSettledMeta;
 }): Promise<void> {
   if (opts.outcome === "ok" && opts.willContinueCloseout) return;
   const {
@@ -684,6 +701,9 @@ export async function settleBotPrimaryThread(opts: {
     rollover,
     queues,
     serialThread,
+    compactTracker,
+    getThreadRuntimeAccount,
+    turnRunId,
   } = opts;
   const id = thread.botId!;
   const deliveries = new Map<string, Promise<void>>();
@@ -696,39 +716,76 @@ export async function settleBotPrimaryThread(opts: {
       }
       return;
     }
-    if (outcome !== "cancelled") recordDone(id, thread, outcome);
+    if (!matchesBindingEpoch(bot.bindingEpoch, thread.bindingEpoch) || (bot.projectId && thread.projectId !== bot.projectId)) {
+      return;
+    }
+    if (outcome !== "cancelled") recordDone(id, thread, outcome, opts.settledMeta);
     if (bot.mode === "oneshot" && outcome === "ok") await (retireThread ?? archiveThread)?.(thread.threadId);
     if (bot.activeThreadId !== thread.threadId || isThreadBusy(thread.threadId)) return;
+    // 无论 ok / error / cancelled，均先对本活动窗同步真实压缩补账（不复活已停任务）。
+    const effectiveCompactCount =
+      bot.mode === "persistent" && compactTracker
+        ? compactTracker.syncThreadCompactCount({
+            thread,
+            bot,
+            accountKey: getThreadRuntimeAccount?.(thread.threadId) ?? null,
+            turnRunId,
+          })
+        : bot.nativeCompactCount;
+    const syncedCompactPatch =
+      effectiveCompactCount !== bot.nativeCompactCount ? { nativeCompactCount: effectiveCompactCount } : {};
     const currentUserCount = () => store.read(thread.threadId).filter((i) => i.type === "user").length;
     const settledUserCount = currentUserCount();
     if (bot.enabled === false || bot.mode !== "persistent" || outcome !== "ok") {
-      patchBot(id, { status: outcome === "error" ? "error" : "idle", lastError: thread.errorMessage ?? null });
+      patchBot(id, { ...syncedCompactPatch, status: outcome === "error" ? "error" : "idle", lastError: thread.errorMessage ?? null });
       return;
     }
     const { used, size } = measureThreadUsage(store, getEntry, thread, bot);
     const ratio = used / size;
-    const usage = { lastUsed: used, lastSize: size, lastRatio: Math.min(2, ratio) };
+    const usage = { ...syncedCompactPatch, lastUsed: used, lastSize: size, lastRatio: Math.min(2, ratio) };
     const botEntry = getEntry(bot.entryId);
     const maintenanceAutomationAllowed = !!botEntry && automationAllowed(botEntry, opts.dir);
     const canCompact =
       maintenanceAutomationAllowed &&
-      (botEntry?.capabilities.nativeCompact === true || hasRuntimeCompactCommand?.(thread.threadId) === true) &&
-      bot.nativeCompactCount < bot.maxNativeCompacts;
-    const compact = canCompact && ratio >= bot.compactTriggerRatio;
-    const directRollover = !canCompact && maintenanceAutomationAllowed &&
-      ratio >= readBotMaintenanceConfig(opts.dir).highWaterRolloverRatio;
-    if (!compact && !directRollover) {
+      (botEntry?.capabilities.nativeCompact === true || hasRuntimeCompactCommand?.(thread.threadId) === true);
+    const decision = maintenanceAutomationAllowed
+      ? decideBotMaintenanceAction({
+          bot,
+          effectiveCompactCount,
+          ratio,
+          highWaterRolloverRatio: readBotMaintenanceConfig(opts.dir).highWaterRolloverRatio,
+          canCompact,
+        })
+      : { action: "none" as const, reason: "none" as const };
+    if (decision.action === "none") {
       patchBot(id, { ...usage, status: "idle" });
       return;
     }
     const hasNewUserActivity = () => currentUserCount() > settledUserCount;
-    if (hasNewUserActivity()) return;
+    if (hasNewUserActivity()) {
+      if (effectiveCompactCount !== bot.nativeCompactCount) patchBot(id, syncedCompactPatch);
+      return;
+    }
     queues.set(id, { thread, deliveries });
     try {
       patchBot(id, { ...usage, status: "maintaining" });
-      const shouldRollover = directRollover || await performBotCompact({ bot, thread, getEntry, runNativeCompact, patchBot, dir: opts.dir });
+      const latestForMaintenance = effectiveCompactCount !== bot.nativeCompactCount
+        ? { ...bot, nativeCompactCount: effectiveCompactCount }
+        : bot;
+      const shouldRollover =
+        decision.action === "rollover" ||
+        (await performBotCompact({
+          bot: latestForMaintenance,
+          thread,
+          getEntry,
+          runNativeCompact,
+          patchBot,
+          dir: opts.dir,
+          compactTracker,
+          turnRunId,
+        }));
       if (shouldRollover && !hasNewUserActivity()) {
-        await rollover(bot, thread, { canWrite: () => !hasNewUserActivity() });
+        await rollover(latestForMaintenance, thread, { canWrite: () => !hasNewUserActivity() });
       }
     } catch (error) {
       patchBot(id, { status: "error", lastError: String(error) });
@@ -805,23 +862,33 @@ export async function createPrimaryBotThread(opts: {
     setupThreadWorktree,
     cleanupBoundThread,
   } = opts;
-  const prior = previous ? findThread(previous) : undefined;
-  const recent = prior && prior.originKind === "bot" && prior.botId === bot.botId
-    ? collectRecentTurns(prior, store, findThread, turns) : turns;
+  if (bot.archived) throw httpError(409, `助手「${bot.name}」所属项目已归档，无法新建会话`);
+  const project = resolveTargetProject(bot);
+  if (!project.isSystem) assertProjectRunnable(db, project.projectId, undefined, "新建助手会话");
+  const rawPrior = previous ? findThread(previous) : undefined;
+  const sameBindingPrior =
+    rawPrior &&
+    rawPrior.originKind === "bot" &&
+    rawPrior.botId === bot.botId &&
+    rawPrior.projectId === project.projectId &&
+    matchesBindingEpoch(bot.bindingEpoch, rawPrior.bindingEpoch)
+      ? rawPrior
+      : undefined;
+  const effectivePrevious = sameBindingPrior?.threadId;
+  const recent = sameBindingPrior
+    ? collectRecentTurns(sameBindingPrior, store, findThread, turns)
+    : undefined;
   const { context, pendingState } = buildPrimaryBotBootstrap({
     bot,
     root,
     recipeFile,
-    handoffFile,
-    previous,
+    handoffFile: effectivePrevious ? handoffFile : undefined,
+    previous: effectivePrevious,
     turns: recent,
     store,
     botMemory,
   });
-  if (bot.archived) throw httpError(409, `助手「${bot.name}」所属项目已归档，无法新建会话`);
-  const previousThread = bot.activeThreadId ? findThread(previous) : undefined;
-  const project = resolveTargetProject(bot);
-  if (!project.isSystem) assertProjectRunnable(db, project.projectId, undefined, "新建助手会话");
+  const previousThread = bot.activeThreadId && effectivePrevious ? sameBindingPrior : undefined;
   let thread!: ThreadRecord;
   db.transaction(() => {
     thread = db.createThread(project.projectId, bot.entryId, bot.name, previousThread?.modelId ?? bot.modelId, {
@@ -829,11 +896,12 @@ export async function createPrimaryBotThread(opts: {
       originId: bot.botId,
       botId: bot.botId,
       bootstrapContext: context,
-      previousThreadId: previous,
+      previousThreadId: effectivePrevious,
+      bindingEpoch: bot.bindingEpoch ?? null,
     });
     db.updateBot(bot.botId, {
       activeThreadId: thread.threadId,
-      previousThreadId: previous ?? null,
+      previousThreadId: effectivePrevious ?? null,
       nativeCompactCount: 0,
       lastRatio: 0,
       lastUsed: 0,
@@ -866,6 +934,7 @@ export async function createPrimaryBotThread(opts: {
   consumePersistentBotPendingCallbacks({
     root,
     botId: bot.botId,
+    bindingEpoch: bot.bindingEpoch,
     threadId: thread.threadId,
     project,
     pendingState,
@@ -885,8 +954,10 @@ export function createBotRecordInStore(opts: {
   hydrate: (bot: BotRecord) => BotRecord;
   checkEntry: (entryId: string, mode: BotRecord["mode"], id?: string) => void;
   req: CreateBotRequest;
+  parentBotId?: string;
+  bindingEpoch?: string | null;
 }): BotRecord {
-  const { db, bus, root, recipePath, readBindings, writeBindings, hydrate, checkEntry, req: rawReq } = opts;
+  const { db, bus, root, recipePath, readBindings, writeBindings, hydrate, checkEntry, req: rawReq, parentBotId, bindingEpoch } = opts;
   const { recipeContent, enabled, projectId, useWorktree, worktreeBaseBranch, effort, ...req } = rawReq;
   checkEntry(req.entryId, req.mode);
   if (projectId) assertProjectRunnable(db, projectId, undefined, "创建助手");
@@ -906,6 +977,8 @@ export function createBotRecordInStore(opts: {
       fallbackRolloverRatio: maintenance.highWaterRolloverRatio,
       ...req,
       ...(req.modelId !== undefined ? { modelId: normalizedModelId } : {}),
+      ...(parentBotId ? { parentBotId } : {}),
+      bindingEpoch: bindingEpoch ?? createInitialBindingEpoch(),
       nativeCompactCount: 0,
       status: "idle",
       recipeFile: "pending",
@@ -1020,6 +1093,9 @@ export function updateBotRecordInStore(opts: {
     throw httpError(409, "助手所属项目已归档或正在归档中，归档期间禁止修改配置或绑定");
   }
   const { enabled, projectId, useWorktree, worktreeBaseBranch, effort, archived: _archived, ...dbPatch } = patch;
+  if (bot.parentBotId && projectId !== undefined && (projectId ?? null) !== (bot.projectId ?? null)) {
+    throw httpError(400, "常驻专家必须与所属主助手保持同一项目，禁止单独跨项目改绑");
+  }
   if (enabled !== false || Object.entries(patch).some(([key, value]) => key !== "enabled" && value !== undefined)) {
     checkEntry(dbPatch.entryId ?? bot.entryId, dbPatch.mode ?? bot.mode, id);
   }
@@ -1033,8 +1109,10 @@ export function updateBotRecordInStore(opts: {
     (useWorktree !== undefined && useWorktree !== Boolean(bot.useWorktree)) ||
     (worktreeBaseBranch !== undefined && (worktreeBaseBranch ?? null) !== (bot.worktreeBaseBranch ?? null)) ||
     (effectiveEffort !== undefined && (effectiveEffort ?? null) !== (bot.effort ?? null));
+  const projectChanged =
+    projectId !== undefined && (projectId ?? null) !== (bot.projectId ?? null);
   const resetSession =
-    (projectId !== undefined && (projectId ?? null) !== (bot.projectId ?? null)) ||
+    projectChanged ||
     (useWorktree !== undefined && useWorktree !== Boolean(bot.useWorktree)) ||
     (worktreeBaseBranch !== undefined && (worktreeBaseBranch ?? null) !== (bot.worktreeBaseBranch ?? null)) ||
     (normalizedPatch.entryId !== undefined && normalizedPatch.entryId !== bot.entryId) ||
@@ -1060,11 +1138,33 @@ export function updateBotRecordInStore(opts: {
     writeBindings(bindings);
   }
   if (resetSession && bot.activeThreadId) archiveSupersededThread(bot.activeThreadId);
+  if (projectChanged) {
+    // 改绑项目（甲→乙或乙→甲）：归档旧侧聊窗、签发全新 bindingEpoch、清空 previousThreadId，旧项目原件原地保留绝不复制到新项目！
+    for (const side of db.threads()) {
+      if (side.originKind === "sidechat" && side.originId === id && !side.archived) {
+        const archivedSide = db.update(side.threadId, { archived: true, rolloverRetired: true, archiveBatchId: null });
+        bus.emit({ type: "thread-updated", thread: archivedSide });
+      }
+    }
+  }
   const updated = patchBot(
     id,
-    resetSession && bot.activeThreadId
-      ? { ...normalizedPatch, previousThreadId: bot.activeThreadId, activeThreadId: null, status: "idle" }
-      : normalizedPatch,
+    projectChanged
+      ? {
+          ...normalizedPatch,
+          bindingEpoch: createRebindBindingEpoch(),
+          previousThreadId: null,
+          activeThreadId: null,
+          nativeCompactCount: 0,
+          lastRatio: 0,
+          lastUsed: 0,
+          lastSize: null,
+          status: "idle",
+          lastError: null,
+        }
+      : resetSession && bot.activeThreadId
+        ? { ...normalizedPatch, previousThreadId: bot.activeThreadId, activeThreadId: null, status: "idle" }
+        : normalizedPatch,
   );
   if (!resetSession && (modelChanged || effortChanged) && bot.activeThreadId) {
     const active = findThread(bot.activeThreadId);

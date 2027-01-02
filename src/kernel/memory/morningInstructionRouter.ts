@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { z } from "zod";
 import type {
   MorningCompanion, MorningCompanionDecision, MorningDecisionReceipt, MorningInstructionAction, MorningShelvedItem,
@@ -12,7 +13,10 @@ import {
   localDay, readMorningDecisionsLedgerDoc, updateReceiptFollowUp,
 } from "./decisionCoordinator";
 import { handleMorningDecisionFollowUp } from "./decisionFollowUp";
-import { MORNING_ACKNOWLEDGE_RE, MORNING_REWORK_RE } from "./decisionHelpers";
+import {
+  canonicalDecisionText, hasArtifactNegation, hasImmediateReworkIntent, isUnambiguousAuthorizeOnceApproval,
+  isUnambiguousAuthorizeOnceRejection, MORNING_ACKNOWLEDGE_RE, MORNING_REWORK_RE,
+} from "./decisionHelpers";
 import type { MarkdownStore } from "./markdownStore";
 import type { MorningService } from "./morningReport";
 
@@ -21,18 +25,12 @@ type DecideReqInput = z.infer<typeof P.MorningDecideRequest>;
 const DEFER_RE = /(?:先放放|过几天再说|暂缓|先不管|跳过|回头再看|延后|先搁置|最近先不管|两周内别提醒|别提醒我|先放一边|缓一缓|改天再看|以后再说)/;
 const REWORK_RE = MORNING_REWORK_RE;
 const ACKNOWLEDGE_RE = MORNING_ACKNOWLEDGE_RE;
-const AUTHORIZE_APPROVE_RE = /(?:同意|批准|允许|放行)/;
 const QUESTION_SENTENCE_RE = /[?？]|(?:吗|呢|么|是否|是不是|要不要|能不能|可不可以|行不行)(?:$|[，,。！!？?\s])/;
-const AUTHORIZE_NEGATION_RE =
-  /(?:不要|不用|不得|不能|不准|不可|禁止|严禁|阻止|先不|暂不|别|勿|莫|尚未|还未|还没|并未|没|未|不)/;
-const AUTHORIZE_WAIT_OR_CONDITIONAL_RE =
-  /(?:等我|确认后再|核对后再|看完再|待我|先核实|先查|先看|稍后|晚点|之后再|再决定|先别|再放行|再批准|再同意|再授权|再说|待定|暂缓)/;
+const PUBLISH_HOLD_CLAUSE_RE = /(?:先别发|别发|不要发|暂不发|先不发)/;
 const EXPLICIT_ARTIFACT_ACCEPT_RE =
   /(?:确认签收|正式签收|验收通过|通过验收|签收通过|确认定稿|正式定稿|可以定稿|准予放行|正式放行|验收合格)/;
 const ARTIFACT_WAIT_OR_HESITATE_RE =
-  /(?:晚点|先核对|先看|抽看|再验收|待定|回头|暂不|先不|下午给反馈|等我|稍后|改天|再说|先检查|待看|待验)/;
-const ARTIFACT_CLAUSE_NEGATION_RE =
-  /(?:尚未|还未|还没|还没有|并未|还没法|不能|不可|无法|暂未|暂不|不要|不用|不得|不准|禁止|严禁|别|勿|莫|没|未|不)/;
+  /(?:晚点|先核对|先看|抽看|再验收|待定|回头|暂不|先不|先不做|先等等|下午给反馈|等我|稍后|改天|再说|先检查|待看|待验)/;
 const CIRCLED_NUMS: Record<string, number> = { "①": 1, "②": 2, "③": 3, "④": 4, "⑤": 5, "⑥": 6, "⑦": 7, "⑧": 8, "⑨": 9, "⑩": 10 };
 const CN_NUM_MAP: Record<string, number> = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
 const BATCH_SPLIT_LOOKAHEAD_RE =
@@ -97,7 +95,7 @@ export function isExplicitArtifactAcceptance(text: string): boolean {
   let matchedAccept = false;
   for (const clause of clauses) {
     if (EXPLICIT_ARTIFACT_ACCEPT_RE.test(clause)) {
-      if (ARTIFACT_CLAUSE_NEGATION_RE.test(clause)) return false;
+      if (hasArtifactNegation(clause)) return false;
       matchedAccept = true;
     }
   }
@@ -106,13 +104,7 @@ export function isExplicitArtifactAcceptance(text: string): boolean {
 
 /** Check whether an instruction explicitly approves a one-time authorization without negation, condition, or question. */
 export function isExplicitAuthorizeApproval(text: string): boolean {
-  const cleaned = text.trim();
-  if (!cleaned) return false;
-  if (REWORK_RE.test(cleaned) || DEFER_RE.test(cleaned)) return false;
-  if (QUESTION_SENTENCE_RE.test(cleaned)) return false;
-  if (AUTHORIZE_NEGATION_RE.test(cleaned)) return false;
-  if (AUTHORIZE_WAIT_OR_CONDITIONAL_RE.test(cleaned)) return false;
-  return AUTHORIZE_APPROVE_RE.test(cleaned);
+  return isUnambiguousAuthorizeOnceApproval(text);
 }
 
 /** Parse owner's natural-language instruction into a deterministic MorningInstructionAction. */
@@ -125,12 +117,13 @@ export function parseMorningInstructionIntent(
   if (mode === "defer") return "defer";
   const cleaned = text.trim();
   if (!cleaned || DEFER_RE.test(cleaned)) return "defer";
-  if (REWORK_RE.test(cleaned)) return "rework";
-  if (ACKNOWLEDGE_RE.test(cleaned)) return "acknowledge";
   if (decision?.category === "authorize_once") {
-    if (isExplicitAuthorizeApproval(cleaned)) return "authorize_once";
-    if (AUTHORIZE_WAIT_OR_CONDITIONAL_RE.test(cleaned) || QUESTION_SENTENCE_RE.test(cleaned)) return "defer";
+    if (ACKNOWLEDGE_RE.test(cleaned)) return "acknowledge";
+    if (isUnambiguousAuthorizeOnceRejection(cleaned)) return "rework";
+    return isUnambiguousAuthorizeOnceApproval(cleaned) ? "authorize_once" : "proceed";
   }
+  if (hasImmediateReworkIntent(cleaned)) return "rework";
+  if (ACKNOWLEDGE_RE.test(cleaned)) return "acknowledge";
   return "proceed";
 }
 
@@ -265,12 +258,13 @@ function buildRoutedSummary(params: {
   snoozeDays?: number;
   artifactNoteDeferred?: boolean;
   artifactAckNoSnooze?: boolean;
+  artifactReviewOpinion?: boolean;
   reworkRecorded?: boolean;
   reworkRecordError?: string;
 }): string {
   const {
     action, originalAction, projectLabel, receiptStatus, category, followUp,
-    snoozeDays, artifactNoteDeferred, artifactAckNoSnooze, reworkRecorded, reworkRecordError,
+    snoozeDays, artifactNoteDeferred, artifactAckNoSnooze, artifactReviewOpinion, reworkRecorded, reworkRecordError,
   } = params;
   const proj = projectLabel ? `「${projectLabel}」` : "对应项目";
   if (action === "revoke" || receiptStatus === "revoked") return "已撤回批示并恢复待定";
@@ -290,7 +284,18 @@ function buildRoutedSummary(params: {
   if (receiptStatus === "artifact_accepted") return "已正式验收签收并同步更新《总览》";
   const phase = followUp?.phase;
   const dispatched = phase === "dispatched";
-  const notDispatchedReason = followUp?.blockedReason ?? (phase === "pending_sync" ? "主本写入待同步" : "等待助手承接");
+  const queuedPendingStart = phase === "ready";
+  const notDispatchedReason = followUp?.blockedReason ?? (phase === "pending_sync" ? "主本写入待同步" : "无可执行承接目标");
+  const formatNotDelivered = (prefix: string) =>
+    notDispatchedReason.startsWith("已记录，未送达")
+      ? `${prefix}（尚未派发；${notDispatchedReason}）`
+      : `${prefix}，未送达/尚未派发（${notDispatchedReason}）`;
+  if (artifactReviewOpinion && receiptStatus === "decided") {
+    if (dispatched) return `已记录验收意见并交由${proj}助手跟进（对外发布或高危动作另行确认）`;
+    if (queuedPendingStart) return `已记录验收意见并排入${proj}助手队列，待真实开工（对外发布或高危动作另行确认）`;
+    if (phase === "pending_sync" || phase === "blocked") return formatNotDelivered("已记录验收意见");
+    return `已记录验收意见并同步《总览》（对外发布或高危动作另行确认）`;
+  }
   if (action === "rework") {
     const evoNote = reworkRecordError
       ? `返工账本写入失败（${reworkRecordError}）`
@@ -298,18 +303,20 @@ function buildRoutedSummary(params: {
         ? "已记入返工进化账本"
         : "已记录返工决定";
     if (dispatched) return `${evoNote}并唤醒${proj}助手返工`;
-    if (phase === "pending_sync" || phase === "blocked") return `${evoNote}但尚未派发（${notDispatchedReason}）`;
+    if (queuedPendingStart) return `${evoNote}，已排入${proj}助手队列，待真实开工`;
+    if (phase === "pending_sync" || phase === "blocked") return formatNotDelivered(evoNote);
     return `${evoNote}（${notDispatchedReason}）`;
   }
   if (action === "authorize_once") {
     if (dispatched) return `已批准本次授权并通知${proj}继续执行`;
-    if (phase === "pending_sync" || phase === "blocked") return `已记账本次授权但尚未派发（${notDispatchedReason}）`;
+    if (phase === "pending_sync" || phase === "blocked") return formatNotDelivered("已记账本次授权");
     return `已批准本次授权并落盘回执（${notDispatchedReason}）`;
   }
   if (dispatched) return `已转给${proj}助手继续推进并同步更新《总览》`;
-  if (phase === "pending_sync" || phase === "blocked") return `已记账但尚未派发（${notDispatchedReason}）`;
+  if (queuedPendingStart) return `已排入${proj}助手队列，待真实开工后确认接手`;
+  if (phase === "pending_sync" || phase === "blocked") return formatNotDelivered("已记录");
   if (phase === "awaiting_confirmation") return "已记账，等待补充确认后再派发";
-  return `已记账并同步《总览》（${followUp?.blockedReason ?? "未唤醒助手"}）`;
+  return `已记录，未送达（${followUp?.blockedReason ?? "未唤醒助手"}）`;
 }
 
 async function safeFlushKb(ctx: KernelContext, postDispatch = false) {
@@ -339,6 +346,7 @@ function mapActionToDecideParams(
   intent: P.MorningDecisionIntent;
   artifactNoteDeferred?: boolean;
   artifactAckNoSnooze?: boolean;
+  artifactReviewOpinion?: boolean;
 } {
   const isArt = category === "accept_artifact";
   const isAuth = category === "authorize_once";
@@ -351,7 +359,19 @@ function mapActionToDecideParams(
     if (routedAction === "proceed" && isExplicitArtifactAcceptance(ownerVerbatim)) {
       return { kind: isAmend ? "amend" : "accept_artifact", resolution: "confirmed", intent: "record" };
     }
-    const noSnooze = routedAction === "acknowledge" || QUESTION_SENTENCE_RE.test(ownerVerbatim);
+    const isWaitOrUncertain =
+      routedAction === "acknowledge" ||
+      ARTIFACT_WAIT_OR_HESITATE_RE.test(ownerVerbatim) ||
+      QUESTION_SENTENCE_RE.test(ownerVerbatim) ||
+      hasArtifactNegation(ownerVerbatim);
+    if (!isWaitOrUncertain && routedAction === "proceed") {
+      return {
+        kind: isAmend ? "amend" : "accept_artifact",
+        intent: "record",
+        artifactReviewOpinion: true,
+      };
+    }
+    const noSnooze = routedAction === "acknowledge" || QUESTION_SENTENCE_RE.test(ownerVerbatim) || hasArtifactNegation(ownerVerbatim);
     return {
       kind: isAmend ? "amend" : "decide",
       resolution: "deferred",
@@ -409,12 +429,140 @@ function ackAlertsForMorningDecision(
   }
 }
 
+const AUTH_ONCE_ACTION_PREFIX_RE =
+  /^(?:我|本人)?(?:仅允许|仅限|准予|确认)?(?:同意|批准|允许|放行|授权)?(?:放行|批准|允许|授权|一次)?(?:仅限?)?(?:本次|这次|此次)?/;
+const AUTH_ONCE_NARROW_SCOPE_RE = /(?:(?:本次|这次|此次)\s*只|只看|只查|仅看|仅查|只读|仅读|只[做发推改写查读看])/;
+
+function extractAuthOnceActionTail(text: string): string {
+  const core = text
+    .trim()
+    .replace(/[。.!！]+$/g, "")
+    .replace(/(?:[（(]\s*(?:仅限?本次|仅允许本次)\s*[）)]|[，,]\s*(?:仅限?本次|仅允许本次))$/g, "")
+    .trim();
+  const stripped = core.replace(AUTH_ONCE_ACTION_PREFIX_RE, "").trim();
+  if (!stripped || /^(?:同意|批准|允许|放行|授权|执行|一次|本次|这次|此次)+$/.test(stripped)) return "";
+  return stripped;
+}
+
+function optionExactMatchesVerbatim(
+  opt: Pick<MorningCompanionDecision["options"][number], "label" | "decisionText">,
+  ownerVerbatim: string,
+): boolean {
+  const trimmed = ownerVerbatim.trim();
+  const norm = canonicalDecisionText(trimmed);
+  if (!norm) return false;
+  return (
+    opt.label.trim() === trimmed ||
+    opt.decisionText.trim() === trimmed ||
+    canonicalDecisionText(opt.label) === norm ||
+    canonicalDecisionText(opt.decisionText) === norm
+  );
+}
+
+function resolveAuthorizeOnceOptionMatch(
+  decision: MorningCompanionDecision,
+  ownerVerbatim: string,
+  routedAction: MorningInstructionAction,
+): { ambiguous: boolean; option?: MorningCompanionDecision["options"][number] } {
+  if (routedAction === "authorize_once" && isExplicitAuthorizeApproval(ownerVerbatim)) {
+    const authConfirmed = decision.options.filter((o) => o.kind === "authorize_once" && o.resolution === "confirmed");
+    const confirmedOptions = authConfirmed.length > 0
+      ? authConfirmed
+      : decision.options.filter((o) => o.resolution === "confirmed");
+    if (confirmedOptions.length === 0) return { ambiguous: false };
+
+    const exactMatches = confirmedOptions.filter((o) => optionExactMatchesVerbatim(o, ownerVerbatim));
+    if (exactMatches.length === 1) return { ambiguous: false, option: exactMatches[0] };
+    if (exactMatches.length > 1) return { ambiguous: true };
+
+    const actionTail = extractAuthOnceActionTail(ownerVerbatim);
+    const normTail = canonicalDecisionText(actionTail);
+
+    if (confirmedOptions.length > 1) {
+      if (!normTail) return { ambiguous: true };
+      const uniqueMatches = confirmedOptions.filter((o) => {
+        const labelNorm = canonicalDecisionText(o.label);
+        const textNorm = canonicalDecisionText(o.decisionText);
+        const labelTail = canonicalDecisionText(extractAuthOnceActionTail(o.label));
+        const textTail = canonicalDecisionText(extractAuthOnceActionTail(o.decisionText));
+        return (
+          (Boolean(labelTail) && labelTail === normTail) ||
+          (Boolean(textTail) && textTail === normTail) ||
+          labelNorm.includes(normTail) ||
+          textNorm.includes(normTail)
+        );
+      });
+      return uniqueMatches.length === 1 ? { ambiguous: false, option: uniqueMatches[0] } : { ambiguous: true };
+    }
+
+    const onlyOpt = confirmedOptions[0]!;
+    if (normTail) {
+      const cardCorpus = canonicalDecisionText([onlyOpt.label, onlyOpt.decisionText, decision.title, decision.summary].join(" "));
+      if ((AUTH_ONCE_NARROW_SCOPE_RE.test(ownerVerbatim) || /^[只仅]/.test(actionTail)) && !cardCorpus.includes(normTail)) {
+        return { ambiguous: true };
+      }
+    }
+    return { ambiguous: false, option: onlyOpt };
+  }
+
+  if (routedAction === "rework" && isUnambiguousAuthorizeOnceRejection(ownerVerbatim)) {
+    const authRejected = decision.options.filter((o) => o.kind === "authorize_once" && o.resolution === "rejected");
+    const rejectedOptions = authRejected.length > 0
+      ? authRejected
+      : decision.options.filter((o) => o.resolution === "rejected");
+    if (rejectedOptions.length === 0) return { ambiguous: false };
+    const exactMatches = rejectedOptions.filter((o) => optionExactMatchesVerbatim(o, ownerVerbatim));
+    if (exactMatches.length === 1) return { ambiguous: false, option: exactMatches[0] };
+    return { ambiguous: false, option: rejectedOptions[0] };
+  }
+
+  return { ambiguous: false };
+}
+
+function buildPendingAuthorizeConfirmResult(
+  decisionId: string,
+  decision: MorningCompanionDecision,
+  ownerVerbatim: string,
+): Omit<P.MorningInstructResult, "auditId" | "receipt"> & Partial<Pick<P.MorningInstructResult, "auditId" | "receipt">> {
+  const optionLabels = decision.options.map((o) => o.label).filter(Boolean);
+  const nowIso = new Date().toISOString();
+  const auditId = randomUUID();
+  const summary = "授权意图不唯一，已保留原授权卡待本人在卡片上确认或明确表态（未放行，也未暂缓）";
+  return {
+    decisionId,
+    changeId: "pending-confirm",
+    auditId,
+    receipt: {
+      auditId,
+      summary,
+      undoable: false,
+      createdAt: nowIso,
+    },
+    ownerVerbatim,
+    routedAction: "proceed",
+    routedSummary: summary,
+    followUp: {
+      intent: "record",
+      phase: "awaiting_confirmation",
+      assessmentSummary: "单次授权未收到明确无歧义的放行指令，已保留原授权卡待本人确认。",
+      assessedAt: nowIso,
+      questions: [
+        {
+          questionId: `${decisionId}:confirm`,
+          question: "请在原授权卡上点选确认或拒绝选项，或给出明确无条件的单次授权表态",
+          ...(optionLabels.length ? { suggestedOptions: optionLabels } : {}),
+        },
+      ],
+    },
+  };
+}
+
 /** Handle a single natural-language morning instruction (featured decision, shelved item, or overview item). */
 export async function handleMorningInstruct(
   ctx: KernelContext,
   rawReq: P.MorningInstructRequest,
   opts: HandleMorningInstructOptions,
-): Promise<Omit<P.MorningInstructResult, "auditId" | "receipt">> {
+): Promise<Omit<P.MorningInstructResult, "auditId" | "receipt"> & Partial<Pick<P.MorningInstructResult, "auditId" | "receipt">>> {
   if (!opts.callerCanAuthorize) throw httpError(403, "仅本人可执行晨报批示操作");
   const req = P.MorningInstructRequest.parse(rawReq);
   const today = localDay(new Date());
@@ -449,11 +597,20 @@ export async function handleMorningInstruct(
   const existingReceipt = readMorningDecisionsLedgerDoc(memory).receipts[req.decisionId];
 
   const routedAction = parseMorningInstructionIntent(ownerVerbatim, req.mode, matchedDecision);
+  const authOptionMatch =
+    matchedDecision?.category === "authorize_once"
+      ? resolveAuthorizeOnceOptionMatch(matchedDecision, ownerVerbatim, routedAction)
+      : { ambiguous: false };
+  if (matchedDecision?.category === "authorize_once" && (routedAction === "proceed" || authOptionMatch.ambiguous)) {
+    return buildPendingAuthorizeConfirmResult(req.decisionId, matchedDecision, ownerVerbatim);
+  }
+  const matchedAuthOption = authOptionMatch.option;
   const isHighRiskEvo = isHighRiskEvoDecision(ctx.dir, req.decisionId);
   const risk = isHighRiskInstruction(ownerVerbatim, matchedDecision, {
     action: routedAction,
     isHighRiskEvo,
     decisionId: req.decisionId,
+    ...(matchedAuthOption ? { matchedOption: matchedAuthOption } : {}),
   });
   if (risk.highRisk && opts.gavelApproved !== true) {
     throw Object.assign(httpError(428, risk.reason ?? "该批示涉及高危或不可逆操作，需本人落槌确认"), {
@@ -474,18 +631,6 @@ export async function handleMorningInstruct(
   const shelvedLoc = matchedShelved?.locator;
   const snoozeDays = parseSnoozeDaysFromInstruction(ownerVerbatim);
 
-  const matchedAuthOption =
-    matchedDecision?.category === "authorize_once" &&
-    ((routedAction === "authorize_once" && isExplicitAuthorizeApproval(ownerVerbatim)) || routedAction === "rework")
-      ? (() => {
-          const targetRes = routedAction === "authorize_once" ? "confirmed" : "rejected";
-          return (
-            matchedDecision.options.find((o) => o.kind === "authorize_once" && o.resolution === targetRes) ??
-            matchedDecision.options.find((o) => o.resolution === targetRes)
-          );
-        })()
-      : undefined;
-
   const decideInput = P.MorningDecideRequest.parse({
     decisionId: req.decisionId,
     reportDate: req.reportDate ?? companionCtx?.companion.date ?? shelvedCtx?.companion.date,
@@ -503,6 +648,12 @@ export async function handleMorningInstruct(
     ...(matchedDecision?.subQuestionId ? { subQuestionId: matchedDecision.subQuestionId } : {}),
     ...(matchedDecision?.subQuestionClause ? { subQuestionClause: matchedDecision.subQuestionClause } : {}),
     ...(routedAction === "rework" && ownerVerbatim ? { reason: ownerVerbatim.slice(0, 2000) } : {}),
+    ...(matchedDecision?.category === "accept_artifact" &&
+    mapped.kind === "accept_artifact" &&
+    mapped.resolution === "confirmed" &&
+    PUBLISH_HOLD_CLAUSE_RE.test(ownerVerbatim)
+      ? { scopeNote: "成品验收通过，对外发布按老板要求暂缓/另行确认" }
+      : {}),
     ...(snoozeDays !== undefined ? { snoozeDays } : {}),
     ...(resolvedProjectName ? { projectName: resolvedProjectName } : {}),
     ...(resolvedProjectCardPath !== undefined ? { projectCardPath: resolvedProjectCardPath } : {}),
@@ -516,7 +667,7 @@ export async function handleMorningInstruct(
   const out = opts.morning.decide(decideInput, undefined, {
     callerCanAuthorize: opts.callerCanAuthorize,
     gavelApproved: opts.gavelApproved,
-    noSnooze: Boolean(mapped.artifactAckNoSnooze || (mapped.artifactNoteDeferred && QUESTION_SENTENCE_RE.test(ownerVerbatim))),
+    noSnooze: Boolean(mapped.artifactAckNoSnooze || (mapped.artifactNoteDeferred && (QUESTION_SENTENCE_RE.test(ownerVerbatim) || hasArtifactNegation(ownerVerbatim)))),
   });
 
   const finalStatus = out.decisionReceipt?.status;
@@ -591,7 +742,8 @@ export async function handleMorningInstruct(
     finalRoutedAction === "acknowledge" ||
     finalStatus === "deferred" ||
     finalStatus === "revoked" ||
-    finalStatus === "artifact_accepted";
+    finalStatus === "artifact_accepted" ||
+    mapped.artifactReviewOpinion === true;
 
   if (shouldRecordOnly) {
     const recSummary = buildRoutedSummary({
@@ -599,6 +751,7 @@ export async function handleMorningInstruct(
       receiptStatus: finalStatus, category: matchedDecision?.category, snoozeDays,
       artifactNoteDeferred: mapped.artifactNoteDeferred,
       artifactAckNoSnooze: mapped.artifactAckNoSnooze,
+      artifactReviewOpinion: mapped.artifactReviewOpinion,
     });
     followUp = { intent: "record", phase: "recorded", assessmentSummary: recSummary, questions: [] };
   } else if (!syncUncertain && out.decisionReceipt) {
@@ -620,6 +773,7 @@ export async function handleMorningInstruct(
     receiptStatus: finalStatus, category: matchedDecision?.category, followUp, snoozeDays,
     artifactNoteDeferred: mapped.artifactNoteDeferred,
     artifactAckNoSnooze: mapped.artifactAckNoSnooze,
+    artifactReviewOpinion: mapped.artifactReviewOpinion,
     reworkRecorded, reworkRecordError,
   });
 
@@ -824,18 +978,24 @@ export async function handleMorningInstructBatch(
   }
 
   let dispatchedCount = 0;
+  let queuedCount = 0;
+  let pendingConfirmCount = 0;
   let recordedOrDeferredCount = 0;
   let notDispatchedCount = 0;
   let failedCount = 0;
   for (const d of dispatched) {
     if (!d.ok) { failedCount++; continue; }
     const phase = d.receipt?.followUp?.phase;
-    if (phase === "dispatched") dispatchedCount++;
+    if (!d.receipt && d.routedSummary?.includes("保留原授权卡")) pendingConfirmCount++;
+    else if (phase === "dispatched") dispatchedCount++;
+    else if (phase === "ready") queuedCount++;
     else if (phase === "pending_sync" || phase === "blocked") notDispatchedCount++;
     else recordedOrDeferredCount++;
   }
   const summaryParts = [
     dispatchedCount > 0 ? `已派发 ${dispatchedCount} 条` : "",
+    queuedCount > 0 ? `已排入助手队列 ${queuedCount} 条` : "",
+    pendingConfirmCount > 0 ? `${pendingConfirmCount} 条保留原卡待确认` : "",
     recordedOrDeferredCount > 0 ? `已记档/暂缓 ${recordedOrDeferredCount} 条` : "",
     notDispatchedCount > 0 ? `已记账未派发 ${notDispatchedCount} 条` : "",
     failedCount > 0 ? `${failedCount} 条失败` : "",

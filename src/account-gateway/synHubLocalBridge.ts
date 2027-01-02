@@ -11,7 +11,12 @@ import {
   type SynHubCallerIdentity,
 } from "../shared/contracts/synHubAuthz";
 import { describeMcpService } from "../shared/mcpServiceSummaries";
-import { CapabilityDescriptor, MachineNodeConfig } from "../shared/protocol";
+import {
+  CapabilityCatalogEntry,
+  CapabilityCatalogResponse,
+  CapabilityDescriptor,
+  MachineNodeConfig,
+} from "../shared/protocol";
 import {
   LONG_TIMEOUT_TRANSPORT_THRESHOLD_MS,
   isNodeHttpRuntime,
@@ -24,6 +29,7 @@ export const SYN_LOCAL_SERVICE_NAME = "Syn 本机能力";
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const POSITIVE_CACHE_TTL_MS = 30_000;
+const CATALOG_POSITIVE_CACHE_TTL_MS = 15_000;
 const NEGATIVE_CACHE_TTL_MS = 5_000;
 const LIST_TIMEOUT_MS = 1_500;
 const CALL_TIMEOUT_MS = 60_000;
@@ -175,14 +181,25 @@ export interface SynHubLocalBridgeOptions {
   ttlMs?: number;
 }
 
+export interface SynHubCatalogFetchResult {
+  ok: boolean;
+  items: CapabilityCatalogEntry[];
+  incomplete?: boolean;
+  warnings?: string[];
+  error?: string;
+}
+
 export class SynHubLocalBridge {
   private cache?: { at: number; ok: boolean; tools: Row[] };
   private inFlight?: Promise<Row[]>;
+  private catalogCache = new Map<string, { at: number; result: SynHubCatalogFetchResult }>();
+  private catalogInFlight = new Map<string, Promise<SynHubCatalogFetchResult>>();
 
   constructor(private readonly opts: SynHubLocalBridgeOptions = {}) {}
 
   invalidate(): void {
     this.cache = undefined;
+    this.catalogCache.clear();
   }
 
   cachedToolsSnapshot(): Array<{ name: string; serverId: string; description?: string }> {
@@ -292,11 +309,91 @@ export class SynHubLocalBridge {
     }
   }
 
+  async fetchCatalog(opts: { includeRemoteNodes?: boolean } = {}): Promise<SynHubCatalogFetchResult> {
+    const includeRemoteNodes = opts.includeRemoteNodes !== false;
+    const cacheKey = includeRemoteNodes ? "remote" : "local";
+    const now = Date.now();
+    const positiveTtl = Math.min(this.opts.ttlMs ?? CATALOG_POSITIVE_CACHE_TTL_MS, CATALOG_POSITIVE_CACHE_TTL_MS);
+    const cached = this.catalogCache.get(cacheKey);
+    if (cached) {
+      const ttl = cached.result.ok ? positiveTtl : Math.min(positiveTtl, NEGATIVE_CACHE_TTL_MS);
+      if (now - cached.at < ttl) return cached.result;
+    }
+    const existing = this.catalogInFlight.get(cacheKey);
+    if (existing) return existing;
+
+    const task = this.fetchCatalogFromKernel(includeRemoteNodes)
+      .then((result) => {
+        this.catalogCache.set(cacheKey, { at: Date.now(), result });
+        return result;
+      })
+      .finally(() => {
+        if (this.catalogInFlight.get(cacheKey) === task) {
+          this.catalogInFlight.delete(cacheKey);
+        }
+      });
+    this.catalogInFlight.set(cacheKey, task);
+    return task;
+  }
+
+  private async fetchCatalogFromKernel(includeRemoteNodes: boolean): Promise<SynHubCatalogFetchResult> {
+    const target = discoverLocalKernelTarget(this.opts);
+    if (!target) {
+      return { ok: false, items: [], error: "本机 Syn Kernel 未连接或未初始化" };
+    }
+    const fetchImpl = this.opts.fetch ?? globalThis.fetch;
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (target.token) {
+      headers.authorization = `Bearer ${target.token}`;
+    }
+    const qs = new URLSearchParams({
+      skipExternalMcp: "true",
+      includeRemoteNodes: includeRemoteNodes ? "true" : "false",
+    });
+    try {
+      const res = await fetchImpl(`${target.origin}/api/capabilities/catalog?${qs.toString()}`, {
+        method: "GET",
+        headers,
+        redirect: "error",
+        signal: AbortSignal.timeout(LIST_TIMEOUT_MS + (includeRemoteNodes ? 1_600 : 0)),
+      });
+      if (!res.ok) {
+        return { ok: false, items: [], error: `Kernel catalog HTTP ${res.status}` };
+      }
+      const parsed = CapabilityCatalogResponse.safeParse(await res.json());
+      if (!parsed.success) {
+        return { ok: false, items: [], error: "Kernel catalog 响应格式无效" };
+      }
+      return {
+        ok: true,
+        items: parsed.data.items,
+        ...(parsed.data.incomplete !== undefined ? { incomplete: parsed.data.incomplete } : {}),
+        ...(parsed.data.warnings?.length ? { warnings: parsed.data.warnings } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        items: [],
+        error: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 160) || "Kernel catalog 拉取失败",
+      };
+    }
+  }
+
   async invokeTool(
     bareCapabilityId: string,
     rawArgs: Record<string, unknown>,
     caller?: SynHubCallerIdentity,
-  ): Promise<{ ok: true; value: unknown } | { ok: false; error: string }> {
+  ): Promise<
+    | { ok: true; value: unknown }
+    | {
+        ok: false;
+        error: string;
+        status?: number;
+        code?: string;
+        ticket?: unknown;
+        targetNode?: string;
+      }
+  > {
     if (!isCapabilityEligibleForSynLocal(bareCapabilityId)) {
       return {
         ok: false,
@@ -326,7 +423,16 @@ export class SynHubLocalBridge {
       }
     }
 
-    const { idempotencyKey, gavelTicketId, ...inputArgs } = rawArgs;
+    const { idempotencyKey, gavelTicketId, ...rawInputArgs } = rawArgs;
+    const inputArgs: Record<string, unknown> = { ...rawInputArgs };
+    if (
+      (bareCapabilityId === "run_tool" || bareCapabilityId === "start_tool") &&
+      typeof inputArgs.node === "string" &&
+      inputArgs.node.trim() &&
+      (typeof inputArgs.targetNode !== "string" || !inputArgs.targetNode.trim())
+    ) {
+      inputArgs.targetNode = inputArgs.node.trim();
+    }
     const parsedIdem = z.string().min(1).safeParse(idempotencyKey);
     const parsedTicket = z.string().min(1).safeParse(gavelTicketId);
     if (parsedTicket.success) {
@@ -377,7 +483,17 @@ export class SynHubLocalBridge {
             : typeof (payload?.error as { message?: unknown } | undefined)?.message === "string"
               ? redactSecrets(String((payload!.error as { message: string }).message))
               : redactSecrets(rawText).slice(0, 220) || `Kernel HTTP ${res.status}`;
-        return { ok: false, error: errMsg };
+        const code = typeof payload?.code === "string" ? payload.code : undefined;
+        const ticket = payload?.ticket && typeof payload.ticket === "object" ? payload.ticket : undefined;
+        const targetNode = typeof inputArgs.targetNode === "string" && inputArgs.targetNode.trim() ? inputArgs.targetNode.trim() : undefined;
+        return {
+          ok: false,
+          error: errMsg,
+          status: res.status,
+          ...(code ? { code } : {}),
+          ...(ticket ? { ticket } : {}),
+          ...(targetNode ? { targetNode } : {}),
+        };
       }
 
       const resultValue = payload && "result" in payload ? payload.result : (payload ?? rawText);

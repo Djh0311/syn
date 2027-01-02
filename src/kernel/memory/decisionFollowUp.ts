@@ -5,13 +5,15 @@ import { isLocalNodeRef, resolvePeerNodeByIdentity } from "../../shared/nodeIden
 import { RemoteKernelClient } from "../../shared/remoteClient";
 import { httpError, type IndexDb } from "../db";
 import { assertProjectRunnable, isProjectRecordArchived } from "../projectLifecycle";
+import { isExpertSubagentBot } from "../../shared/contracts/botLifecycle";
 import {
   deliverDecisionToWaitingThread,
   oneLineDecisionText,
   type DecisionDeliveryContext,
   type DecisionDeliveryHints,
 } from "./decisionHelpers";
-import { extractAuthenticReworkNote } from "./decisionCoordinator";
+import { extractAuthenticReworkNote, readMorningDecisionsLedgerDoc, updateReceiptFollowUp } from "./decisionCoordinator";
+import type { MarkdownStore } from "./markdownStore";
 import { isDedicatedProjectAssistantBot, isMasterControlBot, isMorningEditorBot } from "./projectAssistantFleet";
 
 const CLAIM_SENTINEL = "__claiming__";
@@ -63,6 +65,7 @@ export function setMorningFollowUpAssessorForTest(assessor: MorningFollowUpAsses
 export function resolveMorningDecisionIntent(
   req: Pick<DecideReq, "intent" | "kind" | "resolution" | "targetThreadId" | "confirmFollowUp" | "followUpAnswers"> & { decisionId?: string },
   receipt?: Pick<P.MorningDecisionReceipt, "intent" | "status" | "resolution" | "sourceThreadId" | "sourceProjectId" | "followUp"> & { decisionId?: string },
+  hints?: Pick<DecisionDeliveryHints, "matchedCompanion" | "decisionKind">,
 ): P.MorningDecisionIntent {
   if ((req.decisionId ?? receipt?.decisionId ?? "").startsWith("evo:")) return "record";
   if (
@@ -70,6 +73,10 @@ export function resolveMorningDecisionIntent(
     receipt?.status === "revoked" || receipt?.status === "deferred" || receipt?.status === "artifact_accepted"
   ) return "record";
   if (req.kind === "reject_artifact" || receipt?.status === "artifact_rejected") return "rework";
+  if (hints?.matchedCompanion?.category === "accept_artifact") {
+    if (req.resolution === "rejected" || receipt?.resolution === "rejected" || req.intent === "rework") return "rework";
+    return "record";
+  }
   if (req.kind !== "amend" && (receipt?.intent === "record" || receipt?.followUp?.phase === "recorded")) return "record";
   if (req.intent === "record" || req.intent === "continue" || req.intent === "rework") return req.intent;
   if (req.resolution === "rejected" || receipt?.resolution === "rejected") return "rework";
@@ -95,6 +102,12 @@ const makeBlocked = (intent: P.MorningDecisionIntent, target: FollowUpTarget, bl
 const makeDispatched = (p: DispatchBase, target: FollowUpTarget, runId?: string): P.MorningDecisionFollowUp => ({
   intent: p.intent, phase: "dispatched", ...(p.assessmentSummary ? { assessmentSummary: p.assessmentSummary } : {}), assessedAt: p.assessedAt,
   target, questions: p.questions, dispatchId: p.dispatchId, ...(runId?.trim() ? { runId: runId.trim() } : {}), dispatchedAt: new Date().toISOString(),
+});
+const makeQueued = (p: DispatchBase, target: FollowUpTarget, runId?: string): P.MorningDecisionFollowUp => ({
+  intent: p.intent, phase: "ready",
+  assessmentSummary: p.assessmentSummary ? `${p.assessmentSummary}（已排入项目助手队列，待真实开工）` : "已排入项目助手队列，待助手真实开工后确认接手。",
+  assessedAt: p.assessedAt, target, questions: p.questions, dispatchId: p.dispatchId,
+  ...(runId?.trim() ? { runId: runId.trim() } : {}),
 });
 const inFlightFollowUp = (intent: P.MorningDecisionIntent, dispatchId: string): P.MorningDecisionFollowUp =>
   ({ intent, phase: "assessing", assessmentSummary: "同版本派工正在进行中，未重复派工。", questions: [], dispatchId });
@@ -168,7 +181,7 @@ function isLocalThreadWaiting(ctx: MorningFollowUpContext, threadId: string, hin
 
 function selectDedicatedProjectAssistant(bots: readonly P.BotRecord[], projectId: string, project?: P.ProjectRecord): P.BotRecord | undefined {
   if (project && isProjectRecordArchived(project)) return undefined;
-  const active = bots.filter((b) => !b.archived && b.enabled !== false && b.projectId === projectId && !isMasterControlBot(b) && !isMorningEditorBot(b));
+  const active = bots.filter((b) => !b.archived && b.enabled !== false && b.projectId === projectId && !isExpertSubagentBot(b) && !isMasterControlBot(b) && !isMorningEditorBot(b));
   return (project?.assistantBotId && active.find((b) => b.botId === project.assistantBotId)) || active.find((b) => isDedicatedProjectAssistantBot(b, project));
 }
 
@@ -182,11 +195,15 @@ function findLocalAssistant(ctx: MorningFollowUpContext, projectId: string): P.B
 
 /** Read-only resolution of follow-up execution target (waiting thread vs project assistant handoff). */
 export function resolveFollowUpTarget(ctx: MorningFollowUpContext, req: DecideReq, receipt: P.MorningDecisionReceipt, hints: DecisionDeliveryHints): ResolvedTargetInfo {
-  const localNodeId = (typeof ctx.nodeConfigs === "function" ? ctx.nodeConfigs() : []).find((n) => n.isLocal)?.nodeId;
-  const targetNodeId = hints.matchedCompanion?.locator.nodeId?.trim() || receipt.sourceNodeId?.trim() || req.targetNodeId?.trim() || ctx.machine.machineId;
+  const configs = typeof ctx.nodeConfigs === "function" ? ctx.nodeConfigs() : [];
+  const localNodeId = configs.find((n) => n.isLocal)?.nodeId;
+  const rawTargetNodeId = hints.matchedCompanion?.locator.nodeId?.trim() || receipt.sourceNodeId?.trim() || req.targetNodeId?.trim() || ctx.machine.machineId;
+  const peerMatch = resolvePeerNodeByIdentity(configs, [], rawTargetNodeId);
+  const targetNodeId = peerMatch?.node?.nodeId ?? rawTargetNodeId;
   const targetThreadId = hints.matchedCompanion?.locator.threadId?.trim() || receipt.sourceThreadId?.trim() || req.targetThreadId?.trim();
   const isLocal = isLocalNodeRef(targetNodeId, { machineId: ctx.machine.machineId, nodeId: localNodeId });
   let projectId = isLocal ? resolveProjectIdLocally(ctx, req, receipt, hints, targetThreadId) : hints.matchedCompanion?.locator.projectId?.trim() || receipt.sourceProjectId?.trim();
+  const projectName = hints.matchedCompanion?.locator.projectName?.trim() || receipt.projectName?.trim() || req.projectName?.trim();
   const baseTarget = (mode: FollowUpTarget["mode"], pid?: string, botId?: string): FollowUpTarget => ({
     mode, nodeId: targetNodeId, ...(pid ? { projectId: pid } : {}), ...(botId ? { botId } : {}), ...(mode !== "assistant_handoff" && targetThreadId ? { threadId: targetThreadId } : {}),
   });
@@ -210,7 +227,7 @@ export function resolveFollowUpTarget(ctx: MorningFollowUpContext, req: DecideRe
     const bot = findLocalAssistant(ctx, projectId);
     if (bot) return { target: baseTarget("assistant_handoff", projectId, bot.botId), isLocal: true, projectId, projectArchived: false, localSkippedReason };
   }
-  if (!isLocal && projectId && !hints.isAuthorizeOnce && !targetThreadId) {
+  if (!isLocal && (projectId || projectName) && !hints.isAuthorizeOnce && !targetThreadId) {
     return { target: baseTarget("assistant_handoff", projectId), isLocal: false, projectId, projectArchived: false, localSkippedReason };
   }
   return { target: baseTarget("none", projectId), isLocal, projectId, projectArchived: false, localSkippedReason };
@@ -283,6 +300,78 @@ function parseRowJson(responseJson?: string): { status?: string; pid?: unknown; 
   catch { return undefined; }
 }
 
+function parseBotReceiptStatus(
+  sql: NonNullable<MorningFollowUpContext["db"]["sql"]>,
+  threadOrBotKey: string,
+  requestUuid: string,
+): { found: boolean; queued?: boolean; discardedOnFailure?: boolean; runId?: string; threadId?: string } {
+  try {
+    const row = sql.prepare("SELECT run_id, response_json FROM idempotency_requests WHERE thread_id=? AND request_id=?").get(threadOrBotKey, requestUuid) as { run_id?: string; response_json?: string } | undefined;
+    if (!row) return { found: false };
+    const parsed = parseRowJson(row.response_json) as { queued?: unknown; discardedOnFailure?: unknown; threadId?: unknown; thread?: { threadId?: unknown } } | undefined;
+    const threadId = typeof parsed?.thread?.threadId === "string" ? parsed.thread.threadId : typeof parsed?.threadId === "string" ? parsed.threadId : undefined;
+    return {
+      found: true,
+      ...(typeof parsed?.queued === "boolean" ? { queued: parsed.queued } : {}),
+      ...(typeof parsed?.discardedOnFailure === "boolean" ? { discardedOnFailure: parsed.discardedOnFailure } : {}),
+      ...(typeof row.run_id === "string" && row.run_id ? { runId: row.run_id } : {}),
+      ...(threadId ? { threadId } : {}),
+    };
+  } catch {
+    return { found: false };
+  }
+}
+
+export function resolveBotHandoffLiveStatus(
+  ctx: Pick<MorningFollowUpContext, "db" | "store">,
+  target: FollowUpTarget | undefined,
+  dispatchId: string | undefined,
+): { status: "started" | "queued" | "discarded" | "unknown"; runId?: string; threadId?: string } {
+  if (!ctx.db.sql || !target || target.mode !== "assistant_handoff" || !dispatchId?.trim()) return { status: "unknown" };
+  const requestUuid = dispatchIdToRequestUuid(dispatchId);
+  const botRec = target.botId ? parseBotReceiptStatus(ctx.db.sql, `bot:${target.botId}`, requestUuid) : { found: false };
+  const resolvedThreadId = target.threadId?.trim() || botRec.threadId;
+  const threadRec = resolvedThreadId ? parseBotReceiptStatus(ctx.db.sql, resolvedThreadId, requestUuid) : { found: false };
+  if (threadRec.discardedOnFailure === true || botRec.discardedOnFailure === true) {
+    return { status: "discarded", runId: threadRec.runId ?? botRec.runId, threadId: resolvedThreadId };
+  }
+  if (resolvedThreadId && ctx.store) {
+    try {
+      if (ctx.store.read(resolvedThreadId).some((it) => it.itemId === requestUuid)) {
+        return { status: "started", runId: threadRec.runId ?? botRec.runId, threadId: resolvedThreadId };
+      }
+    } catch (err) {
+      console.warn("[decisionFollowUp] transcript read failed while checking bot handoff:", resolvedThreadId, err);
+    }
+  }
+  if (threadRec.found && threadRec.queued === false) {
+    return { status: "started", runId: threadRec.runId ?? botRec.runId, threadId: resolvedThreadId };
+  }
+  if (botRec.found && botRec.queued === false && (!threadRec.found || threadRec.queued !== true)) {
+    return { status: "started", runId: botRec.runId ?? threadRec.runId, threadId: resolvedThreadId };
+  }
+  if (threadRec.queued === true || botRec.queued === true) {
+    return { status: "queued", runId: threadRec.runId ?? botRec.runId, threadId: resolvedThreadId };
+  }
+  return { status: "unknown", threadId: resolvedThreadId };
+}
+
+export function clearCachedMorningDispatch(
+  sql: MorningFollowUpContext["db"]["sql"],
+  decisionId: string,
+  dispatchId?: string,
+): void {
+  if (!sql) return;
+  const key = `morning-dispatch:${decisionId}`;
+  try {
+    if (dispatchId?.trim()) {
+      sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?").run(key, dispatchId.trim());
+    } else {
+      sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=?").run(key);
+    }
+  } catch (err) { console.warn("[decisionFollowUp] 清除派工缓存失败:", decisionId, err); }
+}
+
 function readCachedDispatch(ctx: MorningFollowUpContext, key: string, dispatchId: string, intent: P.MorningDecisionIntent, lockKey: string): P.MorningDecisionFollowUp | null {
   if (!ctx.db.sql) return null;
   try {
@@ -296,7 +385,29 @@ function readCachedDispatch(ctx: MorningFollowUpContext, key: string, dispatchId
     if (raw) {
       if (raw.status === "in_flight") return inFlightFollowUp(intent, dispatchId);
       const parsed = P.MorningDecisionFollowUp.safeParse(raw);
-      if (parsed.success) return parsed.data;
+      if (parsed.success) {
+        const fu = parsed.data;
+        if (fu.target?.mode === "assistant_handoff" && (fu.phase === "ready" || fu.phase === "dispatched")) {
+          const live = resolveBotHandoffLiveStatus(ctx, fu.target, fu.dispatchId ?? dispatchId);
+          if (live.status === "discarded") {
+            ctx.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?").run(key, dispatchId);
+            return null;
+          }
+          if (live.status === "started" && fu.phase === "ready") {
+            const promoted: P.MorningDecisionFollowUp = {
+              ...fu,
+              phase: "dispatched",
+              assessmentSummary: "项目助手已真实开工接手处理。",
+              dispatchedAt: new Date().toISOString(),
+              ...(live.runId ? { runId: live.runId } : {}),
+              target: { ...fu.target, ...(live.threadId ? { threadId: live.threadId } : {}) },
+            };
+            settleSlot(ctx, key, dispatchId, promoted);
+            return promoted;
+          }
+        }
+        return fu;
+      }
     }
     if (row.run_id === CLAIM_SENTINEL) return inFlightFollowUp(intent, dispatchId);
     return { intent, phase: "dispatched", questions: [], dispatchId, ...(row.run_id ? { runId: row.run_id } : {}), ...(row.created_at ? { dispatchedAt: row.created_at } : {}) };
@@ -321,27 +432,29 @@ function claimSlot(ctx: MorningFollowUpContext, key: string, dispatchId: string,
 function settleSlot(ctx: MorningFollowUpContext, key: string, dispatchId: string, followUp?: P.MorningDecisionFollowUp): void {
   if (!ctx.db.sql) return;
   try {
-    if (!followUp || followUp.phase !== "dispatched") {
-      ctx.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=? AND (run_id=? OR json_extract(response_json,'$.status')='in_flight')").run(key, dispatchId, CLAIM_SENTINEL);
+    if (!followUp || (followUp.phase !== "dispatched" && followUp.phase !== "ready")) {
+      ctx.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?").run(key, dispatchId);
       return;
     }
     const runId = followUp.runId?.trim() ?? "";
     const json = JSON.stringify(followUp);
     const info = ctx.db.sql.prepare("UPDATE idempotency_requests SET run_id=?, response_json=? WHERE thread_id=? AND request_id=?").run(runId, json, key, dispatchId) as { changes?: number | bigint };
     if (Number(info?.changes ?? 0) === 0) {
-      ctx.db.sql.prepare("INSERT OR REPLACE INTO idempotency_requests(thread_id, request_id, run_id, response_json, created_at) VALUES(?,?,?,?,?)").run(key, dispatchId, runId, json, followUp.dispatchedAt ?? new Date().toISOString());
+      ctx.db.sql.prepare("INSERT OR REPLACE INTO idempotency_requests(thread_id, request_id, run_id, response_json, created_at) VALUES(?,?,?,?,?)").run(key, dispatchId, runId, json, followUp.dispatchedAt ?? followUp.assessedAt ?? new Date().toISOString());
     }
   } catch (err) { console.warn("[decisionFollowUp] 更新派工幂等记录失败:", dispatchId, err); }
 }
 
-async function tryRemoteAssistantHandoff(ctx: MorningFollowUpContext, params: DispatchBase & { targetNodeId: string; projectId?: string }): Promise<{ followUp: P.MorningDecisionFollowUp } | null> {
+async function tryRemoteAssistantHandoff(ctx: MorningFollowUpContext, params: DispatchBase & { targetNodeId: string; projectId?: string }): Promise<{ followUp: P.MorningDecisionFollowUp } | { blockedReason: string }> {
   const configs = typeof ctx.nodeConfigs === "function" ? ctx.nodeConfigs() : [];
-  let statusNodes: Array<{ nodeId: string; machineId?: string | null; online?: boolean; status?: string }>;
+  let statusNodes: Array<{ nodeId: string; machineId?: string | null; online?: boolean; status?: string; authorized?: boolean | null }>;
   try { statusNodes = (await ctx.nodeStatus(configs)).nodes; }
-  catch (err) { console.warn("[decisionFollowUp] 远端承接检查节点状态失败:", params.targetNodeId, err); return null; }
+  catch (err) { console.warn("[decisionFollowUp] 远端承接检查节点状态失败:", params.targetNodeId, err); return { blockedReason: "已记录，未送达（原对话所属远端机器状态不可达，未跨机回落）" }; }
   const matched = resolvePeerNodeByIdentity(configs, statusNodes, params.targetNodeId);
   const nodeCfg = matched?.node;
-  if (!nodeCfg || nodeCfg.isLocal || !(matched?.status?.online === true || matched?.status?.status === "online")) return null;
+  if (!nodeCfg || nodeCfg.isLocal) return { blockedReason: "已记录，未送达（未找到对应远端机器配置，未跨机回落）" };
+  if (matched?.status?.authorized === false) return { blockedReason: "已记录，未送达（原对话所属远端机器鉴权失败，未跨机回落）" };
+  if (!(matched?.status?.online === true || matched?.status?.status === "online")) return { blockedReason: "已记录，未送达（原对话所属远端机器离线，未跨机回落）" };
   try {
     const client = ctx.createRemoteClient ? ctx.createRemoteClient(nodeCfg) : new RemoteKernelClient(nodeCfg.baseUrl, { token: nodeCfg.token });
     const snapshot = await client.snapshot();
@@ -349,17 +462,18 @@ async function tryRemoteAssistantHandoff(ctx: MorningFollowUpContext, params: Di
     const remoteProject = params.projectId
       ? snapshot.projects.find((p) => p.projectId === params.projectId)
       : matchProjectByName(snapshot.projects, projectName);
-    if (!remoteProject) return null;
+    if (!remoteProject) return { blockedReason: "已记录，未送达（远端机器未找到匹配项目，未跨机回落）" };
     if (isProjectRecordArchived(remoteProject)) return { followUp: makeBlocked(params.intent, { mode: "none", nodeId: nodeCfg.nodeId, projectId: remoteProject.projectId }, ARCHIVED_MSG, params) };
     const bot = selectDedicatedProjectAssistant(snapshot.bots?.length ? snapshot.bots : await client.listBots(), remoteProject.projectId, remoteProject);
-    if (!bot) return null;
+    if (!bot) return { blockedReason: "已记录，未送达（远端机器无可用项目助手，未跨机回落）" };
     const sent = await client.sendBotMessage(bot.botId, buildBotReq(params));
     if (sent?.discardedOnFailure === true) {
       return { followUp: makeBlocked(params.intent, { mode: "assistant_handoff", nodeId: nodeCfg.nodeId, projectId: remoteProject.projectId, botId: bot.botId }, DISCARDED_MSG, params) };
     }
     const threadId = sent?.thread?.threadId?.trim() || undefined;
-    return { followUp: makeDispatched(params, { mode: "assistant_handoff", nodeId: nodeCfg.nodeId, projectId: remoteProject.projectId, botId: bot.botId, ...(threadId ? { threadId } : {}) }, sent?.runId) };
-  } catch (err) { console.warn("[decisionFollowUp] 远端项目助手承接回退失败:", params.targetNodeId, err); return null; }
+    const remoteTarget: FollowUpTarget = { mode: "assistant_handoff", nodeId: nodeCfg.nodeId, projectId: remoteProject.projectId, botId: bot.botId, ...(threadId ? { threadId } : {}) };
+    return { followUp: sent?.queued === true ? makeQueued(params, remoteTarget, sent?.runId) : makeDispatched(params, remoteTarget, sent?.runId) };
+  } catch (err) { console.warn("[decisionFollowUp] 远端项目助手承接回退失败:", params.targetNodeId, err); return { blockedReason: "已记录，未送达（原对话所属远端机器的项目助手承接失败，未跨机回落）" }; }
 }
 
 async function executeLocalAssistantHandoff(ctx: MorningFollowUpContext, params: DispatchBase & { target: FollowUpTarget }): Promise<HandleMorningFollowUpResult> {
@@ -375,15 +489,16 @@ async function executeLocalAssistantHandoff(ctx: MorningFollowUpContext, params:
     return { followUp: makeBlocked(intent, target, DISCARDED_MSG, params) };
   }
   const threadId = sent?.thread?.threadId?.trim() || undefined;
-  return { followUp: makeDispatched(params, { ...target, mode: "assistant_handoff", ...(threadId ? { threadId } : {}) }, sent?.runId) };
+  const localTarget: FollowUpTarget = { ...target, mode: "assistant_handoff", ...(threadId ? { threadId } : {}) };
+  return { followUp: sent?.queued === true ? makeQueued(params, localTarget, sent?.runId) : makeDispatched(params, localTarget, sent?.runId) };
 }
 
 const skippedReasonLabel = (r?: SkippedReason): string =>
-  r === "archived" ? "原等待会话已归档，未自动唤醒。"
-  : r === "offline" ? "原等待会话所在机器离线，暂未派工。"
-  : r === "unauthorized" ? "对端拒绝审批授权，请前往桌面端确认。"
-  : r === "no_thread" ? "未找到对应原对话，暂未派工。"
-  : "原对话已进入新问题，暂未找到可承接的项目助手。";
+  r === "archived" ? "已记录，未送达（原对话已归档且未找到可承接的项目助手）"
+  : r === "offline" ? "已记录，未送达（原对话所在机器离线）"
+  : r === "unauthorized" ? "已记录，未送达（对端拒绝审批授权，请前往桌面端确认）"
+  : r === "no_thread" ? "已记录，未送达（未找到对应原对话或可承接的项目助手）"
+  : "已记录，未送达（原对话已换窗或进入新问题，且未找到可承接的项目助手）";
 
 /** Idempotently dispatch a morning decision to a waiting thread or the dedicated project assistant. */
 export async function dispatchDecisionFollowUp(
@@ -409,7 +524,7 @@ export async function dispatchDecisionFollowUp(
     }
     if (target.mode !== "waiting_thread" && target.mode !== "assistant_handoff") {
       const delivery = target.threadId ? { attempted: false, delivered: false, ...(target.nodeId ? { nodeId: target.nodeId } : {}), threadId: target.threadId, skippedReason: targetInfo.localSkippedReason ?? ("not_waiting" as const) } : undefined;
-      const reason = targetInfo.blockedReason ?? (target.threadId ? skippedReasonLabel(targetInfo.localSkippedReason) : !targetInfo.isLocal ? "原对话所属远端机器当前不可用，未跨机回落到本机助手。" : "未找到处于等待态的原对话或可用的项目助手，已仅保留拍板记录。");
+      const reason = targetInfo.blockedReason ?? (target.threadId ? skippedReasonLabel(targetInfo.localSkippedReason) : !targetInfo.isLocal ? "已记录，未送达（原对话所属远端机器当前不可用，未跨机回落到本机助手）" : "已记录，未送达（未找到处于等待态的原对话或可用的项目助手）");
       return { followUp: makeBlocked(intent, target, reason, params), ...(delivery ? { delivery } : {}) };
     }
     if (!claimSlot(ctx, key, dispatchId, lockKey)) return { followUp: readCachedDispatch(ctx, key, dispatchId, intent, lockKey) ?? inFlightFollowUp(intent, dispatchId), idempotentReplay: true };
@@ -436,10 +551,10 @@ export async function dispatchDecisionFollowUp(
         const canFallback = !hints.isAuthorizeOnce && (delivery.skippedReason === "archived" || delivery.skippedReason === "no_thread" || delivery.skippedReason === "not_waiting");
         if (canFallback) {
           if (!targetInfo.isLocal) {
-            const remoteOut = target.nodeId ? await tryRemoteAssistantHandoff(ctx, { ...params, dispatchId, handoffReason: delivery.skippedReason, targetNodeId: target.nodeId, projectId: targetInfo.projectId }) : null;
-            if (remoteOut) { settleSlot(ctx, key, dispatchId, remoteOut.followUp); return { followUp: remoteOut.followUp, delivery }; }
+            const remoteOut = target.nodeId ? await tryRemoteAssistantHandoff(ctx, { ...params, dispatchId, handoffReason: delivery.skippedReason, targetNodeId: target.nodeId, projectId: targetInfo.projectId }) : { blockedReason: "已记录，未送达（缺少远端机器标识，未跨机回落）" };
+            if ("followUp" in remoteOut) { settleSlot(ctx, key, dispatchId, remoteOut.followUp); return { followUp: remoteOut.followUp, delivery }; }
             settleSlot(ctx, key, dispatchId);
-            return { followUp: makeBlocked(intent, { ...target, mode: "none" }, "原对话所属远端机器的项目助手承接失败，已阻止跨机回落到本机助手。", params), delivery };
+            return { followUp: makeBlocked(intent, { ...target, mode: "none" }, remoteOut.blockedReason, params), delivery };
           }
           const pid = resolveProjectIdLocally(ctx, request, receipt, hints, target.threadId);
           const bot = pid ? findLocalAssistant(ctx, pid) : undefined;
@@ -453,10 +568,10 @@ export async function dispatchDecisionFollowUp(
         return { followUp: makeBlocked(intent, target, skippedReasonLabel(delivery.skippedReason), params), delivery };
       }
       if (!targetInfo.isLocal) {
-        const remoteOut = target.nodeId ? await tryRemoteAssistantHandoff(ctx, { ...params, dispatchId, handoffReason: params.handoffReason ?? targetInfo.localSkippedReason, targetNodeId: target.nodeId, projectId: targetInfo.projectId }) : null;
-        if (remoteOut) { settleSlot(ctx, key, dispatchId, remoteOut.followUp); return remoteOut; }
+        const remoteOut = target.nodeId ? await tryRemoteAssistantHandoff(ctx, { ...params, dispatchId, handoffReason: params.handoffReason ?? targetInfo.localSkippedReason, targetNodeId: target.nodeId, projectId: targetInfo.projectId }) : { blockedReason: "已记录，未送达（缺少远端机器标识，未跨机回落）" };
+        if ("followUp" in remoteOut) { settleSlot(ctx, key, dispatchId, remoteOut.followUp); return remoteOut; }
         settleSlot(ctx, key, dispatchId);
-        return { followUp: makeBlocked(intent, { ...target, mode: "none" }, "原对话所属远端机器的项目助手承接失败，已阻止跨机回落到本机助手。", params) };
+        return { followUp: makeBlocked(intent, { ...target, mode: "none" }, remoteOut.blockedReason, params) };
       }
       const handoffOut = await executeLocalAssistantHandoff(ctx, { ...params, dispatchId, handoffReason: params.handoffReason ?? targetInfo.localSkippedReason, target });
       settleSlot(ctx, key, dispatchId, handoffOut.followUp);
@@ -480,7 +595,7 @@ const mergeAnswers = (existing: readonly P.MorningFollowUpQuestion[], answers: r
 /** Orchestrate pre-start assessment and idempotent follow-up dispatch after a morning decision has been persisted. */
 export async function handleMorningDecisionFollowUp(ctx: MorningFollowUpContext, params: HandleMorningFollowUpParams): Promise<HandleMorningFollowUpResult> {
   const { request, receipt, hints, kbSync, callerCanAuthorize } = params;
-  const intent = resolveMorningDecisionIntent(request, receipt);
+  const intent = resolveMorningDecisionIntent(request, receipt, hints);
   const nowIso = new Date().toISOString();
 
   if (isRecordLocked(request, receipt, intent) || receipt.status === "revoked" || receipt.status === "deferred") return makeRecorded(nowIso);
@@ -508,4 +623,125 @@ export async function handleMorningDecisionFollowUp(ctx: MorningFollowUpContext,
     return { followUp: { intent, phase: "awaiting_confirmation", assessmentSummary: assessed.summary, assessedAt: nowIso, target: targetInfo.target, questions } };
   }
   return dispatchDecisionFollowUp(ctx, { intent, request, receipt, hints, targetInfo, assessmentSummary: assessed.summary, assessedAt: nowIso, questions, callerCanAuthorize });
+}
+
+/** Back-write real assistant takeover start or queue-discard/failure into the morning ledger and sync/clear dispatch cache. */
+export function writeBackMorningFollowUpState(params: {
+  memory: MarkdownStore;
+  db?: Pick<IndexDb, "sql">;
+  decisionId: string;
+  decisionRev?: number;
+  dispatchId?: string;
+  outcome: "started" | "failed" | "discarded";
+  runId?: string;
+  threadId?: string;
+  reason?: string;
+  at?: string;
+}): P.MorningDecisionReceipt | undefined {
+  const { memory, db, decisionId, outcome } = params;
+  const current = readMorningDecisionsLedgerDoc(memory).receipts[decisionId];
+  if (!current || current.status === "revoked" || !current.followUp) return undefined;
+  if (params.decisionRev !== undefined && current.decisionRev !== undefined && current.decisionRev !== params.decisionRev) return undefined;
+  const fu = current.followUp;
+  if (params.dispatchId && fu.dispatchId && fu.dispatchId !== params.dispatchId) return undefined;
+
+  const nowIso = params.at ?? new Date().toISOString();
+  const key = `morning-dispatch:${decisionId}`;
+  const effectiveDispatchId = params.dispatchId ?? fu.dispatchId ?? `morning-dispatch:${decisionId}:rev${current.decisionRev ?? 1}`;
+  const proj = current.projectName ? `「${current.projectName}」` : "对应项目";
+
+  if (outcome === "started") {
+    const nextFollowUp: P.MorningDecisionFollowUp = {
+      ...fu,
+      phase: "dispatched",
+      assessmentSummary: "项目助手已真实开工接手处理。",
+      dispatchedAt: fu.dispatchedAt ?? nowIso,
+      blockedReason: undefined,
+      ...(params.runId?.trim() ? { runId: params.runId.trim() } : {}),
+      ...(fu.target ? { target: { ...fu.target, ...(params.threadId?.trim() ? { threadId: params.threadId.trim() } : {}) } } : {}),
+    };
+    if (db?.sql) settleSlot({ db } as MorningFollowUpContext, key, effectiveDispatchId, nextFollowUp);
+    return updateReceiptFollowUp(memory, decisionId, nextFollowUp, undefined, current.decidedAt, current.threadDelivery, current.decisionRev, {
+      routedSummary: `项目助手已真实开工接手${proj}事项`,
+    });
+  }
+
+  const blockedReason = params.reason?.trim() || (outcome === "discarded" ? DISCARDED_MSG : "项目助手接手失败，未实际开工，请重试");
+  const nextFollowUp: P.MorningDecisionFollowUp = {
+    ...fu,
+    phase: "blocked",
+    blockedReason,
+    dispatchedAt: undefined,
+    ...(fu.target ? { target: { ...fu.target, ...(params.threadId?.trim() ? { threadId: params.threadId.trim() } : {}) } } : {}),
+  };
+  clearCachedMorningDispatch(db?.sql, decisionId, effectiveDispatchId);
+  return updateReceiptFollowUp(memory, decisionId, nextFollowUp, undefined, current.decidedAt, current.threadDelivery, current.decisionRev, {
+    routedSummary: `已记录，未送达（${blockedReason}）`,
+  });
+}
+
+export interface ReconcileMorningFollowUpsFilter {
+  threadId?: string;
+  requestId?: string;
+  onlyPendingReady?: boolean;
+}
+
+/** Reconcile local queued/optimistic morning assistant handoffs against queueJournal receipts and transcripts. */
+export function reconcileQueuedMorningFollowUps(
+  ctx: {
+    memory?: MarkdownStore;
+    db: Pick<IndexDb, "sql">;
+    store?: Pick<NonNullable<DecisionDeliveryContext["store"]>, "read">;
+    machine?: { machineId: string };
+    nodeConfigs?: () => readonly P.MachineNodeConfig[];
+  },
+  filter?: ReconcileMorningFollowUpsFilter,
+): number {
+  if (!ctx.memory || !ctx.db.sql) return 0;
+  const receipts = readMorningDecisionsLedgerDoc(ctx.memory).receipts;
+  const localNodeId = ctx.nodeConfigs?.().find((n) => n.isLocal)?.nodeId;
+  const filterThreadId = filter?.threadId?.trim() || undefined;
+  const filterRequestId = filter?.requestId?.trim() || undefined;
+  const onlyPendingReady = filter?.onlyPendingReady === true;
+  const transcriptCache = new Map<string, P.TranscriptItem[]>();
+  const cachedStore: Pick<NonNullable<DecisionDeliveryContext["store"]>, "read"> | undefined = ctx.store
+    ? {
+        read(tid: string) {
+          let items = transcriptCache.get(tid);
+          if (!items) {
+            items = ctx.store!.read(tid);
+            transcriptCache.set(tid, items);
+          }
+          return items;
+        },
+      }
+    : undefined;
+  let updatedCount = 0;
+  for (const receipt of Object.values(receipts)) {
+    const fu = receipt.followUp;
+    if (!fu || fu.target?.mode !== "assistant_handoff" || !fu.dispatchId) continue;
+    if (onlyPendingReady ? fu.phase !== "ready" : fu.phase !== "ready" && fu.phase !== "dispatched") continue;
+    if (filterRequestId && dispatchIdToRequestUuid(fu.dispatchId) !== filterRequestId) continue;
+    const targetThreadId = fu.target.threadId?.trim();
+    if (filterThreadId && targetThreadId && targetThreadId !== filterThreadId) continue;
+    if (fu.target.nodeId && ctx.machine?.machineId && !isLocalNodeRef(fu.target.nodeId, { machineId: ctx.machine.machineId, nodeId: localNodeId })) {
+      continue;
+    }
+    const live = resolveBotHandoffLiveStatus(
+      { db: ctx.db, store: fu.phase === "ready" ? cachedStore : undefined } as MorningFollowUpContext,
+      fu.target,
+      fu.dispatchId,
+    );
+    if (filterThreadId && live.threadId && live.threadId !== filterThreadId) continue;
+    if (live.status === "discarded") {
+      if (writeBackMorningFollowUpState({ memory: ctx.memory, db: ctx.db, decisionId: receipt.decisionId, decisionRev: receipt.decisionRev, dispatchId: fu.dispatchId, outcome: "discarded", threadId: live.threadId })) {
+        updatedCount++;
+      }
+    } else if (live.status === "started" && fu.phase === "ready") {
+      if (writeBackMorningFollowUpState({ memory: ctx.memory, db: ctx.db, decisionId: receipt.decisionId, decisionRev: receipt.decisionRev, dispatchId: fu.dispatchId, outcome: "started", runId: live.runId, threadId: live.threadId })) {
+        updatedCount++;
+      }
+    }
+  }
+  return updatedCount;
 }

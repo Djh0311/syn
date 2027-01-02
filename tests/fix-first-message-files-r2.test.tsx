@@ -1116,10 +1116,15 @@ describe("Astra R1 Code Review Supplement — Item #6 True-Seam Tests (6.1, 6.2,
       expect(host.querySelector('[data-testid="file-drawer-root"]')).toBeTruthy();
     }, { timeout: 5000 });
 
-    // Step 2: Switch right panel to "助理" (BotShortcut) while non-preview FileDrawer remains hidden & mounted
-    const botModeBtn = host.querySelector<HTMLButtonElement>('[data-testid="top-right-mode-bot"]');
-    expect(botModeBtn).toBeTruthy();
-    await act(async () => botModeBtn!.click());
+    // Step 2: Open "总控助理" (BotShortcut) via Ctrl+K CommandPalette while non-preview FileDrawer remains hidden & mounted
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    await vi.waitFor(() => {
+      const btn = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("打开 / 收起总控助理"));
+      expect(btn).toBeTruthy();
+      btn!.click();
+    }, { timeout: 5000 });
 
     // Step 3 (Forward DEF-1): 1st click on non-image link inside BotShortcut MUST render disk body immediately & preserve main selection/draft!
     let botFileBtn: HTMLButtonElement | undefined;

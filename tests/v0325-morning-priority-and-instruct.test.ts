@@ -1984,8 +1984,9 @@ describe("V2 单条 & 批量自然语言批示真接缝闭环", () => {
       { decisionId: "auth-wait-3", instructionText: "等我确认后再放行", reportDate: TODAY, mode: "instruct", source: "companion" },
       { morning: seamNegAuth.morning, callerCanAuthorize: true, gavelApproved: false },
     );
-    expect(wait3.routedAction).toBe("defer");
-    expect(wait3.decisionReceipt?.status).toBe("deferred");
+    // v0.3.28 大局收口（蓝图第三节）：单次授权卡遇到条件/附前提原话，保留原卡待本人确认（不误批，也不擅自改成 defer 延后几天）
+    expect(wait3.routedAction).toBe("proceed");
+    expect(wait3.followUp?.phase).toBe("awaiting_confirmation");
     expect(wait3.decisionReceipt?.status).not.toBe("authorized_once");
 
     // 断言审批回调 0 次收到 allow_once

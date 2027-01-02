@@ -88,10 +88,24 @@ async function exchangeCursorApiKey(
     if (res.status === 429 || res.status >= 500) {
       throw new TransientRenewalError(`Cursor API key 交换暂不可用 (HTTP ${res.status})`);
     }
-    const payload = (await res.json().catch(() => null)) as Row | null;
-    const access = payload && isRow(payload) ? authString(payload.accessToken, payload.access_token) : undefined;
+    const rawText = await res.text().catch(() => "");
+    let payload: Row | null = null;
+    try {
+      const parsed: unknown = rawText ? JSON.parse(rawText) : null;
+      if (isRow(parsed)) payload = parsed;
+    } catch {
+      payload = null;
+    }
+    const access = payload ? authString(payload.accessToken, payload.access_token) : undefined;
     if (!res.ok || !access) {
-      throw new InvalidGrantError("Cursor API Key 无效或已失效，请前往用量页重新登录", "invalid_grant");
+      const errCode = payload ? authString(payload.code, payload.error, payload.error_code)?.toLowerCase() ?? "" : "";
+      const permanent =
+        ["invalid_grant", "invalid_api_key", "api_key_invalid", "token_revoked", "auth_expired", "invalid_refresh_token", "refresh_token_invalidated", "account_suspended", "relogin_required"].includes(errCode) ||
+        /\b(?:invalid_grant|invalid_api_key|api_key_invalid|token_revoked|auth_expired|refresh_token_invalidated|account_suspended|relogin_required)\b|api\s*key.*(?:invalid|revoked|expired)/i.test(rawText);
+      if (permanent) {
+        throw new InvalidGrantError("Cursor API Key 无效或已失效，请前往用量页重新登录", errCode || "invalid_grant");
+      }
+      throw Object.assign(new TransientRenewalError(`Cursor API key 交换暂失败 (HTTP ${res.status})`), { statusCode: res.status || 502 });
     }
     registerAccountSecrets({ access });
     const exp = jwtExpiry(access);

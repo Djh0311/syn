@@ -356,6 +356,7 @@ export function MorningBriefingView({
             switchingDate={switchingDate}
             activeChangesCount={activeChangesCount}
             missingSourcesCount={adapted.missingSources.length}
+            missingSources={adapted.missingSources}
             chatBusy={chatBusy}
             hasAskWithDoc={Boolean(askWithDoc)}
             onPrevDay={() => {

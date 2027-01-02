@@ -45,6 +45,13 @@ import {
   type CachedToolMeta,
 } from "./mcpHubAuthz";
 import { SYN_LOCAL_SERVICE_ID, type SynHubLocalBridge } from "./synHubLocalBridge";
+import {
+  buildHubCatalogSearchMatches,
+  clampPaginationInt,
+  matchesServerFilter,
+  scoreToolAgainstConceptGroups,
+  summarizeInputSchema,
+} from "./mcpHubCatalogBridge";
 import type { SynHubUsageStore } from "./synHubUsageStore";
 
 export interface McpHubRpcHost {
@@ -206,38 +213,6 @@ function cachedList(host: McpHubRpcHost, ids: string[], frame: Row): Promise<Row
   return task;
 }
 
-function summarizeInputSchema(schema: unknown): { required?: string[]; fields: Record<string, string> } | undefined {
-  if (!isRow(schema) || !isRow(schema.properties)) return undefined;
-  const fields: Record<string, string> = Object.create(null);
-  const entries = Object.entries(schema.properties).slice(0, 16);
-  for (const [key, prop] of entries) {
-    if (isRow(prop)) {
-      const rawType = Array.isArray(prop.type)
-        ? prop.type.map(String).join("|")
-        : typeof prop.type === "string"
-          ? prop.type
-          : Array.isArray(prop.enum)
-            ? prop.enum.slice(0, 5).map((v) => JSON.stringify(v)).join("|")
-            : "any";
-      fields[key] = rawType;
-    } else {
-      fields[key] = "any";
-    }
-  }
-  const required = Array.isArray(schema.required)
-    ? schema.required.filter((r): r is string => typeof r === "string")
-    : undefined;
-  return {
-    ...(required && required.length > 0 ? { required } : {}),
-    fields,
-  };
-}
-
-function clampPaginationInt(val: unknown, fallback: number, min: number, max: number): number {
-  if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
-  return Math.min(max, Math.max(min, Math.trunc(val)));
-}
-
 function hubTools(host: McpHubRpcHost) {
   const connStatus = new Map(host.connections().map((c) => [c.id, c.status]));
   const summaryParts = [...host.entries.values()]
@@ -305,69 +280,6 @@ function hubTools(host: McpHubRpcHost) {
   ];
 }
 
-function matchesServerFilter(
-  serverNeedle: string,
-  meta: { id: string; name?: string; summary?: string },
-): boolean {
-  if (!serverNeedle) return true;
-  const idLower = meta.id.toLowerCase();
-  const nameLower = (meta.name ?? "").toLowerCase();
-  const summaryLower = (meta.summary ?? "").toLowerCase();
-  return (
-    idLower.includes(serverNeedle) ||
-    nameLower.includes(serverNeedle) ||
-    summaryLower.includes(serverNeedle)
-  );
-}
-
-function scoreToolAgainstConceptGroups(
-  conceptGroups: readonly (readonly string[])[],
-  fields: {
-    bareNameLower: string;
-    fullNameLower: string;
-    serviceIdLower: string;
-    serviceNameLower: string;
-    serviceSummaryLower: string;
-    toolDescLower: string;
-    paramNamesLower: string;
-  },
-): number {
-  if (conceptGroups.length === 0) return 1;
-  let totalScore = 0;
-
-  for (const group of conceptGroups) {
-    let bestInGroup = 0;
-    let bonusHits = 0;
-    for (const term of group) {
-      if (!term) continue;
-      let termScore = 0;
-      if (fields.bareNameLower === term || fields.fullNameLower === term) {
-        termScore = 60;
-      } else if (fields.bareNameLower.includes(term)) {
-        termScore = 32;
-      } else if (fields.serviceIdLower === term || fields.serviceNameLower === term) {
-        termScore = 26;
-      } else if (fields.serviceIdLower.includes(term) || fields.serviceNameLower.includes(term)) {
-        termScore = 22;
-      } else if (fields.serviceSummaryLower.includes(term)) {
-        termScore = 18;
-      } else if (fields.toolDescLower.includes(term)) {
-        termScore = 10;
-      } else if (fields.paramNamesLower.includes(term)) {
-        termScore = 6;
-      }
-      if (termScore > 0) {
-        if (termScore > bestInGroup) bestInGroup = termScore;
-        else bonusHits += 1;
-      }
-    }
-    if (bestInGroup === 0) return 0;
-    totalScore += bestInGroup + Math.min(8, bonusHits * 2);
-  }
-
-  return totalScore;
-}
-
 async function findToolsReply(host: McpHubRpcHost, frame: Row, caller?: SynHubCallerIdentity): Promise<Row> {
   const effectiveCaller: SynHubCallerIdentity = caller ?? { role: "main" };
   const permissions = getHostPermissionsPolicy(host);
@@ -397,9 +309,13 @@ async function findToolsReply(host: McpHubRpcHost, frame: Row, caller?: SynHubCa
     summary: synLocalMeta.description,
   });
 
-  const [externalTools, localTools] = await Promise.all([
+  const shouldQueryCatalog = includeSynLocal && !codeModeOnly;
+  const [externalTools, localTools, catalogResult] = await Promise.all([
     cachedList(host, ids, frame),
     includeSynLocal ? host.localBridge.listTools() : Promise.resolve([]),
+    shouldQueryCatalog
+      ? host.localBridge.fetchCatalog({ includeRemoteNodes: true })
+      : Promise.resolve(null),
   ]);
 
   const allRawTools = [...externalTools, ...localTools];
@@ -487,20 +403,42 @@ async function findToolsReply(host: McpHubRpcHost, frame: Row, caller?: SynHubCa
     });
   }
 
-  if (conceptGroups.length > 0) {
-    matched.sort(
-      (a, b) =>
-        b.score - a.score ||
-        a.bareName.length - b.bareName.length ||
-        String(a.tool.name).localeCompare(String(b.tool.name)),
-    );
+  const catalogMatches =
+    catalogResult?.ok && catalogResult.items.length > 0
+      ? buildHubCatalogSearchMatches({
+          items: catalogResult.items,
+          conceptGroups,
+          callerRole: effectiveCaller.role,
+          includeSchema,
+          summarizeInputSchema,
+          authorizeToolboxEntry: (invokeCap, entry) => {
+            const authzCtx = buildToolAuthzContext(
+              host,
+              effectiveCaller,
+              SYN_LOCAL_SERVICE_ID,
+              { annotations: { readOnlyHint: !entry.mutating }, mutating: entry.mutating },
+              permissions,
+            );
+            const decision = authorizeToolCall(authzCtx, SYN_LOCAL_SERVICE_ID, invokeCap, "find_tools");
+            return {
+              allowed: decision.allowed,
+              code: decision.code,
+              reason: decision.reason,
+              isReadOnly: decision.isReadOnly,
+            };
+          },
+        })
+      : [];
+
+  interface CombinedCardEntry {
+    score: number;
+    sortLen: number;
+    sortName: string;
+    serverId: string;
+    card: Row;
   }
 
-  const total = matched.length;
-  const sliced = matched.slice(offset, offset + limit);
-  const attachCompactParams = !includeSchema && (Boolean(rawQuery) || Boolean(serverNeedle)) && total <= 10;
-
-  const pageTools = sliced.map((entry) => {
+  const combined: CombinedCardEntry[] = matched.map((entry) => {
     const rawDesc = typeof entry.tool.description === "string" ? entry.tool.description.trim() : "";
     const compactDesc = rawDesc.length > 180 ? rawDesc.slice(0, 179) + "…" : rawDesc;
     const card: Row = {
@@ -514,13 +452,50 @@ async function findToolsReply(host: McpHubRpcHost, frame: Row, caller?: SynHubCa
       callerRole: effectiveCaller.role,
       ...(entry.denyReason ? { denyReason: entry.denyReason } : {}),
     };
-    if (includeSchema && isRow(entry.tool.inputSchema)) {
-      card.inputSchema = entry.tool.inputSchema;
-    } else if (attachCompactParams) {
-      const paramSummary = summarizeInputSchema(entry.tool.inputSchema);
-      if (paramSummary) card.parameters = paramSummary;
+    return {
+      score: entry.score,
+      sortLen: entry.bareName.length,
+      sortName: String(entry.tool.name),
+      serverId: entry.serverId,
+      card,
+      _toolSchema: entry.tool.inputSchema,
+    } as CombinedCardEntry & { _toolSchema?: unknown };
+  });
+
+  for (const item of catalogMatches) {
+    combined.push({
+      score: item.score,
+      sortLen: item.sortName.length,
+      sortName: item.sortName,
+      serverId: item.serverId,
+      card: item.card,
+    });
+  }
+
+  if (conceptGroups.length > 0) {
+    combined.sort(
+      (a, b) =>
+        b.score - a.score ||
+        a.sortLen - b.sortLen ||
+        a.sortName.localeCompare(b.sortName),
+    );
+  }
+
+  const total = combined.length;
+  const sliced = combined.slice(offset, offset + limit);
+  const attachCompactParams = !includeSchema && (Boolean(rawQuery) || Boolean(serverNeedle)) && total <= 10;
+
+  const pageTools = sliced.map((entry) => {
+    const rawSchema = (entry as CombinedCardEntry & { _toolSchema?: unknown })._toolSchema;
+    if (rawSchema !== undefined) {
+      if (includeSchema && isRow(rawSchema)) {
+        entry.card.inputSchema = rawSchema;
+      } else if (attachCompactParams) {
+        const paramSummary = summarizeInputSchema(rawSchema);
+        if (paramSummary) entry.card.parameters = paramSummary;
+      }
     }
-    return card;
+    return entry.card;
   });
 
   if (rawQuery || serverNeedle) {
@@ -542,12 +517,12 @@ async function findToolsReply(host: McpHubRpcHost, frame: Row, caller?: SynHubCa
         : {}),
     }));
 
-  if (includeSynLocal && localTools.length > 0) {
+  if (includeSynLocal && (localTools.length > 0 || catalogMatches.length > 0)) {
     servers.push({
       id: synLocalMeta.id,
       name: synLocalMeta.name,
       status: "connected",
-      toolCount: localTools.length,
+      toolCount: localTools.length + catalogMatches.length,
       allowWrite: resolveEffectiveAllowWrite(
         resolveServiceAllowWriteInputs(host, SYN_LOCAL_SERVICE_ID, permissions),
       ).displayAllowWrite,
@@ -555,9 +530,26 @@ async function findToolsReply(host: McpHubRpcHost, frame: Row, caller?: SynHubCa
     });
   }
 
+  const catalogWarnings: string[] = [];
+  if (catalogResult && !catalogResult.ok && catalogResult.error) {
+    catalogWarnings.push(`本机统一工具目录暂不可用（${catalogResult.error}），已仅返回外部 MCP 与静态能力结果。`);
+  }
+  if (catalogResult?.warnings?.length) {
+    catalogWarnings.push(...catalogResult.warnings);
+  }
+  const catalogIncomplete = Boolean(catalogResult && (!catalogResult.ok || catalogResult.incomplete));
+
   const hasMore = offset + pageTools.length < total;
   return textToolResult(frame.id, JSON.stringify({
-    tools: pageTools, servers, total, offset, limit, hasMore, nextOffset: hasMore ? offset + pageTools.length : null,
+    tools: pageTools,
+    servers,
+    total,
+    offset,
+    limit,
+    hasMore,
+    nextOffset: hasMore ? offset + pageTools.length : null,
+    ...(catalogIncomplete ? { catalogIncomplete: true } : {}),
+    ...(catalogWarnings.length > 0 ? { catalogWarnings } : {}),
   }));
 }
 
@@ -623,9 +615,23 @@ async function callToolReply(host: McpHubRpcHost, frame: Row, caller?: SynHubCal
     }
     host.usageStore.recordSingleToolCall(SYN_LOCAL_SERVICE_ID, { isReadOnly: decision.isReadOnly });
     const outcome = await host.localBridge.invokeTool(bareId, toolArgs, liveCaller);
-    return outcome.ok
-      ? textToolResult(frame.id, encodeHubResult(host, outcome.value))
-      : textToolResult(frame.id, host.vault.redact(redactSecrets(outcome.error)).slice(0, 240), true);
+    if (outcome.ok) {
+      return textToolResult(frame.id, encodeHubResult(host, outcome.value));
+    }
+    if (outcome.ticket || outcome.code || outcome.status === 428) {
+      return textToolResult(
+        frame.id,
+        encodeHubResult(host, {
+          error: host.vault.redact(redactSecrets(outcome.error)).slice(0, 240),
+          ...(outcome.status !== undefined ? { status: outcome.status } : {}),
+          ...(outcome.code ? { code: outcome.code } : {}),
+          ...(outcome.targetNode ? { targetNode: outcome.targetNode } : {}),
+          ...(outcome.ticket ? { ticket: outcome.ticket } : {}),
+        }),
+        true,
+      );
+    }
+    return textToolResult(frame.id, host.vault.redact(redactSecrets(outcome.error)).slice(0, 240), true);
   }
 
   let dispatchCaller = effectiveCaller;

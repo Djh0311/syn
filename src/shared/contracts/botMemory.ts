@@ -45,6 +45,7 @@ export type ReadBotMemoryInput = z.infer<typeof ReadBotMemoryInputSchema>;
 export const UpdateBotMemoryInputSchema = z.object({
   botId: z.string().min(1),
   content: z.string(),
+  expectedUpdatedAt: z.string().nullable().optional(),
 });
 export type UpdateBotMemoryInput = z.infer<typeof UpdateBotMemoryInputSchema>;
 
@@ -57,7 +58,7 @@ export type ReadBotDoneLogInput = z.infer<typeof ReadBotDoneLogInputSchema>;
 
 export interface BotMemoryStoreApi {
   readMemory(botId: string): BotMemoryDoc;
-  writeMemory(botId: string, content: string): BotMemoryDoc;
+  writeMemory(botId: string, content: string, expectedUpdatedAt?: string | null, opts?: { desktopUiAuthorized?: boolean }): BotMemoryDoc;
   readDoneLog(botId: string, opts?: { limit?: number; day?: string }): BotDoneLog;
   appendDoneEntry(botId: string, entry: Omit<BotDoneEntry, "botId"> & { botId?: string }): BotDoneEntry;
   listBotIds(): string[];

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ArrowUpRight, ChevronDown, ChevronRight } from "lucide-react";
 import { toast } from "sonner";
+import { formatMorningMissingSource } from "../../../../shared/morningMissingSource";
 import type {
   MorningDecisionReceipt,
   MorningMissingSource,
@@ -268,14 +269,24 @@ export function MorningReadingStream({
             {missingSources.length > 0 && (
               <div className="space-y-1">
                 <div className="font-semibold text-[#56534c] dark:text-[#aea99f]">取材缺口</div>
-                {missingSources.map((src, idx) => (
-                  <div key={`${src.sourceKind}:${src.label}:${idx}`} className="break-words">
-                    <span className="font-medium text-[#56534c] dark:text-[#aea99f]">
-                      {src.label || MISSING_SOURCE_KIND_LABELS[src.sourceKind]}：
-                    </span>
-                    <span>{src.reason}</span>
-                  </div>
-                ))}
+                {missingSources.map((src, idx) => {
+                  const useFormatted = Boolean(
+                    src.nodeId || src.sourceKind === "project_assistant" || src.sourceKind === "remote_node",
+                  );
+                  const prefixLabel = (src.label || MISSING_SOURCE_KIND_LABELS[src.sourceKind]).trim();
+                  const formatted = useFormatted ? formatMorningMissingSource(src) : src.reason;
+                  const targetName = (src.machineLabel?.trim() || src.label || "").trim();
+                  const bodyText =
+                    useFormatted && targetName && prefixLabel === targetName && formatted.startsWith(`${targetName} · `)
+                      ? formatted.slice(`${targetName} · `.length)
+                      : formatted;
+                  return (
+                    <div key={`${src.sourceKind}:${src.label}:${idx}`} className="break-words">
+                      <span className="font-medium text-[#56534c] dark:text-[#aea99f]">{prefixLabel}：</span>
+                      <span>{bodyText}</span>
+                    </div>
+                  );
+                })}
               </div>
             )}
 

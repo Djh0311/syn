@@ -14,8 +14,8 @@ import {
   type OverviewScopeResolution, type ProjectWorkspaceResolver,
   assertArtifactAcceptanceAllowed, canonicalDecisionText, classifyArtifactVerdict, classifyAuthorizeOnceFreeText, classifyAuthorizeOnceOption,
   cleanDecisionClause, compareArtifactVersions, deferredNoteToRuntimeReceipt, deliverDecisionToWaitingThread,
-  detectArtifactMutation, findDecisionBulletIndex, guardDecisionFiles, isDeferralOnlyAnswer,
-  isExplicitRejectionText, isExplicitReproposal, isReceiptBoundToDifferentInstance, localDay, matchesDecisionBullet,
+  detectArtifactMutation, findDecisionBulletIndex, guardDecisionFiles, hasImmediateReworkIntent, isDeferralOnlyAnswer,
+  isExplicitRejectionText, isExplicitReproposal, isReceiptBoundToDifferentInstance, isUnambiguousAuthorizeOnceApproval, isUnambiguousAuthorizeOnceRejection, localDay, matchesDecisionBullet,
   MORNING_ACKNOWLEDGE_RE, MORNING_REWORK_RE,
   oneLineDecisionText, parseMorningDecisionsLedgerRaw, parseMorningDeferredLedgerRaw,
   removeBulletFromLines, resolveArtifactKindDecision, resolveArtifactWorkspaceRoots, resolveAuthoritativeTargetIdentity, resolveOverviewClauseScope,
@@ -518,6 +518,7 @@ export interface ResolvedDecisionMeta {
   isDeferred: boolean;
   isAcceptArtifact?: boolean;
   isArtifactRejectIntent?: boolean;
+  isArtifactReviewOpinion?: boolean;
   effectiveResolution?: "confirmed" | "rejected" | "deferred";
   projectName?: string;
   projectCardPathInput?: string | null;
@@ -717,11 +718,12 @@ export function resolveDecisionMeta(
   );
 
   // Determine artifact verdict from structured kind/resolution first without guessing acceptance from free text.
-  let isArtifactRejectIntent = false; let forceArtifactDefer = false;
+  let isArtifactRejectIntent = false; let forceArtifactDefer = false; let isArtifactReviewOpinion = false;
   let resolvedArtifactKind: "accept_artifact" | "reject_artifact" | undefined;
   if (!explicitDefer && (input.kind === "accept_artifact" || input.kind === "reject_artifact")) {
     const guarded = resolveArtifactKindDecision(input, Boolean(matchedOption));
     if (guarded.deferFreeText) forceArtifactDefer = true;
+    else if (guarded.recordReviewOpinion) isArtifactReviewOpinion = true;
     else { resolvedArtifactKind = guarded.kind; isArtifactRejectIntent = guarded.kind === "reject_artifact"; }
   } else if (!explicitDefer && (matchedOption?.kind === "accept_artifact" || matchedOption?.kind === "reject_artifact")) {
     resolvedArtifactKind = matchedOption.kind; isArtifactRejectIntent = matchedOption.kind === "reject_artifact";
@@ -731,6 +733,11 @@ export function resolveDecisionMeta(
       resolvedArtifactKind = "reject_artifact"; isArtifactRejectIntent = true;
     } else if (input.kind === "amend" && input.resolution === "confirmed" && (!matchedOption || matchedOption.kind !== "decide")) {
       resolvedArtifactKind = "accept_artifact";
+    } else if (input.kind === "amend" && !matchedOption && input.userVerbatim?.trim()) {
+      const guarded = resolveArtifactKindDecision({ ...input, kind: "accept_artifact" }, false);
+      if (guarded.deferFreeText) forceArtifactDefer = true;
+      else if (guarded.recordReviewOpinion) isArtifactReviewOpinion = true;
+      else if (guarded.kind) { resolvedArtifactKind = guarded.kind; isArtifactRejectIntent = guarded.kind === "reject_artifact"; }
     } else {
       const verdict = classifyArtifactVerdict(matchedOption ? `${matchedOption.label} ${matchedOption.decisionText}` : input.decision);
       if (verdict === "ambiguous") throw httpError(400, matchedOption ? "该成品选项语义不明确，请选择明确的验收通过或退回修改" : "该成品验收未明确通过或退回结论，请点击「验收通过」或「退回修改」");
@@ -746,7 +753,9 @@ export function resolveDecisionMeta(
         ? "amend"
         : cardIsAuthorizeOnce
           ? "authorize_once"
-          : resolvedArtifactKind ?? input.kind ?? matchedOption?.kind ?? "decide";
+          : isArtifactReviewOpinion
+            ? "decide"
+            : resolvedArtifactKind ?? input.kind ?? matchedOption?.kind ?? "decide";
   const isAuthorizeOnce = effectiveKind !== "revoke" && cardIsAuthorizeOnce;
 
   let isDeferred = explicitDefer || forceArtifactDefer;
@@ -755,19 +764,19 @@ export function resolveDecisionMeta(
     effectiveResolution = input.resolution;
   } else if (!explicitDefer && isAuthorizeOnce && matchedOption) {
     let optIntent = classifyAuthorizeOnceOption(matchedOption);
-    if (
-      optIntent === "confirmed" &&
-      input.decision.trim() !== matchedOption.decisionText.trim() &&
-      classifyAuthorizeOnceFreeText(input.decision) !== "confirmed"
-    ) {
-      optIntent = "deferred";
-    }
+    const verbatim = input.userVerbatim?.trim();
+    const isOptionClick = !verbatim || verbatim === matchedOption.decisionText.trim() || verbatim === matchedOption.label.trim();
+    if (optIntent === "confirmed" && !isOptionClick && !isUnambiguousAuthorizeOnceApproval(verbatim)) optIntent = isUnambiguousAuthorizeOnceRejection(verbatim) ? "rejected" : "deferred";
+    else if (optIntent === "rejected" && !isOptionClick && !isUnambiguousAuthorizeOnceRejection(verbatim)) optIntent = "deferred";
+    else if (optIntent === "confirmed" && input.decision.trim() !== matchedOption.decisionText.trim() && classifyAuthorizeOnceFreeText(input.decision) !== "confirmed") optIntent = "deferred";
     effectiveResolution = optIntent;
     if (optIntent === "deferred") isDeferred = true;
   } else if (!explicitDefer && isAuthorizeOnce) {
-    effectiveResolution = input.resolution === "rejected" ? "rejected" : classifyAuthorizeOnceFreeText(input.decision);
+    effectiveResolution = input.resolution === "rejected" && (!input.userVerbatim?.trim() || isUnambiguousAuthorizeOnceRejection(input.userVerbatim))
+      ? "rejected"
+      : classifyAuthorizeOnceFreeText(input.userVerbatim?.trim() || input.decision);
     if (effectiveResolution === "deferred") isDeferred = true;
-  } else if (!explicitDefer && !isDeferred && (input.resolution === "rejected" || matchedOption?.resolution === "rejected" || input.intent === "rework" || isExplicitRejectionText(input.userVerbatim ?? input.decision) || (!matchedOption && MORNING_REWORK_RE.test((input.userVerbatim ?? input.decision).trim())))) {
+  } else if (!explicitDefer && !isDeferred && (input.resolution === "rejected" || matchedOption?.resolution === "rejected" || input.intent === "rework" || isExplicitRejectionText(input.userVerbatim ?? input.decision) || (!matchedOption && hasImmediateReworkIntent((input.userVerbatim ?? input.decision).trim())))) {
     effectiveResolution = "rejected";
   }
 
@@ -889,7 +898,7 @@ export function resolveDecisionMeta(
     });
   }
 
-  if (!idempotentHit && !isDeferred && (effectiveKind === "accept_artifact" || (effectiveKind === "amend" && cardIsAcceptArtifact && !isArtifactRejectIntent))) {
+  if (!idempotentHit && !isDeferred && !isArtifactReviewOpinion && (effectiveKind === "accept_artifact" || (effectiveKind === "amend" && cardIsAcceptArtifact && !isArtifactRejectIntent))) {
     assertArtifactAcceptanceAllowed({
       artifactRelPath, artifactVersion, artifactSha256, artifactMtimeMs,
       finalizedAt: companionCtx?.companion.finalizedAt,
@@ -943,13 +952,13 @@ export function resolveDecisionMeta(
 
   return {
     decisionId, targetDecisionId, decisionText: input.decision, nowIso, day, allReceipts, companionCtx, matchedCompanion,
-    effectiveKind, isAuthorizeOnce, isDeferred, isAcceptArtifact: cardIsAcceptArtifact, isArtifactRejectIntent, effectiveResolution,
+    effectiveKind, isAuthorizeOnce, isDeferred, isAcceptArtifact: cardIsAcceptArtifact, isArtifactRejectIntent, isArtifactReviewOpinion, effectiveResolution,
     projectName: input.projectName ?? matchedCompanion?.locator.projectName,
     projectCardPathInput: input.projectCardPath !== undefined ? input.projectCardPath : matchedCompanion?.locator.projectCardPath,
     overviewDecisionId, overviewScopeMode, subQuestionId, subQuestionClause, answeredSubQuestionClauses,
     coveredSubQuestionIds: input.coveredSubQuestionIds ?? matchedOption?.coveredSubQuestionIds ?? inferredCoveredSubIds,
     remainingOverviewClause,
-    scopeNote: input.scopeNote ?? matchedOption?.scopeNote ?? (isAuthorizeOnce && !isDeferred ? "仅限本次请求，不写入长期规则" : undefined),
+    scopeNote: input.scopeNote ?? matchedOption?.scopeNote ?? (isAuthorizeOnce && !isDeferred ? "仅限本次请求，不写入长期规则" : isArtifactReviewOpinion ? "已记录验收意见，对外发布或高危动作另行确认" : undefined),
     artifactRelPath, artifactVersion, artifactSha256, artifactMtimeMs,
     sourceNodeId: boundIdentity.sourceNodeId, sourceThreadId: boundIdentity.sourceThreadId, sourceItemId: boundIdentity.sourceItemId,
     targetToolCallId: boundIdentity.targetToolCallId, targetApprovalId: boundIdentity.targetApprovalId,

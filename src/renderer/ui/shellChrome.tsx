@@ -1,7 +1,7 @@
 import { createContext, type ReactNode, useContext } from "react";
 import { cn } from "./primitives";
 
-export type RightPanelMode = "files" | "bot" | "project" | "browser" | "subagent";
+export type RightPanelMode = "files" | "experts" | "bot" | "project" | "browser" | "subagent" | "sidechat";
 
 export const RightPanelContext = createContext<{
   open: boolean;
@@ -19,6 +19,12 @@ export const RightPanelContext = createContext<{
   toggleBot?: () => void;
   botOpen?: boolean;
   botRunning?: boolean;
+  expertCount?: number;
+  expertRunning?: boolean;
+  pendingExpertProposals?: number;
+  sideChatOpen?: boolean;
+  sideChatAvailable?: boolean;
+  toggleSideChat?: () => void;
   subagentCount?: number;
   subagentRunning?: boolean;
   subagentError?: boolean;

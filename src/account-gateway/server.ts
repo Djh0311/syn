@@ -25,13 +25,14 @@ import {
   registerAccountSecrets, sanitizeAccountOutput, StaleAuthWriteError, TransientRenewalError, type AuthOp,
 } from "./accountVault";
 import { bodyOf, createAdminRouteHandler, failedQuotaEntry, json } from "./adminRoutes";
-import { isAgyNativeRefreshActive } from "./agyNativeRefresh";
 import { MigrationSlotConflict, MigrationVerifyError } from "./magpieCutover";
 import { McpHub, type McpLog } from "./mcpHub";
 import { createMcpRouteHandler, MCP_OAUTH_CALLBACK_PATHS } from "./mcpRoutes";
 import { NativeAdapters } from "./nativeAdapters";
+import { ExpiredAuthAlertTracker, runNativeRefreshCycle } from "./nativeRefreshLoop";
 import { PluginHost, PluginTimeoutError, type AuthContext, type HostOptions, type Source } from "./pluginHost";
 import { PluginRefreshScheduler } from "./pluginRefreshScheduler";
+import { clearSession as clearReasoningSession } from "./reasoningFingerprintCache";
 import { detectNativeProtocolEndpoint } from "./lenny/nativeProtocol";
 import { createChatProxyHandler, PROVIDER_USAGE_CAPABILITIES } from "./proxyHandler";
 import { normalizePluginQuota, sanitizeQuotaLastError, type QuotaEntry } from "./quotaCache";
@@ -132,13 +133,19 @@ async function listenGateway(options: Options) {
     }
   });
 
+  const readQuotaEntry = (provider: string, accountId: string) => {
+    const key = accountKey(provider, accountId);
+    return engine.quotaCache.read().entries.find((e) => accountKey(e.provider, e.accountId ?? "") === key);
+  };
   const native = new NativeAdapters(engine.vault, {
     lennyHome: options.lennyHome,
     configHome: options.configHome,
     fetch: options.fetch,
     timeoutMs: options.nativeTimeoutMs,
     env: options.nativeEnv,
+    readQuota: readQuotaEntry,
   });
+  const expiredAlerts = new ExpiredAuthAlertTracker();
 
   const devinTierProbes = new Map<string, Promise<void>>();
   function scheduleDevinTierReconcile(accountId: string) {
@@ -204,16 +211,32 @@ async function listenGateway(options: Options) {
     }
     if (isNativeProvider(canon)) {
       const beforeEpoch = engine.vault.getAccountAuthWithEpoch(canon, accountId)?.authEpoch;
+      const priorQuota = readQuotaEntry(canon, accountId);
       void native.collect(canon, accountId).then((entry) => {
         if (shutdown.signal.aborted) return;
         const currentEpoch = engine.vault.getAccountAuthWithEpoch(canon, accountId)?.authEpoch;
         if (beforeEpoch !== undefined && currentEpoch !== beforeEpoch && (entry.needsReauth === true || entry.authState === "expired")) return;
-        writeQuota([[entry.needsReauth === true && currentEpoch !== undefined ? { ...entry, expiredAuthEpoch: currentEpoch } : entry]]);
+        if (entry.needsReauth === true || entry.authState === "expired") {
+          const fields = native.reauthQuotaFields(canon, accountId);
+          writeQuota([[{ ...entry, ...fields }]]);
+        } else {
+          expiredAlerts.clear(canon, accountId);
+          writeQuota([[entry]]);
+        }
       }).catch((err) => {
         if (shutdown.signal.aborted) return;
         const currentEpoch = engine.vault.getAccountAuthWithEpoch(canon, accountId)?.authEpoch;
         if (beforeEpoch !== undefined && currentEpoch !== beforeEpoch) return;
-        writeQuota([[failedQuotaEntry(canon, accountId, (err as Row)?.statusCode === 504, sanitizeQuotaLastError(err instanceof Error ? err.message : "", "Native quota collection failed"))]]);
+        const base = failedQuotaEntry(canon, accountId, (err as Row)?.statusCode === 504, sanitizeQuotaLastError(err instanceof Error ? err.message : "", "Native quota collection failed"));
+        if (err instanceof InvalidGrantError) {
+          const fields = native.reauthQuotaFields(canon, accountId);
+          writeQuota([[{ ...base, ...fields }]]);
+          if (expiredAlerts.shouldLogOnce(canon, accountId, fields, priorQuota)) {
+            options.onLog?.("warn", JSON.stringify({ event: "native_quota_failed", provider: canon, code: err.code || "auth_expired", status: 401, lastSuccessAt: priorQuota?.readAt ?? null, message: base.lastError ?? "auth_expired" }));
+          }
+          return;
+        }
+        writeQuota([[base]]);
       });
     } else if (isLegacyPluginSource(canon)) {
       void plugins.collectAllUsage([canon as Source], accountId, false).then((results) => {
@@ -238,7 +261,11 @@ async function listenGateway(options: Options) {
     env: options.nativeEnv,
     fetch: options.fetch,
     plugins: options.plugins,
-    onCompleted: (provider, accountId) => refreshAccountQuotaAsync(provider, accountId),
+    onCompleted: (provider, accountId) => {
+      expiredAlerts.clear(canonicalAgent(provider), accountId);
+      native.clearNeedsReauth(canonicalAgent(provider), accountId);
+      refreshAccountQuotaAsync(provider, accountId);
+    },
   });
   engine.vault.setAllowedAgyHomeRoots(engine.allowedAgyHomeRoots(options.nativeEnv));
   const migrationPaths = { configHome: options.configHome, dataDir: engine.dataDir, stateDir: options.stateDir };
@@ -534,6 +561,15 @@ async function listenGateway(options: Options) {
         }
         if (await mcpRoutes.handle(req, res, path, url)) return;
         if (mcpOnly) fail("Not found", 404);
+        if (req.method === "DELETE" && path === "/v1/internal/reasoning-session") {
+          const remoteAddr = req.socket.remoteAddress ?? "";
+          if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(remoteAddr) || req.headers.origin !== undefined || site !== undefined || req.headers.referer !== undefined) {
+            fail("Loopback native client required", 403);
+          }
+          const sid = typeof req.headers["x-syn-session-id"] === "string" ? req.headers["x-syn-session-id"].trim() : "";
+          if (sid) clearReasoningSession(sid, engine.dataDir);
+          return json(res, { ok: true });
+        }
         const protoMatch = req.method === "POST" ? detectNativeProtocolEndpoint(path, url.search) : null;
         if (protoMatch) {
           const body = await bodyOf(req);
@@ -601,7 +637,20 @@ async function listenGateway(options: Options) {
       const job = (async () => {
         const configured = engine.explain().providers.find((p) => p.id === source);
         if (configured?.off || (!configured && !plugins.usageAccountIds(source).length && !options.plugins?.[source])) return;
-        const results = await plugins.collectAllUsage([source]);
+        const vaultAccounts = engine.vault.list().filter((a) => a.provider === source && a.on !== false && !a.held);
+        const pausedIds = new Set(
+          vaultAccounts
+            .filter((a) => pluginRefreshScheduler.isAccountReauthPaused(source, a.accountId))
+            .map((a) => a.accountId.toLowerCase()),
+        );
+        if (vaultAccounts.length > 0 && pausedIds.size === vaultAccounts.length) return;
+        const results = pausedIds.size > 0
+          ? (await Promise.all(
+              vaultAccounts
+                .filter((a) => !pausedIds.has(a.accountId.toLowerCase()))
+                .map((a) => plugins.collectAllUsage([source], a.accountId, false)),
+            )).flat()
+          : await plugins.collectAllUsage([source]);
         if (!shutdown.signal.aborted) {
           writeQuota(results.map((r) => {
             if (r.ok && r.data) return normalizePluginQuota(source, r.data, r.accountId);
@@ -620,13 +669,6 @@ async function listenGateway(options: Options) {
   if (options.refreshMs !== 0) for (const source of LEGACY_PLUGIN_SOURCES) schedulePlugin(source, true);
 
   let round = 0;
-  const eligibleNative = () => {
-    const selector = readSelector(engine.dataDir);
-    const quotaByAccount = new Map(engine.quotaCache.read().entries.map((e) => [accountKey(e.provider, e.accountId ?? ""), e]));
-    return engine.vault.list().filter((a) => isNativeProvider(a.provider) && a.on !== false && !a.held &&
-      engine.vault.owner(a.provider, a.accountId) === "syn-gateway" && !removed(selector, a.provider, a.accountId) &&
-      !native.isReauthPaused(a.provider, a.accountId, quotaByAccount.get(accountKey(a.provider, a.accountId))));
-  };
   const timer =
     options.refreshMs && options.refreshMs > 0
       ? setInterval(() => {
@@ -638,68 +680,17 @@ async function listenGateway(options: Options) {
           const timeout = setTimeout(() => task.abort(), 300_000).unref();
           refresh = Promise.resolve()
             .then(async () => {
-              const formatNativeFailure = (event: "native_refresh_failed" | "native_quota_failed", provider: string, err: unknown) => {
-                const row = (err && typeof err === "object" ? err : {}) as { code?: unknown; statusCode?: unknown; status?: unknown };
-                const status = typeof row.statusCode === "number" ? row.statusCode : typeof row.status === "number" ? row.status : undefined;
-                const rawCode = err instanceof InvalidGrantError ? err.code : row.code;
-                const code = typeof rawCode === "string" && rawCode.trim() ? rawCode.trim() : status === 504 ? "timeout" : "upstream_error";
-                const fallbackMsg = event === "native_refresh_failed" ? "Native provider refresh failed" : "Native quota collection failed";
-                const safeMessage = sanitizeQuotaLastError(err instanceof Error ? err.message : fallbackMsg, fallbackMsg);
-                return {
-                  code,
-                  safeMessage,
-                  timedOut: status === 504 || code === "ETIMEDOUT",
-                  logLine: JSON.stringify({ event, provider, code, ...(status !== undefined ? { status } : {}), message: safeMessage }),
-                };
-              };
-              const nativeWork = (async () => {
-                const failed = new Set<string>();
-                await Promise.all(
-                  eligibleNative().map(async ({ provider, accountId }) => {
-                    if (provider === "antigravity" && isAgyNativeRefreshActive(engine.dataDir, accountId, undefined, options.nativeEnv)) {
-                      engine.vault.syncAgyFromManagedHome(accountId, options.nativeEnv);
-                      return;
-                    }
-                    const beforeEpoch = engine.vault.getAccountAuthWithEpoch(provider, accountId)?.authEpoch;
-                    try {
-                      await native.renew(provider, accountId);
-                    } catch (err) {
-                      const currentEpoch = engine.vault.getAccountAuthWithEpoch(provider, accountId)?.authEpoch;
-                      if (!currentEpoch || (beforeEpoch !== undefined && currentEpoch !== beforeEpoch)) return;
-                      failed.add(accountKey(provider, accountId));
-                      const detail = formatNativeFailure("native_refresh_failed", provider, err);
-                      const entry = failedQuotaEntry(provider, accountId, detail.timedOut, detail.safeMessage);
-                      const expiredEpoch = err instanceof InvalidGrantError ? currentEpoch : undefined;
-                      writeQuota([[err instanceof InvalidGrantError ? { ...entry, authState: "expired", lastErrorCode: "auth_expired", needsReauth: true, ...(expiredEpoch !== undefined ? { expiredAuthEpoch: expiredEpoch } : {}) } : entry]]);
-                      if (!signal.aborted) options.onLog?.("warn", detail.logLine);
-                    }
-                  }),
-                );
-                if (!collectQuota || signal.aborted) return;
-                await Promise.all(
-                  eligibleNative().map(async ({ provider, accountId }) => {
-                    if (signal.aborted || failed.has(accountKey(provider, accountId)) || engine.vault.owner(provider, accountId) !== "syn-gateway") {
-                      return;
-                    }
-                    const beforeEpoch = engine.vault.getAccountAuthWithEpoch(provider, accountId)?.authEpoch;
-                    try {
-                      const collected = await native.collect(provider, accountId);
-                      const currentEpoch = engine.vault.getAccountAuthWithEpoch(provider, accountId)?.authEpoch;
-                      if (beforeEpoch !== undefined && currentEpoch !== beforeEpoch && (collected.needsReauth === true || collected.authState === "expired")) return;
-                      const expiredEpoch = collected.needsReauth === true ? currentEpoch : undefined;
-                      writeQuota([[expiredEpoch !== undefined ? { ...collected, expiredAuthEpoch: expiredEpoch } : collected]]);
-                    } catch (err) {
-                      const currentEpoch = engine.vault.getAccountAuthWithEpoch(provider, accountId)?.authEpoch;
-                      if (beforeEpoch !== undefined && currentEpoch !== beforeEpoch) return;
-                      if (!signal.aborted) {
-                        const detail = formatNativeFailure("native_quota_failed", provider, err);
-                        options.onLog?.("warn", detail.logLine);
-                        writeQuota([[failedQuotaEntry(provider, accountId, detail.timedOut, detail.safeMessage)]]);
-                      }
-                    }
-                  }),
-                );
-              })();
+              const nativeWork = runNativeRefreshCycle({
+                engine,
+                native,
+                alerts: expiredAlerts,
+                collectQuota,
+                signal,
+                nativeEnv: options.nativeEnv,
+                readQuotaEntry,
+                writeQuota,
+                onLog: options.onLog,
+              });
               const schedulerWork = pluginRefreshScheduler.runCycle(signal);
               const pluginWork = Promise.resolve().then(() =>
                 options.refresh?.(

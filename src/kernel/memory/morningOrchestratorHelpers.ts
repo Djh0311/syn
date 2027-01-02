@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { MorningCompanion, type MorningMissingSource } from "../../shared/contracts/morningCompanion";
+import { formatMorningMissingSource } from "../../shared/morningMissingSource";
 import type { ProjectHarnessPlanResolution, ProjectTodoItem } from "../../shared/contracts/projectHarnessPlan";
 import type { DiscussionRoom } from "../../shared/contracts/rooms";
 import type { KernelSnapshot, MorningDecisionReceipt, ProjectRecord, ThreadRecord, TranscriptItem } from "../../shared/protocol";
@@ -67,7 +68,12 @@ export const MorningOrchestrateStatusRecordSchema = z.object({
   bootId: z.string().optional(), leaseUntil: z.string().optional(), heartbeatAt: z.string().optional(),
   relPath: z.string().nullable(), companionRelPath: z.string().nullable(),
   projectBriefsGenerated: z.number().int().nonnegative(), projectBriefsReused: z.number().int().nonnegative(),
-  missingSources: z.array(z.object({ sourceKind: z.string(), label: z.string(), nodeId: z.string().optional(), projectId: z.string().optional(), reason: z.string() })),
+  missingSources: z.array(z.object({
+    sourceKind: z.string(), label: z.string(), nodeId: z.string().optional(), projectId: z.string().optional(), reason: z.string(),
+    coveredUntil: z.string().optional(), machineLabel: z.string().optional(),
+    failureKind: z.enum(["unreachable", "unauthorized", "timeout", "partial"]).optional(),
+    lastSuccessAt: z.string().nullable().optional(), unreadSummary: z.array(z.string()).optional(),
+  })),
   editorModel: z.string(), error: z.string().optional(),
 });
 export type MorningOrchestrateStatusRecord = z.infer<typeof MorningOrchestrateStatusRecordSchema>;
@@ -662,7 +668,7 @@ export function buildMorningEditorPrompt(input: {
     formatPendingPlanTodos(s.pendingTodos, 10).join("\n"),
   );
   const missingBlocks = input.missingSources.map(
-    (m) => `- [${m.sourceKind}] ${m.label}（node=${m.nodeId ?? "-"}, project=${m.projectId ?? "-"}）：${m.reason}`,
+    (m) => `- [${m.sourceKind}] ${m.nodeId || m.sourceKind === "remote_node" || m.sourceKind === "project_assistant" ? formatMorningMissingSource(m) : `${m.label}：${m.reason}`}`,
   );
   const roomBlocks = input.roomsSummary.map(
     (r) => `- 讨论组 ${r.title} (${r.roomId}) @ ${r.updatedAt}：\n` + r.recentMessages.map((m) => `  - [${m.kind}] ${m.content}`).join("\n"),
@@ -1054,10 +1060,7 @@ export function persistOrchestrateStatus(
     relPath: input.relPath, companionRelPath: input.companionRelPath,
     projectBriefsGenerated: input.projectBriefsGenerated, projectBriefsReused: input.projectBriefsReused,
     editorModel: MORNING_EDITOR_MODEL_ID,
-    missingSources: input.missingSources.map((m) => ({
-      sourceKind: m.sourceKind, label: m.label, ...(m.nodeId ? { nodeId: m.nodeId } : {}),
-      ...(m.projectId ? { projectId: m.projectId } : {}), reason: m.reason,
-    })),
+    missingSources: input.missingSources,
     ...(input.error ? { error: input.error } : {}),
   }));
 }

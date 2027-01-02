@@ -25,6 +25,40 @@ function formatMoney(val: number | null | undefined, currency?: string | null): 
   return `${prefix}${val.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+export function formatPoolLeaseLine(pool: OpsComputePool): { text: string; heldIdle: boolean } {
+  const leaseList = pool.leases ?? [];
+  const owners = [...new Set(leaseList.map((l) => l.owner.trim()).filter(Boolean))];
+  const hasLease = Boolean(pool.held || leaseList.length > 0);
+  const leaseCount = leaseList.length;
+  const ownerText =
+    owners.length > 0
+      ? owners.join("、")
+      : hasLease
+        ? "未知"
+        : pool.leases !== undefined || pool.held === false
+          ? "无"
+          : "未知";
+  const completedText = pool.lastCompletedAt ? formatTime(pool.lastCompletedAt) : "未知";
+  const active = pool.activeJobs;
+  const queued = pool.queuedJobs;
+  const heldIdle = hasLease && active === 0 && queued === 0;
+  const heldSuffix = hasLease
+    ? leaseCount > 0
+      ? `（${heldIdle ? "仍占用" : "占用中"}，${leaseCount} 份租约）`
+      : " · 仍占用（租约明细待同步）"
+    : "";
+  let queueText: string;
+  if (active != null || queued != null) {
+    queueText = `队列 ${queued ?? "未知"} / 运行 ${active ?? "未知"}${heldSuffix}`;
+  } else {
+    queueText = hasLease ? `队列未知${heldSuffix}` : "队列未知";
+  }
+  return {
+    text: `当前占用项目 ${ownerText} · 上一单完成 ${completedText} · ${queueText}`,
+    heldIdle,
+  };
+}
+
 export function OpsComputePanels({ id }: { id: string }) {
   const opsVersion = useWorkbench((s) => s.opsVersion);
   const [data, setData] = useState<OpsComputeStatusResponse | null>(null);
@@ -383,11 +417,21 @@ export function OpsComputePanels({ id }: { id: string }) {
                           </Tag>
                         </div>
 
-                        {(pool.activeJobs != null || pool.queuedJobs != null) && (
-                          <p className="num text-[11.5px] text-muted-foreground">
-                            运行任务 {pool.activeJobs ?? 0} · 排队 {pool.queuedJobs ?? 0}
-                          </p>
-                        )}
+                        {(() => {
+                          const leaseLine = formatPoolLeaseLine(pool);
+                          return (
+                            <p
+                              data-testid={`g4-pool-lease-${pool.id}`}
+                              title={leaseLine.text}
+                              className={cn(
+                                "num truncate text-[11.5px]",
+                                leaseLine.heldIdle ? "font-medium text-warn" : "text-muted-foreground",
+                              )}
+                            >
+                              {leaseLine.text}
+                            </p>
+                          );
+                        })()}
 
                         {hasVram && (
                           <LevelBar
@@ -460,8 +504,27 @@ export function OpsComputePanels({ id }: { id: string }) {
                             {!instance.managed && <Tag className="border-destructive/40 text-destructive">未归属</Tag>}
                             {idle && <Tag className="border-warn/40 text-warn">空转 ≥5 分钟</Tag>}
                           </div>
-                          <p className="mt-0.5 text-[10.5px] text-muted-foreground">
-                            {[instance.gpuType, instance.account ? `账号 ${instance.account}` : undefined, instance.pool ? `池 ${instance.pool}` : undefined, instance.idleSeconds != null ? `空闲 ${Math.round(instance.idleSeconds / 60)} 分钟` : undefined].filter(Boolean).join(" · ") || "网关未提供实例细节"}
+                          <p className="mt-0.5 truncate text-[10.5px] text-muted-foreground">
+                            {(() => {
+                              const matchedPool = instance.pool
+                                ? pools.find((p) => p.id === instance.pool || p.name === instance.pool)
+                                : undefined;
+                              const leaseList = instance.leases ?? matchedPool?.leases;
+                              const held = instance.held ?? matchedPool?.held ?? false;
+                              const owners = [...new Set((leaseList ?? []).map((l) => l.owner.trim()).filter(Boolean))];
+                              const completedAt = instance.lastCompletedAt ?? matchedPool?.lastCompletedAt ?? null;
+                              const hasLease = Boolean(held || (leaseList && leaseList.length > 0));
+                              const heldIdle = hasLease && matchedPool?.activeJobs === 0 && matchedPool?.queuedJobs === 0;
+                              return [
+                                instance.gpuType,
+                                instance.account ? `账号 ${instance.account}` : undefined,
+                                instance.pool ? `池 ${instance.pool}` : undefined,
+                                owners.length ? `占用 ${owners.join("、")}` : hasLease ? "占用 未知" : undefined,
+                                completedAt ? `上单完成 ${formatTime(completedAt)}` : undefined,
+                                heldIdle ? "仍占用" : undefined,
+                                instance.idleSeconds != null ? `空闲 ${Math.round(instance.idleSeconds / 60)} 分钟` : undefined,
+                              ].filter(Boolean).join(" · ") || "网关未提供实例细节";
+                            })()}
                           </p>
                         </div>
                         <div className="flex items-center gap-1.5">

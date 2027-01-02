@@ -1,4 +1,6 @@
-import { resolveToolboxId } from "../toolboxTarget";
+import { findLocalToolboxSync, resolveToolboxId } from "../toolboxTarget";
+import { resolveAndValidateToolAction } from "../toolboxActionRunner";
+import { forwardToolboxCapabilityToNode, resolveToolboxRemoteNode } from "../toolboxRemoteForward";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import type http from "node:http";
@@ -77,7 +79,9 @@ export function parseCatalogQuery(url: URL): Record<string, unknown> {
     return /^-?\d+$/.test(trimmed) ? Number(trimmed) : raw;
   };
   const includeRemoteNodes = parseBool(sp.get("includeRemoteNodes"));
-  if (includeRemoteNodes !== undefined) input.includeRemoteNodes = includeRemoteNodes;
+  input.includeRemoteNodes = includeRemoteNodes !== undefined ? includeRemoteNodes : true;
+  const skipExternalMcp = parseBool(sp.get("skipExternalMcp"));
+  if (skipExternalMcp !== undefined) input.skipExternalMcp = skipExternalMcp;
   const kind = sp.get("kind");
   if (kind) input.kind = kind;
   const machineParam = sp.get("machine");
@@ -147,21 +151,31 @@ export function registerRouterCapabilities(deps: RouterCapabilityRegistrationDep
   for (const [id, tool] of workbench) {
     const fixed = fixedCapabilityGavelCategory(id, {});
     const toolMeta = tool as { moduleId?: string; permission?: "normal" | "gavel" | "redline"; mutating?: boolean };
-    const mixedOpsCapability = ["ops_service_action", "g4_call", "intel_radar_query"].includes(id);
+    const mixedOpsCapability = ["ops_service_action", "g4_call", "intel_radar_query", "run_tool", "start_tool"].includes(id);
+    const executesTool = id === "run_tool" || id === "start_tool";
+    const toolRequest = (input: Record<string, unknown>) => P.RunToolRequest.parse({ action: input.action, args: input.args });
+    const isReadOnlyDynamicCall = (input: Record<string, unknown>): boolean => {
+      if (!executesTool) return isReadOnlyOpsCapabilityCall(id, input, true);
+      if (resolveToolboxRemoteNode(ctx, input)) return false;
+      const saved = findLocalToolboxSync(input, db.tools());
+      return Boolean(saved?.actionSchema && resolveAndValidateToolAction(saved, toolRequest(input))?.actionSpec.readOnly);
+    };
     register({
       id,
       moduleId: toolMeta.moduleId ?? resolveCapabilityModuleId(id),
       title: id,
       description: tool.description ?? id,
-      inputSchema: tool.schema.omit({ node: true }),
+      inputSchema: executesTool ? tool.schema : tool.schema.omit({ node: true }),
       mutating: typeof toolMeta.mutating === "boolean" ? toolMeta.mutating : inferCapabilityMutating(id),
       ...(mixedOpsCapability
-        ? { isMutating: (input: Record<string, unknown>) => !isReadOnlyOpsCapabilityCall(id, input, true) }
+        ? { isMutating: (input: Record<string, unknown>) => !isReadOnlyDynamicCall(input) }
         : {}),
       permission: fixed ? "gavel" : (toolMeta.permission ?? "normal"),
       gavelCategory: fixed,
       async evaluatePolicy(input, invocation) {
         const threadId = input.threadId;
+        // The owning kernel alone resolves tool identity and authorizes its frozen action.
+        if (executesTool && resolveToolboxRemoteNode(ctx, input)) return { mutating: true, permission: "normal" };
         if (
           Object.values(P.gatewayAccountCapabilities).some((cap) => cap === id) &&
           !(id === "gateway_quota_refresh" && (input.provider === "claude" || input.provider === "claude-team") && !input.account)
@@ -176,17 +190,40 @@ export function registerRouterCapabilities(deps: RouterCapabilityRegistrationDep
           ? db.tool(z.string().parse(input.toolId))
           : undefined;
         const resolved = { ...saved, ...input };
-        const executesTool = id === "run_tool" || id === "start_tool";
-        // A retry presenting a tool ticket must validate its binding even if the edited command is now ordinary.
-        const decision = await resolveGavelDecision(id, resolved);
-        const gavelCategory =
-          decision?.category ?? (executesTool && invocation.gavelTicketId ? "destructive_delete" : undefined);
+        const action = saved && executesTool ? resolveAndValidateToolAction(saved, toolRequest(input)) : null;
+        // Validate real execution plan (program + ordered argv) even when an action declares readOnly: true.
+        const decision = action
+          ? await resolveGavelDecision(id, { ...resolved, command: [action.program, ...action.argv].join(" ") })
+          : await resolveGavelDecision(id, resolved);
+        const reqHeaders = current().headers ?? {};
+        const forwardedRole = typeof reqHeaders["x-syn-caller-role"] === "string"
+          ? String(reqHeaders["x-syn-caller-role"]).trim().toLowerCase()
+          : "";
+        const forwardedCaller = typeof reqHeaders["x-syn-forwarded-caller"] === "string"
+          ? String(reqHeaders["x-syn-forwarded-caller"]).trim().toLowerCase()
+          : "";
+        const effectiveCallerStr = String(invocation.authCaller ?? invocation.caller ?? "").toLowerCase();
+        const originThread = invocation.originThreadId
+          ? db.threads().find((t) => t.threadId === invocation.originThreadId)
+          : undefined;
+        const isRoomOrigin =
+          forwardedRole === "room" ||
+          forwardedCaller.includes("room") ||
+          effectiveCallerStr.includes("room") ||
+          originThread?.originKind === "room";
+        if (executesTool && isRoomOrigin && !(action?.actionSpec.readOnly)) {
+          throw httpError(403, "只读讨论组无权跨机或本机执行写入类工具箱动作");
+        }
+        const gavelCategory = action?.actionSpec.permission === "gavel" ? action.actionSpec.gavelCategory
+          : decision?.category ?? (executesTool && invocation.gavelTicketId ? "destructive_delete" : undefined);
         let summary: string | undefined =
           id === "undo_morning_change" && gavelCategory
             ? "撤销将修改个人画像或已否决的规矩"
-            : decision && decision.summary !== id
-              ? decision.summary
-              : undefined;
+            : action?.actionSpec.permission === "gavel"
+              ? `执行工具「${saved?.name ?? input.toolId}」受限动作 ${action.actionName}，需人工落槌确认`
+              : decision && decision.summary !== id
+                ? decision.summary
+                : undefined;
         const accountTarget = id === "gateway_account_delete" ? await ctx.control.resolveAccountTarget() : undefined;
         if (accountTarget) {
           const {agent, email} = P.GatewayAccountInputs.delete.parse(input);
@@ -213,14 +250,20 @@ export function registerRouterCapabilities(deps: RouterCapabilityRegistrationDep
         return {
           permission: gavelCategory ? "gavel" : "normal",
           gavelCategory,
+          ...(action ? { mutating: !action.actionSpec.readOnly } : {}),
           summary,
-          redlineContext: resolved,
+          redlineContext: action ? { ...resolved, command: action.program, argv: action.argv } : resolved,
           bind: accountTarget
             ? { poolRemoved: true, target: accountTarget }
             : fingerprint
               ? { fingerprint }
               : saved && executesTool
-                ? { command: saved.command, cwd: saved.cwd, machineId: machine.machineId }
+                ? action ? {
+                  toolId: saved.toolId, command: saved.command, cwd: saved.cwd, machineId: machine.machineId,
+                  program: action.program, argv: action.argv,
+                  actionSchemaDigest: action.schemaDigest, action: action.actionName,
+                  normalizedArgs: action.normalizedArgs, readOnly: Boolean(action.actionSpec.readOnly),
+                } : { command: saved.command, cwd: saved.cwd, machineId: machine.machineId }
                 : decision?.bind,
         };
       },
@@ -229,6 +272,14 @@ export function registerRouterCapabilities(deps: RouterCapabilityRegistrationDep
         current().discardConfirmed = id === "discard_thread_worktree" && invocation.consumedGavel === true;
         current().consumedGavel = invocation.consumedGavel === true;
         const run = () => {
+          if (executesTool) {
+            if (resolveToolboxRemoteNode(ctx, input)) {
+              return forwardToolboxCapabilityToNode(ctx, id as "run_tool" | "start_tool", input, invocation, current().headers);
+            }
+            const toolId = z.string().parse(input.toolId);
+            const body = toolRequest(input);
+            return id === "run_tool" ? local.runTool(toolId, body) : local.startTool(toolId, body);
+          }
           if (id === "gateway_accounts_list") {
             const provider = typeof input.provider === "string" && input.provider.trim() ? input.provider.trim() : undefined;
             return local.request(

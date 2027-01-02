@@ -1,6 +1,7 @@
 import { isPureLaborThreadModel } from "../agent/pureLaborSession";
 import { runPureLaborPreflightForProject } from "../agent/pureLaborPreflight";
 import { randomUUID } from "node:crypto";
+import { initialDispatchHint } from "../../shared/capabilitySpecs";
 import { isOfficialAccountEntry } from "../../shared/contracts/officialAccounts";
 import { assertThreadWorktreeDeletable, cleanupWorktree, createWorktree, guardThreadWorktree, worktreeStatus, mergeWorktree, discardWorktree, abortWorktreeMerge } from "../gitWorktree";
 import { OperationFailure, defineDomain } from "./domain";
@@ -53,6 +54,7 @@ import {
   isBotOwnedThread,
   isRolloverRetiredThread,
 } from "../bots/botLifecycleGuard";
+import { appendMainDispatchReceipt, hashDelegationPayload, resolveThreadDelegationOwner, runClaimedDelegation } from "../bots/botSideChatStore";
 export { serveProjectMedia, verifiedProjectMedia };
 
 type ValidateParentThreadLinkWithMode = (
@@ -90,6 +92,7 @@ function ensureProjectAssistantBot(ctx: KernelContext, project: P.ProjectRecord)
   invalidateProjectAssistantCache();
 }
 const metaWithAssistant = new WeakSet<object>();
+const dispatchHintDefinitions = new WeakSet<object>();
 
 export async function updateProject(ctx: KernelContext, id: string, patch: P.UpdateProjectRequest) {
   const { db, engine, bus } = ctx;
@@ -634,98 +637,94 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
       const projectId = url.searchParams.get("projectId")?.trim();
       const meta = engine.meta.read();
       const globalMode = engine.meta.safeSettings().defaultPermissionMode ?? "ask";
-      return db
-        .threads()
-        .filter((t) => t.originKind !== "room" && (!projectId || t.projectId === projectId))
-        .map((t) => engine.meta.thread(t, meta, globalMode));
+      return db.threads().filter((t) => t.originKind !== "room" && (!projectId || t.projectId === projectId)).map((t) => engine.meta.thread(t, meta, globalMode));
     }
     if (!id && method === "POST") {
       const t = P.CreateThreadRequest.parse(data);
       const first = data?.firstMessage === undefined ? undefined : P.SendMessageRequest.parse(data.firstMessage);
-      const trusted = resolveTrustedInboundSource({
-        caller: req.auth?.caller, headers: req.headers,
-        requestedSource: first?.creationSource, requestedCreatedBy: first?.createdBy,
-      });
-      if (first && (t.originKind || t.botId || t.previousThreadId || t.bootstrapContext || !first.text.trim())) {
-        throw httpError(400, "派工首句仅适用于新建的普通子对话");
-      }
+      const trusted = resolveTrustedInboundSource({ caller: req.auth?.caller, headers: req.headers, requestedSource: first?.creationSource, requestedCreatedBy: first?.createdBy });
+      if (first && (t.originKind || t.botId || t.previousThreadId || t.bootstrapContext || !first.text.trim())) throw httpError(400, "派工首句仅适用于新建的普通子对话");
       const targetEntry = entry(t.entryId);
-      const requestedModelId =
-        t.modelId?.trim() ||
-        (!targetEntry.managedCatalog ? targetEntry.defaultModelId?.trim() : undefined) ||
-        undefined;
-      t.modelId = entryModelId(targetEntry, requestedModelId);
+      t.modelId = entryModelId(targetEntry, t.modelId?.trim() || (!targetEntry.managedCatalog ? targetEntry.defaultModelId?.trim() : undefined) || undefined);
       const targetProject = db.project(t.projectId);
       assertProjectRunnable(db, t.projectId, undefined, "新建对话");
       assertNewThreadModelAllowed(ctx, { entry: targetEntry, modelId: t.modelId ?? targetEntry.defaultModelId, projectId: t.projectId, effort: t.effort, botId: t.botId, parentThreadId: t.parentThreadId });
       const pureLaborRequested = isPureLaborThreadModel(ctx.dir, { modelId: t.modelId ?? undefined }, targetEntry);
-      if (pureLaborRequested) {
-        if (t.entryId !== "lenny") throw httpError(400, "纯苦力模型仅支持 lenny 入口");
-        await runPureLaborPreflightForProject({
-          projectDir: targetProject.cwd,
-          projectName: targetProject.name,
-          dataDir: ctx.dir,
-          kbDir: engine.meta.safeSettings().kbDir,
-          checkSandbox: Boolean(first),
-          checkProviderPool: Boolean(first),
-        });
-      }
+      if (pureLaborRequested && t.entryId !== "lenny") throw httpError(400, "纯苦力模型仅支持 lenny 入口");
       if (deleting.has(t.projectId)) throw httpError(409, "Project being deleted");
-      if (t.parentThreadId) {
-        (ctx.validateParentThreadLink as ValidateParentThreadLinkWithMode)(null, t.projectId, t.originKind, t.botId, t.parentThreadId, t.permissionMode);
-      }
-      let raw!: P.ThreadRecord;
-      const projectRoot = targetProject.cwd;
-      let createdWorktree: P.WorktreeMeta | undefined;
-      try {
-        raw = db.createThread(t.projectId, t.entryId, t.title ?? "新对话", t.modelId, t);
-        if (raw.entryId === "omp") engine.bindNewThreadAccount(raw);
-        if (t.useWorktree) {
-          const wt = createdWorktree = await createWorktree(ctx.dir, db.project(t.projectId).cwd, t.projectId, raw.threadId, t.worktreeBaseBranch);
-          if (deleting.has(t.projectId) ||
-              !db.sql.prepare("SELECT 1 FROM projects WHERE project_id=?").get(t.projectId) ||
-              !db.sql.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(raw.threadId)) throw httpError(409, "Project being deleted");
-          engine.meta.setWorktree(raw.threadId, wt);
+      if (t.parentThreadId) (ctx.validateParentThreadLink as ValidateParentThreadLinkWithMode)(null, t.projectId, t.originKind, t.botId, t.parentThreadId, t.permissionMode);
+      const createBody = async (bindingEpoch: string | null, onCreated?: (th: P.ThreadRecord) => void) => {
+        if (pureLaborRequested) {
+          await runPureLaborPreflightForProject({ projectDir: targetProject.cwd, projectName: targetProject.name, dataDir: ctx.dir, kbDir: engine.meta.safeSettings().kbDir, checkSandbox: Boolean(first), checkProviderPool: Boolean(first) });
         }
-        if (t.permissionMode) engine.meta.setThread(raw.threadId, t.permissionMode);
-        if (t.effort !== undefined) engine.meta.setEffort(raw.threadId, t.effort);
-        engine.meta.initializeThreadOpeningDocs(raw.threadId, t.openingDocs);
-        if (t.parentThreadId) {
-          // Re-validate after any async worktree creation so a concurrently deleted parent cannot leave a dangling link.
-          if (!db.sql.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(t.parentThreadId))
-            throw httpError(409, "父对话已删除");
-          (ctx.validateParentThreadLink as ValidateParentThreadLinkWithMode)(raw.threadId, t.projectId, t.originKind, t.botId, t.parentThreadId, t.permissionMode);
-          engine.meta.setParentThreadId(raw.threadId, t.parentThreadId);
+        let raw!: P.ThreadRecord;
+        let createdWorktree: P.WorktreeMeta | undefined;
+        try {
+          raw = db.createThread(t.projectId, t.entryId, t.title ?? "新对话", t.modelId, { ...t, ...(bindingEpoch ? { bindingEpoch } : {}) });
+          if (raw.entryId === "omp") engine.bindNewThreadAccount(raw);
+          if (t.useWorktree) {
+            const wt = createdWorktree = await createWorktree(ctx.dir, db.project(t.projectId).cwd, t.projectId, raw.threadId, t.worktreeBaseBranch);
+            if (deleting.has(t.projectId) || !db.sql.prepare("SELECT 1 FROM projects WHERE project_id=?").get(t.projectId) || !db.sql.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(raw.threadId)) throw httpError(409, "Project being deleted");
+            engine.meta.setWorktree(raw.threadId, wt);
+          }
+          if (t.permissionMode) engine.meta.setThread(raw.threadId, t.permissionMode);
+          if (t.effort !== undefined) engine.meta.setEffort(raw.threadId, t.effort);
+          engine.meta.initializeThreadOpeningDocs(raw.threadId, t.openingDocs);
+          if (t.parentThreadId) {
+            if (!db.sql.prepare("SELECT 1 FROM threads WHERE thread_id=?").get(t.parentThreadId)) throw httpError(409, "父对话已删除");
+            (ctx.validateParentThreadLink as ValidateParentThreadLinkWithMode)(raw.threadId, t.projectId, t.originKind, t.botId, t.parentThreadId, t.permissionMode);
+            engine.meta.setParentThreadId(raw.threadId, t.parentThreadId);
+          }
+          onCreated?.(raw);
+          if (first) {
+            const pureLabor = isPureLaborThreadModel(ctx.dir, raw, targetEntry);
+            if (pureLabor && t.entryId !== "lenny") throw httpError(400, "纯苦力模型仅支持 lenny 入口");
+            const sent = await engine.sendMessage(raw.threadId, { text: first.text, requestId: first.requestId, workflowIds: t.workflowIds, creationSource: trusted.creationSource, createdBy: trusted.createdBy, canAuthorize: trusted.canAuthorize }, false, undefined, extractTraceHeaders(req.headers));
+            if ((sent as { discardedOnFailure?: boolean }).discardedOnFailure) throw httpError(503, "子对话首条消息未能送达，请重试");
+            const latest = db.thread(raw.threadId);
+            return { thread: latest, runId: sent.runId, extra: { ...engine.meta.thread(latest), ...sent, pureLabor, ...initialDispatchHint(first.text, pureLabor) } };
+          }
+          if (t.workflowIds?.length && memory) memory.setInitialWorkflowIds(raw.threadId, t.workflowIds);
+          const thread = engine.meta.thread(raw);
+          bus.emit({ type: "thread-updated", thread });
+          return { thread, runId: "", extra: thread };
+        } catch (error) {
+          if (createdWorktree) await discardWorktree(targetProject.cwd, createdWorktree);
+          if (raw) {
+            engine.meta.remove(null, [raw.threadId]);
+            db.sql.prepare("DELETE FROM threads WHERE thread_id=?").run(raw.threadId);
+            if (first) ctx.store.remove(raw.threadId);
+          }
+          throw error;
         }
-        if (first) {
-          const pureLabor = isPureLaborThreadModel(ctx.dir, raw, targetEntry);
-          if (pureLabor && t.entryId !== "lenny") throw httpError(400, "纯苦力模型仅支持 lenny 入口");
-          const sent = engine.sendMessage(raw.threadId, {
-            text: first.text, requestId: first.requestId, workflowIds: t.workflowIds,
-            creationSource: trusted.creationSource, createdBy: trusted.createdBy, canAuthorize: trusted.canAuthorize,
-          }, false, undefined, extractTraceHeaders(req.headers));
-          return { ...sent, pureLabor };
-        }
-        if (t.workflowIds?.length && memory) memory.setInitialWorkflowIds(raw.threadId, t.workflowIds);
-      } catch (error) {
-        if (createdWorktree) await discardWorktree(projectRoot, createdWorktree);
-        if (raw) {
-          engine.meta.remove(null, [raw.threadId]);
-          db.sql.prepare("DELETE FROM threads WHERE thread_id=?").run(raw.threadId);
-          if (first) ctx.store.remove(raw.threadId);
-        }
-        throw error;
-      }
-      const thread = engine.meta.thread(raw);
-      bus.emit({ type: "thread-updated", thread });
-      return thread;
+      };
+      if (!first) return (await createBody(null)).extra;
+      const owner = resolveThreadDelegationOwner(db, t.projectId, t.parentThreadId);
+      const claimed = await runClaimedDelegation({
+        db, store: ctx.store, findThread: (tid) => (tid ? db.threads().find((x) => x.threadId === tid) : undefined),
+        ...owner, requestId: first.requestId, projectId: t.projectId,
+        payloadHash: hashDelegationPayload({ title: t.title ?? "新对话", task: first.text, projectId: t.projectId, entryId: t.entryId, modelId: t.modelId ?? null }),
+        onReplayOrPromoted: (priorThread, _runId, wasPromoted, claim) => {
+          if (!wasPromoted || !claim.mainThreadId) return;
+          const mainThread = db.threads().find((x) => x.threadId === claim.mainThreadId);
+          if (!mainThread || mainThread.originKind !== "bot" || !mainThread.botId) return;
+          const ownerBot = ctx.bots?.list?.().find((b) => b.botId === mainThread.botId) ?? db.bots().find((b) => b.botId === mainThread.botId);
+          if (!ownerBot) return;
+          if (ctx.bots?.sideChatService?.ensureMainDispatchReceipt) ctx.bots.sideChatService.ensureMainDispatchReceipt(ownerBot, mainThread.threadId, priorThread, first.requestId);
+          else appendMainDispatchReceipt({ store: ctx.store, bus, bot: ownerBot, mainThread, childThread: priorThread, requestId: first.requestId });
+        },
+        execute: ({ onThreadCreated }) => createBody(owner.bindingEpoch, (created) => onThreadCreated(created, owner.mainThreadId)),
+      });
+      if (!claimed.deduplicated && claimed.extra) return claimed.extra;
+      const hydrated = engine.meta.thread(db.thread(claimed.thread.threadId));
+      const pureLabor = isPureLaborThreadModel(ctx.dir, claimed.thread, targetEntry);
+      return { ...hydrated, thread: hydrated, runId: claimed.runId, queued: false, deduplicated: true, pureLabor, ...initialDispatchHint(first.text, pureLabor) };
     }
     if (id === "wait" && !action && method === "POST") {
-      const req = P.WaitThreadRequest.parse(data);
-      for (const tid of req.threadIds) {
-        if (db.thread(tid).originKind === "room") throw httpError(404, "Thread not found");
-      }
-      return engine.waitForThreads(req.threadIds, req.timeoutMs);
+      const waitReq = P.WaitThreadRequest.parse(data);
+      for (const tid of waitReq.threadIds) if (db.thread(tid).originKind === "room") throw httpError(404, "Thread not found");
+      const rawCaller = req.headers["x-syn-origin-thread-id"] ?? req.headers["x-syn-thread-id"];
+      return engine.waitForThreads(waitReq.threadIds, waitReq.timeoutMs, typeof rawCaller === "string" ? rawCaller.trim() || undefined : undefined);
     }
     let thread = db.thread(id ?? "");
     if (thread.originKind === "room") throw httpError(404, "Thread not found");
@@ -1132,6 +1131,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
             ? engine.sendMessage(targetThreadId, payload, false, undefined, trace)
             : engine.queueMessage(targetThreadId, payload, trace));
         if (parsed.fromSubagentDrawer === true && !sendResult.deduplicated) {
+          ctx.bots?.wakeupCoordinator?.markDrawerSuppressed(targetThreadId, sendResult.runId);
           emitSubagentDrawerNotice(ctx, targetThreadId, parsed);
         }
         return sendResult;
@@ -1148,6 +1148,25 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
 }
 
 export default defineDomain("conversations", ["fs", "projects", "threads", "ui", "harness"], handle, (ctx) => {
+  for (const definition of ctx.definitions) {
+    if (definition.id !== "spawn_subagent" && definition.id !== "create_thread") continue;
+    if (dispatchHintDefinitions.has(definition)) continue;
+    dispatchHintDefinitions.add(definition);
+    const original = definition.handler;
+    definition.handler = async (input, invocation) => {
+      const result = await original(input, invocation);
+      const args = input as { task?: string; firstMessage?: { text: string } };
+      const text = definition.id === "spawn_subagent" ? args.task : args.firstMessage?.text;
+      if (!text || Array.from(text).length <= 5000 || !result || typeof result !== "object") return result;
+      const target = result as { pureLabor?: boolean; modelId?: string | null; entryId?: string };
+      const pureLabor = typeof target.pureLabor === "boolean"
+        ? target.pureLabor
+        : (typeof target.entryId === "string"
+            ? isPureLaborThreadModel(ctx.dir, { modelId: target.modelId ?? undefined }, ctx.entry(target.entryId))
+            : false);
+      return { ...result, ...initialDispatchHint(text, pureLabor) };
+    };
+  }
   installMessageOriginStamping(ctx);
   if (!metaWithAssistant.has(ctx.engine.meta)) {
     metaWithAssistant.add(ctx.engine.meta);

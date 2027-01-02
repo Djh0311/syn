@@ -60,6 +60,7 @@ import {
   ProjectFilesResponse,
   ProjectRecord,
   QueueMessageRequest,
+  RunToolRequest,
   type ResolveApprovalRequest,
   type RetryLoadRequest,
   ScheduleRecord,
@@ -88,6 +89,15 @@ import { RemoteKernelGatewayOpsClient } from "./gatewayOps";
 import { commandResponse, okResponse } from "./transport";
 
 const queuedMessageResponse = SendMessageResponse.extend({ queued: z.boolean() });
+const sharedToolFactSyncReceiptWithPending = M3.SharedToolFactSyncReceipt.extend({
+  status: z.string().optional(),
+  pendingRemoval: z.boolean().optional(),
+  localOnly: z.boolean().optional(),
+  reconciledCount: z.number().int().nonnegative().optional(),
+});
+const toolRecordWithPendingSync = ToolRecord.extend({
+  sharedFactSync: sharedToolFactSyncReceiptWithPending.optional(),
+});
 
 export class RemoteKernelSessionClient extends RemoteKernelGatewayOpsClient {
   createProject(body: CreateProjectRequest, signal?: AbortSignal) {
@@ -652,27 +662,44 @@ export class RemoteKernelSessionClient extends RemoteKernelGatewayOpsClient {
   }
 
   createTool(body: CreateToolRequest, signal?: AbortSignal) {
-    return this.request("/api/tools", ToolRecord, {
+    return this.request("/api/tools", toolRecordWithPendingSync, {
       method: "POST", body: JSON.stringify(CreateToolRequest.parse(body)), signal,
     });
   }
 
   updateTool(toolId: string, body: UpdateToolRequest, signal?: AbortSignal) {
-    return this.request(`/api/tools/${encodeURIComponent(toolId)}`, ToolRecord, {
+    return this.request(`/api/tools/${encodeURIComponent(toolId)}`, toolRecordWithPendingSync, {
       method: "PATCH", body: JSON.stringify(UpdateToolRequest.parse(body)), signal,
     });
   }
 
   deleteTool(toolId: string, signal?: AbortSignal) {
-    return this.request(`/api/tools/${encodeURIComponent(toolId)}`, okResponse, {
-      method: "DELETE", signal,
-    });
+    return this.request(
+      `/api/tools/${encodeURIComponent(toolId)}`,
+      okResponse.extend({ sharedFactSync: sharedToolFactSyncReceiptWithPending.optional() }),
+      {
+        method: "DELETE", signal,
+      },
+    );
   }
 
-  startTool(toolId: string, signal?: AbortSignal) {
-    return this.request(`/api/tools/${encodeURIComponent(toolId)}/start`, ToolRecord, {
-      method: "POST", signal,
-    });
+  async startTool(toolId: string, bodyOrSignal?: RunToolRequest | AbortSignal, signal?: AbortSignal) {
+    const isSignal = bodyOrSignal instanceof AbortSignal;
+    const body = !isSignal && bodyOrSignal && Object.keys(bodyOrSignal).length > 0 ? RunToolRequest.parse(bodyOrSignal) : undefined;
+    const effectiveSignal = isSignal ? bodyOrSignal : signal;
+    await this.assertToolActionArgsSupported("start_tool", body, effectiveSignal);
+    try {
+      return await this.request(`/api/tools/${encodeURIComponent(toolId)}/start`, ToolRecord, {
+        method: "POST",
+        ...(body ? { body: JSON.stringify(body) } : {}),
+        signal: effectiveSignal,
+      });
+    } catch (error) {
+      if (this.shouldInvalidateCapabilityCacheOnError(error)) {
+        this.invalidateCapabilityCache();
+      }
+      throw error;
+    }
   }
 
   stopTool(toolId: string, signal?: AbortSignal) {
@@ -681,10 +708,23 @@ export class RemoteKernelSessionClient extends RemoteKernelGatewayOpsClient {
     });
   }
 
-  runTool(toolId: string, signal?: AbortSignal) {
-    return this.request(`/api/tools/${encodeURIComponent(toolId)}/run`, ToolRecord, {
-      method: "POST", signal,
-    });
+  async runTool(toolId: string, bodyOrSignal?: RunToolRequest | AbortSignal, signal?: AbortSignal) {
+    const isSignal = bodyOrSignal instanceof AbortSignal;
+    const body = !isSignal && bodyOrSignal && Object.keys(bodyOrSignal).length > 0 ? RunToolRequest.parse(bodyOrSignal) : undefined;
+    const effectiveSignal = isSignal ? bodyOrSignal : signal;
+    await this.assertToolActionArgsSupported("run_tool", body, effectiveSignal);
+    try {
+      return await this.request(`/api/tools/${encodeURIComponent(toolId)}/run`, ToolRecord, {
+        method: "POST",
+        ...(body ? { body: JSON.stringify(body) } : {}),
+        signal: effectiveSignal,
+      });
+    } catch (error) {
+      if (this.shouldInvalidateCapabilityCacheOnError(error)) {
+        this.invalidateCapabilityCache();
+      }
+      throw error;
+    }
   }
 
   readToolLogs(toolId: string, signal?: AbortSignal) {
@@ -744,16 +784,53 @@ export class RemoteKernelSessionClient extends RemoteKernelGatewayOpsClient {
     });
   }
 
+  updateBotMemory(
+    botId: string,
+    body: { content: string; expectedUpdatedAt?: string | null },
+    signal?: AbortSignal,
+  ) {
+    return this.request(
+      `/api/bots/${encodeURIComponent(botId)}/memory`,
+      z.object({
+        botId: z.string().min(1),
+        content: z.string(),
+        bytes: z.number().int().nonnegative(),
+        maxBytes: z.number().int().positive(),
+        updatedAt: z.string().nullable(),
+      }),
+      {
+        method: "PUT",
+        body: JSON.stringify(body),
+        signal,
+      },
+    );
+  }
+
   listCommands(signal?: AbortSignal) {
     return this.request("/api/commands", z.array(ModuleCommandDescriptor), {
       signal,
     });
   }
 
-  invokeCommand(body: InvokeCommandRequest, signal?: AbortSignal) {
-    return this.request("/api/commands/invoke", commandResponse, {
-      method: "POST", body: JSON.stringify(InvokeCommandRequest.parse(body)), signal,
-    });
+  async invokeCommand(body: InvokeCommandRequest, signal?: AbortSignal) {
+    const parsed = InvokeCommandRequest.parse(body);
+    const nested = this.unwrapNestedToolActionCall(
+      parsed.commandId,
+      (parsed.input && typeof parsed.input === "object" && !Array.isArray(parsed.input) ? parsed.input : {}) as Record<string, unknown>,
+    );
+    if (nested) {
+      await this.assertToolActionArgsSupported(nested.capabilityId, nested.body, signal);
+    }
+    try {
+      return await this.request("/api/commands/invoke", commandResponse, {
+        method: "POST", body: JSON.stringify(parsed), signal,
+      });
+    } catch (error) {
+      if (this.shouldInvalidateCapabilityCacheOnError(error)) {
+        this.invalidateCapabilityCache();
+      }
+      throw error;
+    }
   }
 
   openFilePreview(body: OpenFilePreviewRequest, signal?: AbortSignal) {

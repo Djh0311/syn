@@ -398,6 +398,7 @@ it("restores and toggles the shared right panel across pages and shortcuts", asy
   const node=await workbenchNode(), old=store.useWorkbench.getState().nodes;
   store.useWorkbench.setState({nodes:{fixture:node}});
   localStorage.setItem("syn-right-panel", "false");
+  localStorage.setItem("syn-ui:right-mode", JSON.stringify("bot"));
   render(h(App));
   const rightBody = () => document.querySelector<HTMLElement>('[data-testid="right-panel-body"]');
   const shortcut = (modifier: "ctrlKey" | "metaKey") =>
@@ -407,7 +408,7 @@ it("restores and toggles the shared right panel across pages and shortcuts", asy
   expect(rightBody()?.hidden).toBe(true);
   expect(document.querySelector('[data-testid="floating-action-card"]')).toBeTruthy();
   expect(document.querySelector('[data-testid="floating-quota-rings"]')).toBeTruthy();
-  click(document.querySelector('[data-testid="top-right-mode-bot"]')!);
+  shortcut("ctrlKey");
   expect(rightBody()?.hidden).toBe(false);
   expect(localStorage.getItem("syn-right-panel")).toBe("true");
   expect(rightBody()?.querySelector('[aria-label="机器人常驻面板"]')).toBeTruthy();

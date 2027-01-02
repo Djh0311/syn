@@ -160,6 +160,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
         const actionReceipt = record.receipt && typeof record.receipt === "object" ? record.receipt as Record<string, unknown> :
           result.receipt && typeof result.receipt === "object" ? result.receipt as Record<string, unknown> : {};
         const runObj = (record.run && typeof record.run === "object" ? record.run : result.run && typeof result.run === "object" ? result.run : undefined) as Record<string, unknown> | undefined;
+        const execObj = (record.execution && typeof record.execution === "object" ? record.execution : result.execution && typeof result.execution === "object" ? result.execution : undefined) as Record<string, unknown> | undefined;
         const runFailed = Boolean(
           runObj && (
             runObj.status === "fail" ||
@@ -169,7 +170,25 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
             (typeof runObj.exitCode === "number" && runObj.exitCode !== 0)
           ),
         );
-        const failedPayload = record.ok === false ? record : result.ok === false ? result : runFailed ? runObj : undefined;
+        const execFailed = Boolean(
+          (execObj && (
+            execObj.ok === false ||
+            (typeof execObj.exitCode === "number" && execObj.exitCode !== 0) ||
+            (execObj.parsedResult && typeof execObj.parsedResult === "object" && (execObj.parsedResult as Record<string, unknown>).ok === false)
+          )) ||
+          record.status === "error" ||
+          result.status === "error",
+        );
+        const failedPayload =
+          record.ok === false
+            ? record
+            : result.ok === false
+              ? result
+              : runFailed
+                ? runObj
+                : execFailed
+                  ? (execObj ?? (record.status === "error" ? record : result))
+                  : undefined;
         if (failedPayload) {
           const jobObj = failedPayload.job && typeof failedPayload.job === "object"
             ? failedPayload.job as Record<string, unknown>
@@ -177,7 +196,19 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
           const exitCodeFallback = typeof failedPayload.exitCode === "number" && failedPayload.exitCode !== 0
             ? `命令执行失败（退出码 ${failedPayload.exitCode}）`
             : "执行未成功";
-          const rawErr = failedPayload.error ?? jobObj?.error ?? failedPayload.message ?? (runFailed ? (failedPayload.summary || exitCodeFallback) : exitCodeFallback);
+          const parsedErr =
+            failedPayload.parsedResult && typeof failedPayload.parsedResult === "object"
+              ? ((failedPayload.parsedResult as Record<string, unknown>).error ??
+                (failedPayload.parsedResult as Record<string, unknown>).status)
+              : undefined;
+          const rawErr =
+            failedPayload.error ??
+            failedPayload.errorMessage ??
+            parsedErr ??
+            jobObj?.error ??
+            failedPayload.message ??
+            (typeof failedPayload.stderrTail === "string" && failedPayload.stderrTail.trim() ? failedPayload.stderrTail.trim() : undefined) ??
+            (runFailed ? (failedPayload.summary || exitCodeFallback) : exitCodeFallback);
           const errMessage = typeof rawErr === "string"
             ? rawErr
             : rawErr && typeof rawErr === "object" && typeof (rawErr as Record<string, unknown>).message === "string"

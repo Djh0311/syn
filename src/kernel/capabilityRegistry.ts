@@ -33,6 +33,7 @@ export interface InvocationContext {
   /** Server-evaluated binding for side effects which must stay on the approved instance. */
   policyBinding?: Readonly<Record<string, unknown>>;
   caller: string;
+  originThreadId?: string;
   gavelTicketId?: string;
   idempotencyKey?: string;
   signal?: AbortSignal;

@@ -14,6 +14,7 @@ import {
   ActiveThreadHeader,
   ComposerWithSideAction,
   DraftAttachmentChip,
+  SideChatToggle,
   TerminalToggle,
   ThreadContext,
   composeDocMessage,
@@ -787,7 +788,7 @@ export function ActiveThreadView({
                   ) : undefined
                 }
               />}
-            sideAction={<TerminalToggle external open={terminalOpen} toggle={toggleTerminal} running={snap.terminals?.filter((t) => t.projectId === thread.projectId && t.status === "running").length ?? 0} />}
+            sideAction={<><SideChatToggle disabled={!online} /><TerminalToggle external open={terminalOpen} toggle={toggleTerminal} running={snap.terminals?.filter((t) => t.projectId === thread.projectId && t.status === "running").length ?? 0} /></>}
           />
         </div>
       </div>

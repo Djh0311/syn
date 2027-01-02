@@ -6,6 +6,8 @@ import { readFileSync } from "node:fs";
 import { homedir, networkInterfaces, release } from "node:os";
 import { join } from "node:path";
 import * as P from "../shared/protocol";
+import { NodeTargetingError, resolveNodeTarget, type LocalMachineTargetIdentity } from "../shared/nodeTargeting";
+import type { NodeIdentityStatus } from "../shared/nodeIdentity";
 import { doctorOrigin, RemoteKernelClient } from "../shared/remoteClient";
 
 type Options = { dataDir?: string; url?: string; gavelTicketId?: string; idempotencyKey?: string; pairedIdentity?: boolean; mcpCaller?: string };
@@ -99,7 +101,7 @@ function nodes(options: Options) {
     if (process.env.SYN_V2_AUTH_TOKEN) return process.env.SYN_V2_AUTH_TOKEN;
     return readLocalCallerToken(dir, source) ?? undefined;
   }
-  return { dir, records: [local, ...saved.filter(n => !n.isLocal)], localToken, boundLocal };
+  return { dir, records: [local, ...saved.filter(n => !n.isLocal)], localToken, boundLocal, hasSavedLocal: Boolean(localConfig) };
 }
 
 const MESSAGE_CAPABILITIES = new Set([
@@ -140,12 +142,15 @@ export function stampMessageInvocationInput(
       input: stampMessageInvocationInput(input.commandId, input.input as Record<string, unknown>, source, depth + 1),
     };
   }
-  if (name === "spawn_subagent") {
+  if (name === "spawn_subagent" || (name === "create_thread" && input.firstMessage)) {
     const parentThreadId = process.env.SYN_V2_THREAD_ID?.trim();
     const projectId = process.env.SYN_V2_PROJECT_ID?.trim();
     input = { ...input };
     if (input.parentThreadId === undefined && parentThreadId) input.parentThreadId = parentThreadId;
     if (input.projectId === undefined && projectId) input.projectId = projectId;
+  }
+  if (name === "create_thread" && input.firstMessage && typeof input.firstMessage === "object" && !Array.isArray(input.firstMessage)) {
+    return { ...input, firstMessage: stampMessageInvocationInput("send_message", input.firstMessage as Record<string, unknown>, source, depth + 1) };
   }
   if (name !== "spawn_subagent" && !MESSAGE_CAPABILITIES.has(name)) return input;
   const hostThreadId = process.env.SYN_V2_THREAD_ID?.trim();
@@ -164,6 +169,16 @@ export function invoke(name: string, args: Record<string, unknown>, source: "cli
     const input = stampMessageInvocationInput(name, rawInput, source);
     const home = getManusSessionHome(manusAction(name, input));
     const target = await resolveDoctorTarget(home ? { ...options, pairedIdentity: true } : options, node, source);
+    const nestedToolCall = unwrapNestedToolInvocation(name, input);
+    if (!target.local && nestedToolCall) {
+      const capabilities = await target.client.listCapabilities(AbortSignal.timeout(5000));
+      const properties = capabilities.find(capability => capability.id === nestedToolCall.name)?.inputSchema.properties;
+      if (!properties || typeof properties !== "object" || !Object.hasOwn(properties, "action") || !Object.hasOwn(properties, "args")) {
+        throw Object.assign(new Error("目标节点版本过旧，不支持受限参数模板，已拒绝丢参执行默认动作"), {
+          code: "REMOTE_TOOL_ARGS_UNSUPPORTED", status: 409,
+        });
+      }
+    }
     const manus = manusSessionRoute(name, input, target.url, target.nodeId);
     const sessionClient = manus && createKernelClient(manus.url, {
       token: readLocalCallerToken(dataDirectory(), source) ?? undefined,
@@ -208,6 +223,23 @@ export function invoke(name: string, args: Record<string, unknown>, source: "cli
   })();
 }
 
+function unwrapNestedToolInvocation(
+  name: string,
+  input: Record<string, unknown>,
+): { name: "run_tool" | "start_tool"; input: Record<string, unknown> } | undefined {
+  let active = name;
+  let inner: Record<string, unknown> = input;
+  for (let depth = 0; depth < 8 && (active === "invoke_capability" || active === "invoke_command"); depth++) {
+    const nextId = active === "invoke_capability" ? inner.id : inner.commandId;
+    if (typeof nextId !== "string") return undefined;
+    active = nextId === "toolbox.run" ? "run_tool" : nextId === "toolbox.start" ? "start_tool" : nextId;
+    inner = (inner.input && typeof inner.input === "object" && !Array.isArray(inner.input) ? inner.input : {}) as Record<string, unknown>;
+  }
+  if (active !== "run_tool" && active !== "start_tool") return undefined;
+  const hasArgs = inner.action !== undefined || Boolean(inner.args && typeof inner.args === "object" && Object.keys(inner.args).length);
+  return hasArgs ? { name: active, input: inner } : undefined;
+}
+
 function manusAction(name: string, input: Record<string, unknown>) {
   let active = name;
   let inner: Record<string, unknown> = input;
@@ -249,9 +281,30 @@ export function manusSessionRoute(name: string, input: Record<string, unknown>, 
   return { url, proof, targetOrigin: target === url ? undefined : target, targetNode: target === url ? undefined : targetNode };
 }
 
+function readLocalMachineIdentity(dir: string): { machineId?: string; displayName?: string; hostname?: string } | undefined {
+  try {
+    const raw = JSON.parse(readFileSync(join(dir, "machine.json"), "utf8")) as Record<string, unknown>;
+    const machineId = typeof raw?.machineId === "string" && raw.machineId.trim() ? raw.machineId.trim() : undefined;
+    const displayName = typeof raw?.displayName === "string" && raw.displayName.trim() ? raw.displayName.trim() : undefined;
+    const hostname = typeof raw?.hostname === "string" && raw.hostname.trim() ? raw.hostname.trim() : undefined;
+    if (!machineId && !displayName && !hostname) return undefined;
+    return { machineId, displayName, hostname };
+  } catch {
+    return undefined;
+  }
+}
+
+function readLocalProbeCache(dir: string): P.KernelNodeStatus[] {
+  try {
+    return P.KernelNodeStatus.array().parse(JSON.parse(readFileSync(join(dir, "modules/machines/probe-cache.json"), "utf8")));
+  } catch {
+    return [];
+  }
+}
+
 export async function resolveDoctorTarget(options: Options, node?: unknown, source: "cli" | "mcp" = "cli"):
 Promise<{ client: RemoteKernelClient; url: string; local: boolean; token?: string; nodeId?: string }> {
-  const { records, localToken, boundLocal } = nodes(options);
+  const { dir, records, localToken, boundLocal, hasSavedLocal } = nodes(options);
   const first = records[0];
   const url = doctorOrigin(first.baseUrl);
   const local = (LOOPBACK_HOSTS.has(new URL(url).hostname) &&
@@ -261,11 +314,96 @@ Promise<{ client: RemoteKernelClient; url: string; local: boolean; token?: strin
   try { token = localToken(source); }
   catch (error) { if (!local) throw error; } // An uninitialized local kernel still supports offline diagnosis.
   const client = createKernelClient(url, { token }, source, options);
-  if (!node || node === first.nodeId || node === first.label) return { client, url, local, token };
-  const configs = await client.listNodeConfigs(AbortSignal.timeout(2000)).catch(() => records);
-  const selected = configs.find(n => n.nodeId === node || n.label === node);
-  if (!selected) throw Error("Unknown node");
-  if (selected.isLocal) return { client, url, local, token };
+  if (node === undefined || node === null) return { client, url, local, token };
+  if (typeof node !== "string") {
+    throw new NodeTargetingError(400, "UNKNOWN_NODE", "目标节点标识必须为字符串");
+  }
+  const trimmed = node.trim();
+  if (!trimmed || trimmed === "local" || trimmed === "本机") return { client, url, local, token };
+  let configs: P.MachineNodeConfig[];
+  let usedLocalFallback = false;
+  try {
+    configs = await client.listNodeConfigs(AbortSignal.timeout(2000));
+  } catch (error) {
+    // Non-desktop callers (CLI / MCP stdio) are intentionally denied /api/nodes/configs (HTTP 403);
+    // fall back to the authoritative local nodes.json list and still enforce unified resolveNodeTarget
+    // (no ambiguous display name guessing). Real network/5xx/timeout errors still fail closed.
+    const detail = error instanceof Error ? error.message : String(error);
+    const status = (error as { status?: number } | null)?.status;
+    if (status === 403 || /\bHTTP 403\b/.test(detail)) {
+      configs = records;
+      usedLocalFallback = true;
+    } else {
+      throw Object.assign(new Error(`无法实时获取节点配置，已拒绝使用旧缓存猜测目标节点：${detail}`), {
+        code: "NODE_CONFIG_FETCH_FAILED",
+        status: 503,
+        cause: error,
+      });
+    }
+  }
+
+  // Gather complete machine identity data (local machineId/displayName/hostname + remote machineIds)
+  // so CLI feeds the exact same candidate pool to `resolveNodeTarget` as Kernel (`toolboxRemoteForward.ts`).
+  const [healthRes, nodesRes] = await Promise.allSettled([
+    client.health(AbortSignal.timeout(2000)),
+    client.listNodes(AbortSignal.timeout(2000)),
+  ]);
+  const liveHealth = healthRes.status === "fulfilled" ? healthRes.value : undefined;
+  const liveNodesResp = nodesRes.status === "fulfilled" ? nodesRes.value : undefined;
+  const diskMachine = local ? readLocalMachineIdentity(dir) : undefined;
+  const diskProbeCache = local ? readLocalProbeCache(dir) : [];
+
+  const localMachine = liveHealth?.machine ?? diskMachine;
+  const statusByNodeId = new Map<string, NodeIdentityStatus & { hostname?: string; label?: string }>();
+  for (const row of diskProbeCache) {
+    if (row.nodeId) statusByNodeId.set(row.nodeId, row);
+  }
+  for (const row of liveNodesResp?.nodes ?? []) {
+    if (!row.nodeId) continue;
+    const prev = statusByNodeId.get(row.nodeId);
+    statusByNodeId.set(row.nodeId, {
+      ...prev,
+      ...row,
+      machineId: row.machineId ?? prev?.machineId,
+      hostname: row.hostname ?? prev?.hostname,
+      label: row.label ?? prev?.label,
+    });
+  }
+  const statuses = [...statusByNodeId.values()];
+  const liveLocalStatus = liveNodesResp?.nodes.find((n) => n.isLocal);
+  const diskLocalStatus = diskProbeCache.find((n) => n.isLocal);
+
+  // When 403 fallback synthesized a local node without a saved local record in nodes.json,
+  // align its nodeId & label with the live/persisted local machine identity so CLI matches Kernel's nodeConfigs().
+  const effectiveConfigs = usedLocalFallback && !hasSavedLocal
+    ? configs.map((n) =>
+        n.isLocal
+          ? {
+              ...n,
+              nodeId: liveNodesResp?.localNodeId ?? liveLocalStatus?.nodeId ?? n.nodeId,
+              label: liveLocalStatus?.label ?? localMachine?.displayName ?? n.label,
+            }
+          : n,
+      )
+    : configs;
+
+  const configLocal = effectiveConfigs.find((n) => n.isLocal);
+  const localIdentity: LocalMachineTargetIdentity = {
+    machineId: localMachine?.machineId ?? liveLocalStatus?.machineId ?? diskLocalStatus?.machineId,
+    nodeId: liveNodesResp?.localNodeId ?? configLocal?.nodeId ?? liveLocalStatus?.nodeId ?? first.nodeId,
+    displayName: localMachine?.displayName,
+    hostname: localMachine?.hostname ?? liveLocalStatus?.hostname ?? diskLocalStatus?.hostname,
+    label: configLocal?.label ?? liveLocalStatus?.label ?? diskLocalStatus?.label ?? localMachine?.displayName ?? first.label,
+  };
+
+  const resolved = resolveNodeTarget({
+    target: node,
+    nodes: effectiveConfigs,
+    statuses,
+    local: localIdentity,
+  });
+  if (resolved.kind === "local") return { client, url, local, token };
+  const selected = resolved.node;
   const remote = doctorOrigin(selected.baseUrl);
   return { client: createKernelClient(remote, { token: selected.token }, source, options), url: remote, local: false, token: selected.token, nodeId: selected.nodeId };
 }

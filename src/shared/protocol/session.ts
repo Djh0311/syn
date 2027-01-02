@@ -1,5 +1,14 @@
 import { z } from "zod";
 import { AssistantContentBlock } from "../contentBlocks";
+import { RunToolRequest, ToolActionSchema, ToolExecutionSummary } from "./toolboxSchema";
+export {
+  ToolParamType,
+  ToolParamSpec,
+  ToolActionSpec,
+  ToolActionSchema,
+  RunToolRequest,
+  ToolExecutionSummary,
+} from "./toolboxSchema";
 import { PendingQuestionCardSchema, QuestionCardUpdatedWsEventSchema } from "../contracts/questionCard";
 import { RoomLedgerTagSchema, RoomStreamWsEventSchema, RoomUpdatedWsEventSchema } from "../contracts/rooms";
 import { ErrorEnvelope } from "../errorEnvelope";
@@ -66,6 +75,7 @@ export const ThreadRecord = CreateThreadRequest.omit({ bootstrapContext: true, w
   archived: z.boolean(),
   rolloverRetired: z.boolean().optional(),
   archiveBatchId: id.nullish().optional(),
+  bindingEpoch: z.string().nullish().optional(),
   acpSessionId: id.nullish(),
   loadErrorCode: z.union([z.number(), z.string()]).nullish(),
   loadErrorMessage: z.string().nullish(),
@@ -267,12 +277,25 @@ export const ScheduleRecord = CreateScheduleRequest.extend({
 export const CreateToolRequest = z.object({
   name: id, purpose: z.string().optional(), kind: z.enum(["daemon", "oneshot"]), command: id,
   cwd: id, projectId: id.nullish(), originKey: z.string().min(1).max(240).nullish(),
+  aliases: z.array(z.string().trim().min(1).max(80)).max(24).optional(),
+  actionSchema: ToolActionSchema.nullish(),
+  sharedFactId: z.string().trim().min(1).max(64).nullish(),
 });
 export const UpdateToolRequest = CreateToolRequest.partial();
+export const SharedToolFactSyncReceipt = z.object({
+  synced: z.boolean(),
+  factId: z.string().optional(),
+  revision: z.number().int().optional(),
+  reason: z.string().optional(),
+});
+export type SharedToolFactSyncReceipt = z.infer<typeof SharedToolFactSyncReceipt>;
+
 export const ToolRecord = CreateToolRequest.extend({
   toolId: id, purpose: z.string().default(""), status: z.enum(["running", "stopped", "error"]),
   lastRunAt: timestamp.nullish(), lastDurationMs: count.nullish(), lastExitCode: z.int().nullish(),
   errorMessage: z.string().nullish(), createdAt: timestamp, updatedAt: timestamp,
+  execution: ToolExecutionSummary.optional(),
+  sharedFactSync: SharedToolFactSyncReceipt.optional(),
 });
 export const ToolLogsResponse = z.object({ seq: count.optional(), epoch: id.optional(), tool: ToolRecord, lines: z.array(z.string()), truncated: z.boolean() });
 
@@ -306,6 +329,8 @@ export const BotRecord = botRecordSettings.extend({
   supportsMessageSteer: z.boolean().optional(),
   isProjectAssistant: z.boolean().optional(),
   isProtected: z.boolean().optional(),
+  parentBotId: id.nullish().optional(),
+  bindingEpoch: z.string().nullish().optional(),
   archived: z.boolean().optional(),
   archiveBatchId: id.nullish().optional(),
   suspendedThreadId: id.nullish().optional(),

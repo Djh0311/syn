@@ -592,6 +592,9 @@ async function main() {
       }
     } else Object.assign(args, credentials);
   }
+  if (name === "list_capability_catalog" && args.includeRemoteNodes === undefined) {
+    args.includeRemoteNodes = true;
+  }
   const parsed = schema.safeParse(args);
   if (!parsed.success) throw Error(name === "gateway_mcp_update" ? "Invalid or missing fields: gateway patch" : "Invalid or missing fields: " + parsed.error.issues.map(i => i.path.join(".")).join(", "));
   const stampedInput = stampMessageInvocationInput(name, parsed.data as Record<string, unknown>, "cli");

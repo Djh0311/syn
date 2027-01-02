@@ -22,6 +22,7 @@ import {
   ComposerWithSideAction,
   DraftAttachmentChip,
   OpeningDocsPopover,
+  SideChatToggle,
   TerminalToggle,
   ThreadContext,
   floatingBodyReserve,
@@ -684,13 +685,16 @@ export function BotDraftChatView({
               />
             }
             sideAction={
-              <TerminalToggle
-                external
-                disabled={!botDraftProjectId}
-                open={effectiveTerminalOpen}
-                toggle={effectiveToggleTerminal}
-                running={runningTerminals}
-              />
+              <>
+                <SideChatToggle disabled={!online} />
+                <TerminalToggle
+                  external
+                  disabled={!botDraftProjectId}
+                  open={effectiveTerminalOpen}
+                  toggle={effectiveToggleTerminal}
+                  running={runningTerminals}
+                />
+              </>
             }
           />
         </div>

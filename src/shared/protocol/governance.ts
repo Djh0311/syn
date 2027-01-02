@@ -22,6 +22,10 @@ export const GavelExecutionReceipt = z.object({
   executedAt: z.string(),
 });
 export type GavelExecutionReceipt = z.infer<typeof GavelExecutionReceipt>;
+export const GavelConfirmationStatus = z.enum(["pending", "approved", "rejected", "expired"]);
+export type GavelConfirmationStatus = z.infer<typeof GavelConfirmationStatus>;
+export const GavelExecutionStatus = z.enum(["running", "succeeded", "failed", "not_executed", "unknown"]);
+export type GavelExecutionStatus = z.infer<typeof GavelExecutionStatus>;
 export const GavelTicket = z.object({
   id: z.string(),
   capabilityId: z.string(),
@@ -33,6 +37,8 @@ export const GavelTicket = z.object({
   createdAt: z.number(),
   expiresAt: z.number(),
   status: z.enum(["pending", "confirmed", "rejected", "consumed", "expired"]),
+  confirmationStatus: GavelConfirmationStatus.optional(),
+  executionStatus: GavelExecutionStatus.optional(),
   actor: z.string().optional(),
   reason: z.string().optional(),
   originThreadId: z.string().optional(),
@@ -121,11 +127,13 @@ export const CapabilityCatalogEntry = z.object({
   evidenceRef: z.string().optional(),
   observedAt: z.string().optional(),
   promotedTo: z.string().optional(),
+  aliases: z.array(z.string()).optional(),
   tags: z.array(z.string()).optional(),
   inputSchema: z.record(z.string(), z.unknown()).optional(),
 });
 export const CapabilityCatalogQuery = z.object({
-  includeRemoteNodes: z.boolean().optional(),
+  includeRemoteNodes: z.boolean().default(true),
+  skipExternalMcp: z.boolean().optional(),
   kind: CapabilityCatalogKind.optional(),
   machine: z.string().optional(),
   machineId: z.string().optional(),
@@ -163,7 +171,7 @@ export const CapabilityCatalogResponse = z.object({
 });
 export type CapabilityCatalogKind = z.infer<typeof CapabilityCatalogKind>;
 export type CapabilityCatalogEntry = z.infer<typeof CapabilityCatalogEntry>;
-export type CapabilityCatalogQuery = z.infer<typeof CapabilityCatalogQuery>;
+export type CapabilityCatalogQuery = z.input<typeof CapabilityCatalogQuery>;
 export type CapabilityCatalogRemoteNodeStatus = z.infer<typeof CapabilityCatalogRemoteNodeStatus>;
 export type CapabilityCatalogResponse = z.infer<typeof CapabilityCatalogResponse>;
 export const RedlineRuleDescriptor = z.object({ ruleId: z.string(), reason: z.string() });

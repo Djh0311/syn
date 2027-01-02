@@ -1,3 +1,7 @@
+// @ts-expect-error Direct Node consumers require the .ts extension.
+import { createBusinessStreamBuffer } from "./redactionBusinessStream.ts";
+// @ts-expect-error Direct Node consumers require the .ts extension.
+import { responsesScanView, findStructuredSecretHit } from "./redactionResponsesView.ts";
 // @ts-expect-error Node also imports redaction.ts directly via blackbox.ts and requires the .ts extension.
 import { isPresignedUrl, preserveTransportText, preserveTransportValue, scrubPresignedUrlsForDiagnostic } from "./urlPolicy.ts";
 
@@ -273,6 +277,50 @@ export function checkSecrets(text: string) {
     .map(([label]) => label);
   if (pemHeader.test(masked)) matches.push("私钥");
   return { ok: matches.length === 0, matches };
+}
+
+export interface OpenAIResponsesSecretCheckOptions {
+  protocol: string;
+  /** The caller verifies SHA-256 membership in its controlled session's upstream-only cache. */
+  isVerifiedReasoningCiphertext?: (value: string) => boolean;
+  maskKnownSecrets?: (raw: string) => string;
+}
+
+/** A scan-only view. Forwarding and diagnostic redaction keep their own original input. */
+export function checkSecretsForOpenAIResponses(
+  parsedBody: unknown, rawText: string, options: OpenAIResponsesSecretCheckOptions,
+) {
+  const safeKey = (key: string) =>
+    /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(key) &&
+    checkSecrets(key).ok &&
+    redactExactAndInternalTokens(key) === key &&
+    (!options.maskKnownSecrets || options.maskKnownSecrets(key) === key)
+      ? key
+      : "[REDACTED]";
+  if (options.maskKnownSecrets && options.maskKnownSecrets(rawText) !== rawText) {
+    const knownHit = findStructuredSecretHit(
+      parsedBody,
+      text => (options.maskKnownSecrets!(text) !== text ? "known_account_secret" : undefined),
+      safeKey,
+    );
+    return {
+      ok: false,
+      matches: ["known_account_secret"],
+      hitCategory: "known_account_secret",
+      hitPath: knownHit?.path || "known_account_secret",
+    };
+  }
+  const view = responsesScanView(parsedBody, rawText, (item, key, value, at) =>
+    options.protocol === "openai-responses" && at.length === 3 && at[0] === "input" &&
+    typeof at[1] === "number" && key === "encrypted_content" && item.type === "reasoning" &&
+    typeof value === "string" && options.isVerifiedReasoningCiphertext?.(value) === true);
+  const result = checkSecrets(view.raw);
+  const hit = findStructuredSecretHit(view.body, text => checkSecrets(text).matches[0], safeKey);
+  const category = hit?.category ?? result.matches[0];
+  return category ? {
+    ok: false, matches: [...new Set([...result.matches, ...(hit ? [hit.category] : [])])],
+    hitCategory: category, hitPath: hit?.path || "request_body",
+  } : { ok: true, matches: [] as string[] };
 }
 
 const sensitiveFlag = /^(?:-p|--?(?:auth[-_]token|access[-_]token|token|password|passwd|api[-_]?key|secret))$/i;
@@ -998,125 +1046,10 @@ export function redactBusinessValue<T>(value: T, options?: RedactionOptions): T 
 
 /** Tier 2 business stateful cross-chunk stream sanitizer (prevents secrets or presigned URLs split across chunk boundaries from leaking or breaking). */
 export function createBusinessStreamSanitizer(options?: RedactionOptions) {
-  let buffer = "";
-  let inPem = false;
-
-  function longestHeldBusinessSuffix(text: string, secrets: readonly string[]): number {
-    let held = 0;
-    for (const val of secrets) {
-      const max = Math.min(val.length - 1, text.length);
-      for (let n = max; n > held; n--) {
-        if (text.endsWith(val.slice(0, n))) {
-          held = n;
-          break;
-        }
-      }
-    }
-    const lower = text.toLowerCase();
-    for (const head of BUSINESS_TRIGGER_HEADS) {
-      const max = Math.min(head.length - 1, lower.length);
-      for (let n = max; n > held; n--) {
-        if (lower.endsWith(head.slice(0, n))) {
-          held = n;
-          break;
-        }
-      }
-    }
-    const activeMatch = ACTIVE_BUSINESS_CREDENTIAL_TAIL_RE.exec(text);
-    if (activeMatch && activeMatch[0].length > held) {
-      held = activeMatch[0].length;
-    }
-    return held;
-  }
-
-  function clampBeforeCompleteSecrets(limit: number, secrets: readonly string[]): number {
-    let clamped = limit;
-    let adjusted = true;
-    while (adjusted && clamped > 0) {
-      adjusted = false;
-      for (const val of secrets) {
-        let idx = buffer.lastIndexOf(val, clamped - 1);
-        while (idx !== -1 && idx + val.length > clamped) {
-          clamped = idx;
-          adjusted = true;
-          if (clamped === 0) break;
-          idx = buffer.lastIndexOf(val, clamped - 1);
-        }
-        if (clamped === 0) break;
-      }
-    }
-    return clamped;
-  }
-
-  function drain(finalFlush: boolean): string {
-    const secrets = collectEffectiveSecrets(options);
-    let out = "";
-    for (;;) {
-      if (inPem) {
-        const endMatch = pemFooter.exec(buffer);
-        if (endMatch) {
-          buffer = buffer.slice(endMatch.index + endMatch[0].length);
-          inPem = false;
-          continue;
-        }
-        if (finalFlush) {
-          buffer = "";
-          inPem = false;
-        } else if (buffer.length > 256) {
-          buffer = buffer.slice(-128);
-        }
-        break;
-      }
-
-      const beginMatch = pemHeader.exec(buffer);
-      if (beginMatch) {
-        const prefix = buffer.slice(0, beginMatch.index);
-        if (prefix) out += redactBusinessText(prefix, options);
-        out += hidden;
-        buffer = buffer.slice(beginMatch.index + beginMatch[0].length);
-        inPem = true;
-        continue;
-      }
-
-      if (finalFlush) {
-        if (buffer) {
-          out += redactBusinessText(buffer, options);
-          buffer = "";
-        }
-        break;
-      }
-
-      const held = longestHeldBusinessSuffix(buffer, secrets);
-      const emitLen = clampBeforeCompleteSecrets(buffer.length - held, secrets);
-      if (emitLen > 0) {
-        out += redactBusinessText(buffer.slice(0, emitLen), options);
-        buffer = buffer.slice(emitLen);
-        continue;
-      }
-      const lookbackKeep = Math.min(2048, Math.max(128, (secrets[0]?.length ?? 0) + 16));
-      if (buffer.length > 4096) {
-        const clampedOverflow = clampBeforeCompleteSecrets(buffer.length - lookbackKeep, secrets);
-        const emit = clampedOverflow > 0 ? clampedOverflow : buffer.length - lookbackKeep;
-        out += redactBusinessText(buffer.slice(0, emit), options);
-        buffer = buffer.slice(emit);
-      }
-      break;
-    }
-    return out;
-  }
-
-  return {
-    push(chunk: string): string {
-      if (!chunk) return "";
-      buffer += chunk;
-      return drain(false);
-    },
-    flush(): string {
-      const out = drain(true);
-      inPem = false;
-      return out;
-    },
-  };
+  return createBusinessStreamBuffer({
+    secrets: () => collectEffectiveSecrets(options), sanitize: text => redactBusinessText(text, options),
+    triggerHeads: BUSINESS_TRIGGER_HEADS, activeTail: ACTIVE_BUSINESS_CREDENTIAL_TAIL_RE, pemHeader, pemFooter,
+  });
 }
 
 /** Tier 3 targeted transport wrapper: preserves payload verbatim for authorized recipient while providing a Tier 1 diagnostic copy. */

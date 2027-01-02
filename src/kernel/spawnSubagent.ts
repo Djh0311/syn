@@ -76,8 +76,30 @@ export async function executeSpawnSubagent(
   const useLaborDefaults = creation.entryId === "lenny" && !creation.modelId;
   const effort = useLaborDefaults && creation.effort == null ? defaultLaborEffort(ctx) : undefined;
   let projectId = creation.projectId;
-  if (!projectId && creation.parentThreadId) {
-    projectId = (await ctx.client.getThreadDetail(creation.parentThreadId)).thread.projectId;
+  if (creation.parentThreadId) {
+    const parentDetail = await ctx.client.getThreadDetail(creation.parentThreadId);
+    const parentThread = parentDetail.thread;
+    if (parentThread.originKind === "sidechat") {
+      if (parentThread.archived || parentThread.rolloverRetired || !parentThread.originId) {
+        throw new Error("当前侧边对话已归档或无效，无法派发子代理");
+      }
+      const resolved = await ctx.client.request(
+        `/api/bots/${encodeURIComponent(parentThread.originId)}/side-chat/resolve-parent`,
+        z.object({
+          parentThreadId: z.string().min(1),
+          projectId: z.string().min(1),
+          bindingEpoch: z.string().nullable().optional(),
+        }),
+        {
+          method: "POST",
+          body: JSON.stringify({ sideChatThreadId: creation.parentThreadId }),
+        },
+      );
+      creation.parentThreadId = resolved.parentThreadId;
+      if (!projectId) projectId = resolved.projectId;
+    } else if (!projectId) {
+      projectId = parentThread.projectId;
+    }
   }
   if (!projectId) throw new Error("派工需要 projectId 或有效的 parentThreadId，请明确子代理所属项目");
   if (useLaborDefaults) creation.modelId = PURE_LABOR_AUTO_FULL_MODEL_ID;

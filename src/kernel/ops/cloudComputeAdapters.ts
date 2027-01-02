@@ -168,7 +168,29 @@ export function executeCloudG4Call(input: G4CallRequest, deps: CloudAdapterDeps 
   return executeG4Call(input, { ...deps, binPaths: deps.binPaths ?? (bin ? [bin] : []), fetchFn: deps.fetchFn });
 }
 function record(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
-function firstString(raw: Record<string, unknown>, names: string[]): string | undefined { for (const name of names) if (typeof raw[name] === "string") return raw[name] as string; return undefined; }
+function firstString(raw: Record<string, unknown>, names: string[]): string | undefined { for (const name of names) if (typeof raw[name] === "string" && (raw[name] as string).trim()) return (raw[name] as string).trim(); return undefined; }
+export function parseG4LeaseList(raw: unknown): Array<{ owner: string; acquiredAt?: string | null; expiresAt?: string | null }> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const items = Array.isArray(raw) ? raw : typeof raw === "object" ? [raw] : typeof raw === "string" ? [raw] : undefined;
+  if (!items) return undefined;
+  const out: Array<{ owner: string; acquiredAt?: string | null; expiresAt?: string | null }> = [];
+  for (const item of items) {
+    if (typeof item === "string" && item.trim()) {
+      out.push({ owner: item.trim(), acquiredAt: null, expiresAt: null });
+      continue;
+    }
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const owner = firstString(rec, ["owner", "project", "holder", "client", "name"]);
+    if (!owner) continue;
+    out.push({
+      owner,
+      acquiredAt: firstString(rec, ["acquiredAt", "acquired_at", "since", "createdAt", "created_at"]) ?? null,
+      expiresAt: firstString(rec, ["expiresAt", "expires_at", "until"]) ?? null,
+    });
+  }
+  return out;
+}
 export function parseExplicitUnmanagedCount(value: unknown): number | null | "invalid" {
   const root = record(value);
   const data = record(root.data ?? root.result ?? root.describe ?? root);
@@ -213,6 +235,10 @@ export function inspectG4InstancesPayload(value: unknown): {
   const instances = (listArr as Record<string, unknown>[]).map((item) => {
     const rawIdle = item.idleSeconds ?? item.idle_seconds;
     const managed = !(item.managed === false || item.unmanaged === true || item.rogue === true);
+    const leases = parseG4LeaseList(item.leases ?? item.lease);
+    const held = typeof item.held === "boolean" ? item.held : leases && leases.length > 0 ? true : undefined;
+    const lastCompletedAt = firstString(item, ["lastCompletedAt", "last_completed_at"]) ?? null;
+    const lastActiveAt = firstString(item, ["lastActiveAt", "last_active_at"]) ?? null;
     return {
       endpoint: firstString(item, ["endpoint", "url", "id", "name"]) ?? "unknown",
       canStop: managed && (item.managed === true || item.unmanaged === false) && typeof item.endpoint === "string" && !!item.endpoint.trim(),
@@ -223,6 +249,10 @@ export function inspectG4InstancesPayload(value: unknown): {
       managed,
       idleSeconds: rawIdle !== undefined && rawIdle !== null && Number.isFinite(Number(rawIdle)) ? Number(rawIdle) : null,
       detail: firstString(item, ["detail", "message", "current_job_id", "worker_id"]) ?? null,
+      ...(held !== undefined ? { held } : {}),
+      ...(leases !== undefined ? { leases } : {}),
+      ...(lastCompletedAt ? { lastCompletedAt } : {}),
+      ...(lastActiveAt ? { lastActiveAt } : {}),
     };
   });
   const derivedUnmanaged = instances.filter((inst) => inst.managed === false).length;

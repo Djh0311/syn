@@ -688,6 +688,18 @@ export const GatewayRealtimeStateQuery = z.object({
 });
 export type GatewayRealtimeStateQuery = z.infer<typeof GatewayRealtimeStateQuery>;
 
+export const GatewayRealtimeAccountTiming = z.object({
+  accountId: z.string(),
+  available: z.boolean(),
+  subscriptionExpiresAt: z.string().nullable(),
+  subscriptionExpiryStatus: z.enum(["known", "unknown", "ambiguous"]),
+  quotaResetsAt: z.string().nullable(),
+  quotaResetText: z.string().nullable().optional(),
+  sampledAt: z.string().optional(),
+  quotaSampledAt: z.string().nullable().optional(),
+  staleOver24h: z.boolean(),
+  staleLabel: z.string().nullable().optional(),
+});
 export const GatewayRealtimeSourceSummary = z.object({
   source: z.string(),
   label: z.string(),
@@ -695,13 +707,21 @@ export const GatewayRealtimeSourceSummary = z.object({
   remainingPct: z.number().nullable(),
   bottleneckPct: z.number().nullable(),
   stale: z.boolean(),
+  staleOver24h: z.boolean().optional(),
+  staleLabel: z.string().nullable().optional(),
   sampledAt: z.string().nullable().optional(),
+  quotaSampledAt: z.string().nullable().optional(),
+  quotaResetsAt: z.string().nullable().optional(),
+  quotaResetText: z.string().nullable().optional(),
+  subscriptionExpiresAt: z.string().nullable().optional(),
+  subscriptionExpiryStatus: z.enum(["known", "unknown", "ambiguous"]).optional(),
   limitReason: z.string().nullable().optional(),
   totalAccounts: z.number(),
   availableAccounts: z.number(),
   cooldownAccounts: z.number(),
   exhaustedAccounts: z.number(),
   tierBreakdown: z.array(z.object({ tier: z.string(), count: z.number(), available: z.number() })).optional(),
+  accounts: z.array(GatewayRealtimeAccountTiming).optional(),
 });
 export const GatewayRealtimeModelPermission = z.object({
   modelId: z.string(),
@@ -738,6 +758,29 @@ export const GatewayRealtimeLowCostTestTier = z.object({
   sensitiveAllowed: z.boolean(),
   note: z.string(),
 });
+export const GatewayPureLaborTurnSummary = z.object({
+  windowStart: z.string(),
+  windowEnd: z.string(),
+  windowHours: z.number().positive(),
+  totalTurns: count,
+  completedTurns: count,
+  completionRate: z.number().min(0).max(1).nullable(),
+  lastSuccessAt: z.string().nullable(),
+  terminalBreakdown: z.object({
+    ok: count,
+    streamDisconnected: count,
+    poolExhausted: count,
+    secretBlocked: count,
+    clientCancelled: z.object({
+      total: count,
+      userStopped: count,
+      callerTimeout: count,
+      unknown: count,
+    }),
+    otherError: count,
+  }),
+});
+export type GatewayPureLaborTurnSummary = z.infer<typeof GatewayPureLaborTurnSummary>;
 export const GatewayRealtimeStateResponse = z.object({
   generatedAt: z.string(),
   detail: z.enum(["summary", "full"]).optional(),
@@ -757,6 +800,7 @@ export const GatewayRealtimeStateResponse = z.object({
   modelPermissions: z.array(GatewayRealtimeModelPermission),
   modelTags: z.array(GatewayRealtimeModelTag).optional(),
   lowCostTestTiers: z.array(GatewayRealtimeLowCostTestTier).optional(),
+  pureLaborTurnSummary: GatewayPureLaborTurnSummary.optional(),
   notes: z.array(z.string()),
 });
 export type GatewayRealtimeSourceSummary = z.infer<typeof GatewayRealtimeSourceSummary>;

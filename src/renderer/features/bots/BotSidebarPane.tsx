@@ -1,15 +1,25 @@
-import { useEffect, useMemo, useState } from "react";
-import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, PanelLeftClose, Plus, Settings, Trash2 } from "lucide-react";
-import { toast } from "sonner";
-import { normalizeBrandId } from "../../../shared/brandCatalog";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  isProjectAssistantGroupBot,
-  isProtectedBotRecord,
-  isRolloverRetiredThread,
-} from "../../../shared/contracts/botLifecycle";
-import { MASTER_ASSISTANT_BOT_ID } from "../../../shared/contracts/mascot";
+  Archive,
+  ArchiveRestore,
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  FolderInput,
+  GripVertical,
+  PanelLeftClose,
+  Pencil,
+  Pin,
+  PinOff,
+  Plus,
+  Settings,
+  Trash2,
+  X,
+} from "lucide-react";
+import { toast } from "sonner";
 import type { DiscussionRoomSummary } from "../../../shared/contracts/rooms";
-import type { BotRecord, ProjectRecord, ThreadRecord } from "../../../shared/protocol";
+import type { BotRecord } from "../../../shared/protocol";
 import {
   clearDiscussionRoom,
   deleteRoom,
@@ -19,7 +29,8 @@ import {
 } from "../../store/roomsClient";
 import { refreshAllNodesRooms, useNodeRoomSummaries } from "../../store/roomsStore";
 import { deleteBot, errorLabel, useWorkbench, type NodeView } from "../../store/workbenchStore";
-import { AnchoredPopover } from "../../ui/AnchoredPopover";
+import { AnchoredPopover, type PopoverAnchorRect } from "../../ui/AnchoredPopover";
+import { AppleSortable, type AppleSortableRenderCtx } from "../../ui/AppleSortable";
 import {
   BotEditorForm,
   isBotNodeFilter,
@@ -30,193 +41,48 @@ import {
 } from "../../widgets/BotEditorForm";
 import { usePersistedState } from "../../store/persistedState";
 import { ThreadBrandIcon } from "../../widgets/BrandIcons";
-import { resolveTriggerModelDisplay } from "../../widgets/ChatCore/ModelPicker";
 import { CreateRoomModal } from "./rooms/CreateRoomModal";
 import type { SelectedSchedule } from "../../widgets/AppShell/Sidebar";
 import { formatProjectDeviceShortLabel } from "../../widgets/AppShell/projectDeviceLabel";
 import { formatSidebarRelativeTime } from "../../widgets/AppShell/SidebarSections";
 import { Btn, EmptyState, Seg, Tag, cn, formatTime, useConfirm } from "../../ui";
+import {
+  BOT_SIDEBAR_LAYOUT_STORAGE_KEY,
+  DEFAULT_BOT_SIDEBAR_LAYOUT,
+  botSidebarKey,
+  buildBotSidebarView,
+  buildDefaultModelByNode,
+  copyTextToClipboard,
+  createProjectBotGroup,
+  deleteProjectBotGroup,
+  isBotSidebarLayoutState,
+  moveProjectBotToGroup,
+  partitionVisibleBots,
+  renameProjectBotGroup,
+  reorderProjectBotGroups,
+  reorderProjectBotsInLayout,
+  syncKnownProjectBotOrder,
+  toggleCollapseProjectBotGroup,
+  togglePinProjectBot,
+  type BotSidebarGroup,
+  type BotSidebarLayoutState,
+  type PreparedBotRow,
+  type ProjectBotGroupView,
+} from "./botSidebarLayout";
+
+export { partitionVisibleBots, type PreparedBotRow };
 
 const fail = (e: unknown) => toast.error(errorLabel(e));
 
-const GENERIC_THREAD_TITLES = new Set(["新对话", "未命名对话", "new chat", "untitled"]);
-
-function isRedundantBotThreadTitle(
-  threadTitle: string | null | undefined,
-  botName: string,
-  projectName?: string,
-): boolean {
-  const cleanTitle = (threadTitle ?? "").trim();
-  if (!cleanTitle) return true;
-  const lowerTitle = cleanTitle.toLowerCase();
-  if (GENERIC_THREAD_TITLES.has(lowerTitle)) return true;
-  if (cleanTitle.includes("项目助手")) return true;
-  const lowerBot = botName.trim().toLowerCase();
-  if (lowerBot && (lowerTitle === lowerBot || lowerTitle.startsWith(lowerBot) || lowerBot.startsWith(lowerTitle))) {
-    return true;
-  }
-  const lowerProj = (projectName ?? "").trim().toLowerCase();
-  if (lowerProj && lowerTitle === lowerProj) return true;
-  return false;
-}
-
-export interface PreparedBotRow {
-  node: NodeView;
-  bot: BotRecord;
-  thread?: ThreadRecord;
-  updatedAt: string;
-  isDisabled: boolean;
-  isProtected: boolean;
-  isProjectGroup: boolean;
-  statusLabel: string | null;
-  statusClass?: string;
-  previewLine: string;
-  previewTitle?: string;
-  previewIsError: boolean;
-}
-
-function buildPreparedBotRow(
-  node: NodeView,
-  bot: BotRecord,
-  projectsById: ReadonlyMap<string, ProjectRecord>,
-): PreparedBotRow {
-  const thread =
-    node.snapshot?.threads.find(
-      (t) => t.threadId === bot.activeThreadId && t.originKind !== "room" && !isRolloverRetiredThread(t),
-    ) ??
-    node.snapshot?.threads
-      .filter(
-        (t) =>
-          t.botId === bot.botId &&
-          t.originKind !== "room" &&
-          !t.archived &&
-          !isRolloverRetiredThread(t),
-      )
-      .sort((a, z) => z.lastActivityAt.localeCompare(a.lastActivityAt))[0];
-  const entry = node.snapshot?.entries.find((e) => e.id === bot.entryId);
-  const modelDisp = entry ? resolveTriggerModelDisplay(entry, bot.modelId ?? "") : undefined;
-  const modelText =
-    modelDisp && !modelDisp.unavailable ? modelDisp.name : entry?.label ?? bot.entryId;
-  const isDisabled = bot.enabled === false;
-  const isRunning = bot.status === "running" || thread?.status === "running";
-  const isWaiting = thread?.status === "waiting_approval";
-  const isError = bot.status === "error";
-  const statusLabel = isDisabled
-    ? isWaiting
-      ? "待办"
-      : isRunning
-        ? "运行"
-        : null
-    : isError
-      ? "异常"
-      : isWaiting
-        ? "待办"
-        : isRunning
-          ? "运行"
-          : null;
-  const statusClass =
-    !isDisabled && isError
-      ? "bg-destructive/12 text-destructive"
-      : isWaiting
-        ? "bg-warn/12 text-warn"
-        : isRunning
-          ? "bg-ok/15 text-ok"
-          : undefined;
-  const project = bot.projectId ? projectsById.get(bot.projectId) : undefined;
-  const isProjectGroup = isProjectAssistantGroupBot(bot, projectsById);
-  const isProtected = isProtectedBotRecord(bot, projectsById);
-  const customTitle =
-    thread?.title && !isRedundantBotThreadTitle(thread.title, bot.name, project?.name)
-      ? thread.title.trim()
-      : undefined;
-  let previewLine = "";
-  let previewTitle: string | undefined;
-  let previewIsError = false;
-  if (!isDisabled && isError) {
-    previewLine = "上次执行失败";
-    const rawErr = bot.lastError?.trim().replace(/\s+/g, " ");
-    previewTitle = rawErr ? `上次执行失败：${rawErr}` : "上次执行失败";
-    previewIsError = true;
-  } else if (isWaiting) {
-    previewLine = "等你确认";
-  } else if (isRunning) {
-    previewLine = customTitle ? `正在处理 · ${customTitle}` : "正在处理中";
-    previewTitle = modelText ? `${previewLine} · ${modelText}` : previewLine;
-  } else if (isDisabled) {
-    previewLine = "已停用";
-    previewTitle = modelText ? `已停用（${modelText}）` : "已停用";
-  } else {
-    previewLine = customTitle || "随时待命";
-    previewTitle = modelText ? `${previewLine} · ${modelText}` : previewLine;
-  }
-  return {
-    node,
-    bot,
-    thread,
-    updatedAt: thread?.lastActivityAt ?? bot.updatedAt ?? bot.createdAt,
-    isDisabled,
-    isProtected,
-    isProjectGroup,
-    statusLabel,
-    statusClass,
-    previewLine,
-    previewTitle,
-    previewIsError,
-  };
-}
-
-export function partitionVisibleBots(scopedNodes: readonly NodeView[]): {
-  all: PreparedBotRow[];
-  coreBots: PreparedBotRow[];
-  projectBots: PreparedBotRow[];
-  distinctNodeCount: number;
-} {
-  const coreBots: PreparedBotRow[] = [];
-  const projectBots: PreparedBotRow[] = [];
-  const nodeIdsWithBots = new Set<string>();
-
-  for (const node of scopedNodes) {
-    const snap = node.snapshot;
-    if (!snap) continue;
-    const projectsById = new Map<string, ProjectRecord>();
-    for (const p of snap.projects ?? []) projectsById.set(p.projectId, p);
-    for (const bot of snap.bots ?? []) {
-      if (bot.archived === true) continue;
-      if (bot.projectId && projectsById.get(bot.projectId)?.archived === true) continue;
-      const prepared = buildPreparedBotRow(node, bot, projectsById);
-      nodeIdsWithBots.add(node.config.nodeId);
-      if (prepared.isProjectGroup) projectBots.push(prepared);
-      else coreBots.push(prepared);
-    }
-  }
-
-  coreBots.sort((a, b) => {
-    const disabledDiff = (a.isDisabled ? 1 : 0) - (b.isDisabled ? 1 : 0);
-    if (disabledDiff !== 0) return disabledDiff;
-    const masterDiff =
-      (b.bot.botId === MASTER_ASSISTANT_BOT_ID ? 1 : 0) -
-      (a.bot.botId === MASTER_ASSISTANT_BOT_ID ? 1 : 0);
-    if (masterDiff !== 0) return masterDiff;
-    const timeDiff = b.updatedAt.localeCompare(a.updatedAt);
-    if (timeDiff !== 0) return timeDiff;
-    return a.bot.name.localeCompare(b.bot.name);
-  });
-
-  projectBots.sort((a, b) => {
-    const disabledDiff = (a.isDisabled ? 1 : 0) - (b.isDisabled ? 1 : 0);
-    if (disabledDiff !== 0) return disabledDiff;
-    const timeDiff = b.updatedAt.localeCompare(a.updatedAt);
-    if (timeDiff !== 0) return timeDiff;
-    return a.bot.name.localeCompare(b.bot.name);
-  });
-
-  return {
-    all: [...coreBots, ...projectBots],
-    coreBots,
-    projectBots,
-    distinctNodeCount: nodeIdsWithBots.size,
-  };
-}
+type GroupPickerState = { anchorRect: PopoverAnchorRect; botKey: string; botName: string };
+type BotContextMenuState = {
+  x: number;
+  y: number;
+  threadId?: string;
+  botKey: string;
+  botName: string;
+  isProjectBot: boolean;
+};
 
 export function BotSidebarPane({
   mac = false,
@@ -237,29 +103,30 @@ export function BotSidebarPane({
   const allNodes = useWorkbench((s) => s.nodes);
   const selected = useWorkbench((s) => s.selected);
   const draftBotChat = useWorkbench((s) => s.draftBotChat);
-  const nodes = Object.values(allNodes).filter((n) => n.status === "online" && n.snapshot);
-  const defaultModelByNode = useMemo(() => {
-    const byNode = new Map<string, Record<string, string>>();
-    for (const n of Object.values(allNodes)) {
-      if (n.status !== "online" || !n.snapshot) continue;
-      const map: Record<string, string> = {};
-      for (const entry of n.snapshot.entries ?? []) {
-        const candidate = entry.defaultModelId?.trim() || entry.models?.[0]?.modelId?.trim();
-        if (!candidate) continue;
-        map[entry.id] = candidate;
-        const canonical = normalizeBrandId(entry.id);
-        if (canonical !== "unknown" && !map[canonical]) map[canonical] = candidate;
-      }
-      byNode.set(n.config.nodeId, map);
-    }
-    return byNode;
-  }, [allNodes]);
+  const nodes = useMemo(
+    () => Object.values(allNodes).filter((n) => n.status === "online" && n.snapshot),
+    [allNodes],
+  );
+  const defaultModelByNode = useMemo(() => buildDefaultModelByNode(nodes), [nodes]);
 
   const [nodeFilter, setNodeFilter] = usePersistedState<BotNodeFilter>("syn-ui:bot-node-filter", "all", isBotNodeFilter);
   const [showArchivedRooms, setShowArchivedRooms] = usePersistedState<boolean>("syn-ui:rooms-show-archived", false);
+  const [layout, setLayout] = usePersistedState<BotSidebarLayoutState>(
+    BOT_SIDEBAR_LAYOUT_STORAGE_KEY,
+    DEFAULT_BOT_SIDEBAR_LAYOUT,
+    isBotSidebarLayoutState,
+  );
   const [editor, setEditor] = useState<BotEditor>();
   const [createRoomOpen, setCreateRoomOpen] = useState(false);
-  const [threadMenu, setThreadMenu] = useState<{ x: number; y: number; threadId?: string }>();
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [newGroupName, setNewGroupName] = useState("");
+  const [pendingAssignBotKey, setPendingAssignBotKey] = useState<string | null>(null);
+  const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
+  const [renameGroupValue, setRenameGroupValue] = useState("");
+  const [groupPicker, setGroupPicker] = useState<GroupPickerState>();
+  const [botMenu, setBotMenu] = useState<BotContextMenuState>();
+  const newGroupInputRef = useRef<HTMLInputElement | null>(null);
+  const renameGroupInputRef = useRef<HTMLInputElement | null>(null);
   const [confirmUi, confirm] = useConfirm();
   const selectedRoom = useSelectedRoom();
   const roomSummariesByNode = useNodeRoomSummaries();
@@ -271,39 +138,129 @@ export function BotSidebarPane({
     refreshAllNodesRooms(ids, { includeArchived: true });
   }, [onlineNodeKey]);
 
-  function openThreadCopyMenu(e: React.MouseEvent, threadId?: string) {
-    e.preventDefault();
-    e.stopPropagation();
-    setThreadMenu({ x: e.clientX, y: e.clientY, threadId });
-  }
+  const allOnlineProjectKeys = useMemo(
+    () =>
+      partitionVisibleBots(nodes).projectBots.map((item) =>
+        botSidebarKey(item.node.config.nodeId, item.bot.botId),
+      ),
+    [nodes],
+  );
+  const allOnlineProjectKeysSig = allOnlineProjectKeys.join("\0");
+
+  useEffect(() => {
+    if (!allOnlineProjectKeys.length) return;
+    setLayout((prev) => syncKnownProjectBotOrder(prev, allOnlineProjectKeys));
+  }, [allOnlineProjectKeysSig, setLayout]);
+
+  useEffect(() => {
+    if (creatingGroup) newGroupInputRef.current?.focus();
+  }, [creatingGroup]);
+
+  useEffect(() => {
+    if (renamingGroupId) renameGroupInputRef.current?.focus();
+  }, [renamingGroupId]);
+
+  useEffect(() => {
+    if (onEditExternal) setEditor(onEditExternal.editor);
+  }, [onEditExternal?.seq]);
 
   async function copyThreadId(threadId: string) {
-    setThreadMenu(undefined);
+    setBotMenu(undefined);
     try {
-      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(threadId);
-      else {
-        const area = document.createElement("textarea");
-        area.value = threadId;
-        area.style.position = "fixed";
-        area.style.opacity = "0";
-        document.body.append(area);
-        area.select();
-        document.execCommand("copy");
-        area.remove();
-      }
+      await copyTextToClipboard(threadId);
       toast.success("已复制对话 ID");
     } catch {
       toast.error("复制失败");
     }
   }
 
-  useEffect(() => {
-    if (onEditExternal) setEditor(onEditExternal.editor);
-  }, [onEditExternal?.seq]);
+  function startCreateGroup(assignBotKey?: string) {
+    setGroupPicker(undefined);
+    setBotMenu(undefined);
+    setPendingAssignBotKey(assignBotKey ?? null);
+    setNewGroupName("");
+    setCreatingGroup(true);
+  }
+
+  function cancelCreateGroup() {
+    setCreatingGroup(false);
+    setNewGroupName("");
+    setPendingAssignBotKey(null);
+  }
+
+  function commitCreateGroup() {
+    const trimmed = newGroupName.trim();
+    if (!trimmed) {
+      toast.error("分组名称不能为空");
+      newGroupInputRef.current?.focus();
+      return;
+    }
+    setLayout((prev) => createProjectBotGroup(prev, trimmed, pendingAssignBotKey ?? undefined)?.state ?? prev);
+    cancelCreateGroup();
+  }
+
+  function startRenameGroup(group: BotSidebarGroup) {
+    setRenamingGroupId(group.id);
+    setRenameGroupValue(group.name);
+  }
+
+  function cancelRenameGroup() {
+    setRenamingGroupId(null);
+    setRenameGroupValue("");
+  }
+
+  function commitRenameGroup() {
+    if (!renamingGroupId) return;
+    const trimmed = renameGroupValue.trim();
+    if (!trimmed) {
+      toast.error("分组名称不能为空");
+      renameGroupInputRef.current?.focus();
+      return;
+    }
+    setLayout((prev) => renameProjectBotGroup(prev, renamingGroupId, trimmed) ?? prev);
+    cancelRenameGroup();
+  }
+
+  function handleDeleteGroup(group: BotSidebarGroup) {
+    if (renamingGroupId === group.id) cancelRenameGroup();
+    setLayout((prev) => deleteProjectBotGroup(prev, group.id));
+    toast.success(`已删除分组「${group.name}」，组内助手已移回未分组`);
+  }
+
+  function handleTogglePin(botKey: string) {
+    setBotMenu(undefined);
+    setLayout((prev) => togglePinProjectBot(prev, botKey));
+  }
+
+  function handleMoveToGroup(botKey: string, groupId: string | null) {
+    setGroupPicker(undefined);
+    setBotMenu(undefined);
+    setLayout((prev) => moveProjectBotToGroup(prev, botKey, groupId));
+  }
+
+  const handleReorderBots = useCallback(
+    (nextIds: string[]) => setLayout((prev) => reorderProjectBotsInLayout(prev, nextIds)),
+    [setLayout],
+  );
+  const handleReorderGroups = useCallback(
+    (nextIds: string[]) => setLayout((prev) => reorderProjectBotGroups(prev, nextIds)),
+    [setLayout],
+  );
+  const getBotRowKey = useCallback(
+    (item: PreparedBotRow) => botSidebarKey(item.node.config.nodeId, item.bot.botId),
+    [],
+  );
+  const getGroupViewId = useCallback((view: ProjectBotGroupView<PreparedBotRow>) => view.group.id, []);
 
   const scopedNodes = nodes.filter((n) => matchesBotNodeFilter(n, nodeFilter));
   const filterEmpty = nodes.length > 0 && scopedNodes.length === 0;
   const visibleBots = partitionVisibleBots(scopedNodes);
+  const sidebarView = useMemo(
+    () => buildBotSidebarView(visibleBots.coreBots, visibleBots.projectBots, layout),
+    [visibleBots.coreBots, visibleBots.projectBots, layout],
+  );
+  const showProjectSection =
+    visibleBots.projectBots.length > 0 || layout.groups.length > 0 || creatingGroup;
   const showBotDeviceBadge =
     nodeFilter === "all" && scopedNodes.length > 1 && visibleBots.distinctNodeCount > 1;
   const rooms = scopedNodes.flatMap((node) =>
@@ -377,15 +334,19 @@ export function BotSidebarPane({
 
   function renderRoomRow({ node, room: r }: { node: NodeView; room: DiscussionRoomSummary }) {
     const id = node.config.nodeId;
-    const key = `${id}:${r.roomId}`;
     const isCurrent = selectedRoom?.nodeId === id && selectedRoom.roomId === r.roomId;
     const modeText = r.mode === "blind" ? "盲评" : "@追问";
     const previewLine = r.topic?.trim() || r.members.map((m) => m.label).join(" · ");
     const defaults = defaultModelByNode.get(id);
     const gridMembers = r.members.slice(0, 6);
     const compactSix = gridMembers.length > 4;
+    const subline = [
+      modeText,
+      showRoomDeviceBadge ? formatProjectDeviceShortLabel(node.config.label, node.snapshot?.machine?.osKind) : undefined,
+      previewLine,
+    ].filter(Boolean).join(" · ");
     return (
-      <div key={key} data-room-row={r.roomId} className={cn("group/row relative flex items-center", r.archived && "opacity-75")}>
+      <div key={`${id}:${r.roomId}`} data-room-row={r.roomId} className={cn("group/row relative flex items-center", r.archived && "opacity-75")}>
         <button
           type="button"
           onClick={() => selectDiscussionRoom({ nodeId: id, roomId: r.roomId })}
@@ -407,13 +368,7 @@ export function BotSidebarPane({
           </span>
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex w-full min-w-0 items-center gap-1.5">
-              <span
-                title={r.title}
-                className={cn(
-                  "min-w-0 flex-1 truncate text-[13px] leading-snug",
-                  isCurrent ? "font-medium text-foreground" : "font-normal text-foreground/88",
-                )}
-              >
+              <span title={r.title} className={cn("min-w-0 flex-1 truncate text-[13px] leading-snug", isCurrent ? "font-medium text-foreground" : "font-normal text-foreground/88")}>
                 {r.title}
               </span>
               <div className="flex shrink-0 items-center gap-1 transition-opacity group-hover/row:opacity-0 group-focus-within/row:opacity-0">
@@ -423,68 +378,20 @@ export function BotSidebarPane({
                 </span>
               </div>
             </div>
-            <p
-              title={[
-                modeText,
-                showRoomDeviceBadge
-                  ? formatProjectDeviceShortLabel(node.config.label, node.snapshot?.machine?.osKind)
-                  : undefined,
-                previewLine,
-              ]
-                .filter(Boolean)
-                .join(" · ")}
-              className="h-4 truncate text-[11px] leading-4 text-muted-foreground/80"
-            >
-              {[
-                modeText,
-                showRoomDeviceBadge
-                  ? formatProjectDeviceShortLabel(node.config.label, node.snapshot?.machine?.osKind)
-                  : undefined,
-                previewLine,
-              ]
-                .filter(Boolean)
-                .join(" · ")}
-            </p>
+            <p title={subline} className="h-4 truncate text-[11px] leading-4 text-muted-foreground/80">{subline}</p>
           </div>
         </button>
         <div className="pointer-events-none absolute right-1.5 top-1.5 flex items-center gap-0.5 opacity-0 transition-opacity group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
           {r.archived ? (
-            <button
-              type="button"
-              title={`恢复讨论组「${r.title}」`}
-              aria-label={`恢复讨论组 ${r.title}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                void restoreRoomItem(id, r);
-              }}
-              className="grid size-6 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-            >
+            <button type="button" title={`恢复讨论组「${r.title}」`} aria-label={`恢复讨论组 ${r.title}`} onClick={(e) => { e.stopPropagation(); void restoreRoomItem(id, r); }} className="grid size-6 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground">
               <ArchiveRestore size={12} />
             </button>
           ) : (
-            <button
-              type="button"
-              title={`归档讨论组「${r.title}」`}
-              aria-label={`归档讨论组 ${r.title}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                void archiveRoomItem(id, r);
-              }}
-              className="grid size-6 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-            >
+            <button type="button" title={`归档讨论组「${r.title}」`} aria-label={`归档讨论组 ${r.title}`} onClick={(e) => { e.stopPropagation(); void archiveRoomItem(id, r); }} className="grid size-6 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground">
               <Archive size={12} />
             </button>
           )}
-          <button
-            type="button"
-            title={`删除讨论组「${r.title}」`}
-            aria-label={`删除讨论组 ${r.title}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              void removeRoomItem(id, r);
-            }}
-            className="grid size-6 place-items-center rounded-md text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
-          >
+          <button type="button" title={`删除讨论组「${r.title}」`} aria-label={`删除讨论组 ${r.title}`} onClick={(e) => { e.stopPropagation(); void removeRoomItem(id, r); }} className="grid size-6 place-items-center rounded-md text-muted-foreground hover:bg-destructive/15 hover:text-destructive">
             <Trash2 size={12} />
           </button>
         </div>
@@ -492,11 +399,21 @@ export function BotSidebarPane({
     );
   }
 
-  function renderBotRow(item: PreparedBotRow) {
-    const { node, bot: b, thread, updatedAt, isDisabled, isProtected, statusLabel, statusClass, previewLine, previewTitle, previewIsError } = item;
+  function renderBotOverlay(item: PreparedBotRow) {
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-border/60 bg-card px-2.5 py-1.5 shadow-md">
+        <ThreadBrandIcon entryId={item.bot.entryId} modelId={item.bot.modelId} defaultModelByEntry={defaultModelByNode.get(item.node.config.nodeId)} className="size-4 shrink-0" />
+        <span className="truncate text-[13px] font-medium text-foreground">{item.bot.name}</span>
+      </div>
+    );
+  }
+
+  function renderBotRow(item: PreparedBotRow, sortableCtx?: AppleSortableRenderCtx) {
+    const { node, bot: b, thread, updatedAt, isDisabled, isProtected, isProjectGroup, statusLabel, statusClass, previewLine, previewTitle, previewIsError } = item;
     const id = node.config.nodeId;
-    const key = `${id}:${b.botId}`;
+    const key = botSidebarKey(id, b.botId);
     const isCurrent = activeBotKey === key;
+    const isPinnedProject = isProjectGroup && sidebarView.pinnedKeySet.has(key);
     const deviceShortLabel = showBotDeviceBadge
       ? formatProjectDeviceShortLabel(node.config.label, node.snapshot?.machine?.osKind)
       : "";
@@ -505,6 +422,8 @@ export function BotSidebarPane({
       <div
         key={key}
         data-bot-row={b.botId}
+        data-bot-key={key}
+        data-bot-pinned={isPinnedProject ? "true" : undefined}
         className={cn("group/row relative flex items-center", isDisabled && "opacity-65")}
       >
         <button
@@ -514,41 +433,91 @@ export function BotSidebarPane({
             onSelectBot(id, b.botId);
           }}
           onContextMenu={(e) => {
-            openThreadCopyMenu(e, b.activeThreadId ?? thread?.threadId ?? b.previousThreadId ?? undefined);
+            e.preventDefault();
+            e.stopPropagation();
+            setGroupPicker(undefined);
+            setBotMenu({
+              x: e.clientX,
+              y: e.clientY,
+              threadId: b.activeThreadId ?? thread?.threadId ?? b.previousThreadId ?? undefined,
+              botKey: key,
+              botName: b.name,
+              isProjectBot: isProjectGroup,
+            });
           }}
           aria-current={isCurrent ? "page" : undefined}
-          className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-accent/55 aria-[current=page]:bg-card aria-[current=page]:text-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border/60 aria-[current=page]:shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
+          className={cn(
+            "flex min-w-0 flex-1 items-center gap-2.5 rounded-lg py-2 text-left transition-colors hover:bg-accent/55 aria-[current=page]:bg-card aria-[current=page]:text-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border/60 aria-[current=page]:shadow-[0_1px_2px_rgba(0,0,0,0.04)]",
+            sortableCtx ? "pl-1.5 pr-2.5" : "px-2.5",
+          )}
         >
           <ThreadBrandIcon entryId={b.entryId} modelId={b.modelId} defaultModelByEntry={defaultModelByNode.get(id)} className="size-4 shrink-0" />
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex w-full min-w-0 items-center gap-1.5">
-              <span
-                title={b.name}
-                className={cn(
-                  "min-w-0 flex-1 truncate text-[13px] font-medium leading-snug",
-                  isCurrent ? "text-foreground" : "text-foreground/90",
-                )}
-              >
+              <span title={b.name} className={cn("min-w-0 flex-1 truncate text-[13px] font-medium leading-snug", isCurrent ? "text-foreground" : "text-foreground/90")}>
                 {b.name}
               </span>
               <div data-bot-row-meta className="flex shrink-0 items-center gap-1 transition-opacity group-hover/row:opacity-0 group-focus-within/row:opacity-0">
+                {isPinnedProject && (
+                  <span data-testid="bot-pin-badge" title="已置顶项目助手" aria-label="已置顶" className="inline-flex shrink-0 items-center text-primary">
+                    <Pin size={10.5} aria-hidden className="fill-current" />
+                  </span>
+                )}
                 {statusLabel && <Tag className={cn("shrink-0 px-1.5 py-0 text-[10px]", statusClass)}>{statusLabel}</Tag>}
                 {deviceShortLabel && <Tag className="shrink-0 px-1.5 py-0 text-[10px]">{deviceShortLabel}</Tag>}
                 <span title={formatTime(updatedAt)} className="num shrink-0 text-[11px] text-muted-foreground/75">{formatSidebarRelativeTime(updatedAt)}</span>
               </div>
             </div>
-            <p
-              title={previewTitle ?? previewLine}
-              className={cn(
-                "h-4 truncate text-[11px] leading-4",
-                previewIsError ? "text-destructive" : "text-muted-foreground/80",
-              )}
-            >
+            <p title={previewTitle ?? previewLine} className={cn("h-4 truncate text-[11px] leading-4", previewIsError ? "text-destructive" : "text-muted-foreground/80")}>
               {previewLine}
             </p>
           </div>
         </button>
-        <div className="pointer-events-none absolute right-1.5 top-1.5 flex items-center gap-0.5 rounded-md bg-sidebar/90 opacity-0 transition-opacity group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
+        {sortableCtx && (
+          <span
+            ref={sortableCtx.setActivatorNodeRef}
+            {...sortableCtx.handleProps}
+            data-testid="bot-drag-handle"
+            title="拖拽调整顺序"
+            aria-label={`拖拽排序 ${b.name}`}
+            className="order-first grid size-5 shrink-0 cursor-grab place-items-center rounded text-muted-foreground/45 opacity-55 transition-opacity hover:text-foreground group-hover/row:opacity-100 active:cursor-grabbing"
+          >
+            <GripVertical size={12} aria-hidden />
+          </span>
+        )}
+        <div className="pointer-events-none absolute right-1.5 top-1.5 flex items-center gap-0.5 rounded-md bg-sidebar/95 opacity-0 transition-opacity group-hover/row:pointer-events-auto group-hover/row:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
+          {isProjectGroup && (
+            <>
+              <button
+                type="button"
+                data-testid={isPinnedProject ? "bot-unpin-btn" : "bot-pin-btn"}
+                title={isPinnedProject ? "取消置顶" : "置顶到顶部区块"}
+                aria-label={isPinnedProject ? `取消置顶 ${b.name}` : `置顶助手 ${b.name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleTogglePin(key);
+                }}
+                className={cn("grid size-6 place-items-center rounded-md hover:bg-accent", isPinnedProject ? "text-primary" : "text-muted-foreground hover:text-foreground")}
+              >
+                {isPinnedProject ? <PinOff size={12} /> : <Pin size={12} />}
+              </button>
+              <button
+                type="button"
+                data-testid="bot-move-group-btn"
+                title="移动到分组"
+                aria-label={`移动助手分组 ${b.name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setBotMenu(undefined);
+                  setGroupPicker({ anchorRect: { top: rect.top, left: rect.left, bottom: rect.bottom, right: rect.right }, botKey: key, botName: b.name });
+                }}
+                className="grid size-6 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                <FolderInput size={12} />
+              </button>
+            </>
+          )}
           <button
             type="button"
             title={`编辑「${b.name}」配方`}
@@ -576,6 +545,131 @@ export function BotSidebarPane({
             </button>
           )}
         </div>
+      </div>
+    );
+  }
+
+  function renderGroupMoveItems(botKey: string, prefix: "pick" | "menu") {
+    const currentGroupId = layout.groupByBotKey[botKey];
+    const itemPrefix = prefix === "pick" ? "bot-group-pick" : "bot-menu-group";
+    return (
+      <>
+        <div className="px-2 py-0.5 text-[10.5px] font-medium text-muted-foreground">移动到分组</div>
+        {layout.groups.length === 0 ? (
+          <p className="px-2 py-1 text-[11px] text-muted-foreground/75">还没有分组</p>
+        ) : (
+          layout.groups.map((g) => (
+            <button
+              key={g.id}
+              type="button"
+              role="menuitem"
+              data-testid={`${itemPrefix}-${g.id}`}
+              onClick={() => handleMoveToGroup(botKey, g.id)}
+              className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left hover:bg-accent"
+            >
+              <span className="truncate">{g.name}</span>
+              {currentGroupId === g.id && <Check size={12} className="shrink-0 text-primary" />}
+            </button>
+          ))
+        )}
+        {currentGroupId && (
+          <button
+            type="button"
+            role="menuitem"
+            data-testid={`${itemPrefix}-ungrouped`}
+            onClick={() => handleMoveToGroup(botKey, null)}
+            className="mt-0.5 flex w-full rounded border-t border-border/60 px-2 py-1.5 text-left text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            移出分组（回未分组）
+          </button>
+        )}
+        <button
+          type="button"
+          role="menuitem"
+          data-testid={`${itemPrefix}-create`}
+          onClick={() => startCreateGroup(botKey)}
+          className="mt-0.5 flex w-full rounded border-t border-border/60 px-2 py-1.5 text-left text-primary hover:bg-accent"
+        >
+          + 新建分组并移入
+        </button>
+      </>
+    );
+  }
+
+  function renderCustomGroup({ group, bots }: ProjectBotGroupView<PreparedBotRow>, groupCtx: AppleSortableRenderCtx) {
+    const isCollapsed = Boolean(group.collapsed);
+    const isRenaming = renamingGroupId === group.id;
+    return (
+      <div data-testid="bot-sidebar-custom-group" data-bot-group-id={group.id} className="space-y-0.5">
+        <div className="group/grp relative flex items-center gap-0.5 px-0.5 py-0.5">
+          {isRenaming ? (
+            <div className="flex min-w-0 flex-1 items-center gap-1 rounded-md bg-accent/60 px-1.5 py-0.5 ring-1 ring-border/70">
+              <input
+                ref={renameGroupInputRef}
+                type="text"
+                data-testid="bot-group-rename-input"
+                aria-label="重命名分组"
+                value={renameGroupValue}
+                onChange={(e) => setRenameGroupValue(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter") { e.preventDefault(); commitRenameGroup(); }
+                  else if (e.key === "Escape") { e.preventDefault(); cancelRenameGroup(); }
+                }}
+                className="min-w-0 flex-1 rounded bg-background px-1.5 py-0.5 text-[12px] text-foreground outline-none ring-1 ring-ring/70"
+              />
+              <button type="button" data-testid="bot-group-rename-confirm" aria-label="确认重命名分组" onClick={commitRenameGroup} className="grid size-5 shrink-0 place-items-center rounded text-primary hover:bg-accent">
+                <Check size={11} />
+              </button>
+              <button type="button" data-testid="bot-group-rename-cancel" aria-label="取消重命名分组" onClick={cancelRenameGroup} className="grid size-5 shrink-0 place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground">
+                <X size={11} />
+              </button>
+            </div>
+          ) : (
+            <>
+              <button
+                type="button"
+                data-testid={`bot-group-toggle-${group.id}`}
+                aria-expanded={!isCollapsed}
+                onClick={() => setLayout((prev) => toggleCollapseProjectBotGroup(prev, group.id))}
+                className="flex min-w-0 flex-1 items-center gap-1 rounded-md px-1 py-1 text-left transition-colors hover:bg-accent/45"
+              >
+                {isCollapsed ? <ChevronRight size={13} className="shrink-0 text-muted-foreground" /> : <ChevronDown size={13} className="shrink-0 text-muted-foreground" />}
+                <span title={group.name} className="min-w-0 flex-1 truncate text-[12px] font-medium text-foreground/85">{group.name}</span>
+                <span data-testid="bot-group-count" className="num shrink-0 pr-1 text-[11px] text-muted-foreground/70 transition-opacity group-hover/grp:opacity-0 group-focus-within/grp:opacity-0">
+                  {bots.length}
+                </span>
+              </button>
+              <span
+                ref={groupCtx.setActivatorNodeRef}
+                {...groupCtx.handleProps}
+                data-testid="bot-group-drag-handle"
+                title="拖拽调整分组顺序"
+                aria-label={`拖拽排序分组 ${group.name}`}
+                className="order-first grid size-5 shrink-0 cursor-grab place-items-center rounded text-muted-foreground/45 opacity-55 transition-opacity hover:text-foreground group-hover/grp:opacity-100 active:cursor-grabbing"
+              >
+                <GripVertical size={11} aria-hidden />
+              </span>
+              <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-sidebar/95 opacity-0 transition-opacity group-hover/grp:pointer-events-auto group-hover/grp:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
+                <button type="button" data-testid={`bot-group-rename-btn-${group.id}`} title={`重命名分组「${group.name}」`} aria-label={`重命名分组 ${group.name}`} onClick={(e) => { e.stopPropagation(); startRenameGroup(group); }} className="grid size-5 place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground">
+                  <Pencil size={11} />
+                </button>
+                <button type="button" data-testid={`bot-group-delete-btn-${group.id}`} title={`删除分组「${group.name}」（不删除助手）`} aria-label={`删除分组 ${group.name}`} onClick={(e) => { e.stopPropagation(); handleDeleteGroup(group); }} className="grid size-5 place-items-center rounded text-muted-foreground hover:bg-destructive/15 hover:text-destructive">
+                  <Trash2 size={11} />
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+        {!isCollapsed && (
+          <div className="pl-2">
+            {bots.length > 0 ? (
+              <AppleSortable items={bots} getId={getBotRowKey} layout="list" dragHandleOnly onReorder={handleReorderBots} className="gap-0.5" renderOverlay={renderBotOverlay} renderItem={(item, ctx) => renderBotRow(item, ctx)} />
+            ) : (
+              <p className="px-4 py-1 text-[11px] text-muted-foreground/60">暂无助手</p>
+            )}
+          </div>
+        )}
       </div>
     );
   }
@@ -611,16 +705,7 @@ export function BotSidebarPane({
 
       {/* Node filter: 全部 | WSL | Mac */}
       <div data-testid="bot-sidebar-node-filter" className="shrink-0 px-2.5 pb-2">
-        <Seg<BotNodeFilter>
-          value={nodeFilter}
-          onChange={setNodeFilter}
-          options={[
-            { v: "all", l: "全部" },
-            { v: "wsl", l: "WSL" },
-            { v: "mac", l: "Mac" },
-          ]}
-          className="grid w-full grid-cols-3"
-        />
+        <Seg<BotNodeFilter> value={nodeFilter} onChange={setNodeFilter} options={[{ v: "all", l: "全部" }, { v: "wsl", l: "WSL" }, { v: "mac", l: "Mac" }]} className="grid w-full grid-cols-3" />
       </div>
 
       {/* Assistants & Discussion Rooms */}
@@ -632,11 +717,7 @@ export function BotSidebarPane({
             icon={<Bot size={20} />}
             title={`当前没有在线的 ${nodeFilter === "mac" ? "Mac" : "WSL"} 节点`}
             hint="可切换到「全部」查看其他在线机器上的助手"
-            action={
-              <Btn size="xs" variant="outline" onClick={() => setNodeFilter("all")}>
-                查看全部节点
-              </Btn>
-            }
+            action={<Btn size="xs" variant="outline" onClick={() => setNodeFilter("all")}>查看全部节点</Btn>}
           />
         ) : (
           <div className="space-y-3">
@@ -646,28 +727,98 @@ export function BotSidebarPane({
                   <span>助手</span>
                   <span className="num opacity-75">0</span>
                 </div>
-                <p className="px-2 py-2 text-[11.5px] text-muted-foreground/80">
-                  还没有助手，点上方「新建助手」随时调用
-                </p>
+                <p className="px-2 py-2 text-[11.5px] text-muted-foreground/80">还没有助手，点上方「新建助手」随时调用</p>
               </div>
             ) : (
               <>
-                {visibleBots.coreBots.length > 0 && (
+                {sidebarView.topBots.length > 0 && (
                   <section data-testid="bot-sidebar-group-core" aria-label="核心与自定义助手">
                     <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-medium text-muted-foreground/75">
                       <span>核心与自定义助手</span>
-                      <span className="num opacity-75">{visibleBots.coreBots.length}</span>
+                      <span className="num opacity-75">{sidebarView.topBots.length}</span>
                     </div>
-                    <div className="space-y-0.5">{visibleBots.coreBots.map(renderBotRow)}</div>
+                    <div className="space-y-0.5">{sidebarView.topBots.map((item) => renderBotRow(item))}</div>
                   </section>
                 )}
-                {visibleBots.projectBots.length > 0 && (
+                {showProjectSection && (
                   <section data-testid="bot-sidebar-group-project" aria-label="项目助手">
                     <div className="mb-1 flex items-center justify-between px-2 text-[11px] font-medium text-muted-foreground/75">
-                      <span>项目助手</span>
-                      <span className="num opacity-75">{visibleBots.projectBots.length}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span>项目助手</span>
+                        <span data-testid="bot-sidebar-project-count" className="num opacity-75">{sidebarView.unpinnedProjectCount}</span>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid="bot-sidebar-new-group-btn"
+                        aria-label="新建分组"
+                        title="新建项目助手分组"
+                        onClick={() => startCreateGroup()}
+                        className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent/70 hover:text-foreground"
+                      >
+                        <span>+ 新建分组</span>
+                      </button>
                     </div>
-                    <div className="space-y-0.5">{visibleBots.projectBots.map(renderBotRow)}</div>
+
+                    {creatingGroup && (
+                      <div className="mb-1.5 flex items-center gap-1 rounded-lg bg-accent/55 px-2 py-1 ring-1 ring-border/70">
+                        <input
+                          ref={newGroupInputRef}
+                          type="text"
+                          data-testid="bot-group-create-input"
+                          aria-label="新分组名称"
+                          placeholder="输入分组名称..."
+                          value={newGroupName}
+                          onChange={(e) => setNewGroupName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            if (e.key === "Enter") { e.preventDefault(); commitCreateGroup(); }
+                            else if (e.key === "Escape") { e.preventDefault(); cancelCreateGroup(); }
+                          }}
+                          className="min-w-0 flex-1 rounded bg-background px-1.5 py-0.5 text-[12px] text-foreground outline-none ring-1 ring-ring/70"
+                        />
+                        <button type="button" data-testid="bot-group-create-confirm" aria-label="确认新建分组" title="确认" onClick={commitCreateGroup} className="grid size-6 shrink-0 place-items-center rounded text-primary hover:bg-accent">
+                          <Check size={12} />
+                        </button>
+                        <button type="button" data-testid="bot-group-create-cancel" aria-label="取消新建分组" title="取消" onClick={cancelCreateGroup} className="grid size-6 shrink-0 place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground">
+                          <X size={12} />
+                        </button>
+                      </div>
+                    )}
+
+                    {sidebarView.groupedProjectBots.length > 0 && (
+                      <AppleSortable
+                        items={sidebarView.groupedProjectBots}
+                        getId={getGroupViewId}
+                        layout="list"
+                        dragHandleOnly
+                        onReorder={handleReorderGroups}
+                        className="mb-1.5 gap-1.5"
+                        renderOverlay={({ group, bots }) => (
+                          <div className="flex items-center gap-1.5 rounded-lg border border-border/60 bg-card px-2.5 py-1.5 text-[12px] font-medium shadow-md">
+                            <ChevronRight size={12} className="shrink-0 text-muted-foreground" />
+                            <span className="truncate">{group.name}</span>
+                            <span className="num text-[11px] text-muted-foreground/75">{bots.length}</span>
+                          </div>
+                        )}
+                        renderItem={renderCustomGroup}
+                      />
+                    )}
+
+                    {sidebarView.ungroupedProjectBots.length > 0 && (
+                      <div data-testid="bot-sidebar-ungrouped">
+                        {sidebarView.groupedProjectBots.length > 0 && (
+                          <div data-testid="bot-sidebar-ungrouped-label" className="mb-0.5 flex items-center justify-between px-2 pt-0.5 text-[10.5px] font-medium text-muted-foreground/65">
+                            <span>未分组</span>
+                            <span className="num">{sidebarView.ungroupedProjectBots.length}</span>
+                          </div>
+                        )}
+                        <AppleSortable items={sidebarView.ungroupedProjectBots} getId={getBotRowKey} layout="list" dragHandleOnly onReorder={handleReorderBots} className="gap-0.5" renderOverlay={renderBotOverlay} renderItem={(item, ctx) => renderBotRow(item, ctx)} />
+                      </div>
+                    )}
+
+                    {sidebarView.unpinnedProjectCount === 0 && sidebarView.groupedProjectBots.length === 0 && !creatingGroup && visibleBots.projectBots.length > 0 && (
+                      <p className="px-2 py-1 text-[11px] text-muted-foreground/70">项目助手已全部置顶</p>
+                    )}
                   </section>
                 )}
               </>
@@ -694,9 +845,7 @@ export function BotSidebarPane({
               {activeRooms.length > 0 ? (
                 <div className="space-y-0.5">{activeRooms.map(renderRoomRow)}</div>
               ) : (
-                <p className="px-2 py-1.5 text-[11.5px] text-muted-foreground/80">
-                  暂无进行中的讨论组
-                </p>
+                <p className="px-2 py-1.5 text-[11.5px] text-muted-foreground/80">暂无进行中的讨论组</p>
               )}
               {archivedRooms.length > 0 && (
                 <div className="mt-1.5">
@@ -725,27 +874,75 @@ export function BotSidebarPane({
           close={() => setEditor(undefined)}
         />
       )}
-      <CreateRoomModal
-        open={createRoomOpen}
-        onClose={() => setCreateRoomOpen(false)}
-        defaultNodeId={scopedNodes[0]?.config.nodeId}
-      />
+      <CreateRoomModal open={createRoomOpen} onClose={() => setCreateRoomOpen(false)} defaultNodeId={scopedNodes[0]?.config.nodeId} />
       {confirmUi}
       <AnchoredPopover
-        open={Boolean(threadMenu)}
-        onClose={() => setThreadMenu(undefined)}
-        anchorPoint={threadMenu ? { x: threadMenu.x, y: threadMenu.y } : null}
+        open={Boolean(groupPicker)}
+        onClose={() => setGroupPicker(undefined)}
+        anchorRect={groupPicker?.anchorRect ?? null}
+        placement="bottom"
+        align="end"
+        gap={4}
+        topSafeInset={40}
+        avoidSidebar={false}
+        role="menu"
+        ariaLabel="移动助手到分组"
+        className="min-w-44 rounded-lg border bg-popover p-1 text-xs shadow-lg"
+      >
+        {groupPicker && renderGroupMoveItems(groupPicker.botKey, "pick")}
+      </AnchoredPopover>
+      <AnchoredPopover
+        open={Boolean(botMenu)}
+        onClose={() => setBotMenu(undefined)}
+        anchorPoint={botMenu ? { x: botMenu.x, y: botMenu.y } : null}
         placement="bottom"
         align="start"
         gap={2}
         topSafeInset={40}
         avoidSidebar={false}
         role="menu"
-        ariaLabel="对话快捷菜单"
-        className="min-w-36 rounded-lg border bg-popover p-1 text-xs shadow-lg"
+        ariaLabel="助手快捷菜单"
+        className="min-w-44 rounded-lg border bg-popover p-1 text-xs shadow-lg"
       >
-        <button type="button" role="menuitem" disabled={!threadMenu?.threadId} title={threadMenu?.threadId ? undefined : "这个对象还没有对话"} onClick={() => threadMenu?.threadId && void copyThreadId(threadMenu.threadId)} className="flex w-full rounded px-2.5 py-1.5 text-left hover:bg-accent disabled:pointer-events-none disabled:opacity-45">复制对话 ID</button>
-        <button type="button" role="menuitem" onClick={() => setThreadMenu(undefined)} className="flex w-full rounded px-2.5 py-1.5 text-left text-muted-foreground hover:bg-accent">取消</button>
+        {botMenu?.isProjectBot && (
+          <>
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="bot-menu-toggle-pin"
+              onClick={() => handleTogglePin(botMenu.botKey)}
+              className="flex w-full items-center gap-1.5 rounded px-2 py-1.5 text-left hover:bg-accent"
+            >
+              {layout.pinnedKeys.includes(botMenu.botKey) ? (
+                <>
+                  <PinOff size={12} className="shrink-0 text-primary" />
+                  <span>取消置顶</span>
+                </>
+              ) : (
+                <>
+                  <Pin size={12} className="shrink-0 text-muted-foreground" />
+                  <span>置顶到顶部区块</span>
+                </>
+              )}
+            </button>
+            <div className="my-1 border-t border-border/60" />
+            {renderGroupMoveItems(botMenu.botKey, "menu")}
+            <div className="my-1 border-t border-border/60" />
+          </>
+        )}
+        <button
+          type="button"
+          role="menuitem"
+          disabled={!botMenu?.threadId}
+          title={botMenu?.threadId ? undefined : "这个对象还没有对话"}
+          onClick={() => botMenu?.threadId && void copyThreadId(botMenu.threadId)}
+          className="flex w-full rounded px-2 py-1.5 text-left hover:bg-accent disabled:pointer-events-none disabled:opacity-45"
+        >
+          复制对话 ID
+        </button>
+        <button type="button" role="menuitem" onClick={() => setBotMenu(undefined)} className="flex w-full rounded px-2 py-1.5 text-left text-muted-foreground hover:bg-accent">
+          取消
+        </button>
       </AnchoredPopover>
     </div>
   );

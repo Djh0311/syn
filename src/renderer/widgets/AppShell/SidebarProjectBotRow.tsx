@@ -1,17 +1,19 @@
 import { memo, useLayoutEffect, useState } from "react";
 import { Bot } from "lucide-react";
-import { isRolloverRetiredThread } from "../../../shared/contracts/botLifecycle";
+import { isExpertSubagentBot, isRolloverRetiredThread } from "../../../shared/contracts/botLifecycle";
 import type { BotRecord, ProjectRecord, ThreadRecord } from "../../../shared/protocol";
 import { useWorkbench } from "../../store/workbenchStore";
 import { cn, formatTime } from "../../ui";
 
 export function shouldHideBotThreadInSidebar(
   thread: Pick<ThreadRecord, "botId" | "originKind" | "rolloverRetired">,
-  botById?: ReadonlyMap<string, Pick<BotRecord, "archived">>,
+  botById?: ReadonlyMap<string, Pick<BotRecord, "archived" | "parentBotId">>,
 ): boolean {
+  if (thread.originKind === "sidechat") return true;
   if (isRolloverRetiredThread(thread)) return true;
-  if (thread.botId && thread.originKind !== "room" && botById?.get(thread.botId)?.archived) {
-    return true;
+  if (thread.botId && thread.originKind !== "room") {
+    const bot = botById?.get(thread.botId);
+    if (bot?.archived || (bot && isExpertSubagentBot(bot))) return true;
   }
   return false;
 }
@@ -87,7 +89,7 @@ export function collectProjectBotPlaceholders(
   }
   const placeholders: PreparedProjectBotRow[] = [];
   for (const bot of bots) {
-    if (bot.projectId !== project.projectId || bot.enabled === false || bot.archived) continue;
+    if (bot.projectId !== project.projectId || bot.enabled === false || bot.archived || isExpertSubagentBot(bot)) continue;
     if (activeBotIds.has(bot.botId)) continue;
     placeholders.push({
       kind: "project-bot",

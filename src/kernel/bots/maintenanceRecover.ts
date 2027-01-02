@@ -12,6 +12,7 @@ import { IndexDb, now } from "../db";
 import { EventBus } from "../eventBus";
 import { isDedicatedProjectAssistantBot } from "../memory/projectAssistantFleet";
 import { isProjectArchived } from "../projectLifecycle";
+import { isExpertSubagentBot } from "../../shared/contracts/botLifecycle";
 import { BotBindings, type BotBindingMeta } from "./bindings";
 import { safeId } from "./botContextBuilder";
 import {
@@ -414,7 +415,7 @@ function executeRecoveryPass(params: {
       if (project.isSystem || isProjectArchived(db, project.projectId)) continue;
       const allBots = botsAdapter.list();
       const activeAssistant = allBots.find(
-        (b) => !b.archived && b.projectId === project.projectId && isDedicatedProjectAssistantBot(b, project),
+        (b) => !b.archived && !isExpertSubagentBot(b) && b.projectId === project.projectId && isDedicatedProjectAssistantBot(b, project),
       );
       if (activeAssistant && activeAssistant.activeThreadId) continue;
       const otherLiveBotIds = new Set(

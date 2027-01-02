@@ -667,11 +667,13 @@ export function Sidebar({
       const { visibleParentIds, descendantsByRoot } = groupFoldedDescendantsByRoot(snap.threads, snap.projects);
       const projectMap = new Map<string, ProjectRecord>();
       for (const p of snap.projects) projectMap.set(p.projectId, p);
+      const expertBotIds = new Set((snap.bots ?? []).filter((b) => Boolean(b.parentBotId)).map((b) => b.botId));
       const pendingApprovalThreadIds = new Set<string>();
       for (const approval of snap.pendingApprovals ?? []) pendingApprovalThreadIds.add(approval.threadId);
       const rowsByProject = new Map<string, PreparedSidebarRow[]>();
       const allThreadsByProject = new Map<string, ThreadRecord[]>();
       for (const t of dedupeActiveBotThreads(snap.threads, snap.bots)) {
+        if (t.originKind === "sidechat" || (t.botId && expertBotIds.has(t.botId))) continue;
         let projThreads = allThreadsByProject.get(t.projectId);
         if (!projThreads) {
           projThreads = [];

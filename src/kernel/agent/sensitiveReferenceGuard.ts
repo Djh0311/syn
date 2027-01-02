@@ -560,6 +560,9 @@ export function buildThreadGuardOptions(
   const accountOverride = (ctx.meta as { getAccountOverride?: (id: string) => { account?: string | null } | undefined } | undefined)
     ?.getAccountOverride?.(thread.threadId)?.account;
   const resolvedAccount = opts?.account ?? accountOverride ?? undefined;
+  const parentBotId = thread.botId
+    ? (ctx.db as { bots?: () => { botId: string; parentBotId?: string | null }[] }).bots?.().find((b) => b.botId === thread.botId)?.parentBotId ?? null
+    : null;
   return {
     dir: ctx.dir,
     effort,
@@ -571,6 +574,7 @@ export function buildThreadGuardOptions(
       role: deriveTurnCallerRole({
         originKind: thread.originKind,
         parentThreadId: metaThread?.parentThreadId ?? thread.parentThreadId,
+        ...(parentBotId ? { parentBotId } : {}),
         creationSource: opts?.creationSource,
       }),
       projectId: thread.projectId,

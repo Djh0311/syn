@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
+import { projectGavelTwoColumnStatus } from "../../shared/gavelStatus";
 import type { GavelTicket } from "../../shared/protocol";
 import { reconcileGavel, awaitingGavel, focusGavel, confirmGavelTicketWithReceipt, errorLabel, rejectGavelTicket, useWorkbench } from "../store/workbenchStore";
 import { Btn, Card, Modal, Tag } from "../ui";
@@ -56,6 +57,34 @@ export function useClock(active: boolean, interval = 1000) {
   return now;
 }
 
+export function GavelTwoColumnBadges({ ticket, now }: { ticket: GavelTicket; now?: number }) {
+  const proj = projectGavelTwoColumnStatus(ticket, now);
+  const confirmTone =
+    proj.confirmationStatus === "approved"
+      ? "border-ok/30 bg-ok/10 text-ok"
+      : proj.confirmationStatus === "rejected"
+        ? "border-destructive/30 bg-destructive/10 text-destructive"
+        : proj.confirmationStatus === "expired"
+          ? "border-border bg-secondary text-muted-foreground"
+          : "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+  const execTone =
+    proj.executionStatus === "succeeded"
+      ? "border-ok/30 bg-ok/10 text-ok"
+      : proj.executionStatus === "failed"
+        ? "border-destructive/30 bg-destructive/10 text-destructive"
+        : proj.executionStatus === "running"
+          ? "border-blue-500/35 bg-blue-500/10 text-blue-700 dark:text-blue-300"
+          : proj.executionStatus === "unknown"
+            ? "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+            : "border-border bg-secondary text-muted-foreground";
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-xs" data-testid="gavel-two-column-status">
+      <span data-testid="gavel-confirmation-status"><Tag className={confirmTone}>确认状态：{proj.confirmationLabel}</Tag></span>
+      <span data-testid="gavel-execution-status"><Tag className={execTone}>执行结果：{proj.executionLabel}</Tag></span>
+    </div>
+  );
+}
+
 export function GavelCard({nodeId, label, ticket, now}: {
   nodeId: string; label: string; ticket: GavelTicket; now: number;
 }) {
@@ -84,6 +113,7 @@ export function GavelCard({nodeId, label, ticket, now}: {
       <Tag className={danger ? "border-destructive/40 text-destructive" : undefined}>{categories[ticket.category] ?? "高危确认"}</Tag>
       <span className="num" title="超时未确认会自动作废，不会执行">{seconds ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")} 后失效` : "已失效"}</span>
     </div>
+    <GavelTwoColumnBadges ticket={ticket} now={now} />
     <h3 className="font-medium leading-6">{gavelTitle(ticket)}</h3>
     {ticket.capabilityId === "gateway_account_delete" ? (
       <div data-testid="gateway-delete-consequences">
@@ -104,14 +134,26 @@ export function GavelCard({nodeId, label, ticket, now}: {
 
 function GavelReceiptCard({ ticket, onClose }: { ticket: GavelTicket; onClose: () => void }) {
   const execution = ticket.execution;
-  if (!execution) return null;
-  const title = execution.status === "running" ? "后台执行中，可继续处理其他事项" : execution.status === "succeeded" ? "已自动执行成功"
-    : execution.status === "failed" ? "自动执行失败" : "旧版确认单已确认";
+  const proj = projectGavelTwoColumnStatus(ticket);
+  const title =
+    proj.executionStatus === "running"
+      ? "后台执行中，可继续处理其他事项"
+      : proj.executionStatus === "succeeded"
+        ? "确认后已执行成功"
+        : proj.executionStatus === "failed"
+          ? "确认后执行失败"
+          : proj.executionStatus === "unknown"
+            ? "确认单已批，执行结果未知"
+            : execution?.status === "skipped_legacy"
+              ? "旧版确认单已批，尚未执行"
+              : `确认状态：${proj.confirmationLabel} · 执行结果：${proj.executionLabel}`;
+  const detail = execution?.error ?? execution?.summary ?? proj.executionDetail;
   return <Card data-testid="gavel-execution-receipt" className="space-y-3 p-4 text-sm">
-    <h3 className={execution.status === "failed" ? "font-medium text-destructive" : "font-medium"}>{title}</h3>
-    {(execution.summary || execution.error) && <p className="break-words text-xs leading-5 text-muted-foreground">{execution.error ?? execution.summary}</p>}
-    {execution.durationMs !== undefined && <p className="text-xs text-muted-foreground">执行耗时：{execution.durationMs} ms</p>}
-    {execution.auditId && <p className="break-all text-xs text-muted-foreground">审计编号：{execution.auditId}</p>}
+    <GavelTwoColumnBadges ticket={ticket} />
+    <h3 className={proj.executionStatus === "failed" ? "font-medium text-destructive" : "font-medium"}>{title}</h3>
+    {detail && <p className="break-words text-xs leading-5 text-muted-foreground">{detail}</p>}
+    {execution?.durationMs !== undefined && <p className="text-xs text-muted-foreground">执行耗时：{execution.durationMs} ms</p>}
+    {execution?.auditId && <p className="break-all text-xs text-muted-foreground">审计编号：{execution.auditId}</p>}
     <div className="flex justify-end"><Btn variant="solid" onClick={onClose}>关闭</Btn></div>
   </Card>;
 }
@@ -131,22 +173,25 @@ export function GavelModal() {
   );
   const close = () => useWorkbench.setState({focusedGavel: undefined});
   const outcome = useWorkbench(s => focus && s.gavelOutcomes[focus.nodeId + ":" + focus.ticketId]);
-  const receipt = useWorkbench(s => focus && s.gavelReceipts[focus.nodeId + ":" + focus.ticketId]);
+  const rawReceipt = useWorkbench(s => focus && s.gavelReceipts[focus.nodeId + ":" + focus.ticketId]);
+  const receipt = !current ? rawReceipt : undefined;
+  const hasReceiptCard = Boolean(receipt?.execution || (receipt && receipt.status === "consumed"));
   const online = focus && nodes[focus.nodeId]?.status === "online";
   const missing = !current;
   function verify() {
     if (focus) void reconcileGavel(focus.nodeId, focus.ticketId).catch(e => toast.error(errorLabel(e)));
   }
   useEffect(() => {
-    if (receipt?.execution) {
+    if (hasReceiptCard) {
       return;
     } else if (expiredFocused) {
       close();
     } else if (outcome && missing) {
-      toast({confirmed:"已确认执行", rejected:"已拒绝，不会执行", consumed:"这项操作已经执行过了", expired:"确认已超时，操作没有执行"}[outcome]);
+      const proj = projectGavelTwoColumnStatus({ status: outcome });
+      toast(`确认状态：${proj.confirmationLabel} · 执行结果：${proj.executionLabel}`);
       close();
     } else if (online && missing) verify();
-  }, [focus, outcome, online, missing, expiredFocused, receipt]);
+  }, [focus, outcome, online, missing, expiredFocused, hasReceiptCard]);
   useEffect(() => { if (focus) heading.current?.focus(); }, [focus, current?.ticket.id]);
   if (!focus) {
     const next = queue.find(({node, ticket}) => awaitingGavel(node.config.nodeId, ticket.id)) ?? queue.at(0);
@@ -156,7 +201,7 @@ export function GavelModal() {
     <GavelReceiptCard ticket={receipt} onClose={close} />
     {queue[0] && <Btn variant="solid" onClick={() => focusGavel(queue[0]!.node.config.nodeId, queue[0]!.ticket.id)}>处理下一项</Btn>}
   </aside>;
-  if (receipt?.execution) return <Modal open title="操作执行回执" onClose={close}>
+  if (hasReceiptCard && receipt) return <Modal open title="确认与执行回执" onClose={close}>
     <GavelReceiptCard ticket={receipt} onClose={close} />
   </Modal>;
   if (expiredFocused) return null;

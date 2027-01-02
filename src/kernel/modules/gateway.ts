@@ -431,11 +431,19 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<an
           const incParam = url.searchParams.get("includePermissions");
           const entryIdParam = url.searchParams.get("entryId")?.trim() || undefined;
           const sourceParam = url.searchParams.get("source")?.trim() || undefined;
+          const renewalItems = (() => {
+            try {
+              return ctx.renewals?.list().items ?? [];
+            } catch {
+              return [];
+            }
+          })();
           const rtOpts = {
             ...(detailParam === "full" || detailParam === "summary" ? { detail: detailParam as "summary" | "full" } : {}),
             ...(incParam !== null ? { includePermissions: incParam === "true" || incParam === "1" } : {}),
             ...(entryIdParam ? { entryId: entryIdParam } : {}),
             ...(sourceParam ? { source: sourceParam } : {}),
+            renewalItems,
           };
           if ("getRealtimeState" in gateway && typeof gateway.getRealtimeState === "function") {
             return await gateway.getRealtimeState(descriptors(), req.signal, rtOpts);

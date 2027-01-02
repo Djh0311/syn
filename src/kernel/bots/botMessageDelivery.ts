@@ -47,6 +47,7 @@ export async function deliverAfterMaintenance(opts: {
   latestBot: () => BotRecord;
   getThread: (threadId: string) => ThreadRecord;
   fastWaitMs?: number;
+  onDelivered?: (receipt: { threadId: string; runId: string; requestId: string }) => void;
   onAsyncFailure?: (error: unknown) => void;
   serialThread: (id: string, action: () => Promise<SendBotMessageResponse>) => Promise<SendBotMessageResponse>;
   deliver: (id: string, req: SendBotMessageRequest) => Promise<SendBotMessageResponse>;
@@ -67,6 +68,7 @@ export async function deliverAfterMaintenance(opts: {
         delivery: target !== old && req.delivery === "steer" ? "queue" : req.delivery,
       });
       if (response.discardedOnFailure) throw httpError(503, "助手未接收本条消息，请重试");
+      opts.onDelivered?.({ threadId: response.thread.threadId, runId: response.runId, requestId: req.requestId });
       return response;
     };
     return target === old ? send() : serialThread(target, send);

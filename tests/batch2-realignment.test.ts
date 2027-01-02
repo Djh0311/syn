@@ -179,7 +179,7 @@ describe("Batch 2 Realignment Core Regressions", () => {
       "<!-- SYN-ASSISTANT-MANAGED:END -->", "", "## 用户手写 v2 补充", "- 保留 v2 手写说明。",
     ].join("\n");
     const v2Merged = mergeProjectAssistantRecipe(v2WithCustom, v3);
-    expect(v2Merged).toContain("SYN-ASSISTANT-MANAGED:BEGIN (v3)");
+    expect(v2Merged).toContain("SYN-ASSISTANT-MANAGED:BEGIN (v4)");
     expect(v2Merged).toContain("保留 v2 手写说明。");
 
     // 2d. Opening AGENTS.md auto-strips managed global-rules block & retired Poracode lines

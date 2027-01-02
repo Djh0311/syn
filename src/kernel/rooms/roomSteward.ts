@@ -184,8 +184,9 @@ export function buildStewardSynthesisPrompt(params: {
   lateUpdatedFromSeats?: readonly string[];
   extraPrompt?: string;
   referencedContext?: string;
+  attendanceHeader?: string;
 }): string {
-  const { room, userQuestion, answers, partial, lateUpdatedFromSeats, extraPrompt, referencedContext } = params;
+  const { room, userQuestion, answers, partial, lateUpdatedFromSeats, extraPrompt, referencedContext, attendanceHeader } = params;
   const blocks = answers.map((a) => {
     const seatTag = formatSeatTag(room.members, a);
     const meta = [a.entryId ?? "", a.modelId ?? ""].filter(Boolean).join(" / ");
@@ -196,6 +197,7 @@ export function buildStewardSynthesisPrompt(params: {
   const parts = [
     `你是多模型讨论组「${room.title}」的 AI 管家（顺从型幕僚，不越权拍板，不自动 @ 任何成员发言）。`,
     room.topic ? `讨论背景：${room.topic}` : "",
+    attendanceHeader?.trim() ? `本轮出勤情况（如实保留，勿脑补缺席席位观点）：\n${attendanceHeader.trim()}` : "",
     "本轮问题：\n" + (userQuestion || "（用户尚未补充问题，请依据讨论主题直接作答）"),
     answers.length
       ? "各席位有效回答（请在引用观点时严格标注席位编号，如 [#1 成员名]、[#2 成员名]）：\n\n" + blocks.join("\n\n")
@@ -578,6 +580,7 @@ export async function writeApprovedConclusionToBotMemory(params: {
   roundId: string;
   approvedItems: readonly string[];
   targetBotIds?: readonly string[];
+  targetBindingEpochs?: Readonly<Record<string, string | null | undefined>>;
   bossNote?: string;
   approvedAt?: string;
 }): Promise<{ writtenCount: number; writtenBotIds: string[]; failedBotIds: string[]; skippedEval: boolean }> {
@@ -599,21 +602,46 @@ export async function writeApprovedConclusionToBotMemory(params: {
   const safeRoomId = room.roomId.replace(/[^a-zA-Z0-9._:-]/g, "_") || "room";
   const safeRoundId = roundId.replace(/[^a-zA-Z0-9._:-]/g, "_") || "round";
   const expectedStartTag = `<!-- auto:room-conclusion:${safeRoomId}:${safeRoundId} -->`;
-  const maybeReader = botMemory as RoomBotMemoryWriter & { readMemory?: (botId: string) => { content: string } };
+  const maybeScoped = botMemory as RoomBotMemoryWriter & {
+    readMemory?: (botId: string) => { content: string };
+    getBindingScope?: (botId: string) => { bindingEpoch?: string | null; projectId?: string | null } | undefined;
+  };
+  // Freeze each participant bot's bindingEpoch synchronously before any async write begins.
+  const frozenEpochs = new Map<string, string | null | undefined>();
+  for (const botId of uniqueBotIds) {
+    if (params.targetBindingEpochs && Object.hasOwn(params.targetBindingEpochs, botId)) {
+      frozenEpochs.set(botId, params.targetBindingEpochs[botId]);
+    } else {
+      const scope = maybeScoped.getBindingScope?.(botId);
+      if (scope?.bindingEpoch !== undefined) frozenEpochs.set(botId, scope.bindingEpoch);
+    }
+  }
+  const expectedProjectId = room.targetProjectId?.trim() || undefined;
   const writtenBotIds: string[] = [];
   const failedBotIds: string[] = [];
 
   for (const botId of uniqueBotIds) {
     try {
-      await botMemory.appendApprovedRoomConclusion(botId, {
+      const expectedBindingEpoch = frozenEpochs.get(botId);
+      await (
+        botMemory.appendApprovedRoomConclusion as (
+          targetId: string,
+          payload: Parameters<RoomBotMemoryWriter["appendApprovedRoomConclusion"]>[1] & {
+            expectedBindingEpoch?: string | null;
+            expectedProjectId?: string | null;
+          },
+        ) => Promise<void>
+      )(botId, {
         roomId: room.roomId,
         roundId,
         roomTitle: room.title,
         approvedAt,
         conclusionMarkdown,
+        ...(expectedBindingEpoch !== undefined ? { expectedBindingEpoch } : {}),
+        ...(expectedProjectId ? { expectedProjectId } : {}),
       });
-      if (typeof maybeReader.readMemory === "function") {
-        const doc = maybeReader.readMemory(botId);
+      if (typeof maybeScoped.readMemory === "function") {
+        const doc = maybeScoped.readMemory(botId);
         if (!doc.content.includes(expectedStartTag)) {
           failedBotIds.push(botId);
           continue;

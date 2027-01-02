@@ -1,5 +1,5 @@
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { ArchiveRestore, ArrowLeft, Bot, FileText, TerminalSquare } from "lucide-react";
+import { ArchiveRestore, ArrowLeft, Bot, FileText, MessageSquarePlus, TerminalSquare } from "lucide-react";
 import { toast } from "sonner";
 import { ProjectImage } from "./MarkdownBody";
 import { ThreadImageGalleryTrigger } from "./ThreadImageGallery";
@@ -548,6 +548,41 @@ export function ChatHeaderShell({
       {children}
       {end}
     </header>
+  );
+}
+
+/** Side-chat quick toggle placed directly above TerminalToggle inside `composer-side-actions`. */
+export function SideChatToggle({
+  open,
+  toggle,
+  disabled,
+}: {
+  open?: boolean;
+  toggle?: () => void;
+  disabled?: boolean;
+}) {
+  const panel = useContext(RightPanelContext);
+  const resolvedOpen = open ?? panel?.sideChatOpen ?? false;
+  const resolvedToggle = toggle ?? panel?.toggleSideChat;
+  if (open === undefined && toggle === undefined && !panel?.sideChatAvailable) return null;
+  return (
+    <button
+      type="button"
+      data-testid="composer-side-chat-btn"
+      disabled={disabled || !resolvedToggle}
+      aria-pressed={resolvedOpen}
+      aria-label={resolvedOpen ? "收起侧边对话" : "侧边对话"}
+      title={resolvedOpen ? "收起侧边对话" : "侧边对话 · 并行问答或派活，不打断主线"}
+      onClick={resolvedToggle}
+      className={cn(
+        "relative grid size-9 shrink-0 place-items-center rounded-2xl shadow-[0_1px_3px_rgba(0,0,0,0.05)] transition-colors disabled:opacity-40 dark:shadow-none",
+        resolvedOpen
+          ? "bg-primary text-primary-foreground"
+          : "bg-card text-muted-foreground hover:bg-accent hover:text-foreground",
+      )}
+    >
+      <MessageSquarePlus size={16} />
+    </button>
   );
 }
 

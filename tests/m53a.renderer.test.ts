@@ -190,12 +190,12 @@ it("moves the pressed file tab to the assistant when a conversation becomes a dr
   vi.spyOn(store,"bootstrap").mockResolvedValue();
   await act(async()=>root.render(h(App)));
   const files = find('[data-testid="top-right-mode-files"]') as HTMLButtonElement;
-  const botBtn = find('[data-testid="top-right-mode-bot"]') as HTMLButtonElement;
+  const expertsBtn = find('[data-testid="top-right-mode-experts"]') as HTMLButtonElement;
   await click(files);
   expect(files.getAttribute("aria-pressed")).toBe("true");
   await act(async()=>{ expect(store.startNewChat()).toBe(true); });
   expect(files.disabled).toBe(true);
-  expect(botBtn.getAttribute("aria-pressed")).toBe("true");
+  expect(expertsBtn.getAttribute("aria-pressed")).toBe("true");
 });
 
 it("shows the source when the selected node is offline and disables refresh without a target", async () => {

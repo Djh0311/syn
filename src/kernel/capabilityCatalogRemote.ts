@@ -25,6 +25,7 @@ export interface FetchRemoteNodeCatalogOptions {
   nodeLabel?: string;
   fallbackMachine: string;
   localMachineId?: string;
+  skipExternalMcp?: boolean;
   client: RemoteKernelClient;
   signal: AbortSignal;
 }
@@ -176,7 +177,7 @@ function mapLegacyCapabilityEntry(
 export async function fetchRemoteNodeCatalog(
   opts: FetchRemoteNodeCatalogOptions,
 ): Promise<RemoteCatalogFetchResult> {
-  const { nodeId, nodeLabel, fallbackMachine, localMachineId, client, signal } = opts;
+  const { nodeId, nodeLabel, fallbackMachine, localMachineId, skipExternalMcp, client, signal } = opts;
   const label = nodeLabel || nodeId;
   const health = await client.health(signal);
   const remoteMachineId = health.machine.machineId;
@@ -198,7 +199,10 @@ export async function fetchRemoteNodeCatalog(
   }
 
   try {
-    const remoteCatalog = await client.listCapabilityCatalog({ includeRemoteNodes: false }, signal);
+    const remoteCatalog = await client.listCapabilityCatalog(
+      { includeRemoteNodes: false, skipExternalMcp: skipExternalMcp ?? true },
+      signal,
+    );
     const catalogMachine = remoteCatalog.localMachine || remoteMachine;
     const items = remoteCatalog.items
       .filter((entry) => entry.id !== "issue_token" && entry.invokeCapabilityId !== "issue_token")

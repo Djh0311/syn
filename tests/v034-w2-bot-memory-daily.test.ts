@@ -276,7 +276,9 @@ describe("systemDomain capability registration", () => {
     expect(updateDef.mutating).toBe(true);
     expect(doneDef.mutating).toBe(false);
 
-    const ctx = { caller: "desktop" as const };
+    // 2027-01-02 #v0.3.28-w2-4 B02: non-desktop update_bot_memory now requires verified active bot originThreadId;
+    // desktop UI caller passes desktopUiAuthorized: true (or uses PUT /api/bots/:id/memory).
+    const ctx = { caller: "desktop" as const, desktopUiAuthorized: true };
     const updated = await capabilities.invoke("update_bot_memory", { botId: "bot-a", content: "2026-12-10 来源：用户确认 只读巡检" }, ctx);
     expect(updated.result).toMatchObject({ botId: "bot-a", content: "2026-12-10 来源：用户确认 只读巡检" });
 

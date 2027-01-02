@@ -229,13 +229,14 @@ async function decideGavel(nodeId: string, id: string, confirm: boolean, opts?: 
     settleGavel(wKey, ticket.status, ticket, executionData);
   }
   dispatchEvent?.(nodeId, { type: "gavel-resolved", ticket });
-  if (!confirm) toast.success("已拒绝，本次操作已取消");
-  else if (ticket.execution?.status === "running") toast("后台执行中，可继续处理其他事项");
-  else if (ticket.execution?.status === "skipped_legacy") toast.success(ticket.execution.summary ?? "旧版确认单已确认，请原发起方重试");
-  else if (!ticket.execution && !local) toast.success("已确认，调用方可继续执行");
+  if (!confirm) toast.success("确认状态：已拒 · 执行结果：未执行");
+  else if (ticket.execution?.status === "running") toast("确认状态：已批 · 执行结果：执行中（可继续处理其他事项）");
+  else if (ticket.execution?.status === "skipped_legacy") toast.success(ticket.execution.summary ?? "确认状态：已批 · 执行结果：未执行（旧版确认单需原发起方重试）");
+  else if (!ticket.execution && !local) toast.success(ticket.status === "consumed" ? "确认状态：已批 · 执行结果：未知" : "确认状态：已批 · 执行结果：未执行（调用方可继续执行）");
   return ticket;
 }
 
+export const listGavelTickets = (nodeId: string) => client(nodeId).listGavelTickets();
 export const confirmGavelTicket = async (nodeId: string, id: string, opts?: { autoExecute?: boolean }): Promise<void> => {
   await decideGavel(nodeId, id, true, opts);
 };

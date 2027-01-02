@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { BotMemoryStoreApi } from "../../shared/contracts/botMemory";
+import {
+  PURE_LABOR_AUTO_FULL_MODEL_ID,
+  PURE_LABOR_POOL_PROVIDER_ID,
+  parseApiKeyModelId,
+} from "../../shared/contracts/apiKeyProviders";
+import { resolvePureLaborDefaultsHotConfig } from "../../shared/contracts/unifiedConfig";
 import { isOfficialAccountEntry } from "../../shared/contracts/officialAccounts";
+import { runPureLaborPreflightForProject } from "../agent/pureLaborPreflight";
 import { isEntryAutomationAllowed } from "../../shared/contracts/synHubAuthz";
 import { isUnifiedConfigInitialized, readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
 import { createBlackboxLogger } from "../../shared/blackbox";
@@ -12,6 +19,8 @@ import { cleanupThreadSelectorOverride, type GatewayAccountPoolInput } from "../
 import type { AuditStore } from "../auditStore";
 import { BotManager, automationAllowed } from "../botManager";
 import { BotMemoryStore } from "../bots/botMemoryStore";
+import { registerExpertSubagentCapabilities } from "../bots/expertSubagent";
+import { registerSideChatCapabilities } from "../bots/botSideChat";
 import type { CapabilityDefinition } from "../capabilityRegistry";
 import { entryModelId } from "../claudeAdapter";
 import { isReadOnlyMachine } from "../config";
@@ -361,6 +370,11 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
           return false;
         }
       },
+      cancelQueuedWakeup: (parentThreadId, requestId) => {
+        void deps.getEngine().mutateQueue(parentThreadId, { op: "remove", requestId }).catch((err) => {
+          console.warn(`[automationDomain] cancelQueuedWakeup(${parentThreadId}, ${requestId}) skipped:`, err);
+        });
+      },
       hasDispatchedItem: (threadId, requestId) => {
         try {
           return deps.getStore().read(threadId).some((item) => item.itemId === requestId);
@@ -417,6 +431,82 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
       },
       steerThreadTurn: (threadId, req, trace) => deps.getEngine().steerMessage(threadId, req, trace),
       hasPendingApprovals: (threadId) => deps.getEngine().pending(threadId).length > 0,
+      hasPendingQuestion: (threadId) => Boolean(deps.getEngine().pendingQuestion(threadId)),
+      hasPendingAutoResume: (threadId) => deps.getEngine().hasPendingAutoResume(threadId),
+      getLastSettledRunId: (threadId) => deps.getEngine().getLastSettledRunId(threadId),
+      defaultSubagentEntryId: () => (deps.catalog().get("lenny")?.installed ? "lenny" : undefined),
+      deliverUserThreadWakeup: async ({ threadId, requestId, text, creationSource, createdBy, canAuthorize }) =>
+        deps.getEngine().sendMessage(
+          threadId,
+          { text, requestId, creationSource, createdBy, canAuthorize },
+          true,
+        ),
+      startSideChatTurn: async ({ thread, text, requestId }) =>
+        deps.getEngine().sendMessage(
+          thread.threadId,
+          { text, requestId, creationSource: "user", createdBy: "sidechat", canAuthorize: false },
+          true,
+        ),
+      spawnSubagentForMain: async ({ projectId, entryId, modelId, title, task, requestId, parentThreadId, bindingEpoch, onThreadCreated }) => {
+        const targetEntry = entry(entryId);
+        const useLaborDefaults = entryId === "lenny" && !modelId;
+        const effectiveModelId = useLaborDefaults
+          ? PURE_LABOR_AUTO_FULL_MODEL_ID
+          : (modelId ?? null);
+        const resolvedModel = effectiveModelId || targetEntry.defaultModelId || defaultModelForEntry(targetEntry);
+        const laborEffort = useLaborDefaults
+          ? (() => {
+              try {
+                return resolvePureLaborDefaultsHotConfig(
+                  readCommittedUnifiedConfig(dir).domains["roles-and-preferences"],
+                ).primaryModel.effort;
+              } catch {
+                return resolvePureLaborDefaultsHotConfig().primaryModel.effort;
+              }
+            })()
+          : undefined;
+        if (resolvedModel) {
+          assertEntryModelEnabled(targetEntry, resolvedModel, projectGuardOpts(projectId, laborEffort ?? null, { role: "subagent" }));
+        }
+        const isPureLabor =
+          effectiveModelId === PURE_LABOR_AUTO_FULL_MODEL_ID ||
+          parseApiKeyModelId(effectiveModelId ?? "")?.providerId === PURE_LABOR_POOL_PROVIDER_ID;
+        if (isPureLabor) {
+          if (entryId !== "lenny") throw httpError(400, "纯苦力模型仅支持 lenny 入口");
+          const targetProject = db.project(projectId);
+          await runPureLaborPreflightForProject({
+            projectDir: targetProject.cwd,
+            projectName: targetProject.name,
+            dataDir: dir,
+            kbDir: deps.getEngine().meta.safeSettings().kbDir,
+            checkSandbox: true,
+            checkProviderPool: true,
+          });
+        }
+        const created = db.createThread(projectId, entryId, title, effectiveModelId, {
+          originKind: "user",
+          bindingEpoch: bindingEpoch ?? null,
+        });
+        if (laborEffort) deps.getEngine().meta.setEffort(created.threadId, laborEffort);
+        if (parentThreadId) deps.getEngine().meta.setParentThreadId(created.threadId, parentThreadId);
+        onThreadCreated?.(created);
+        try {
+          const sent = await deps.getEngine().sendMessage(
+            created.threadId,
+            { text: task, requestId, creationSource: "bot", createdBy: "sidechat_delegate", canAuthorize: false },
+            false,
+          );
+          if ((sent as { discardedOnFailure?: boolean }).discardedOnFailure) {
+            throw httpError(503, "子代理首条派工消息未能送达，请重试");
+          }
+          return { thread: sent.thread, runId: sent.runId };
+        } catch (err) {
+          try { db.update(created.threadId, { archived: true }); } catch (archiveErr) {
+            console.warn("[automationDomain] cleanup orphan sidechat subagent failed:", created.threadId, archiveErr);
+          }
+          throw err;
+        }
+      },
       runNativeCompact: (id) => deps.getEngine().runInternalCompact(id),
       summarizeHandoff: (id, prompt) => deps.getEngine().runInternalFlush(id, prompt),
       hasRuntimeCompactCommand: (threadId) =>
@@ -550,6 +640,17 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
   }) as typeof scheduler.runNow;
 
   const origBotCreate = bots.create.bind(bots);
+  bots.validateBotCreate = (req, parentBotId) => {
+    const targetEntry = entry(req.entryId);
+    const resolvedModel = req.modelId || targetEntry.defaultModelId || defaultModelForEntry(targetEntry);
+    if (resolvedModel) {
+      assertEntryModelEnabled(
+        targetEntry,
+        resolvedModel,
+        projectGuardOpts(req.projectId, req.effort, { role: parentBotId ? "subagent" : "main" }),
+      );
+    }
+  };
   bots.create = ((req) => {
     if (req.modelId) assertEntryModelEnabled(entry(req.entryId), req.modelId, projectGuardOpts(req.projectId, req.effort));
     return origBotCreate(req);
@@ -577,7 +678,7 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
     const model = req.modelId ?? current.modelId ?? target.defaultModelId ?? defaultModelForEntry(target);
     const effort = req.effort ?? current.effort;
     const additionalSources = req.referencedThreadIds?.map(tid => projectGuardOpts(db.thread(tid).projectId));
-    const callerRole = req.creationSource === "schedule" ? "schedule" : "main";
+    const callerRole = req.creationSource === "schedule" ? "schedule" : current.parentBotId ? "subagent" : "main";
     const boundAccount = current.activeThreadId ? deps.getEngine().meta.getAccountOverride(current.activeThreadId)?.account : undefined;
     const guard = { ...projectGuardOpts(current.projectId, effort, { role: callerRole, botId: id }, boundAccount), additionalSources };
     assertEntryModelEnabled(target, model, guard);
@@ -606,6 +707,24 @@ export function createAutomationDomain(deps: AutomationDomainDeps): AutomationDo
     }
     return { entry: match ?? installed[0], modelId: match ? preferred?.modelId : undefined };
   }
+
+  registerExpertSubagentCapabilities({
+    definitions: deps.definitions,
+    getService: () => bots.expertService,
+    findThread: (tid) => {
+      if (!tid) return undefined;
+      try {
+        return db.thread(tid);
+      } catch {
+        return undefined;
+      }
+    },
+    findBot: (bid) => (bid ? bots.list().find((b) => b.botId === bid) : undefined),
+  });
+  registerSideChatCapabilities({
+    definitions: deps.definitions,
+    getService: () => bots.sideChatService,
+  });
 
   function cancelJob(id: string) {
     const job = jobs.cancel(id);

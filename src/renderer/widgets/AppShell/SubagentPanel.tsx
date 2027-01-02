@@ -18,6 +18,7 @@ import { deriveThreadDisplayActivity } from "../../store/threadActivityState";
 import { ThreadStatusIndicator } from "../ChatCore/ThreadStatusIndicator";
 import { ThreadBrandIcon } from "../BrandIcons";
 import { SelectMenu, Btn, cn } from "../../ui";
+import { readBindingEpoch } from "./expertHelpers";
 import { SubagentDrawerView } from "./SubagentDrawerView";
 
 export interface RequestedSubagentTarget {
@@ -163,14 +164,83 @@ export function collectSubagentChildren(
 ): ThreadRecord[] {
   if (!rootThread || !threads?.length) return [];
   if (rootThread.botId || rootThread.originKind === "bot") {
-    const archivedWindows = new Set(threads
-      .filter(t => rootThread.botId && t.botId === rootThread.botId && t.archived && t.originKind !== "room")
-      .map(t => t.threadId));
-    const children = threads.filter(t => {
-      if (t.archived || t.botId || t.originKind === "bot" || !t.parentThreadId) return false;
+    const archivedWindows = new Set<string>();
+    const rootEpoch = readBindingEpoch(rootThread);
+
+    if (rootEpoch) {
+      // Same binding epoch + same project rollover windows only (strictly isolates rebinds A -> B -> A).
+      for (const t of threads) {
+        if (
+          t.threadId !== rootThread.threadId &&
+          t.archived &&
+          t.originKind !== "room" &&
+          rootThread.botId &&
+          t.botId === rootThread.botId &&
+          t.projectId === rootThread.projectId &&
+          readBindingEpoch(t) === rootEpoch
+        ) {
+          archivedWindows.add(t.threadId);
+        }
+      }
+    } else {
+      // Legacy fallback without bindingEpoch: walk previousThreadId chain if present;
+      // otherwise match same bot + same project (and no newer bindingEpoch) for unmigrated historical threads.
+      const byId = new Map(threads.map((t) => [t.threadId, t]));
+      const visited = new Set<string>([rootThread.threadId]);
+      let cursorId = rootThread.previousThreadId ?? null;
+      if (cursorId) {
+        while (cursorId && !visited.has(cursorId)) {
+          visited.add(cursorId);
+          const prev = byId.get(cursorId);
+          if (!prev) break;
+          if (
+            prev.originKind === "room" ||
+            (rootThread.botId && prev.botId && prev.botId !== rootThread.botId) ||
+            prev.projectId !== rootThread.projectId ||
+            readBindingEpoch(prev) !== null
+          ) {
+            break;
+          }
+          if (prev.archived) {
+            archivedWindows.add(prev.threadId);
+          }
+          cursorId = prev.previousThreadId ?? null;
+        }
+      } else if (rootThread.botId) {
+        for (const t of threads) {
+          if (
+            t.threadId !== rootThread.threadId &&
+            t.archived &&
+            t.originKind !== "room" &&
+            t.botId === rootThread.botId &&
+            t.projectId === rootThread.projectId &&
+            readBindingEpoch(t) === null
+          ) {
+            archivedWindows.add(t.threadId);
+          }
+        }
+      }
+    }
+
+    const children = threads.filter((t) => {
+      if (
+        t.archived ||
+        t.botId ||
+        t.originKind === "bot" ||
+        t.originKind === "sidechat" ||
+        !t.parentThreadId
+      ) {
+        return false;
+      }
+      const childEpoch = readBindingEpoch(t);
+      if (rootEpoch && childEpoch && childEpoch !== rootEpoch) {
+        return false;
+      }
       if (t.parentThreadId === rootThread.threadId && !rootThread.archived) return true;
-      return archivedWindows.has(t.parentThreadId) &&
-        ["running", "waiting_approval", "error", "load_error"].includes(t.status);
+      return (
+        archivedWindows.has(t.parentThreadId) &&
+        ["running", "waiting_approval", "error", "load_error"].includes(t.status)
+      );
     });
     return children.sort(
       (a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt) || a.threadId.localeCompare(b.threadId),
@@ -531,7 +601,10 @@ export function SubagentPanel({
             <span className="truncate font-medium text-foreground" title={rootThread.title}>
               {rootThread.title}
             </span>
-            <span title={isBotThread ? "仅直属子代理，旧窗口仅保留运行中或报错的任务" : "当前主管下未归档的子代理"} className="num shrink-0 rounded-full bg-accent px-1.5 py-0.5 text-[10px] text-muted-foreground">
+            <span
+              title={isBotThread ? "仅直属子代理，同绑定旧窗口仅保留运行中或报错的任务" : "当前主管下未归档的子代理"}
+              className="num shrink-0 rounded-full border border-border/75 bg-secondary/80 px-1.5 py-0.5 text-[10px] font-medium text-foreground/85"
+            >
               {children.length} {isBotThread ? "直属子代理" : "子代理"}
             </span>
           </div>
@@ -596,7 +669,9 @@ export function SubagentPanel({
                 }}
                 className={cn(
                   "cursor-pointer rounded-xl p-2.5 transition-colors ring-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                  active ? "bg-accent/70 ring-primary/50" : "bg-card/90 ring-border/70 hover:bg-accent/35",
+                  active
+                    ? "bg-accent/85 ring-primary/65 dark:bg-accent/70"
+                    : "bg-card/95 ring-border/80 hover:bg-accent/40",
                 )}
               >
                 <div className="flex min-h-6 items-start gap-2">
@@ -627,7 +702,7 @@ export function SubagentPanel({
                       </p>
                     )}
                     {child.errorMessage && (
-                      <p className="mt-1 line-clamp-2 text-[10.5px] text-destructive/90">{child.errorMessage}</p>
+                      <p className="mt-1 line-clamp-2 text-[10.5px] font-medium text-destructive">{child.errorMessage}</p>
                     )}
                   </div>
                 </div>
@@ -638,7 +713,7 @@ export function SubagentPanel({
                       data-testid={`subagent-cancel-${child.threadId}`}
                       disabled={!online || disabled}
                       onClick={(e) => { e.stopPropagation(); void handleCancel(child); }}
-                      className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent/80 hover:text-foreground disabled:opacity-50 text-destructive hover:text-destructive"
+                      className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/12 disabled:opacity-50"
                     >
                       <Square size={10} />
                       中止

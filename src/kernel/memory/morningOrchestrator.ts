@@ -4,6 +4,9 @@ import { isLocalNodeRef } from "../../shared/nodeIdentity";
 import { readMorningDecisionsLedgerDoc } from "./decisionCoordinator";
 import { isMondayInShanghai, readDailyUrgentReceiptForMorning } from "./morningPromptStore";
 import { morningActivityWindow } from "./morningActivity";
+import { enrichMorningMissingSources } from "./morningMissingSources";
+import { reconcileQueuedMorningFollowUps } from "./decisionFollowUp";
+import { morningFailureKind } from "../../shared/morningMissingSource";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { z } from "zod";
@@ -786,7 +789,8 @@ export class MorningBriefingOrchestrator {
       return isSyntheticBrief ? "synthetic" : "generated";
     } catch (err) {
       missingSources.push({
-        sourceKind: "project_assistant", label: assistant.project.name, nodeId: assistant.nodeId, projectId: assistant.project.projectId,
+        sourceKind: "project_assistant", label: assistant.project.name, machineLabel: assistant.machineLabel,
+        nodeId: assistant.nodeId, projectId: assistant.project.projectId, failureKind: morningFailureKind(err, true),
         reason: redactSecrets(err instanceof Error ? err.message : String(err)), coveredUntil: nowIso,
       });
       return "missing";
@@ -808,17 +812,9 @@ export class MorningBriefingOrchestrator {
     const startedAt = new Date(nowMs).toISOString();
     const prevStatus = readJsonSafe(morningStatusPath(this.ctx.dir, day), MorningOrchestrateStatusRecordSchema);
     const attemptCount = (prevStatus?.day === day ? (prevStatus.attemptCount ?? 1) : 0) + 1;
-    const autoRetryCount =
-      typeof deps.autoRetryAttempt === "number"
-        ? deps.autoRetryAttempt
-        : prevStatus?.day === day
-          ? (prevStatus.autoRetryCount ?? 0)
-          : 0;
+    const autoRetryCount = typeof deps.autoRetryAttempt === "number" ? deps.autoRetryAttempt : prevStatus?.day === day ? (prevStatus.autoRetryCount ?? 0) : 0;
     const missingSources: MorningMissingSource[] = [];
-    let projectAssistantCalls = 0;
-    let editorCalls = 0;
-    let projectBriefsReused = 0;
-    let projectBriefsGenerated = 0;
+    let projectAssistantCalls = 0, editorCalls = 0, projectBriefsReused = 0, projectBriefsGenerated = 0;
     const refreshRunningLease = () => {
       const currentMs = nowMs + Math.max(0, Date.now() - wallStartMs);
       try {
@@ -903,7 +899,6 @@ export class MorningBriefingOrchestrator {
           : {}),
       };
     };
-
     const sinceMs = resolveMorningWindowCursor(
       this.ctx.configDataDir ?? this.ctx.dir, day, nowMs, MorningOrchestrateStatusRecordSchema, readJsonSafe,
       (candDay) => readFinalizedMorningBriefing(this.ctx.memory, candDay).complete,
@@ -916,11 +911,10 @@ export class MorningBriefingOrchestrator {
       createRemoteClient: fleetCreateRemoteClient,
     });
     for (const off of fleet.offlineNodes) {
-      missingSources.push({ sourceKind: "remote_node", label: off.machineLabel, nodeId: off.nodeId, reason: "这台机器未检查，" + off.reason });
+      missingSources.push({ sourceKind: "remote_node", label: off.machineLabel, ...off, reason: "这台机器未完整检查，" + off.reason });
     }
     const offlineNodeIds = new Set(fleet.offlineNodes.map((n) => n.nodeId));
     const cutoffMs = window.startMs;
-
     const reusedCoveredUntilMs: number[] = [];
     const briefOutcomes = await Promise.allSettled(
       fleet.assistants.map((assistant) =>
@@ -1047,6 +1041,7 @@ export class MorningBriefingOrchestrator {
       }
     }
 
+    reconcileQueuedMorningFollowUps(this.ctx);
     const extraAnswered = deps.getAnsweredDecisionIds ? await deps.getAnsweredDecisionIds() : [];
     const extraSnoozed = deps.getSnoozedIds ? await deps.getSnoozedIds() : [];
     const { answeredIds, snoozedIds, subIdOwners, answeredArtifactVersions, decisionReceipts } =
@@ -1081,6 +1076,7 @@ export class MorningBriefingOrchestrator {
     const previousCompanions = readRecentFinalizedCompanions(this.ctx.memory, day, 10);
     const pendingDecisionStreaks = collectRecentPendingDecisionStreaks(previousCompanions, answeredIds, snoozedIds);
     const projectsList = this.ctx.db.projects(), threadsList = this.ctx.db.threads(), readThreadItems = (tid: string) => this.ctx.store.read(tid);
+    if (missingSources.length > 0) enrichMorningMissingSources(missingSources, this.ctx.dir, this.ctx.nodeConfigs(), nowMs);
     const editorPrompt = buildMorningEditorPrompt({
       dataDir: this.ctx.configDataDir ?? this.ctx.dir,
       day, nowMs, briefs: allBriefs, silentProjectTodos, missingSources, roomsSummary, orphanThreads, botAndScheduleSummaries,
@@ -1161,7 +1157,7 @@ export class MorningBriefingOrchestrator {
           );
           if (deliveredInReport.length) {
             try {
-              markMondayEvolutionProposalsDelivered(this.ctx.dir, deliveredInReport, day, nowMs);
+              markMondayEvolutionProposalsDelivered(this.ctx.dir, deliveredInReport, day, nowMs, evolutionPrompt.crossProjectSnapshots);
             } catch {
               console.warn("[morning] 自进化台账投递时间写入失败，本次未开启过期计时");
             }

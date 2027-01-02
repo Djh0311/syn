@@ -1,21 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { checkSecrets } from "../shared/redaction";
-import { once } from "node:events";
+import { checkSecretsForOpenAIResponses } from "../shared/redaction";
+import { reasoningSessionKey, hasReasoningFingerprint, rememberUpstreamReasoning } from "./reasoningFingerprintCache";
+import { pipeApiKeySse } from "./apiKeyPreDeliveryFailover";
+import { readUpstreamErrorBody, type ApiKeyProviderStoreOps } from "./apiKeyProviderCatalog";
+export { fetchApiKeyProviderModelsWithStore, testApiKeyProviderConnectionWithStore, parseUpstreamModelsPayload } from "./apiKeyProviderCatalog";
+export type { ApiKeyProviderStoreOps } from "./apiKeyProviderCatalog";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { StoredApiKeySecretEntry } from "../infra/gateway/credentialBundleOwner";
 import { isRow, type Row } from "../infra/gateway/storage";
 import {
   API_KEY_PAID_CONSENT_REQUIRED,
-  ApiKeyGroupPolicy,
-  ApiKeyProviderFetchModelsResult,
-  ApiKeyProviderModel,
-  ApiKeyProviderPublic,
-  ApiKeyProviderTestResult,
   PURE_LABOR_POOL_PROVIDER_ID,
 } from "../shared/contracts/apiKeyProviders";
 import {
-  buildProviderRequestHeaders, httpErr, mergeFetchedApiKeyModels, normalizeAndValidateProviderBaseUrl,
-  parseUpstreamModelsPayload as parseCatalog,
+  buildProviderRequestHeaders, normalizeAndValidateProviderBaseUrl,
 } from "./apiKeyProviderProxyHelpers";
 export {
   buildProviderRequestHeaders, CODEX_CLI_RS_ORIGINATOR, CODEX_CLI_RS_USER_AGENT, dedupeModels,
@@ -48,12 +46,10 @@ import {
   type PureLaborAttemptRecord,
 } from "./pureLaborCascade";
 import {
-  createApiKeyStreamObserver,
+  classifyApiKeyUpstreamFailure,
+  createApiKeyStreamObserver, acquireWelfareConcurrency, recordWelfareRound, refreshWelfarePoolHealth,
   extractUsageFromPayload,
-  isModelLevelNotFoundFailure,
   isProviderMarkedResponsesUnsupported,
-  isResponsesEndpointUnsupportedFailure,
-  isRetryableApiKeyFailureStatus,
   parseApiKeyRetryAfterMs,
   recordApiKeyCandidateFailure,
   recordApiKeyCandidateSuccess,
@@ -62,196 +58,7 @@ import {
   type ApiKeyStreamObservedUsage,
 } from "./welfareLaborPool";
 
-const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
-const DEFAULT_TEST_TIMEOUT_MS = 10_000;
 const DEFAULT_CHAT_TIMEOUT_MS = 300_000;
-
-// The legacy parser infers free from two zeros even if the upstream explicitly denies it.
-export function parseUpstreamModelsPayload(payload: unknown, providerDisplayName?: string): ApiKeyProviderModel[] {
-  const models = parseCatalog(payload, providerDisplayName);
-  const rows = Array.isArray(payload) ? payload : isRow(payload)
-    ? (Array.isArray(payload.data) ? payload.data : payload.models) : undefined;
-  if (!Array.isArray(rows)) return models;
-  const metered = new Set<string>();
-  for (const row of rows) {
-    if (!isRow(row) || !isRow(row.pricing) || row.pricing.isFree !== false) continue;
-    const id = [row.id, row.model, row.name].find(value => typeof value === "string" && value.trim());
-    if (typeof id === "string") metered.add(id.trim());
-  }
-  for (const model of models) {
-    if (metered.has(model.id)) model.pricing = { ...model.pricing, isFree: false };
-  }
-  return models;
-}
-
-function checkedCatalogUrl(dataDir: string, raw: string) {
-  const baseUrl = normalizeAndValidateProviderBaseUrl(raw);
-  if (isBlockedWelfareHost(new URL(baseUrl).hostname, readGatewayBillingPolicy(dataDir))) {
-    throw httpErr("目标主机已被 blockedWelfareHosts 禁止访问", 403, "blocked_host");
-  }
-  return baseUrl;
-}
-
-export interface ApiKeyProviderStoreOps {
-  getProvider: (dataDir: string, providerId: string) => ApiKeyProviderPublic | undefined;
-  getSecret: (dataDir: string, providerId: string) => string | undefined;
-  listProviders?: (dataDir: string) => ApiKeyProviderPublic[];
-  getAllSecretEntries?: (dataDir: string) => Record<string, StoredApiKeySecretEntry[]>;
-  getGroupPolicies?: (dataDir: string) => Record<string, ApiKeyGroupPolicy>;
-  recordFetchState: (
-    dataDir: string,
-    providerId: string,
-    patch: { models?: ApiKeyProviderModel[]; lastFetchedAt?: string; lastError?: string | null },
-  ) => ApiKeyProviderPublic;
-}
-
-async function readResponseTextSafe(response: Response): Promise<string> {
-  try {
-    return await response.text();
-  } catch (err) {
-    void err;
-    return "";
-  }
-}
-
-async function readResponseJsonSafe(response: Response): Promise<unknown> {
-  try {
-    return await response.json();
-  } catch (err) {
-    void err;
-    return null;
-  }
-}
-
-export async function fetchApiKeyProviderModelsWithStore(
-  store: ApiKeyProviderStoreOps,
-  dataDir: string,
-  providerId: string,
-  opts?: { fetchImpl?: typeof fetch; timeoutMs?: number },
-): Promise<ApiKeyProviderFetchModelsResult> {
-  const normId = providerId.trim().toLowerCase();
-  const provider = store.getProvider(dataDir, normId);
-  if (!provider) throw httpErr(`未找到 API Key 渠道: ${normId}`, 404, "provider_not_found");
-  const baseUrl = checkedCatalogUrl(dataDir, provider.baseUrl);
-  const apiKey = store.getSecret(dataDir, normId);
-  const fetchFn = opts?.fetchImpl ?? fetch;
-  const timeoutMs = opts?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
-
-  try {
-    const response = await fetchFn(`${baseUrl}/models`, {
-      method: "GET",
-      headers: buildProviderRequestHeaders(apiKey, provider.defaultHeaders),
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!response.ok) {
-      const bodyText = await readResponseTextSafe(response);
-      const safeErr = maskProviderText(bodyText || `HTTP ${response.status}`, apiKey) || `HTTP ${response.status}`;
-      store.recordFetchState(dataDir, normId, { lastError: safeErr });
-      throw httpErr(
-        `拉取模型列表失败 (HTTP ${response.status}): ${safeErr}`,
-        response.status >= 400 && response.status < 600 ? response.status : 502,
-        "upstream_models_error",
-      );
-    }
-    const payload = await response.json();
-    const parsedModels = parseUpstreamModelsPayload(payload, provider.displayName);
-    const models = mergeFetchedApiKeyModels(provider.models, parsedModels, provider.displayName);
-    const updated = store.recordFetchState(dataDir, normId, {
-      models,
-      lastFetchedAt: new Date().toISOString(),
-      lastError: null,
-    });
-    return ApiKeyProviderFetchModelsResult.parse({
-      provider: updated,
-      fetchedCount: updated.models.length,
-      models: updated.models,
-    });
-  } catch (err) {
-    if (err instanceof Error && typeof (err as { statusCode?: unknown }).statusCode === "number") {
-      throw err;
-    }
-    const msg =
-      maskProviderText(err instanceof Error ? err.message : String(err ?? "拉取失败"), apiKey) ||
-      "网络请求失败";
-    store.recordFetchState(dataDir, normId, { lastError: msg });
-    throw httpErr(`拉取模型列表失败: ${msg}`, 502, "upstream_models_error");
-  }
-}
-
-export async function testApiKeyProviderConnectionWithStore(
-  store: ApiKeyProviderStoreOps,
-  dataDir: string,
-  providerId: string,
-  opts?: { fetchImpl?: typeof fetch; timeoutMs?: number },
-): Promise<ApiKeyProviderTestResult> {
-  const normId = providerId.trim().toLowerCase();
-  const provider = store.getProvider(dataDir, normId);
-  if (!provider) throw httpErr(`未找到 API Key 渠道: ${normId}`, 404, "provider_not_found");
-  const baseUrl = checkedCatalogUrl(dataDir, provider.baseUrl);
-  const apiKey = store.getSecret(dataDir, normId);
-  const fetchFn = opts?.fetchImpl ?? fetch;
-  const timeoutMs = opts?.timeoutMs ?? DEFAULT_TEST_TIMEOUT_MS;
-  const started = Date.now();
-
-  try {
-    const response = await fetchFn(`${baseUrl}/models`, {
-      method: "GET",
-      headers: buildProviderRequestHeaders(apiKey, provider.defaultHeaders),
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const latencyMs = Math.max(0, Date.now() - started);
-    if (!response.ok) {
-      const text = await readResponseTextSafe(response);
-      const safeMsg = maskProviderText(text || `HTTP ${response.status}`, apiKey) || `HTTP ${response.status}`;
-      store.recordFetchState(dataDir, normId, { lastError: safeMsg });
-      return ApiKeyProviderTestResult.parse({
-        ok: false,
-        providerId: normId,
-        latencyMs,
-        statusCode: response.status,
-        message: `连接失败 (HTTP ${response.status}): ${safeMsg}`,
-      });
-    }
-    const payload = await readResponseJsonSafe(response);
-    const parsedModels = payload ? parseUpstreamModelsPayload(payload, provider.displayName) : [];
-    const mergedModels =
-      parsedModels.length > 0
-        ? mergeFetchedApiKeyModels(provider.models, parsedModels, provider.displayName)
-        : [];
-    const updated =
-      mergedModels.length > 0
-        ? store.recordFetchState(dataDir, normId, {
-            models: mergedModels,
-            lastFetchedAt: new Date().toISOString(),
-            lastError: null,
-          })
-        : store.recordFetchState(dataDir, normId, { lastError: null });
-    const finalModels = mergedModels.length > 0 ? updated.models : [];
-    return ApiKeyProviderTestResult.parse({
-      ok: true,
-      providerId: normId,
-      latencyMs,
-      modelCount: finalModels.length,
-      statusCode: response.status,
-      message: `连接成功 (${latencyMs}ms，发现 ${finalModels.length} 个模型)`,
-      models: finalModels,
-      provider: updated,
-    });
-  } catch (err) {
-    const latencyMs = Math.max(0, Date.now() - started);
-    const safeMsg =
-      maskProviderText(err instanceof Error ? err.message : String(err ?? "连接失败"), apiKey) || "连接失败";
-    store.recordFetchState(dataDir, normId, { lastError: safeMsg });
-    return ApiKeyProviderTestResult.parse({
-      ok: false,
-      providerId: normId,
-      latencyMs,
-      message: `连接失败: ${safeMsg}`,
-    });
-  }
-}
 
 function hasSensitiveProjectHeader(req: IncomingMessage): boolean {
   const hdr = req.headers["x-syn-sensitive-project"];
@@ -281,6 +88,7 @@ export async function forwardApiKeyChatCompletionWithStore(
     callId: string;
     requestId?: string;
     turnId?: string;
+    sessionId?: string;
     nativeProto?: NativeProtocolMatch;
     fetchImpl?: typeof fetch;
     timeoutMs?: number;
@@ -303,6 +111,7 @@ export async function forwardApiKeyChatCompletionWithStore(
   const protocol: LennyProtocolKind = params.nativeProto?.protocol ?? "openai-completions";
   const isResponsesWire = protocol === "openai-responses";
   const started = Date.now();
+  const reasoningSession = reasoningSessionKey(dataDir, req.headers, params.sessionId);
 
   const sendError = (
     httpStatus: number,
@@ -377,7 +186,11 @@ export async function forwardApiKeyChatCompletionWithStore(
 
   if (isPureLaborTarget) {
     const serialized = JSON.stringify(body);
-    if (!checkSecrets(serialized).ok || maskAccountSecrets(serialized) !== serialized) {
+    const secretCheck = checkSecretsForOpenAIResponses(body, serialized, {
+      protocol, maskKnownSecrets: maskAccountSecrets,
+      isVerifiedReasoningCiphertext: value => hasReasoningFingerprint(reasoningSession, value),
+    });
+    if (!secretCheck.ok) {
       const msg = "请求正文含敏感凭据，已阻止发送到纯苦力站";
       sendError(403, "pure_labor_secret_blocked", msg, "gateway");
       logUsage({
@@ -395,6 +208,7 @@ export async function forwardApiKeyChatCompletionWithStore(
         attempts: 0,
         account: directTarget?.displayName ?? PURE_LABOR_POOL_PROVIDER_ID,
         why: "pure-labor-secret-blocked",
+        hitCategory: secretCheck.hitCategory, hitPath: secretCheck.hitPath,
         durationMs: Date.now() - started,
       });
       return true;
@@ -444,8 +258,18 @@ export async function forwardApiKeyChatCompletionWithStore(
       ? manualSelectedTarget.keyId
       : undefined;
 
+  const clientAbort = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) clientAbort.abort(new Error("client_connection_closed"));
+  };
+  res.once("close", onClose);
+  const onRequestAborted = () => clientAbort.abort(new Error("client_request_aborted"));
+  req.once("aborted", onRequestAborted);
+  if (req.aborted || res.destroyed) onRequestAborted();
+
+  const detachClient = () => { res.off("close", onClose); req.off("aborted", onRequestAborted); };
   const groupPolicies = store.getGroupPolicies?.(dataDir);
-  const plan = resolveApiKeyExecutionPlan({
+  const makePlan = () => resolveApiKeyExecutionPlan({
     dataDir,
     parsedModel,
     protocol,
@@ -455,6 +279,7 @@ export async function forwardApiKeyChatCompletionWithStore(
     ...(groupPolicies ? { groupPolicies } : {}),
     ...(preferredKeyId ? { preferredKeyId } : {}),
   });
+  let plan = makePlan();
 
   if (!plan.ok) {
     sendError(plan.httpStatus, plan.code, plan.message, "gateway");
@@ -475,9 +300,66 @@ export async function forwardApiKeyChatCompletionWithStore(
       why: "gateway-preflight",
       durationMs: Date.now() - started,
     });
+    detachClient();
     return true;
   }
 
+  if (plan.isPureLaborTarget && plan.hasPoolFailover && !manualSelectedTarget) {
+    try {
+      const billingPolicy = readGatewayBillingPolicy(dataDir);
+      await refreshWelfarePoolHealth({
+        dataDir, providers: allProviders, poolEmpty: plan.candidates.length === 0, signal: clientAbort.signal,
+        probe: async provider => {
+          const baseUrl = normalizeAndValidateProviderBaseUrl(provider.baseUrl);
+          if (isBlockedWelfareHost(new URL(baseUrl).hostname, billingPolicy)) return 403;
+          const key = secretEntriesByProvider[provider.providerId]?.[0]?.apiKey;
+          const response = await (params.fetchImpl ?? fetch)(baseUrl + "/models", {
+            method: "GET", redirect: "error", signal: AbortSignal.timeout(2_000),
+            headers: buildProviderRequestHeaders(key, provider.defaultHeaders),
+          });
+          if (response.body) {
+            try {
+              await response.body.cancel();
+            } catch {
+              return response.status;
+            }
+          }
+          return response.status;
+        },
+      });
+      const refreshed = makePlan();
+      if (refreshed.ok) plan = refreshed;
+    } catch (probeErr) {
+      void probeErr;
+      // A caller may stop while sharing a station's metadata probe with another request.
+      if (clientAbort.signal.aborted) {
+        detachClient();
+        recordWelfareRound(
+          dataDir,
+          false,
+          499,
+          String(clientAbort.signal.reason?.message ?? "client_stop"),
+          turnId ?? callId,
+        );
+        logUsage({
+          t: new Date().toISOString(),
+          callId,
+          ...(turnId ? { turnId } : {}),
+          model: params.requestedModel,
+          provider: `apikey:${parsedModel.providerId}`,
+          status: 499,
+          complete: false,
+          errorCode: "client_aborted",
+          error: String(clientAbort.signal.reason?.message ?? "client_stop"),
+          attempts: 0,
+          account: directTarget?.displayName ?? PURE_LABOR_POOL_PROVIDER_ID,
+          why: "client-aborted-during-probe",
+          durationMs: Date.now() - started,
+        });
+        return true;
+      }
+    }
+  }
   if (plan.candidates.length === 0) {
     if (plan.isPureLaborTarget) {
       const exhausted = formatPureLaborExhaustedError({
@@ -503,6 +385,7 @@ export async function forwardApiKeyChatCompletionWithStore(
         why: "pure-labor-exhausted",
         durationMs: Date.now() - started,
       });
+      detachClient();
       return true;
     }
     const msg = `当前无可用的纯 API Key 候选密钥: ${parsedModel.providerId}`;
@@ -524,17 +407,13 @@ export async function forwardApiKeyChatCompletionWithStore(
       why: "no-candidates",
       durationMs: Date.now() - started,
     });
+    detachClient();
     return true;
   }
 
   const fetchFn = params.fetchImpl ?? fetch;
   const firstChunkMs = params.firstChunkMs ?? params.timeoutMs ?? DEFAULT_CHAT_TIMEOUT_MS;
   const streamIdleMs = params.streamIdleMs ?? params.timeoutMs ?? DEFAULT_CHAT_TIMEOUT_MS;
-  const clientAbort = new AbortController();
-  const onClose = () => {
-    if (!res.writableEnded) clientAbort.abort();
-  };
-  res.once("close", onClose);
 
   let finalStatus = 502;
   let finalComplete = false;
@@ -628,7 +507,13 @@ export async function forwardApiKeyChatCompletionWithStore(
       }
       lastCandidate = candidate;
 
+      finalUsage = null;
+      finalReceiptId = undefined;
+      finalErrorCode = undefined;
+      finalErrorMsg = undefined;
+      committedCascade = {};
       attempts += 1;
+      const releaseConcurrency = plan.isPureLaborTarget ? acquireWelfareConcurrency(dataDir, candidate.provider.providerId) : () => {};
       let usageAttempt: Row | undefined;
       let activeObserver: ReturnType<typeof createApiKeyStreamObserver> | undefined;
       let observerFinished = false;
@@ -647,6 +532,7 @@ export async function forwardApiKeyChatCompletionWithStore(
       const interrupted = new Promise<never>((_, reject) => {
         rejectInterrupted = reject;
       });
+      interrupted.then(undefined, () => undefined);
       const onSignalAbort = () => {
         rejectInterrupted(attemptSignal.reason ?? new Error("aborted"));
         if (reader) {
@@ -656,6 +542,7 @@ export async function forwardApiKeyChatCompletionWithStore(
         }
       };
       attemptSignal.addEventListener("abort", onSignalAbort, { once: true });
+      if (attemptSignal.aborted) onSignalAbort();
 
       const hasRemainingCandidates = idx < plan.candidates.length - 1;
 
@@ -700,15 +587,18 @@ export async function forwardApiKeyChatCompletionWithStore(
           }),
         ]);
 
+        if (clientAbort.signal.aborted) break;
         finalStatus = upstream.status;
         usageAttempt.status = upstream.status;
         Object.assign(usageAttempt, usageReceiptFields(undefined, upstreamHeaderReceiptIds(upstream.headers,
           text => maskProviderText(text, candidate.apiKey))));
         if (!upstream.ok) {
-          const rawErr = await readResponseTextSafe(upstream);
+          const rawErr = await readUpstreamErrorBody(upstream, attemptSignal);
+          if (clientAbort.signal.aborted) break;
           const maskedRaw = maskProviderText(rawErr || `HTTP ${upstream.status}`, candidate.apiKey);
           let detail = maskedRaw || `HTTP ${upstream.status}`;
           let upstreamCode: string | number | undefined;
+          let errorType: string | undefined;
           let parsedJson: Row | undefined;
           try {
             const parsed = JSON.parse(rawErr) as unknown;
@@ -719,10 +609,13 @@ export async function forwardApiKeyChatCompletionWithStore(
                 usageAttempt.upstreamReceiptIds));
               parsedJson = JSON.parse(maskProviderText(rawErr, candidate.apiKey)) as Row;
               const errObj = isRow(parsed.error) ? parsed.error : parsed;
+              if (typeof errObj.type === "string" && errObj.type.trim()) {
+                errorType = errObj.type.trim();
+              }
               if (typeof errObj.code === "string" || typeof errObj.code === "number") {
                 upstreamCode = errObj.code;
-              } else if (typeof errObj.type === "string") {
-                upstreamCode = errObj.type;
+              } else if (errorType) {
+                upstreamCode = errorType;
               }
               if (typeof errObj.message === "string" && errObj.message.trim()) {
                 detail = maskProviderText(errObj.message, candidate.apiKey);
@@ -732,34 +625,39 @@ export async function forwardApiKeyChatCompletionWithStore(
             void parseErr;
           }
 
+          if (clientAbort.signal.aborted) break;
           const retryAfterMs = parseApiKeyRetryAfterMs(upstream.headers.get("retry-after"), parsedJson);
-          const retryable = isRetryableApiKeyFailureStatus(upstream.status);
-          const failureDiag = { upstreamCode, errorText: detail, rawBody: maskedRaw };
-          const modelNotFound = isModelLevelNotFoundFailure(upstream.status, failureDiag);
-          const endpointUnsupported =
-            isResponsesWire && isResponsesEndpointUnsupportedFailure(upstream.status, failureDiag);
-          if (modelNotFound) {
+          const classified = classifyApiKeyUpstreamFailure({
+            status: upstream.status,
+            upstreamCode,
+            errorType,
+            errorText: detail,
+            rawBody: maskedRaw,
+            protocol,
+          });
+          if (classified.modelNotFound) {
             modelUnsupportedKeys.add(modelSupportKey);
-          } else if (endpointUnsupported) {
+          } else if (classified.endpointUnsupported) {
             endpointUnsupportedProviders.add(candidate.provider.providerId);
           }
-          if (retryable) {
+          if (classified.penalize) {
             recordApiKeyCandidateFailure({
               dataDir,
               providerId: candidate.provider.providerId,
               baseUrl: candidate.provider.baseUrl,
               keyId: candidate.keyId,
               protocol,
-              status: upstream.status,
+              modelId: candidate.upstreamModelId,
+              status: classified.effectiveStatus,
               retryAfterMs,
-              upstreamCode,
+              upstreamCode: classified.upstreamCode,
               errorText: detail,
               rawBody: maskedRaw,
             });
           }
 
           const cause = classifyErrorCause({
-            code: upstreamCode,
+            code: classified.upstreamCode,
             message: sanitizeErrorText(detail, maskAccountSecrets) || `HTTP ${upstream.status}`,
             status: upstream.status,
             retryAfterMs,
@@ -769,7 +667,7 @@ export async function forwardApiKeyChatCompletionWithStore(
           });
           lastUpstreamFailure = {
             status: upstream.status,
-            code: String(cause.code ?? upstreamCode ?? `http_${upstream.status}`),
+            code: String(cause.code ?? classified.upstreamCode ?? `http_${upstream.status}`),
             detail: cause.redactedText || detail,
             parsedJson,
           };
@@ -789,7 +687,8 @@ export async function forwardApiKeyChatCompletionWithStore(
                 !modelUnsupportedKeys.has(`${c.provider.providerId}::${c.upstreamModelId.toLowerCase()}`) &&
                 !endpointUnsupportedProviders.has(c.provider.providerId),
             );
-          if (retryable && (hasOtherProviderCandidates || plan.isPureLaborTarget)) {
+          if (clientAbort.signal.aborted) break;
+          if (classified.retryable && (hasOtherProviderCandidates || plan.isPureLaborTarget)) {
             continue;
           }
 
@@ -874,7 +773,9 @@ export async function forwardApiKeyChatCompletionWithStore(
           } else {
             rawBuf = Buffer.from(await Promise.race([interrupted, upstream.text()]), "utf8");
           }
-          const observer = createApiKeyStreamObserver(isSse, protocol);
+          const observer = createApiKeyStreamObserver(isSse, protocol, {
+            onPayload: payload => { if (isResponsesWire) rememberUpstreamReasoning(reasoningSession, payload); },
+          });
           observer.push(rawBuf);
           const endState = observer.finish();
           const redactionGate = createApiKeyStreamRedactionGate({ isSse, apiKey: candidate.apiKey, extraSecrets: headerSecrets });
@@ -882,25 +783,43 @@ export async function forwardApiKeyChatCompletionWithStore(
           finalUsage = endState.usage;
           finalReceiptId = publicReceiptId(endState.receiptId, text => maskProviderText(text, candidate.apiKey));
           Object.assign(usageAttempt, usageReceiptFields(finalReceiptId, usageAttempt.upstreamReceiptIds));
+          if (clientAbort.signal.aborted) break;
           commitResponseHeaders();
           res.end(safeOut);
           if (endState.streamError || !endState.sawTerminal) {
-            finalStatus = 502;
-            finalComplete = false;
-            finalErrorCode = endState.streamError ? "stream_error" : "stream_aborted";
-            finalErrorMsg = maskProviderText(
+            const detail = maskProviderText(
               endState.streamError?.message ?? "Upstream stream ended prematurely without terminal event",
               candidate.apiKey,
             );
-            recordApiKeyCandidateFailure({
-              dataDir,
-              providerId: candidate.provider.providerId,
-              baseUrl: candidate.provider.baseUrl,
-              keyId: candidate.keyId,
+            const classified = classifyApiKeyUpstreamFailure({
+              status: endState.streamError?.status,
+              upstreamCode: endState.streamError?.code,
+              errorType: endState.streamError?.type,
+              errorText: detail,
+              rawBody: detail,
               protocol,
-              status: 502,
-              errorText: finalErrorMsg,
             });
+            finalStatus = classified.effectiveStatus;
+            finalComplete = false;
+            finalErrorCode = endState.streamError ? String(classified.upstreamCode ?? "stream_error") : "stream_aborted";
+            finalErrorMsg = detail;
+            if (classified.modelNotFound) modelUnsupportedKeys.add(modelSupportKey);
+            else if (classified.endpointUnsupported) endpointUnsupportedProviders.add(candidate.provider.providerId);
+            if (!clientAbort.signal.aborted && classified.penalize) {
+              recordApiKeyCandidateFailure({
+                dataDir,
+                providerId: candidate.provider.providerId,
+                baseUrl: candidate.provider.baseUrl,
+                keyId: candidate.keyId,
+                protocol,
+                modelId: candidate.upstreamModelId,
+                status: classified.effectiveStatus,
+                retryAfterMs: endState.streamError?.retryAfterMs,
+                upstreamCode: classified.upstreamCode,
+                errorText: finalErrorMsg,
+                rawBody: finalErrorMsg,
+              });
+            }
           } else {
             finalComplete = true;
             recordApiKeyCandidateSuccess({
@@ -913,73 +832,99 @@ export async function forwardApiKeyChatCompletionWithStore(
         }
 
         reader = upstream.body.getReader();
-        let first = await Promise.race([interrupted, reader.read()]);
-        while (!first.done && (!first.value || first.value.length === 0)) {
-          first = await Promise.race([interrupted, reader.read()]);
-        }
-
-        if (first.done) {
-          if (isSse && (hasRemainingCandidates || plan.isPureLaborTarget)) {
+        const observer = createApiKeyStreamObserver(true, protocol, {
+          onPayload: payload => { if (isResponsesWire) rememberUpstreamReasoning(reasoningSession, payload); },
+        });
+        activeObserver = observer;
+        const allowPreDeliveryFailover =
+          plan.isPureLaborTarget &&
+          plan.hasPoolFailover &&
+          isStream &&
+          billingDecision.billingMode === "free" &&
+          !manualSelectedTarget;
+        const piped = await pipeApiKeySse({
+          reader, observer, interrupted, signal: attemptSignal, res, protocol,
+          apiKey: candidate.apiKey, extraSecrets: headerSecrets,
+          allowPreDeliveryFailover,
+          commitHeaders: commitResponseHeaders, onProgress: resetStreamIdleTimer,
+        });
+        const endState = piped.retryBeforeDelivery ? observer.finish() : piped.state;
+        observerFinished = true;
+        if (clientAbort.signal.aborted) break;
+        finalUsage = endState.usage;
+        finalReceiptId = publicReceiptId(endState.receiptId, text => maskProviderText(text, candidate.apiKey));
+        Object.assign(usageAttempt, usageReceiptFields(finalReceiptId, usageAttempt.upstreamReceiptIds));
+        if (piped.emptyStream && !allowPreDeliveryFailover) {
+          if (clientAbort.signal.aborted) break;
+          if (hasRemainingCandidates || plan.isPureLaborTarget) {
             usageAttempt.status = 502;
-            recordApiKeyCandidateFailure({ dataDir, providerId: candidate.provider.providerId, baseUrl: candidate.provider.baseUrl, keyId: candidate.keyId, protocol, status: 502, errorText: "Empty SSE upstream stream" });
-            attemptRecords.push({ modelId: candidate.upstreamModelId, providerId: candidate.provider.providerId, providerName: candidate.provider.displayName, status: 502, code: "empty_upstream_stream", detail: "Empty SSE upstream stream" });
+            recordApiKeyCandidateFailure({
+              dataDir, providerId: candidate.provider.providerId, baseUrl: candidate.provider.baseUrl,
+              keyId: candidate.keyId, protocol, modelId: candidate.upstreamModelId,
+              status: 502, errorText: "Empty SSE upstream stream",
+            });
+            attemptRecords.push({
+              modelId: candidate.upstreamModelId, providerId: candidate.provider.providerId,
+              providerName: candidate.provider.displayName, status: 502,
+              code: "empty_upstream_stream", detail: "Empty SSE upstream stream",
+            });
             lastUpstreamFailure = { status: 502, code: "empty_upstream_stream", detail: "Empty SSE upstream stream" };
+            finalUsage = null;
+            finalReceiptId = undefined;
             continue;
           }
           commitResponseHeaders();
           res.end();
-          finalComplete = !isSse;
-          if (isSse) {
-            finalStatus = 502;
-            finalErrorCode = "stream_aborted";
-            finalErrorMsg = "Empty SSE upstream stream";
-          } else {
-            recordApiKeyCandidateSuccess({
-              dataDir,
-              providerId: candidate.provider.providerId,
-              keyId: candidate.keyId,
-            });
-          }
+          finalComplete = false;
+          finalStatus = 502;
+          finalErrorCode = "stream_aborted";
+          finalErrorMsg = "Empty SSE upstream stream";
           return true;
         }
-
-        commitResponseHeaders();
-        const observer = createApiKeyStreamObserver(isSse, protocol);
-        activeObserver = observer;
-        const redactionGate = createApiKeyStreamRedactionGate({
-          isSse,
-          apiKey: candidate.apiKey,
-          extraSecrets: headerSecrets,
-        });
-        const writeRedactedChunks = async (chunks: Uint8Array[]) => {
-          for (const outChunk of chunks) {
-            if (outChunk.length === 0) continue;
-            const ready = res.write(outChunk);
-            if (!ready) {
-              await Promise.race([interrupted, once(res, "drain")]);
-            }
+        if (piped.retryBeforeDelivery) {
+          if (clientAbort.signal.aborted) break;
+          const emptyMsg = piped.emptySuccess
+            ? "Upstream completed without any substantive output"
+            : "Empty or prematurely ended SSE upstream stream";
+          const detail = maskProviderText(endState.streamError?.message ?? emptyMsg, candidate.apiKey);
+          const classified = classifyApiKeyUpstreamFailure({
+            status: endState.streamError?.status,
+            upstreamCode: endState.streamError?.code ?? (piped.emptySuccess ? "empty_upstream_response" : undefined),
+            errorType: endState.streamError?.type,
+            errorText: detail,
+            rawBody: detail,
+            protocol,
+          });
+          usageAttempt.status = classified.effectiveStatus;
+          usageAttempt.usage = endState.usage;
+          if (classified.modelNotFound) modelUnsupportedKeys.add(modelSupportKey);
+          else if (classified.endpointUnsupported) endpointUnsupportedProviders.add(candidate.provider.providerId);
+          if (classified.penalize) {
+            recordApiKeyCandidateFailure({
+              dataDir, providerId: candidate.provider.providerId, baseUrl: candidate.provider.baseUrl,
+              keyId: candidate.keyId, protocol, modelId: candidate.upstreamModelId,
+              status: classified.effectiveStatus, retryAfterMs: endState.streamError?.retryAfterMs,
+              upstreamCode: classified.upstreamCode, errorText: detail, rawBody: detail,
+            });
           }
-        };
-        let chunk = first;
-        for (;;) {
-          if (chunk.value && chunk.value.length > 0) {
-            resetStreamIdleTimer();
-            observer.push(chunk.value);
-            await writeRedactedChunks(redactionGate.push(chunk.value));
+          const codeStr = String(classified.upstreamCode ?? "stream_error");
+          attemptRecords.push({ modelId: candidate.upstreamModelId, providerId: candidate.provider.providerId,
+            providerName: candidate.provider.displayName, status: classified.effectiveStatus, code: codeStr, detail });
+          lastUpstreamFailure = { status: classified.effectiveStatus, code: codeStr, detail };
+          finalUsage = null;
+          finalReceiptId = undefined;
+          if (!classified.retryable) {
+            finalStatus = classified.effectiveStatus;
+            finalComplete = false;
+            finalErrorCode = codeStr;
+            finalErrorMsg = detail;
+            sendError(classified.effectiveStatus, codeStr, detail);
+            return true;
           }
-          const next = await Promise.race([interrupted, reader.read()]);
-          if (next.done) break;
-          chunk = next;
+          continue;
         }
-
-        observerFinished = true;
-        const endState = observer.finish();
-        finalUsage = endState.usage;
-        finalReceiptId = publicReceiptId(endState.receiptId, text => maskProviderText(text, candidate.apiKey));
-        Object.assign(usageAttempt, usageReceiptFields(finalReceiptId, usageAttempt.upstreamReceiptIds));
-        await writeRedactedChunks(redactionGate.finish());
-        res.end();
-        if (!endState.streamError && endState.sawTerminal) {
+        const isEmptySuccess = Boolean(piped.emptySuccess) || (!endState.streamError && endState.sawTerminal && !endState.hasSubstantiveOutput);
+        if (!endState.streamError && endState.sawTerminal && !isEmptySuccess) {
           finalStatus = upstream.status;
           finalComplete = true;
           recordApiKeyCandidateSuccess({
@@ -990,26 +935,48 @@ export async function forwardApiKeyChatCompletionWithStore(
           return true;
         }
 
-        finalStatus = 502;
-        finalComplete = false;
-        finalErrorCode = endState.streamError ? "stream_error" : "stream_aborted";
-        finalErrorMsg = maskProviderText(
-          endState.streamError?.message ?? "Upstream stream ended prematurely without terminal event",
+        const detail = maskProviderText(
+          isEmptySuccess
+            ? "Upstream completed without any substantive output"
+            : (endState.streamError?.message ?? "Upstream stream ended prematurely without terminal event"),
           candidate.apiKey,
         );
-        recordApiKeyCandidateFailure({
-          dataDir,
-          providerId: candidate.provider.providerId,
-          baseUrl: candidate.provider.baseUrl,
-          keyId: candidate.keyId,
+        const classified = classifyApiKeyUpstreamFailure({
+          status: isEmptySuccess ? 502 : endState.streamError?.status,
+          upstreamCode: isEmptySuccess ? "empty_upstream_response" : endState.streamError?.code,
+          errorType: endState.streamError?.type,
+          errorText: detail,
+          rawBody: detail,
           protocol,
-          status: 502,
-          errorText: finalErrorMsg,
         });
+        finalStatus = classified.effectiveStatus;
+        finalComplete = false;
+        finalErrorCode = isEmptySuccess
+          ? "empty_upstream_response"
+          : (endState.streamError ? String(classified.upstreamCode ?? "stream_error") : "stream_aborted");
+        finalErrorMsg = detail;
+        if (!res.headersSent) sendError(finalStatus, finalErrorCode, finalErrorMsg);
+        if (classified.modelNotFound) modelUnsupportedKeys.add(modelSupportKey);
+        else if (classified.endpointUnsupported) endpointUnsupportedProviders.add(candidate.provider.providerId);
+        if (!clientAbort.signal.aborted && classified.penalize) {
+          recordApiKeyCandidateFailure({
+            dataDir,
+            providerId: candidate.provider.providerId,
+            baseUrl: candidate.provider.baseUrl,
+            keyId: candidate.keyId,
+            protocol,
+            modelId: candidate.upstreamModelId,
+            status: classified.effectiveStatus,
+            retryAfterMs: endState.streamError?.retryAfterMs,
+            upstreamCode: classified.upstreamCode,
+            errorText: finalErrorMsg,
+            rawBody: finalErrorMsg,
+          });
+        }
         return true;
       } catch (err) {
         const idleOrFirstTimedOut = attemptDeadline.signal.aborted && !clientAbort.signal.aborted;
-        const clientClosed = clientAbort.signal.aborted && !attemptDeadline.signal.aborted;
+        const clientClosed = clientAbort.signal.aborted;
         if (usageAttempt) usageAttempt.status = idleOrFirstTimedOut ? 504 : clientClosed ? 499 : 502;
         const rawMsg = err instanceof Error ? err.message : String(err ?? "上游请求失败");
         const safeMsg = maskProviderText(rawMsg, candidate.apiKey) || "上游请求失败";
@@ -1036,6 +1003,7 @@ export async function forwardApiKeyChatCompletionWithStore(
               baseUrl: candidate.provider.baseUrl,
               keyId: candidate.keyId,
               protocol,
+              modelId: candidate.upstreamModelId,
               status: finalStatus,
               errorText: safeMsg,
             });
@@ -1052,6 +1020,7 @@ export async function forwardApiKeyChatCompletionWithStore(
           baseUrl: candidate.provider.baseUrl,
           keyId: candidate.keyId,
           protocol,
+          modelId: candidate.upstreamModelId,
           status: preHeaderStatus,
           errorText: safeMsg,
         });
@@ -1078,14 +1047,15 @@ export async function forwardApiKeyChatCompletionWithStore(
         sendError(preHeaderStatus, preHeaderCode, safeMsg, "gateway");
         return true;
       } finally {
+        releaseConcurrency();
         clearTimeout(timerHandle);
         attemptSignal.removeEventListener("abort", onSignalAbort);
         if (activeObserver && !observerFinished) {
           observerFinished = true;
           const partialEnd = activeObserver.finish();
-          if (partialEnd.usage && !finalUsage) finalUsage = partialEnd.usage;
+          if (res.headersSent && partialEnd.usage && !finalUsage) finalUsage = partialEnd.usage;
           const partialReceipt = publicReceiptId(partialEnd.receiptId, (text) => maskProviderText(text, candidate.apiKey));
-          if (partialReceipt && !finalReceiptId) finalReceiptId = partialReceipt;
+          if (res.headersSent && partialReceipt && !finalReceiptId) finalReceiptId = partialReceipt;
           if (usageAttempt) {
             if (partialEnd.usage && !usageAttempt.usage) usageAttempt.usage = partialEnd.usage;
             Object.assign(usageAttempt, usageReceiptFields(partialReceipt ?? finalReceiptId, usageAttempt.upstreamReceiptIds));
@@ -1105,6 +1075,7 @@ export async function forwardApiKeyChatCompletionWithStore(
       finalStatus = 499;
       finalComplete = false;
       finalErrorCode = "client_aborted";
+      finalErrorMsg = maskProviderText(String(clientAbort.signal.reason?.message ?? "client_aborted")) || "client_aborted";
       if (!res.destroyed) res.destroy();
       return true;
     }
@@ -1156,7 +1127,10 @@ export async function forwardApiKeyChatCompletionWithStore(
     sendError(503, "no_candidates", finalErrorMsg, "gateway");
     return true;
   } finally {
-    res.off("close", onClose);
+    detachClient();
+    if (plan.isPureLaborTarget) recordWelfareRound(dataDir, finalComplete, finalStatus,
+      clientAbort.signal.aborted ? String(clientAbort.signal.reason?.message ?? "client_stop") : undefined,
+      turnId ?? callId);
     const attributedCandidate = lastObservedCandidate ?? lastCandidate;
     const attemptedSummary = committedCascade.attemptedSummary ?? buildAttemptedSummary(attemptRecords);
     const why =

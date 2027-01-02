@@ -1,3 +1,14 @@
+import {
+  syncWelfareHealthConfig, clearWelfareHealthForTests, welfareConsecutiveFailures, recordWelfareHealthFailure,
+  recordWelfareHealthSuccess, isWelfareModelUnsupported, welfareStationPressure, welfareProbeDue, probeWelfareStation,
+} from "./welfareLaborHealth";
+export {
+  acquireWelfareConcurrency,
+  getWelfarePoolRuntimeSummary,
+  isWelfareModelUnsupported,
+  recordWelfareRound,
+  welfareConsecutiveFailures,
+} from "./welfareLaborHealth";
 import { readGatewayBillingPolicy } from "./paidBillingGate";
 import path from "node:path";
 import type { StoredApiKeySecretEntry } from "../infra/gateway/credentialBundleOwner";
@@ -23,6 +34,20 @@ import {
   isFakeFreeSuperBalanceProvider,
 } from "../shared/contracts/paidBillingPolicy";
 
+import {
+  classifyApiKeyUpstreamFailure,
+  isModelLevelNotFoundFailure,
+  isResponsesEndpointUnsupportedFailure,
+  isRetryableApiKeyFailureStatus,
+  type ClassifiedApiKeyFailure,
+} from "./welfareLaborStreamState";
+export {
+  classifyApiKeyUpstreamFailure,
+  isModelLevelNotFoundFailure,
+  isResponsesEndpointUnsupportedFailure,
+  isRetryableApiKeyFailureStatus,
+  type ClassifiedApiKeyFailure,
+} from "./welfareLaborStreamState";
 export { isEligibleAutoPureLaborProvider, isFakeFreeSuperBalanceProvider };
 
 const RESPONSES_UNSUPPORTED_TTL_MS = 30 * 60 * 1000;
@@ -58,6 +83,7 @@ function providerUnsupportedSlot(dataDir: string, providerId: string): string {
 export function clearWelfarePoolRuntimeStateForTests(): void {
   keyCooldownMap.clear();
   responsesUnsupportedMap.clear();
+  clearWelfareHealthForTests();
 }
 
 export function isPureLaborProviderUsableForAutoPool(provider: ApiKeyProviderPublic, policy?: BillingPolicy): boolean {
@@ -102,82 +128,6 @@ export function getApiKeyCooldownUntilMs(
   return rec.untilMs;
 }
 
-export function isRetryableApiKeyFailureStatus(status: number): boolean {
-  return (
-    status === 401 ||
-    status === 402 ||
-    status === 403 ||
-    status === 404 ||
-    status === 405 ||
-    status === 408 ||
-    status === 409 ||
-    status === 429 ||
-    status >= 500
-  );
-}
-
-export function isModelLevelNotFoundFailure(
-  status: number | undefined,
-  opts?: { upstreamCode?: string | number; errorText?: string; rawBody?: string },
-): boolean {
-  if (status !== 404) return false;
-  const codeStr = String(opts?.upstreamCode ?? "").trim().toLowerCase();
-  if (
-    codeStr === "model_not_found" ||
-    /\b(?:model[_-]?not[_-]?found|no[_-]?available[_-]?(?:channel|model|distributor|provider)|channel[_-]?not[_-]?found)\b/i.test(
-      codeStr,
-    )
-  ) {
-    return true;
-  }
-  const combined = `${opts?.errorText ?? ""}\n${opts?.rawBody ?? ""}`.trim();
-  if (!combined) return false;
-  return (
-    /\bmodel\b[\s\S]{0,100}\b(?:not\s+found|does\s+not\s+exist|doesn['’]?t\s+exist|not\s+supported|unavailable|unknown|invalid)\b/i.test(
-      combined,
-    ) ||
-    /\b(?:does\s+not\s+exist|doesn['’]?t\s+exist)\b[\s\S]{0,100}\bmodel\b/i.test(combined) ||
-    /\bno\s+available\s+(?:channel|channels|distributor|model|provider)s?\b/i.test(combined) ||
-    /(?:模型|当前分组|该模型)(?:[\s\S]{0,40})(?:不存在|无可用渠道|未配置|不可用|不支持)|(?:无可用渠道|没有可用渠道)/i.test(
-      combined,
-    )
-  );
-}
-
-export function isResponsesEndpointUnsupportedFailure(
-  status: number | undefined,
-  opts?: { upstreamCode?: string | number; errorText?: string; rawBody?: string },
-): boolean {
-  if (status === 405) return true;
-  if (status !== 404) return false;
-  if (isModelLevelNotFoundFailure(status, opts)) return false;
-  const codeStr = String(opts?.upstreamCode ?? "").trim().toLowerCase();
-  if (
-    codeStr === "unsupported_endpoint" ||
-    codeStr === "unknown_url" ||
-    codeStr === "invalid_url" ||
-    codeStr === "route_not_found"
-  ) {
-    return true;
-  }
-  const errTrimmed = (opts?.errorText ?? "").trim();
-  const rawTrimmed = (opts?.rawBody ?? "").trim();
-  const combined = `${errTrimmed}\n${rawTrimmed}`.trim();
-  if (!combined) return false;
-  return (
-    /cannot\s+post\b/i.test(combined) ||
-    /invalid\s+url\b/i.test(combined) ||
-    /404\s+page\s+not\s+found/i.test(combined) ||
-    /\b(?:route|endpoint|path|url)\b[\s\S]{0,60}\b(?:not\s+found|unsupported|invalid|does\s+not\s+exist)\b/i.test(
-      combined,
-    ) ||
-    /<(?:!doctype\s+html|html|head|body|title)\b/i.test(combined) ||
-    /^(?:404\s+)?not\s+found\.?$/i.test(errTrimmed) ||
-    /^(?:404\s+)?not\s+found\.?$/i.test(rawTrimmed) ||
-    /^\{\s*"(?:detail|message|error)"\s*:\s*"(?:404\s+)?not\s+found\.?"\s*\}$/i.test(rawTrimmed)
-  );
-}
-
 export function recordApiKeyCandidateFailure(params: {
   dataDir: string;
   providerId: string;
@@ -190,7 +140,10 @@ export function recordApiKeyCandidateFailure(params: {
   errorText?: string;
   rawBody?: string;
   nowMs?: number;
+  modelId?: string;
+  cancellation?: "client_stop" | "connection_closed" | "client_timeout";
 }): void {
+  if (params.cancellation) return;
   const nowMs = params.nowMs ?? Date.now();
   const diag = {
     upstreamCode: params.upstreamCode,
@@ -198,12 +151,14 @@ export function recordApiKeyCandidateFailure(params: {
     rawBody: params.rawBody,
   };
   if (isModelLevelNotFoundFailure(params.status, diag)) {
+    if (params.modelId) recordWelfareHealthFailure({ ...params, nowMs, label: "model_unsupported", untilMs: nowMs + RESPONSES_UNSUPPORTED_TTL_MS });
     return;
   }
   if (
     params.protocol === "openai-responses" &&
     isResponsesEndpointUnsupportedFailure(params.status, diag)
   ) {
+    recordWelfareHealthFailure({ ...params, nowMs, label: "interface_unsupported", untilMs: nowMs + RESPONSES_UNSUPPORTED_TTL_MS });
     responsesUnsupportedMap.set(providerUnsupportedSlot(params.dataDir, params.providerId), {
       baseUrl: params.baseUrl.trim(),
       untilMs: nowMs + RESPONSES_UNSUPPORTED_TTL_MS,
@@ -221,6 +176,13 @@ export function recordApiKeyCandidateFailure(params: {
     durationMs = AUTH_FAILURE_COOLDOWN_MS;
   }
 
+  const failures = welfareConsecutiveFailures(params.dataDir, params.providerId, params.keyId);
+  const authInvalid = params.status === 401 || params.status === 402 || params.status === 403;
+  const congested =
+    params.status === 429 ||
+    /concurr|overload|capacity|too many requests|rate.?limit|并发|饱和|限流|繁忙|过载/i.test(params.errorText ?? "");
+  if (!authInvalid) durationMs = Math.min(15 * 60_000, durationMs * 2 ** Math.min(failures, 5));
+  recordWelfareHealthFailure({ ...params, nowMs, label: authInvalid ? "auth_invalid" : congested ? "congested" : "cooldown", untilMs: nowMs + durationMs });
   keyCooldownMap.set(keyCooldownSlot(params.dataDir, params.providerId, params.keyId), {
     untilMs: nowMs + durationMs,
     ...(params.errorText ? { lastError: params.errorText.slice(0, 200) } : {}),
@@ -233,6 +195,7 @@ export function recordApiKeyCandidateSuccess(params: {
   keyId: string;
 }): void {
   keyCooldownMap.delete(keyCooldownSlot(params.dataDir, params.providerId, params.keyId));
+  recordWelfareHealthSuccess(params.dataDir, params.providerId, params.keyId);
 }
 
 export interface ApiKeyExecutionCandidate {
@@ -284,6 +247,7 @@ function resolvePoolUpstreamModelId(
   nowMs: number,
 ): string | null {
   if (!provider.enabled) return null;
+  if (isWelfareModelUnsupported(dataDir, provider.providerId, protocol, wantedModelId, nowMs)) return null;
   if (!provider.autoRotate || isExcludedWelfareProvider(provider, billingPolicy)) return null;
   if (
     protocol === "openai-responses" &&
@@ -466,6 +430,13 @@ export function resolveApiKeyExecutionPlan(params: {
 }): ApiKeyExecutionPlan {
   const { dataDir, parsedModel, protocol, providers, secretEntriesByProvider, groupPolicies, preferredKeyId } = params;
   const nowMs = params.nowMs ?? Date.now();
+  for (const provider of providers) {
+    if (syncWelfareHealthConfig(dataDir, provider)) {
+      const prefix = providerUnsupportedSlot(dataDir, provider.providerId);
+      responsesUnsupportedMap.delete(prefix);
+      for (const key of keyCooldownMap.keys()) if (key.startsWith(prefix + "::")) keyCooldownMap.delete(key);
+    }
+  }
 
   const billingPolicy = readGatewayBillingPolicy(dataDir);
   const collectPureLaborModelReady = (
@@ -497,7 +468,7 @@ export function resolveApiKeyExecutionPlan(params: {
         });
       }
     }
-    poolReady.sort((a, b) => a.urgencyRank - b.urgencyRank || a.globalOrder - b.globalOrder);
+    poolReady.sort((a, b) => welfareStationPressure(dataDir, a.provider.providerId, nowMs) - welfareStationPressure(dataDir, b.provider.providerId, nowMs) || a.urgencyRank - b.urgencyRank || a.globalOrder - b.globalOrder);
     return stripOrder(poolReady);
   };
 
@@ -599,6 +570,7 @@ export function resolveApiKeyExecutionPlan(params: {
         (target.skipReason === "responses_unsupported" ||
           isProviderMarkedResponsesUnsupported(dataDir, target.providerId, target.baseUrl, nowMs))
       ) &&
+      !isWelfareModelUnsupported(dataDir, target.providerId, protocol, configuredModel?.id ?? parsedModel.modelId, nowMs) &&
       (!configuredModel || isApiKeyModelEnabled(configuredModel));
 
     const primaryCollected = primaryEligible
@@ -652,7 +624,13 @@ export function resolveApiKeyExecutionPlan(params: {
         otherPoolReady.push({ ...item, globalOrder: seq++ });
       }
     }
-    otherPoolReady.sort((a, b) => a.urgencyRank - b.urgencyRank || a.globalOrder - b.globalOrder);
+    otherPoolReady.sort(
+      (a, b) =>
+        welfareStationPressure(dataDir, a.provider.providerId, nowMs) -
+          welfareStationPressure(dataDir, b.provider.providerId, nowMs) ||
+        a.urgencyRank - b.urgencyRank ||
+        a.globalOrder - b.globalOrder,
+    );
 
     return {
       ok: true,
@@ -732,412 +710,35 @@ export function parseApiKeyRetryAfterMs(rawHeader: string | null, parsedJson?: R
   return Number.isFinite(parsedDate) ? Math.max(0, parsedDate - Date.now()) : undefined;
 }
 
-export interface ApiKeyStreamObservedUsage {
-  inputTokens: number | null;
-  outputTokens: number | null;
-  cachedTokens: number | null;
-  totalTokens: number | null;
-}
+export { createApiKeyStreamObserver, extractUsageFromPayload } from "./welfareLaborStreamObserver";
+export type { ApiKeyStreamObservedUsage } from "./welfareLaborStreamObserver";
 
-export function extractUsageFromPayload(data: unknown): ApiKeyStreamObservedUsage | null {
-  if (!isRow(data)) return null;
-  const u = isRow(data.usage)
-    ? data.usage
-    : isRow(data.response) && isRow(data.response.usage)
-      ? data.response.usage
-      : null;
-  if (!u) return null;
-  const intOrNull = (...vals: unknown[]) =>
-    vals.find((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0) ?? null;
-  const inputTokens = intOrNull(u.prompt_tokens, u.input_tokens);
-  const outputTokens = intOrNull(u.completion_tokens, u.output_tokens);
-  const cachedTokens = intOrNull(
-    isRow(u.prompt_tokens_details) ? u.prompt_tokens_details.cached_tokens : undefined,
-    isRow(u.input_tokens_details) ? u.input_tokens_details.cached_tokens : undefined,
-  );
-  const totalTokens =
-    intOrNull(u.total_tokens) ??
-    (inputTokens !== null && outputTokens !== null ? inputTokens + outputTokens : null);
-  if (inputTokens === null && outputTokens === null && totalTokens === null) return null;
-  return { inputTokens, outputTokens, cachedTokens, totalTokens };
-}
-
-export function createApiKeyStreamObserver(
-  isSse: boolean,
-  protocol: LennyProtocolKind,
-  opts?: { maxBufferBytes?: number },
-) {
-  const MAX_BUFFER = opts?.maxBufferBytes ?? 2 * 1024 * 1024;
-  const decoder = new TextDecoder();
-  let pending = "";
-  let eventName = "";
-  let dataBuf = "";
-  let skipNonSse = false;
-  let oversizeEvent = false;
-  let oversizeLine = false;
-  let oversizeDataLine = false;
-  let oversizeTail = "";
-  let oversizePendingTerminal = false;
-  let oversizeSawNewline = false;
-  let oversizeSeenNonWs = false;
-  let oversizeStartedWithBrace = false;
-  let oversizeBraceDepth = 0;
-  let oversizeInString = false;
-  let oversizeEscaped = false;
-  let sawTerminal = false;
-  let receiptId: string | undefined;
-
-  const resetOversizeState = () => {
-    oversizeEvent = false;
-    oversizeTail = "";
-    oversizePendingTerminal = false;
-    oversizeSawNewline = false;
-    oversizeSeenNonWs = false;
-    oversizeStartedWithBrace = false;
-    oversizeBraceDepth = 0;
-    oversizeInString = false;
-    oversizeEscaped = false;
-  };
-
-  const scanOversizeJsonBraces = (piece: string) => {
-    for (let i = 0; i < piece.length; i += 1) {
-      const ch = piece.charCodeAt(i);
-      if (!oversizeSeenNonWs) {
-        if (ch === 32 || ch === 9 || ch === 10 || ch === 13) continue;
-        oversizeSeenNonWs = true;
-        oversizeStartedWithBrace = ch === 123; // '{'
-      }
-      if (!oversizeStartedWithBrace) return;
-      if (oversizeInString) {
-        if (oversizeEscaped) {
-          oversizeEscaped = false;
-        } else if (ch === 92) {
-          oversizeEscaped = true;
-        } else if (ch === 34) {
-          oversizeInString = false;
-        }
-      } else if (ch === 34) {
-        oversizeInString = true;
-      } else if (ch === 123) {
-        oversizeBraceDepth += 1;
-      } else if (ch === 125) {
-        oversizeBraceDepth -= 1;
-      }
-    }
-  };
-  let streamError: { code: string; message: string } | null = null;
-  let usage: ApiKeyStreamObservedUsage | null = null;
-
-  const mergeUsage = (nextUsage: ApiKeyStreamObservedUsage | null) => {
-    if (!nextUsage) return;
-    usage = {
-      inputTokens: nextUsage.inputTokens ?? usage?.inputTokens ?? null,
-      outputTokens: nextUsage.outputTokens ?? usage?.outputTokens ?? null,
-      cachedTokens: nextUsage.cachedTokens ?? usage?.cachedTokens ?? null,
-      totalTokens: nextUsage.totalTokens ?? usage?.totalTokens ?? null,
-    };
-  };
-
-  const scanOversizeWindow = (piece: string) => {
-    if (!piece) return;
-    scanOversizeJsonBraces(piece);
-    const win = oversizeTail + piece;
-    oversizeTail = win.slice(-512);
-    if (
-      /"type"\s*:\s*"(?:error|response\.failed)"/.test(win) ||
-      /"status"\s*:\s*"failed"/.test(win) ||
-      /"finish_reason"\s*:\s*"error"/.test(win)
-    ) {
-      if (!streamError) {
-        streamError = { code: eventName || "stream_error", message: "Upstream stream error" };
-      }
-    }
-    if (/"type"\s*:\s*"response\.incomplete"/.test(win) || eventName === "response.incomplete") {
-      if (/"reason"\s*:\s*"(?:max_output_tokens|max_tokens)"/i.test(win)) {
-        oversizePendingTerminal = true;
-      } else if (
-        /"reason"\s*:\s*"(?!(?:max_output_tokens|max_tokens)")[^"]+"/i.test(win) &&
-        !streamError
-      ) {
-        streamError = { code: "response.incomplete", message: "Upstream incomplete response" };
-      }
-    }
-    if (
-      /"type"\s*:\s*"(?:response\.completed|message_stop)"/.test(win) ||
-      /"finish_reason"\s*:\s*"(?!error\b)[a-zA-Z0-9_-]+"/.test(win) ||
-      /^\s*\[DONE\]\s*$/.test(win)
-    ) {
-      oversizePendingTerminal = true;
-    }
-    const usageMatch = /"usage"\s*:\s*(\{[^{}]{1,600}\})/.exec(win);
-    if (usageMatch) {
-      try {
-        mergeUsage(extractUsageFromPayload({ usage: JSON.parse(usageMatch[1]) }));
-      } catch (err) {
-        void err;
-      }
-    }
-  };
-
-  const inspectJson = (parsed: unknown, ev: string) => {
-    if (!isRow(parsed)) return;
-    const id = (isRow(parsed.response) ? parsed.response.id : undefined) ?? parsed.id;
-    if (typeof id === "string" && /^[a-z0-9][a-z0-9._:-]{0,127}$/i.test(id)) receiptId ??= id;
-    mergeUsage(extractUsageFromPayload(parsed));
-    const type = typeof parsed.type === "string" ? parsed.type : "";
-    const incReason =
-      (isRow(parsed.response) && isRow(parsed.response.incomplete_details)
-        ? parsed.response.incomplete_details.reason
-        : undefined) ??
-      (isRow(parsed.incomplete_details) ? parsed.incomplete_details.reason : undefined);
-    if (ev === "response.incomplete" || type === "response.incomplete" || parsed.status === "incomplete") {
-      if (typeof incReason === "string" && /^(?:max_output_tokens|max_tokens)$/i.test(incReason.trim())) {
-        sawTerminal = true;
-      } else if (!streamError) {
-        streamError = {
-          code: String(incReason ?? (type || ev || "response.incomplete")),
-          message: String(incReason ?? "Upstream response incomplete"),
-        };
-      }
-      return;
-    }
-    if (
-      ev === "error" ||
-      ev === "response.failed" ||
-      type === "error" ||
-      type === "response.failed" ||
-      parsed.status === "failed" ||
-      isRow(parsed.error)
-    ) {
-      const errObj = isRow(parsed.error)
-        ? parsed.error
-        : isRow(parsed.response) && isRow(parsed.response.error)
-          ? parsed.response.error
-          : parsed;
-      if (!streamError) {
-        streamError = {
-          code: String(errObj.code ?? errObj.type ?? (type || ev || "stream_error")),
-          message: String(errObj.message ?? (type || ev || "Upstream stream error")),
-        };
-      }
-      return;
-    }
-    if (Array.isArray(parsed.choices)) {
-      if (parsed.choices.some((c) => isRow(c) && c.finish_reason === "error")) {
-        if (!streamError) streamError = { code: "stream_error", message: "Upstream choice finish_reason=error" };
-        return;
-      }
-      if (
-        parsed.choices.some(
-          (c) =>
-            isRow(c) &&
-            typeof c.finish_reason === "string" &&
-            c.finish_reason.trim().length > 0 &&
-            c.finish_reason !== "error",
-        )
-      ) {
-        sawTerminal = true;
-      }
-    }
-    if (!isSse) {
-      sawTerminal = true;
-      return;
-    }
-    if (
-      ev === "response.completed" ||
-      type === "response.completed" ||
-      ev === "message_stop" ||
-      type === "message_stop" ||
-      ((ev === "message_delta" || type === "message_delta") &&
-        isRow(parsed.delta) &&
-        typeof parsed.delta.stop_reason === "string" &&
-        parsed.delta.stop_reason.length > 0)
-    ) {
-      sawTerminal = true;
-    }
-    void protocol;
-  };
-
-  const flushEvent = () => {
-    const raw = dataBuf.trim();
-    const ev = eventName;
-    dataBuf = "";
-    eventName = "";
-    if (oversizeEvent) {
-      const balancedComplete =
-        oversizeSawNewline &&
-        (!oversizeStartedWithBrace || (!oversizeInString && oversizeBraceDepth === 0));
-      if (ev === "error" || ev === "response.failed") {
-        if (!streamError) streamError = { code: ev, message: ev };
-      } else if ((oversizePendingTerminal || ev === "response.completed" || ev === "message_stop") && balancedComplete) {
-        sawTerminal = true;
-      }
-      resetOversizeState();
-      return;
-    }
-    if (!raw) {
-      if (ev === "error" || ev === "response.failed") {
-        if (!streamError) streamError = { code: ev, message: ev };
-      } else if (ev === "response.completed" || ev === "message_stop") {
-        sawTerminal = true;
-      }
-      return;
-    }
-    if (raw === "[DONE]") {
-      sawTerminal = true;
-      return;
-    }
-    try {
-      inspectJson(JSON.parse(raw), ev);
-    } catch (err) {
-      void err;
-      if ((ev === "error" || ev === "response.failed") && !streamError) {
-        streamError = { code: ev, message: raw };
-      }
-    }
-  };
-
-  const processLine = (rawLine: string) => {
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    if (!line) {
-      flushEvent();
-      return;
-    }
-    if (line.startsWith("event:")) {
-      eventName = line.slice(6).trim();
-    } else if (line.startsWith("data:")) {
-      const part = line.slice(5).replace(/^ /, "");
-      if (oversizeEvent) {
-        scanOversizeWindow(part);
-        oversizeSawNewline = true;
-      } else if (dataBuf.length + part.length > MAX_BUFFER) {
-        resetOversizeState();
-        oversizeEvent = true;
-        if (dataBuf) {
-          scanOversizeWindow(dataBuf);
-          dataBuf = "";
-        }
-        scanOversizeWindow(part);
-        oversizeSawNewline = true;
-      } else {
-        dataBuf += (dataBuf ? "\n" : "") + part;
-      }
-    }
-  };
-
-  const appendOversizePending = (rem: string) => {
-    if (!oversizeLine) {
-      oversizeLine = true;
-      const combinedHead = pending.length < 32 ? pending + rem.slice(0, 32) : pending;
-      oversizeDataLine = combinedHead.startsWith("data:");
-      if (oversizeDataLine) {
-        if (!oversizeEvent) {
-          resetOversizeState();
-          oversizeEvent = true;
-          if (dataBuf) {
-            scanOversizeWindow(dataBuf);
-            dataBuf = "";
-          }
-        }
-        if (pending.length >= 5) {
-          scanOversizeWindow(pending.slice(5).replace(/^ /, ""));
-          pending = "";
-          scanOversizeWindow(rem);
-        } else {
-          const merged = pending + rem;
-          pending = "";
-          scanOversizeWindow(merged.slice(5).replace(/^ /, ""));
-        }
-      } else {
-        pending = "";
-      }
-      return;
-    }
-    if (oversizeDataLine) {
-      scanOversizeWindow(rem);
-    }
-  };
-
-  return {
-    push(chunk: Uint8Array) {
-      const text = decoder.decode(chunk, { stream: true });
-      if (!isSse) {
-        if (!skipNonSse) {
-          if (pending.length + text.length > MAX_BUFFER) {
-            skipNonSse = true;
-            pending = "";
-          } else {
-            pending += text;
-          }
-        }
-        return;
-      }
-      let start = 0;
-      for (let nl = text.indexOf("\n"); nl !== -1; nl = text.indexOf("\n", start)) {
-        const seg = text.slice(start, nl);
-        if (oversizeLine) {
-          if (oversizeDataLine) {
-            if (seg) {
-              scanOversizeWindow(seg.endsWith("\r") ? seg.slice(0, -1) : seg);
-            }
-            oversizeSawNewline = true;
-          }
-          oversizeLine = false;
-          oversizeDataLine = false;
-          pending = "";
-        } else {
-          processLine(pending + seg);
-          pending = "";
-        }
-        start = nl + 1;
-      }
-      const rem = text.slice(start);
-      if (!rem) return;
-      if (oversizeLine || pending.length + rem.length > MAX_BUFFER) {
-        appendOversizePending(rem);
-      } else {
-        pending += rem;
-      }
-    },
-    finish() {
-      const tail = decoder.decode();
-      if (isSse) {
-        if (oversizeLine) {
-          if (oversizeDataLine && tail) {
-            scanOversizeWindow(tail.endsWith("\r") ? tail.slice(0, -1) : tail);
-          }
-          oversizeLine = false;
-          oversizeDataLine = false;
-          pending = "";
-        } else {
-          if (tail) pending += tail;
-          if (pending) {
-            if (pending.length > MAX_BUFFER && pending.startsWith("data:")) {
-              appendOversizePending("");
-            } else {
-              processLine(pending);
-              pending = "";
-            }
-          }
-        }
-        flushEvent();
-      } else if (!skipNonSse) {
-        pending += tail;
-        const trimmed = pending.trim();
-        if (trimmed) {
-          try {
-            inspectJson(JSON.parse(trimmed), "");
-          } catch (err) {
-            void err;
-            sawTerminal = true;
-          }
-        } else {
-          sawTerminal = true;
-        }
-      } else {
-        sawTerminal = true;
-      }
-      return { sawTerminal, streamError, usage, receiptId };
-    },
-  };
+/** Metadata-only recovery checks. No inference request or user content is sent. */
+export async function refreshWelfarePoolHealth(params: {
+  dataDir: string; providers: readonly ApiKeyProviderPublic[]; poolEmpty: boolean;
+  probe: (provider: ApiKeyProviderPublic) => Promise<number>;
+  signal: AbortSignal;
+  nowMs?: number;
+}): Promise<void> {
+  const policy = readGatewayBillingPolicy(params.dataDir);
+  const jobs = params.providers.filter(provider =>
+    isPureLaborProviderUsableForAutoPool(provider, policy) &&
+    welfareProbeDue(params.dataDir, provider.providerId, params.poolEmpty, params.nowMs),
+  ).map(provider => probeWelfareStation(params.dataDir, provider.providerId, () => params.probe(provider), params.nowMs).then(status => {
+    if (status === undefined || status < 200 || status >= 300) return;
+    // /models verifies reachability only. It cannot authorize clearing key auth or model/Responses failures.
+    const prefix = providerUnsupportedSlot(params.dataDir, provider.providerId) + "::";
+    const nowMs = params.nowMs ?? Date.now();
+    for (const [key, rec] of keyCooldownMap) if (key.startsWith(prefix) && rec.untilMs <= nowMs) keyCooldownMap.delete(key);
+  }));
+  if (!jobs.length) return;
+  params.signal.throwIfAborted();
+  let onAbort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    onAbort = () => reject(params.signal.reason ?? new Error("client_cancelled"));
+    params.signal.addEventListener("abort", onAbort, { once: true });
+    if (params.signal.aborted) onAbort();
+  });
+  try { await Promise.race([Promise.all(jobs), cancelled]); }
+  finally { params.signal.removeEventListener("abort", onAbort); }
 }

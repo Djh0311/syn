@@ -1,10 +1,11 @@
+import fs from "node:fs";
 import { join } from "node:path";
 import { turnCoverage, turnTokenCount, uncachedTurnInput } from "../../shared/usageTokens";
 import { publicField } from "../../infra/gateway/publicField";
 import type { ThreadRecord } from "../../shared/protocol";
 import { loadRates } from "./pricing";
 import {
-  callIdOf, commonReceiptIds, gatewayRow, hashSession, readCachedDirectRows, readTurnLedgerFiles, sessionKeyOf,
+  callIdOf, commonReceiptIds, gatewayRow, hashSession, knownBillingMode, readCachedDirectRows, readTurnLedgerFiles, sessionKeyOf,
   type LedgerRow,
 } from "./turnLedger";
 
@@ -33,12 +34,57 @@ function add<T>(index: Map<string, Set<T>>, key: string | undefined, value: T) {
   matches.add(value);
 }
 
-const knownBillingMode = (raw: unknown): NonNullable<LedgerRow["billingMode"]> =>
-  raw === "free" || raw === "subscription" || raw === "metered" ? raw : "unknown";
 const chargedUsdOf = (raw: unknown) =>
   typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null;
 const receiptSessions = new WeakMap<LedgerRow, string[]>();
 export const requestSessionKeys = (row: LedgerRow) => receiptSessions.get(row);
+const LEGACY_RETRY_ALIAS_RE = /^(.+)-r([2-9]|[1-9]\d+)$/;
+const NESTED_ATTEMPT_SUFFIX_RE = /:attempt:\d+$/;
+
+function baseReceiptId(id: string): string {
+  return id.replace(NESTED_ATTEMPT_SUFFIX_RE, "");
+}
+
+function hasMissingTurnReceipt(
+  turn: LedgerRow,
+  requests: readonly LedgerRow[],
+  unobservedCallIds: ReadonlySet<string>,
+): boolean {
+  const matchedIds = new Set<string>(unobservedCallIds);
+  for (const request of requests) {
+    matchedIds.add(request.id);
+    for (const id of commonReceiptIds(request)) matchedIds.add(id);
+  }
+  return commonReceiptIds(turn).some((id) => {
+    if (matchedIds.has(id)) return false;
+    const retryAlias = LEGACY_RETRY_ALIAS_RE.exec(id);
+    if (retryAlias && matchedIds.has(retryAlias[1]!)) return false;
+    return true;
+  });
+}
+
+function hasIncompleteAttempts(requests: readonly LedgerRow[]): boolean {
+  const byBaseId = new Map<string, number>();
+  const hasNestedForBase = new Set<string>();
+  for (const request of requests) {
+    const base = baseReceiptId(request.id);
+    byBaseId.set(base, (byBaseId.get(base) ?? 0) + 1);
+    if (request.nestedAttempt) hasNestedForBase.add(base);
+  }
+  return requests.some((request) => {
+    const expected = request.upstreamAttempt ?? 1;
+    if (expected <= 1) return false;
+    const base = baseReceiptId(request.id);
+    if (hasNestedForBase.has(base)) {
+      return expected > (byBaseId.get(base) ?? 0);
+    }
+    const ids = commonReceiptIds(request);
+    const sameGroup = requests.filter(
+      (other) => other === request || ids.some((id) => commonReceiptIds(other).includes(id)),
+    ).length;
+    return expected > sameGroup;
+  });
+}
 
 function fillUniqueReceipt(request: LedgerRow, turn: LedgerRow) {
   if (turnCoverage(turn) === "missing" || turnCoverage(request) === "complete") return false;
@@ -61,16 +107,12 @@ function fillUniqueReceipt(request: LedgerRow, turn: LedgerRow) {
 function outstandingTurn(turn: LedgerRow, requests: LedgerRow[], unobservedCallIds: ReadonlySet<string>) {
   if (requests.length === 0) return { ...turn };
   if (turnCoverage(turn) === "missing") return;
-  const declared = new Set(commonReceiptIds(turn).filter(id => !unobservedCallIds.has(id)));
-  const missingReceipt = [...declared].some(id => !requests.some(request =>
-    request.id === id || commonReceiptIds(request).includes(id)));
+  const missingReceipt = hasMissingTurnReceipt(turn, requests, unobservedCallIds);
   const first = requests[0]!;
   if (requests.length === 1 && !missingReceipt && (first.upstreamAttempt ?? 1) === 1 && fillUniqueReceipt(first, turn)) return;
   const amounts = requests.map(turnTokenCount);
   const measured = amounts.reduce<number>((sum, n) => sum + (n ?? 0), 0);
-  const incomplete = missingReceipt || amounts.some(n => n === null) || requests.some(request =>
-    (request.upstreamAttempt ?? 1) > requests.filter(other =>
-      commonReceiptIds(request).some(id => commonReceiptIds(other).includes(id))).length);
+  const incomplete = missingReceipt || amounts.some(n => n === null) || hasIncompleteAttempts(requests);
   const total = turnTokenCount(turn);
   if (incomplete || total === null || total > measured) return { ...turn, reconciliation: "turn-coverage" as const };
 }
@@ -200,7 +242,7 @@ export function readRequestLedger(dir: string, now = Date.now(), lookback = 31, 
       if (score > bestScore) {
         const accountKey = callIdOf(copy.raw.accountKey);
         const attempt = copy.raw.upstreamAttempt ?? copy.raw.attempts;
-        best = { ...row, callId: copy.callId, billingMode: knownBillingMode(copy.raw.billingMode),
+        best = { ...row, callId: copy.callId,
           ...(accountKey ? { account: accountKey, accountAlias: publicField(copy.raw.account) } : {}),
           upstreamReceiptId: callIdOf(copy.raw.upstreamReceiptId),
           synCallId: callIdOf(copy.raw.synCallId) ?? copy.callId,
@@ -212,6 +254,12 @@ export function readRequestLedger(dir: string, now = Date.now(), lookback = 31, 
       }
     }
     if (!best) continue;
+    const knownCopyModes = new Set(
+      copies
+        .map(copy => gatewayRow(copy.raw, copy.time, id, price)?.billingMode ?? "unknown")
+        .filter(mode => mode !== "unknown"),
+    );
+    best.billingMode = knownCopyModes.size === 1 ? knownBillingMode([...knownCopyModes][0]) : "unknown";
     if (owners.size === 0) {
       for (const { raw } of family) {
         for (const thread of sessions.get(sessionKeyOf(raw) ?? "") ?? []) addOwner(thread);
@@ -245,7 +293,14 @@ export function readRequestLedger(dir: string, now = Date.now(), lookback = 31, 
 
   for (const turn of turns) {
     if (!inRange(turn.time)) continue;
-    const outstanding = outstandingTurn(turn.row, requestsByTurn.get(turn) ?? [], unobservedCallIds);
+    const requests = requestsByTurn.get(turn) ?? [];
+    if (requests.length) {
+      const modes = new Set(requests.map(request => request.billingMode ?? "unknown"));
+      const missing = hasMissingTurnReceipt(turn.row, requests, unobservedCallIds);
+      const incompleteAttempts = hasIncompleteAttempts(requests);
+      turn.row.billingMode = !missing && !incompleteAttempts && modes.size === 1 ? knownBillingMode([...modes][0]) : "unknown";
+    }
+    const outstanding = outstandingTurn(turn.row, requests, unobservedCallIds);
     if (outstanding) {
       rows.push({ ...outstanding, requestSource: "turn", linkedThread: true,
         billingMode: outstanding.billingMode ?? "unknown", chargedUsd: outstanding.chargedUsd ?? null });
@@ -253,4 +308,344 @@ export function readRequestLedger(dir: string, now = Date.now(), lookback = 31, 
   }
   rows.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
   return { rows, turns: turns.filter(turn => inRange(turn.time)).map(turn => turn.row), corruptLines };
+}
+
+export interface PureLaborTurnSummary {
+  windowStart: string;
+  windowEnd: string;
+  windowHours: number;
+  totalTurns: number;
+  completedTurns: number;
+  completionRate: number | null;
+  lastSuccessAt: string | null;
+  terminalBreakdown: {
+    ok: number;
+    streamDisconnected: number;
+    poolExhausted: number;
+    secretBlocked: number;
+    clientCancelled: {
+      total: number;
+      userStopped: number;
+      callerTimeout: number;
+      unknown: number;
+    };
+    otherError: number;
+  };
+}
+
+const PURE_LABOR_MARKER_RE = /pure[-_]labor/i;
+const STREAM_ERROR_CODES = new Set([
+  "stream_error",
+  "stream_aborted",
+  "stream_truncated",
+  "stream_interrupted",
+  "stream_idle_timeout",
+  "upstream_stream_error",
+]);
+const USER_STOPPED_RE = /^(?:user[-_]?stopped|user[-_]?cancel(?:led)?|manual[-_]?stop|owner[-_]?stopped)$/i;
+const CALLER_TIMEOUT_RE = /^(?:caller[-_]?timeout|client[-_]?timeout|wait[-_]?timeout|deadline[-_]?exceeded)$/i;
+const TIMEOUT_TEXT_RE = /idle[\s_-]*timeout|timed[\s_-]*out|timeout\s+waiting|deadline[\s_-]*exceeded/i;
+const SAFE_THREAD_ID_RE = /^[a-f0-9-]{8,64}$/i;
+
+function isPureLaborTurnRow(row: LedgerRow): boolean {
+  return (
+    (typeof row.model === "string" && PURE_LABOR_MARKER_RE.test(row.model)) ||
+    (typeof row.accountWhy === "string" && PURE_LABOR_MARKER_RE.test(row.accountWhy))
+  );
+}
+
+interface ThreadTurnBounds {
+  prevTurnEndMs?: number;
+  nextTurnStartMs?: number;
+}
+
+function readThreadTurnTimeoutHint(dir: string, turn: Turn, bounds?: ThreadTurnBounds): boolean {
+  const threadId = turn.row.threadId;
+  if (!SAFE_THREAD_ID_RE.test(threadId)) return false;
+  const file = join(dir, "threads", `${threadId}.jsonl`);
+  let rawText = "";
+  try {
+    const stat = fs.statSync(file);
+    const bytes = Math.min(stat.size, 65_536);
+    if (bytes <= 0) return false;
+    const fd = fs.openSync(file, "r");
+    try {
+      const buf = Buffer.alloc(bytes);
+      fs.readSync(fd, buf, 0, bytes, stat.size - bytes);
+      rawText = buf.toString("utf8");
+      if (stat.size > bytes) {
+        const firstNl = rawText.indexOf("\n");
+        rawText = firstNl >= 0 ? rawText.slice(firstNl + 1) : "";
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+
+  const entries: Record<string, unknown>[] = [];
+  for (const line of rawText.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        entries.push(parsed as Record<string, unknown>);
+      }
+    } catch (err) {
+      void (err instanceof Error ? err.message : "");
+      continue;
+    }
+  }
+  if (!entries.length) return false;
+
+  const targetIds = new Set<string>(
+    [turn.row.id, turn.row.turnId, turn.row.callId, ...(turn.row.callIds ?? [])].filter(
+      (v): v is string => typeof v === "string" && v.trim().length > 0,
+    ),
+  );
+  const turnEndMs = turn.time;
+  const durationMs =
+    typeof turn.row.durationMs === "number" && Number.isFinite(turn.row.durationMs) && turn.row.durationMs >= 0
+      ? Math.min(turn.row.durationMs, 30 * 60 * 1000)
+      : 0;
+  const turnStartMs = turnEndMs - durationMs - 5_000;
+  const windowEndMs = turnEndMs + 15_000;
+
+  let nextUserMs: number | undefined;
+  for (const rec of entries) {
+    if (rec.type !== "user") continue;
+    const ts = typeof rec.createdAt === "string" ? Date.parse(rec.createdAt) : Number.NaN;
+    if (Number.isFinite(ts) && ts > turnEndMs - 1_000) {
+      if (nextUserMs === undefined || ts < nextUserMs) nextUserMs = ts;
+    }
+  }
+
+  const effectiveStartMs = Math.max(
+    turnStartMs,
+    bounds?.prevTurnEndMs !== undefined ? bounds.prevTurnEndMs + 1 : -Infinity,
+  );
+  const effectiveEndMs = Math.min(
+    windowEndMs,
+    nextUserMs ?? Infinity,
+    bounds?.nextTurnStartMs ?? Infinity,
+  );
+
+  for (const rec of entries) {
+    const recType = typeof rec.type === "string" ? rec.type : "";
+    const recStatus = typeof rec.status === "string" ? rec.status : "";
+    if (recType === "user" || recType === "thought" || recType === "tool_call") continue;
+    if (recType !== "assistant" && recType !== "system_error" && recStatus !== "error" && recStatus !== "cancelled") {
+      continue;
+    }
+    const text = [rec.text, rec.message, rec.error]
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      .join("\n");
+    if (!text || !TIMEOUT_TEXT_RE.test(text)) continue;
+
+    const usageObj =
+      rec.turnUsage && typeof rec.turnUsage === "object" && !Array.isArray(rec.turnUsage)
+        ? (rec.turnUsage as Record<string, unknown>)
+        : undefined;
+    const recIds = [
+      rec.runId,
+      rec.turnId,
+      rec.callId,
+      usageObj?.id,
+      usageObj?.turnId,
+      usageObj?.callId,
+    ].filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+
+    if (recIds.length > 0) {
+      if (recIds.some((id) => targetIds.has(id))) return true;
+      continue;
+    }
+
+    const recTime = typeof rec.createdAt === "string" ? Date.parse(rec.createdAt) : Number.NaN;
+    if (!Number.isFinite(recTime)) continue;
+    if (recTime >= effectiveStartMs && recTime <= effectiveEndMs) return true;
+  }
+  return false;
+}
+
+function classifyClientCancelSubReason(
+  dir: string,
+  turn: Turn,
+  lastReq?: Candidate,
+  bounds?: ThreadTurnBounds,
+): "userStopped" | "callerTimeout" | "unknown" {
+  const candidates = [
+    turn.cancelReason,
+    lastReq?.raw.cancelReason,
+    lastReq?.raw.abortReason,
+    turn.errorCode,
+    lastReq?.raw.errorCode,
+  ].filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+  for (const val of candidates) {
+    const trimmed = val.trim();
+    if (USER_STOPPED_RE.test(trimmed)) return "userStopped";
+    if (CALLER_TIMEOUT_RE.test(trimmed)) return "callerTimeout";
+  }
+  const textCandidates = [turn.error, lastReq?.raw.error].filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+  for (const text of textCandidates) {
+    if (TIMEOUT_TEXT_RE.test(text)) return "callerTimeout";
+  }
+  if (readThreadTurnTimeoutHint(dir, turn, bounds)) return "callerTimeout";
+  return "unknown";
+}
+
+/**
+ * Pure read-only aggregation of pure-labor turn completion rate and last-request terminal breakdown
+ * over existing `turns-*.jsonl` + `account-gateway/usage.jsonl` (0 new tables).
+ */
+export function readPureLaborTurnSummary(dir: string, now = Date.now(), lookbackDays = 7): PureLaborTurnSummary {
+  const start = now - lookbackDays * day;
+  const { turns } = readTurnLedgerFiles(dir, start, now);
+  const inRange = (time: number) => time >= start && time < now;
+  const plTurns = turns.filter((turn) => inRange(turn.time) && isPureLaborTurnRow(turn.row));
+
+  const byCall = new Map<string, Set<Turn>>();
+  const byRun = new Map<string, Set<Turn>>();
+  const byTurn = new Map<string, Set<Turn>>();
+  for (const turn of plTurns) {
+    for (const id of commonReceiptIds(turn.row)) {
+      add(byCall, id, turn);
+      const retryAlias = LEGACY_RETRY_ALIAS_RE.exec(id);
+      if (retryAlias) add(byCall, retryAlias[1], turn);
+    }
+    add(byRun, turn.row.id, turn);
+    add(byTurn, turn.row.turnId, turn);
+  }
+
+  const lastRequestByTurn = new Map<Turn, { candidate: Candidate; order: number }>();
+  let order = 0;
+  for (const file of gatewayUsageFiles(dir, start, now)) {
+    const loaded = readCachedDirectRows(file);
+    for (const candidate of loaded.rows) {
+      if (!inRange(candidate.time)) continue;
+      const raw = candidate.raw;
+      const matchedTurns = new Set<Turn>();
+      for (const key of commonReceiptIds(raw)) {
+        for (const t of byCall.get(key) ?? []) matchedTurns.add(t);
+      }
+      const execId = callIdOf(raw.gatewayExecutionId);
+      if (execId) {
+        for (const t of byCall.get(execId) ?? []) matchedTurns.add(t);
+      }
+      const runId = callIdOf(raw.runId) ?? candidate.callId;
+      for (const t of byRun.get(runId) ?? []) matchedTurns.add(t);
+      if (!matchedTurns.size && candidate.turnId && !callIdOf(raw.runId)) {
+        for (const t of byTurn.get(candidate.turnId) ?? []) matchedTurns.add(t);
+      }
+      const seq = order++;
+      for (const turn of matchedTurns) {
+        const prev = lastRequestByTurn.get(turn);
+        if (!prev || candidate.time > prev.candidate.time || (candidate.time === prev.candidate.time && seq > prev.order)) {
+          lastRequestByTurn.set(turn, { candidate, order: seq });
+        }
+      }
+    }
+  }
+
+  let completedTurns = 0;
+  let lastSuccessMs = -Infinity;
+  let lastSuccessAt: string | null = null;
+  const terminalBreakdown = {
+    ok: 0,
+    streamDisconnected: 0,
+    poolExhausted: 0,
+    secretBlocked: 0,
+    clientCancelled: { total: 0, userStopped: 0, callerTimeout: 0, unknown: 0 },
+    otherError: 0,
+  };
+
+  const boundsByTurn = new Map<Turn, ThreadTurnBounds>();
+  const turnsByThread = new Map<string, Turn[]>();
+  for (const t of turns) {
+    if (!inRange(t.time)) continue;
+    const list = turnsByThread.get(t.row.threadId) ?? [];
+    list.push(t);
+    turnsByThread.set(t.row.threadId, list);
+  }
+  for (const list of turnsByThread.values()) {
+    list.sort((a, b) => a.time - b.time);
+    for (let i = 0; i < list.length; i++) {
+      const cur = list[i]!;
+      const prev = i > 0 ? list[i - 1] : undefined;
+      const next = i + 1 < list.length ? list[i + 1] : undefined;
+      const nextDur =
+        next && typeof next.row.durationMs === "number" && Number.isFinite(next.row.durationMs) && next.row.durationMs >= 0
+          ? Math.min(next.row.durationMs, 30 * 60 * 1000)
+          : 0;
+      boundsByTurn.set(cur, {
+        ...(prev && prev.time < cur.time ? { prevTurnEndMs: prev.time } : {}),
+        ...(next && next.time > cur.time ? { nextTurnStartMs: next.time - nextDur - 1_000 } : {}),
+      });
+    }
+  }
+
+  for (const turn of plTurns) {
+    if (turn.row.status === "ok") {
+      completedTurns++;
+      terminalBreakdown.ok++;
+      if (turn.time > lastSuccessMs) {
+        lastSuccessMs = turn.time;
+        lastSuccessAt = turn.row.recordedAt;
+      }
+      continue;
+    }
+    const lastReq = lastRequestByTurn.get(turn)?.candidate;
+    const raw = lastReq?.raw;
+    const reqStatus = typeof raw?.status === "number" ? raw.status : undefined;
+    const reqWhy = typeof raw?.why === "string" ? raw.why : "";
+    const reqErrorCode = typeof raw?.errorCode === "string" ? raw.errorCode.toLowerCase() : "";
+    const reqError = typeof raw?.error === "string" ? raw.error : "";
+    const turnWhy = turn.row.accountWhy ?? "";
+    const turnStatus = turn.row.status.toLowerCase();
+
+    if (
+      reqWhy === "pure-labor-secret-blocked" ||
+      reqErrorCode === "pure_labor_secret_blocked" ||
+      turnWhy === "pure-labor-secret-blocked"
+    ) {
+      terminalBreakdown.secretBlocked++;
+    } else if (
+      reqWhy === "pure-labor-exhausted" ||
+      reqErrorCode === "pure_labor_exhausted" ||
+      turnWhy === "pure-labor-exhausted"
+    ) {
+      terminalBreakdown.poolExhausted++;
+    } else if (
+      reqStatus === 499 ||
+      reqErrorCode === "client_aborted" ||
+      raw?.clientCancelled === true ||
+      turnStatus === "cancelled" ||
+      turnStatus === "aborted" ||
+      Boolean(turn.cancelReason || raw?.cancelReason || raw?.abortReason)
+    ) {
+      terminalBreakdown.clientCancelled.total++;
+      const sub = classifyClientCancelSubReason(dir, turn, lastReq, boundsByTurn.get(turn));
+      terminalBreakdown.clientCancelled[sub]++;
+    } else if (
+      STREAM_ERROR_CODES.has(reqErrorCode) ||
+      (reqStatus === 502 && /stream|disconnect|interrupt|truncat|eof|reset/i.test(reqError))
+    ) {
+      terminalBreakdown.streamDisconnected++;
+    } else {
+      terminalBreakdown.otherError++;
+    }
+  }
+
+  const totalTurns = plTurns.length;
+  return {
+    windowStart: new Date(start).toISOString(),
+    windowEnd: new Date(now).toISOString(),
+    windowHours: lookbackDays * 24,
+    totalTurns,
+    completedTurns,
+    completionRate: totalTurns > 0 ? Number((completedTurns / totalTurns).toFixed(4)) : null,
+    lastSuccessAt,
+    terminalBreakdown,
+  };
 }

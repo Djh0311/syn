@@ -542,14 +542,15 @@ describe("wave 3 batch 3 morning activity screening", () => {
     expect(result.status).toBe("finalized");
     expect(assistantCalls).toBe(1);
     expect(capturedActivityReasons).toEqual(expect.arrayContaining(["active_thread", "project_file_change"]));
+    // [旧预期：未检查 → 新预期：未完整检查 → 依据：v0.3.28 W1-3A 晨报缺席机器包含不可达/超时/局部缺项]
     expect(editorMissingSources).toEqual(expect.arrayContaining([
       expect.objectContaining({
         sourceKind: "remote_node", nodeId: "offline-node",
-        reason: expect.stringMatching(/未检查/),
+        reason: expect.stringMatching(/未(?:完整)?检查/),
       }),
     ]));
     expect(result.missingSources).toEqual(expect.arrayContaining([
-      expect.objectContaining({ sourceKind: "remote_node", nodeId: "offline-node", reason: expect.stringMatching(/未检查/) }),
+      expect.objectContaining({ sourceKind: "remote_node", nodeId: "offline-node", reason: expect.stringMatching(/未(?:完整)?检查/) }),
     ]));
   });
 

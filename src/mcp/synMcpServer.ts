@@ -279,6 +279,9 @@ export async function handle(line: string) {
     const name=z.string().parse(req.params?.name);
     const {idempotencyKey,gavelTicketId,...rawArgs}=z.record(z.string(),z.unknown()).parse(req.params?.arguments ?? {});
     const args = stampMessageInvocationInput(name, rawArgs, "mcp");
+    if (name === "list_capability_catalog" && args.includeRemoteNodes === undefined) {
+      args.includeRemoteNodes = true;
+    }
     let result: unknown;
     try {
       result = await invoke(name,args,"mcp",{idempotencyKey:z.string().optional().parse(idempotencyKey),gavelTicketId:z.string().optional().parse(gavelTicketId),mcpCaller:"syn"});

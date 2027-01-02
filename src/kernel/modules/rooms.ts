@@ -1,6 +1,7 @@
 import { resolveTrustedInboundSource } from "../agent/userOriginPolicy";
 import { z, ZodError } from "zod";
 import { defineDomain, OperationFailure } from "./domain";
+import { isExpertSubagentBot } from "../../shared/contracts/botLifecycle";
 import type { DomainRequest, KernelContext } from "./context";
 import { httpError, now } from "../db";
 import { redactSecrets } from "../../shared/redaction";
@@ -186,8 +187,25 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<un
       const includeArchived = q === "1" || q === "true";
       return { rooms: service.listRooms(includeArchived) };
     }
+    const assertNoExpertRoomMembers = (members?: readonly { botId?: string | null }[]) => {
+      if (!members?.length) return;
+      for (const member of members) {
+        const bid = member.botId?.trim();
+        if (!bid) continue;
+        try {
+          const bot = ctx.bots.get(bid);
+          if (isExpertSubagentBot(bot)) {
+            throw httpError(400, `常驻专家「${bot.name}」不可加入讨论组，请使用所属主助手参与讨论`);
+          }
+        } catch (err) {
+          if ((err as { status?: number })?.status === 404) continue;
+          throw err;
+        }
+      }
+    };
     if (!id && !action && method === "POST") {
       const parsed = CreateRoomRequestSchema.parse(data ?? {});
+      assertNoExpertRoomMembers(parsed.members as readonly { botId?: string | null }[] | undefined);
       return service.createRoom(parsed);
     }
     if (id && !action && method === "GET") {
@@ -205,6 +223,7 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<un
     }
     if (id && !action && method === "PATCH") {
       const parsed = UpdateRoomRequestSchema.parse(data ?? {});
+      assertNoExpertRoomMembers(parsed.members as readonly { botId?: string | null }[] | undefined);
       return await runner.withRoomLock(id, async () => service.updateRoom(id, parsed));
     }
     if (id && !action && method === "DELETE") {
@@ -275,7 +294,11 @@ export async function handle(ctx: KernelContext, req: DomainRequest): Promise<un
             return undefined;
           }
         },
-        listBots: () => ctx.bots.list().map((b) => ({ ...b, enabled: b.enabled !== false })),
+        listBots: () =>
+          ctx.bots
+            .list()
+            .filter((b) => !isExpertSubagentBot(b))
+            .map((b) => ({ ...b, enabled: b.enabled !== false })),
         lookupBotDispatchReceipt: (botId, dispatchId) => ctx.bots.lookupDispatchReceipt(botId, dispatchId),
         lookupProjectDispatchReceipt: (projectId, dispatchId) => {
           const owner = `room-dispatch:${projectId}`;

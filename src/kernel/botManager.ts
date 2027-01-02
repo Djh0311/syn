@@ -1,8 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { waitForBotDelivery, deliverAfterMaintenance } from "./bots/botMessageDelivery";
 import fs from "node:fs";
 import path from "node:path";
 import { BotBindings, type BotBindingMeta } from "./bots/bindings";
 export type { BotBindingMeta } from "./bots/bindings";
+import { matchesBindingEpoch, type BotTurnSettledMeta } from "./bots/botBindingEpoch";
 import type {
   CreateBotRequest,
   UpdateBotRequest,
@@ -33,11 +35,9 @@ import {
   DEFAULT_IDLE_TOKEN_THRESHOLD,
   DEFAULT_ROLLOVER_RATIO,
   deliverBotMessageTurn,
-  handleBotSubagentSettled,
   healSupersededErrorThreads,
   performBotRollover,
   recordBotDoneEntry,
-  resolveParentBotThread,
   runIdleSweepCycle,
   settleBotPrimaryThread,
   updateBotRecordInStore,
@@ -47,6 +47,13 @@ import {
 } from "./bots/botMaintenance";
 import { BotMemoryStore } from "./bots/botMemoryStore";
 import { BotSubchannelService } from "./bots/botSubchannel";
+import { lookupBotDispatchReceipt } from "./bots/botDispatchReceipt";
+import { recallBotMessageResponse } from "./bots/botRecallHelper";
+import { BotCompactTracker } from "./bots/realCompactTracker";
+import { SubagentWakeupCoordinator } from "./bots/subagentWakeup";
+import { ExpertSubagentService } from "./bots/expertSubagent";
+import { BotSideChatService } from "./bots/botSideChat";
+import { createBotAuxServices } from "./bots/botAuxServices";
 import { invalidateProjectAssistantCache, isDedicatedProjectAssistantBot } from "./memory/projectAssistantFleet";
 import { PROTECTED_BOT_DELETE_FORBIDDEN_MESSAGE, isProtectedBuiltinOrProjectBot, reconcileLegacyBotThreads, retireBotRolloverThread } from "./bots/botLifecycleGuard";
 import type { RoomSubchannelExecutor } from "./rooms/roomSubchannelTypes";
@@ -68,8 +75,33 @@ export interface BotManagerDeps {
   pickDefaultEntry(): { entryId: string; modelId?: string };
   isThreadBusy(threadId: string): boolean;
   isRequestInQueue?(threadId: string, requestId: string): boolean;
+  cancelQueuedWakeup?(parentThreadId: string, requestId: string): void;
   hasDispatchedItem?(threadId: string, requestId: string): boolean;
   hasPendingApprovals?(threadId: string): boolean;
+  hasPendingQuestion?(threadId: string): boolean;
+  hasPendingAutoResume?(threadId: string): boolean;
+  getLastSettledRunId?(threadId: string): string | undefined;
+  defaultSubagentEntryId?(): string | undefined;
+  startSideChatTurn?(opts: { thread: ThreadRecord; text: string; requestId: string }): Promise<{ runId: string; queued?: boolean }>;
+  spawnSubagentForMain?(opts: {
+    projectId: string;
+    entryId: string;
+    modelId?: string | null;
+    title: string;
+    task: string;
+    requestId: string;
+    parentThreadId?: string;
+    bindingEpoch?: string | null;
+    onThreadCreated?: (thread: ThreadRecord) => void;
+  }): Promise<{ thread: ThreadRecord; runId: string }>;
+  deliverUserThreadWakeup?(opts: {
+    threadId: string;
+    requestId: string;
+    text: string;
+    creationSource: "bot";
+    createdBy: string;
+    canAuthorize: false;
+  }): Promise<{ runId: string; queued?: boolean; deduplicated?: boolean; discardedOnFailure?: boolean }>;
   steerThreadTurn?(threadId: string, req: Pick<SendBotMessageRequest,
     "requestId" | "text" | "attachments" | "effort" | "creationSource" | "createdBy" |
     "workflowIds" | "referencedThreadIds" | "retryOf" | "entryId" | "modelId">, trace?: TraceContext): Promise<{ runId: string; queued?: boolean; deduplicated?: boolean; discardedOnFailure?: boolean }>;
@@ -149,6 +181,7 @@ export interface BotManagerOptions {
   idleTokenThreshold?: number;
   nowFn?: () => number;
   botMemoryStore?: BotMemoryStore;
+  agyBrainRoots?: readonly string[];
 }
 
 type MaintenanceQueue = { thread: ThreadRecord; deliveries: Map<string, Promise<void>> };
@@ -168,6 +201,11 @@ export class BotManager {
   private readonly nowFn: () => number;
   private readonly subchannelService: BotSubchannelService;
   private readonly inFlightSends = new Map<string, Promise<SendBotMessageResponse>>();
+  readonly compactTracker: BotCompactTracker;
+  readonly wakeupCoordinator: SubagentWakeupCoordinator;
+  readonly expertService: ExpertSubagentService;
+  readonly sideChatService: BotSideChatService;
+  private activeTurnRunIds = new Map<string, string>();
   readonly memoryStore: BotMemoryStore;
   readonly roomSubchannels: RoomSubchannelExecutor;
 
@@ -181,12 +219,53 @@ export class BotManager {
   ) {
     this.root = path.join(dataDir, "bots");
     this.bindings = new BotBindings(this.root);
+    this.compactTracker = new BotCompactTracker(this.root, { agyBrainRoots: options.agyBrainRoots });
     this.idleCheckIntervalMs = options.idleCheckIntervalMs ?? 60_000;
     this.idleThresholdMs = options.idleThresholdMs ?? DEFAULT_IDLE_ROLLOVER_THRESHOLD_MS;
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.memoryStore =
       options.botMemoryStore ??
       (deps.botMemory instanceof BotMemoryStore ? deps.botMemory : new BotMemoryStore(dataDir));
+    if (!this.memoryStore.hasBindingScopeResolver()) {
+      this.memoryStore.setBindingScopeResolver((botId) => {
+        const b = this.findBot(botId);
+        return b ? { bindingEpoch: b.bindingEpoch ?? null, projectId: b.projectId ?? null } : undefined;
+      });
+    }
+    const aux = createBotAuxServices({
+      root: this.root, db: this.db, store: this.store, bus: this.bus,
+      memoryStore: this.memoryStore, botMemory: this.deps.botMemory,
+      recipePath: (botId) => this.recipe(botId),
+      listBots: () => this.list(), findBot: (id) => this.findBot(id), findThread: (id) => this.findThread(id),
+      resolveTargetProject: (b) => this.resolveTargetProject(b),
+      serialBotState: (botId, fn) => this.serialBotState(botId, fn),
+      hasMaintenanceQueue: (botId) => this.queues.has(botId),
+      isThreadBusy: (tid) => this.deps.isThreadBusy(tid),
+      hasPendingApprovals: this.deps.hasPendingApprovals,
+      hasPendingQuestion: this.deps.hasPendingQuestion,
+      hasPendingAutoResume: this.deps.hasPendingAutoResume,
+      getLastSettledRunId: this.deps.getLastSettledRunId,
+      getParentThreadId: this.deps.getParentThreadId,
+      defaultSubagentEntryId: this.deps.defaultSubagentEntryId,
+      getTouchedFilesCount: this.deps.getTouchedFilesCount,
+      cancelThread: this.deps.cancelThread,
+      startSideChatTurn: this.deps.startSideChatTurn,
+      spawnSubagentForMain: this.deps.spawnSubagentForMain,
+      deliverUserThreadWakeup: this.deps.deliverUserThreadWakeup,
+      createExpertBot: (req, parentBotId, bindingEpoch) => this.createExpertSubagent(req, parentBotId, bindingEpoch),
+      readBotRecipe: (botId) => { const f = this.recipe(botId); return fs.existsSync(f) ? fs.readFileSync(f, "utf8") : ""; },
+      isRequestInQueue: this.deps.isRequestInQueue,
+      cancelQueuedWakeup: this.deps.cancelQueuedWakeup,
+      ensureMainActiveThread: async (botId) => {
+        const b = this.findBot(botId);
+        if (!b || b.archived || b.activeThreadId) return b?.activeThreadId ? this.findThread(b.activeThreadId) : undefined;
+        return this.serialBotState(botId, async () => { const l = this.get(botId); return l.activeThreadId ? this.findThread(l.activeThreadId) : this.newThread(l); });
+      },
+      sendBotMessage: (id, req) => this.sendMessage(id, req),
+    });
+    this.wakeupCoordinator = aux.wakeupCoordinator;
+    this.expertService = aux.expertService;
+    this.sideChatService = aux.sideChatService;
     this.subchannelService = new BotSubchannelService({
       ...this.deps,
       dir: dataDir,
@@ -318,16 +397,19 @@ export class BotManager {
   }
 
   create(req: CreateBotRequest) {
+    return this.createInternal(req);
+  }
+  private createExpertSubagent(req: CreateBotRequest, parentBotId: string, bindingEpoch?: string | null) {
+    this.validateBotCreate?.(req, parentBotId);
+    return this.createInternal(req, parentBotId, bindingEpoch);
+  }
+  validateBotCreate?: (req: CreateBotRequest, parentBotId?: string) => void;
+  private createInternal(req: CreateBotRequest, parentBotId?: string, bindingEpoch?: string | null) {
     return createBotRecordInStore({
-      db: this.db,
-      bus: this.bus,
-      root: this.root,
-      recipePath: (id) => this.recipe(id),
-      readBindings: () => this.bindings.read(),
-      writeBindings: (b) => this.bindings.write(b),
-      hydrate: (bot) => this.hydrate(bot),
-      checkEntry: (entryId, mode, id) => this.checkEntry(entryId, mode, id),
-      req,
+      db: this.db, bus: this.bus, root: this.root, recipePath: (id) => this.recipe(id),
+      readBindings: () => this.bindings.read(), writeBindings: (b) => this.bindings.write(b),
+      hydrate: (bot) => this.hydrate(bot), checkEntry: (entryId, mode, id) => this.checkEntry(entryId, mode, id),
+      req, parentBotId, bindingEpoch,
     });
   }
 
@@ -396,7 +478,12 @@ export class BotManager {
       throw httpError(409, "Bot busy");
     this.db.transaction(() => {
       this.db.deleteBot(id);
-      this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=?").run("bot:" + id);
+      this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? OR thread_id LIKE ? OR thread_id LIKE ? OR thread_id LIKE ?").run(
+        "bot:" + id,
+        `bot:${id}:%`,
+        `bot-delegate:${id}:%`,
+        `sidechat-handoff:${id}:%`,
+      );
       const unboundAt = now();
       for (const thread of boundThreads) {
         this.db.sql
@@ -417,7 +504,8 @@ export class BotManager {
     return { activeThreadId: activePrimaryThreadId };
   }
 
-  markRunning(botId: string, threadId?: string) {
+  markRunning(botId: string, threadId?: string, runId?: string) {
+    if (threadId && runId) this.activeTurnRunIds.set(threadId, runId);
     const bot = this.findBot(botId);
     if (!bot || bot.archived || (bot.projectId && isProjectArchived(this.db, bot.projectId))) return;
     if ((threadId && bot.activeThreadId !== threadId) || bot.status === "maintaining") return;
@@ -548,6 +636,8 @@ export class BotManager {
           dir, bot, thread, getEntry: (id) => this.deps.getEntry(id),
           runNativeCompact: (id) => this.deps.runNativeCompact(id),
           patchBot: (id, patch) => { if (opts.canWrite()) this.patch(id, patch); },
+          compactTracker: this.compactTracker,
+          turnRunId: `idle-compact:${randomUUID()}`,
         });
         if (high && opts.canWrite()) await this.rollover(bot, thread, opts);
       },
@@ -579,6 +669,7 @@ export class BotManager {
       if (isBusy(bot)) throw httpError(409, "请等本轮结束后再新开对话");
       const activeThread = bot.activeThreadId ? this.findThread(bot.activeThreadId) : undefined;
       if (activeThread && (!activeThread.archived || !activeThread.rolloverRetired)) await this.retireBotThread(activeThread.threadId);
+      this.compactTracker.clearThread(activeThread?.threadId);
       return this.patch(botId, {
         previousThreadId: clearPrevious ? null : (bot.activeThreadId ?? bot.previousThreadId ?? null),
         activeThreadId: null,
@@ -673,6 +764,18 @@ export class BotManager {
     return this.ensureBotSystemProject();
   }
 
+  observeUsageUpdate(threadId: string, used: number | null | undefined, size: number | null | undefined, turnRunId?: string | null): void {
+    const thread = this.findThread(threadId);
+    if (!thread || thread.originKind !== "bot" || !thread.botId || thread.archived) return;
+    const bot = this.findBot(thread.botId);
+    if (!bot || bot.mode !== "persistent" || bot.activeThreadId !== thread.threadId) return;
+    this.compactTracker.observeUsageSample({
+      thread, bot, used, size, modelId: thread.modelId,
+      accountKey: this.deps.getThreadRuntimeAccount?.(thread.threadId) ?? null,
+      turnRunId: turnRunId ?? this.activeTurnRunIds.get(threadId) ?? null,
+    });
+  }
+
   private async newThread(
     bot: BotRecord,
     previous?: string,
@@ -680,6 +783,7 @@ export class BotManager {
     permission?: SendBotMessageRequest["permissionMode"],
     openingDocs?: OpeningDocsSelection,
   ) {
+    if (previous) this.compactTracker.clearThread(previous);
     return createPrimaryBotThread({
       db: this.db,
       bus: this.bus,
@@ -705,204 +809,31 @@ export class BotManager {
   }
 
   private recalled(id: string, requestId: string): SendBotMessageResponse | undefined {
-    const row = this.db.sql
-      .prepare("SELECT run_id, response_json FROM idempotency_requests WHERE thread_id=? AND request_id=?")
-      .get("bot:" + id, requestId) as { run_id?: unknown; response_json?: unknown } | undefined;
-    if (row) {
-      const saved = JSON.parse(String(row.response_json)) as Partial<SendBotMessageResponse> & { threadId?: string };
-      const savedThreadId = saved.thread?.threadId ?? saved.threadId;
-      const liveBot = this.findBot(id);
-      const liveThread = savedThreadId ? this.findThread(savedThreadId) : undefined;
-      let discarded = saved.discardedOnFailure === true;
-      if (!discarded && saved.queued) {
-        const receipt = this.lookupDispatchReceipt(id, requestId, { pruneDropped: false });
-        if (!receipt?.found) {
-          discarded = true;
-          // Persist terminal discardedOnFailure state transactionally instead of deleting the receipt,
-          // so subsequent identical replays stay deduplicated and never re-dispatch the cancelled message.
-          this.db.transaction(() => {
-            const markStmt = this.db.sql.prepare(
-              `UPDATE idempotency_requests SET response_json =
-                json_set(response_json,'$.queued',json('false'),'$.discardedOnFailure',json('true'))
-                WHERE thread_id=? AND request_id=?`,
-            );
-            markStmt.run("bot:" + id, requestId);
-            if (savedThreadId) markStmt.run(savedThreadId, requestId);
-          });
-        } else {
-          saved.queued = receipt.queued;
-        }
-      }
-      const resolvedBot = liveBot ?? saved.bot;
-      const resolvedThread = liveThread ?? saved.thread;
-      if (!resolvedBot || !resolvedThread) return;
-      if (discarded) {
-        return {
-          bot: resolvedBot,
-          thread: resolvedThread,
-          runId: saved.runId ?? String(row.run_id ?? requestId),
-          queued: false,
-          steered: false,
-          deduplicated: true,
-          discardedOnFailure: true,
-          activeThreadId: liveBot ? (liveBot.activeThreadId ?? null) : (saved.activeThreadId ?? resolvedThread.threadId),
-        };
-      }
-      return {
-        ...saved,
-        bot: resolvedBot,
-        thread: resolvedThread,
-        runId: saved.runId ?? String(row.run_id ?? requestId),
-        queued: Boolean(saved.queued),
-        deduplicated: true,
-        activeThreadId: liveBot ? (liveBot.activeThreadId ?? null) : (saved.activeThreadId ?? resolvedThread.threadId),
-      };
-    }
+    return recallBotMessageResponse({
+      db: this.db,
+      id,
+      requestId,
+      findBot: (botId) => this.findBot(botId),
+      findThread: (tid) => this.findThread(tid),
+      lookupDispatchReceipt: (botId, reqId, opts) => this.lookupDispatchReceipt(botId, reqId, opts),
+    });
   }
 
   lookupDispatchReceipt(
     botId: string,
     requestId: string,
     opts?: { pruneDropped?: boolean },
-  ):
-    | { found: true; threadId: string | null; runId: string; queued: boolean; source: "bot" | "thread" }
-    | { found: false; droppedFromQueue: true }
-    | null {
-    const pruneDropped = opts?.pruneDropped ?? true;
-    const cleanReqId = requestId.trim();
-    if (!cleanReqId) return null;
-    const stmt = this.db.sql.prepare(
-      "SELECT run_id, response_json FROM idempotency_requests WHERE thread_id=? AND request_id=?",
-    );
-    const hasDispatched = (tid: string): boolean => {
-      if (this.deps.hasDispatchedItem) return this.deps.hasDispatchedItem(tid, cleanReqId);
-      try {
-        return this.store.read(tid).some((item) => item.itemId === cleanReqId);
-      } catch (err) {
-        console.warn(`[BotManager] lookupDispatchReceipt transcript check failed for thread=${tid}:`, err);
-        return false;
-      }
-    };
-    const botRow = stmt.get("bot:" + botId, cleanReqId) as
-      | { run_id?: unknown; response_json?: unknown }
-      | undefined;
-    if (botRow) {
-      let threadId: string | null = null;
-      let queued = false;
-      try {
-        const parsed = JSON.parse(String(botRow.response_json ?? "{}")) as {
-          thread?: { threadId?: string };
-          threadId?: string;
-          queued?: boolean;
-          discardedOnFailure?: boolean;
-        };
-        if (parsed.discardedOnFailure) {
-          if (pruneDropped) {
-            const forget = this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?");
-            forget.run("bot:" + botId, cleanReqId);
-            const tid = parsed.thread?.threadId ?? parsed.threadId;
-            if (tid) forget.run(tid, cleanReqId);
-          }
-          return { found: false, droppedFromQueue: true };
-        }
-        threadId = parsed.thread?.threadId ?? parsed.threadId ?? null;
-        queued = Boolean(parsed.queued);
-      } catch (err) {
-        console.warn(`[BotManager] lookupDispatchReceipt parse failed for bot=${botId}:`, err);
-      }
-      if (queued && threadId) {
-        const threadRow = stmt.get(threadId, cleanReqId) as { response_json?: unknown } | undefined;
-        let discardedOnFailure = false;
-        if (threadRow) {
-          try {
-            const parsedThread = JSON.parse(String(threadRow.response_json ?? "{}")) as {
-              queued?: boolean;
-              discardedOnFailure?: boolean;
-            };
-            if (parsedThread.discardedOnFailure === true) discardedOnFailure = true;
-            else if (parsedThread.queued === false) queued = false;
-          } catch (err) {
-            console.warn(`[BotManager] lookupDispatchReceipt thread parse failed for thread=${threadId}:`, err);
-          }
-        }
-        if (discardedOnFailure) {
-          if (pruneDropped) {
-            const forget = this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?");
-            forget.run("bot:" + botId, cleanReqId);
-            forget.run(threadId, cleanReqId);
-          }
-          return { found: false, droppedFromQueue: true };
-        }
-        if (queued && hasDispatched(threadId)) {
-          queued = false;
-        }
-        if (queued && this.deps.isRequestInQueue && (!threadRow || !this.deps.isRequestInQueue(threadId, cleanReqId))) {
-          if (pruneDropped) {
-            const forget = this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?");
-            forget.run("bot:" + botId, cleanReqId);
-            forget.run(threadId, cleanReqId);
-          }
-          return { found: false, droppedFromQueue: true };
-        }
-      }
-      return {
-        found: true,
-        threadId,
-        runId: String(botRow.run_id ?? cleanReqId),
-        queued,
-        source: "bot",
-      };
-    }
-
-    const candidateThreadIds = new Set<string>();
-    const bot = this.findBot(botId);
-    if (bot?.activeThreadId) candidateThreadIds.add(bot.activeThreadId);
-    if (bot?.previousThreadId) candidateThreadIds.add(bot.previousThreadId);
-    for (const t of this.db.threads()) {
-      if (t.botId === botId || (t.originKind === "bot" && t.originId === botId)) {
-        candidateThreadIds.add(t.threadId);
-      }
-    }
-    for (const tid of candidateThreadIds) {
-      const row = stmt.get(tid, cleanReqId) as { run_id?: unknown; response_json?: unknown } | undefined;
-      if (row) {
-        let queued = false;
-        let discardedOnFailure = false;
-        try {
-          const parsed = JSON.parse(String(row.response_json ?? "{}")) as {
-            queued?: boolean;
-            discardedOnFailure?: boolean;
-          };
-          discardedOnFailure = parsed.discardedOnFailure === true;
-          queued = !discardedOnFailure && Boolean(parsed.queued);
-        } catch (err) {
-          console.warn(`[BotManager] lookupDispatchReceipt thread parse failed for thread=${tid}:`, err);
-        }
-        if (discardedOnFailure) {
-          if (pruneDropped) {
-            this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?").run(tid, cleanReqId);
-          }
-          return { found: false, droppedFromQueue: true };
-        }
-        if (queued && hasDispatched(tid)) {
-          queued = false;
-        }
-        if (queued && this.deps.isRequestInQueue && !this.deps.isRequestInQueue(tid, cleanReqId)) {
-          if (pruneDropped) {
-            this.db.sql.prepare("DELETE FROM idempotency_requests WHERE thread_id=? AND request_id=?").run(tid, cleanReqId);
-          }
-          return { found: false, droppedFromQueue: true };
-        }
-        return {
-          found: true,
-          threadId: tid,
-          runId: String(row.run_id ?? cleanReqId),
-          queued,
-          source: "thread",
-        };
-      }
-    }
-    return null;
+  ) {
+    return lookupBotDispatchReceipt({
+      db: this.db,
+      store: this.store,
+      botId,
+      requestId,
+      findBot: (id) => this.findBot(id),
+      hasDispatchedItem: this.deps.hasDispatchedItem,
+      isRequestInQueue: this.deps.isRequestInQueue,
+      pruneDropped: opts?.pruneDropped,
+    });
   }
 
   assertEnabled(id: string) {
@@ -914,7 +845,7 @@ export class BotManager {
   }
 
   async sendMessage(id: string, req: SendBotMessageRequest, trace?: TraceContext): Promise<SendBotMessageResponse> {
-    const inFlightKey = `${id}\0${req.requestId}`;
+    const inFlightKey = `${id}\0${this.findBot(id)?.bindingEpoch ?? ""}\0${req.requestId}`;
     const existing = this.inFlightSends.get(inFlightKey);
     if (existing) {
       const res = await existing;
@@ -959,6 +890,7 @@ export class BotManager {
         id, req, trace, old, dir: path.dirname(this.root), deliveries: queue.deliveries,
         latestBot: () => this.get(id),
         getThread: (tid) => this.findThread(tid) ?? queue.thread,
+        onDelivered: (receipt) => this.expertService.updateDelegationReceipt(id, receipt.requestId, receipt.threadId, receipt.runId),
         onAsyncFailure: (error) => {
           this.patch(id, { lastError: "助手维护期间消息投递失败：" + (error instanceof Error ? error.message : String(error)) });
         },
@@ -1015,7 +947,14 @@ export class BotManager {
             .read(thread.threadId)
             .some((item) => item.type === "assistant" && !item.text.startsWith("[子代理完工回传]"));
         const predecessor = empty ? thread?.previousThreadId : thread?.threadId;
-        const previous = bot.mode === "persistent" ? predecessor ?? bot.previousThreadId ?? undefined : undefined;
+        const candidatePrev = bot.mode === "persistent" ? predecessor ?? bot.previousThreadId ?? undefined : undefined;
+        const prevRec = candidatePrev ? this.findThread(candidatePrev) : undefined;
+        const previous =
+          prevRec &&
+          (!bot.projectId || prevRec.projectId === bot.projectId) &&
+          matchesBindingEpoch(bot.bindingEpoch, prevRec.bindingEpoch)
+            ? prevRec.threadId
+            : undefined;
         thread = await this.newThread(bot, previous, undefined, req.permissionMode, req.openingDocs);
         return { thread, appliedPermission: true };
       }
@@ -1102,37 +1041,41 @@ export class BotManager {
     });
   }
 
-  async onThreadSettled(thread: ThreadRecord, outcome: "ok" | "error" | "cancelled") {
+  async flushDeferredWakeups(threadId: string, botId?: string | null): Promise<void> {
+    const resolvedBotId = botId ?? this.findThread(threadId)?.botId ?? null;
+    await this.wakeupCoordinator.flushDeferredWakeups(threadId, resolvedBotId);
+  }
+
+  async onThreadSettled(
+    thread: ThreadRecord,
+    outcome: "ok" | "error" | "cancelled",
+    meta?: BotTurnSettledMeta,
+  ) {
     if (thread.originKind === "room") {
       this.subchannelService.notifyThreadSettled(thread, outcome);
       return;
     }
-    if (thread.originKind !== "bot" || !thread.botId) {
-      const owner = resolveParentBotThread({
-        thread,
-        findThread: (tid) => this.findThread(tid),
-        findBot: (bid) => this.findBot(bid),
-        getParentThreadId: this.deps.getParentThreadId,
-      });
-      if (owner) {
-        await handleBotSubagentSettled({
-          root: this.root,
-          db: this.db,
-          store: this.store,
-          bus: this.bus,
-          botMemory: this.deps.botMemory ?? this.memoryStore,
-          getTouchedFilesCount: this.deps.getTouchedFilesCount,
-          findBot: (bid) => this.findBot(bid),
-          findThread: (tid) => this.findThread(tid),
-          serialBotState: (bid, fn) => this.serialBotState(bid, fn),
-          bot: owner.bot,
-          parentThread: owner.parentThread,
-          subagentThread: thread,
-          outcome,
-        });
-      }
+    if (thread.originKind === "sidechat") {
+      // Side-chat turns never trigger W2-1 subagent wakeup or bot rollover maintenance.
       return;
     }
+    if (thread.originKind !== "bot" || !thread.botId) {
+      await this.wakeupCoordinator.handleSubagentSettled({
+        subagentThread: thread,
+        outcome,
+        runId: meta?.runId,
+        requestId: meta?.requestId,
+        summary: meta?.summary,
+        userText: meta?.userText,
+        createdBy: meta?.createdBy,
+        startedAt: meta?.startedAt,
+        finishedAt: meta?.finishedAt,
+        touchedFiles: meta?.touchedFiles,
+      });
+      await this.wakeupCoordinator.flushDeferredWakeups(thread.threadId, null);
+      return;
+    }
+    const effectiveRunId = meta?.runId ?? this.activeTurnRunIds.get(thread.threadId) ?? null;
     await settleBotPrimaryThread({
       dir: path.dirname(this.root),
       thread,
@@ -1140,7 +1083,7 @@ export class BotManager {
       getBot: (bid) => this.get(bid),
       findBot: (bid) => this.findBot(bid),
       patchBot: (bid, vals) => this.patch(bid, vals),
-      recordDone: (bid, th, out) =>
+      recordDone: (bid, th, out, settled) =>
         recordBotDoneEntry({
           db: this.db,
           store: this.store,
@@ -1150,6 +1093,13 @@ export class BotManager {
           thread: th,
           outcome: out,
           source: "bot",
+          summary: settled?.summary,
+          runId: settled?.runId ?? effectiveRunId ?? undefined,
+          userText: settled?.userText,
+          createdBy: settled?.createdBy,
+          startedAt: settled?.startedAt,
+          finishedAt: settled?.finishedAt,
+          touchedFiles: settled?.touchedFiles,
         }),
       retireThread: (tid) => this.retireBotThread(tid),
       isThreadBusy: (tid) => this.deps.isThreadBusy(tid),
@@ -1161,7 +1111,33 @@ export class BotManager {
       rollover: (bot, th, opts) => this.rollover(bot, th, opts),
       queues: this.queues,
       serialThread: (tid, fn) => this.serialThread(tid, fn),
+      compactTracker: this.compactTracker,
+      getThreadRuntimeAccount: this.deps.getThreadRuntimeAccount,
+      turnRunId: effectiveRunId,
+      settledMeta: meta,
     });
+    const latestBot = this.findBot(thread.botId);
+    const activeTid = latestBot?.activeThreadId ?? thread.threadId;
+    if (latestBot?.parentBotId) {
+      await this.wakeupCoordinator.handleSubagentSettled({
+        subagentThread: thread,
+        outcome,
+        runId: meta?.runId,
+        requestId: meta?.requestId,
+        summary: meta?.summary,
+        userText: meta?.userText,
+        createdBy: meta?.createdBy,
+        startedAt: meta?.startedAt,
+        finishedAt: meta?.finishedAt,
+        touchedFiles: meta?.touchedFiles,
+      });
+    }
+    await this.wakeupCoordinator.flushDeferredWakeups(activeTid, thread.botId);
+    await this.sideChatService.flushDeferredHandoffs(activeTid);
+  }
+
+  flushDeferredSideChatHandoffs(threadId: string) {
+    return this.sideChatService.flushDeferredHandoffs(threadId);
   }
 
   private async rollover(bot: BotRecord, thread: ThreadRecord, opts?: { isIdle?: boolean; canWrite?: () => boolean }) {

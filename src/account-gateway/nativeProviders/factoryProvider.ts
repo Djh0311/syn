@@ -81,14 +81,14 @@ function factoryHeaders(access: string, auth?: Row): Headers {
   return h;
 }
 
-function isWorkosInvalidGrant(status: number, data: Row, rawText: string): boolean {
+function isWorkosInvalidGrant(_status: number, data: Row, rawText: string): boolean {
   const errCode = authString(data.error, data.code)?.toLowerCase() ?? "";
   if (
-    ["invalid_grant", "expired_token", "invalid_refresh_token", "refresh_token_expired", "refresh_token_reused"].includes(errCode)
+    ["invalid_grant", "expired_token", "invalid_refresh_token", "refresh_token_expired", "refresh_token_reused", "token_revoked", "auth_expired", "account_suspended"].includes(errCode)
   ) {
     return true;
   }
-  return status === 401 || /\binvalid_grant\b|\brefresh token.*(?:expired|revoked|invalid)\b/i.test(rawText);
+  return /\binvalid_grant\b|\brefresh token.*(?:expired|revoked|invalid)\b|\btoken_revoked\b|\bauth_expired\b/i.test(rawText);
 }
 
 async function workosPost(

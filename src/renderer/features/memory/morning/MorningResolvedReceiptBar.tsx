@@ -5,6 +5,7 @@ import * as wb from "../../../store/workbenchStore";
 import { cn } from "../../../ui";
 import {
   formatFollowUpDestination,
+  formatThreadDeliveryNote,
   resolveFrontendNodeId,
   type MorningStageEntry,
 } from "./morningAdapter";
@@ -48,7 +49,10 @@ export function MorningResolvedReceiptBar({
   const routedNote =
     receipt.routedSummary?.trim() ||
     formatFollowUpDestination(followUp, receipt.projectName ?? entry.projectName) ||
-    (receipt.status === "deferred" ? "已暂缓处理" : receipt.writtenTo ? `已写入 ${receipt.writtenTo}` : "已记录并交由对应助手");
+    (receipt.status === "deferred"
+      ? "已暂缓处理"
+      : formatThreadDeliveryNote(receipt.threadDelivery) ||
+        (receipt.writtenTo ? `已写入 ${receipt.writtenTo}（未送达：无承接回执）` : "已记录，未送达（无承接回执）"));
   const awaitingFollowUp = followUp?.phase === "awaiting_confirmation" && followUp.questions.length > 0;
   const allAnswered =
     awaitingFollowUp && followUp.questions.every((q) => (followUpAnswers[q.questionId] ?? q.answer ?? "").trim().length > 0);

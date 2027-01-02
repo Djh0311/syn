@@ -7,7 +7,7 @@ export const id = z.string().min(1);
 export const count = z.int().nonnegative();
 // All persisted timestamps are ISO 8601 strings with an explicit timezone.
 export const timestamp = z.iso.datetime({ offset: true });
-export const KnownOriginKind = z.enum(["user", "schedule", "bot", "room"]);
+export const KnownOriginKind = z.enum(["user", "schedule", "bot", "room", "sidechat"]);
 export const originKind = z.union([KnownOriginKind, z.string().trim().min(1).max(64)]);
 export const KnownCreationSource = z.enum(["user", "mcp", "cli", "schedule", "bot", "room"]);
 export const creationSource = z.union([KnownCreationSource, z.string().trim().min(1).max(64)]);

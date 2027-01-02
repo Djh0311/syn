@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { checkSecrets, redactExactAndInternalTokens } from "../../shared/redaction";
+import { checkSecrets, createBusinessStreamSanitizer, redactDiagnosticText } from "../../shared/redaction";
 import { evaluateProjectSensitivity } from "../../shared/projectSensitivity";
 import { httpError } from "../db";
 
@@ -12,33 +12,61 @@ const WORKSPACE_LIMIT = 256 * 1024 * 1024;
 const PATCH_LIMIT = 8 * 1024 * 1024;
 const UNPORTABLE = /[\\:\x00-\x1f\x7f]|[. ]$|^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)|~[1-9]/i;
 
-function git(cwd: string, args: string[], limit: number, input?: Buffer, allowed = [0]): Promise<Buffer> {
-  const unreachable = () => httpError(409, "苦力工作副本的 Git 操作失败，请检查仓库、改动冲突和文件大小");
+/** Non-source verification/evidence prefixes excluded consistently across export, work copy, diff, and conflict check. */
+export const DEFAULT_PURE_LABOR_EXCLUDED_PREFIXES = [
+  "docs/harness/evidence",
+] as const;
+
+async function git(
+  cwd: string, args: string[], limit: number, input?: Buffer, allowed = [0],
+  consume?: (chunk: Buffer) => Promise<void>,
+): Promise<Buffer> {
+  const stage = args[0] === "apply" && args.includes("--check") ? "apply-check" : args[0];
   const device = process.platform === "win32" ? "NUL" : "/dev/null";
-  return new Promise((resolve, reject) => {
-    const child = spawn("git", ["-c", "core.autocrlf=false", "-c", "core.attributesFile=" + device, ...args], {
-      cwd, timeout: 25_000, windowsHide: true,
-      env: {
-        PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LANG: "C",
-        GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: device, GIT_OPTIONAL_LOCKS: "0",
-      },
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-    const chunks: Buffer[] = [];
-    let size = 0;
-    child.stdout.on("data", (chunk: Buffer) => {
-      size += chunk.length;
-      if (size <= limit) chunks.push(chunk);
-      else child.kill();
-    });
-    child.stdin.on("error", () => {});
-    child.once("error", () => reject(unreachable()));
-    child.once("close", (status) => {
-      if (status === null || !allowed.includes(status) || size > limit) reject(unreachable());
-      else resolve(Buffer.concat(chunks, size));
-    });
-    child.stdin.end(input);
+  const child = spawn("git", ["-c", "core.autocrlf=false", "-c", "core.attributesFile=" + device, ...args], {
+    cwd, windowsHide: true,
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, LANG: "C",
+      GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: device, GIT_OPTIONAL_LOCKS: "0" },
+    stdio: ["pipe", "pipe", "pipe"],
   });
+  const chunks: Buffer[] = [];
+  const errors: Buffer[] = [];
+  let size = 0, stderrBytes = 0, captured = 0;
+  let timedOut = false;
+  let spawnError: Error | undefined;
+  const closed = new Promise<{ status: number | null; signal: string | null }>(resolve => {
+    child.once("error", error => { spawnError = error; resolve({ status: null, signal: null }); });
+    child.once("close", (status, signal) => resolve({ status, signal }));
+  });
+  const timer = setTimeout(() => { timedOut = true; child.kill(); }, 25_000);
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderrBytes += chunk.length;
+    const kept = chunk.subarray(0, Math.max(0, 2048 - captured));
+    captured += kept.length;
+    if (kept.length) errors.push(kept);
+  });
+  child.stdin.on("error", () => {});
+  child.stdin.end(input);
+  try {
+    for await (const chunk of child.stdout as AsyncIterable<Buffer>) {
+      size += chunk.length;
+      if (size > limit) { child.kill(); break; }
+      if (consume) await consume(chunk);
+      else chunks.push(chunk);
+    }
+    const { status, signal } = await closed;
+    if (status === null || !allowed.includes(status) || size > limit || timedOut || spawnError) {
+      const summary = redactDiagnosticText(Buffer.concat(errors).toString("utf8") || spawnError?.message || "").slice(0, 2048);
+      throw httpError(409,
+        `苦力工作副本 Git 阶段 ${stage} 失败，exit=${status ?? "null"} signal=${signal ?? "none"} timeout=${timedOut} bytes=${size} limit=${limit} stderrBytes=${stderrBytes} ${summary}`,
+      );
+    }
+    return consume ? Buffer.alloc(0) : Buffer.concat(chunks, size);
+  } catch (error) {
+    child.kill();
+    await closed;
+    throw error;
+  } finally { clearTimeout(timer); }
 }
 
 function pathParts(rel: string): string[] {
@@ -94,13 +122,13 @@ function isExcludedPrefix(relative: string, prefixes: readonly string[]): boolea
 }
 
 async function writeCommittedFiles(repo: string, source: string, head: string, excluded: (relative: string) => boolean) {
-  const tree = (await git(repo, ["ls-tree", "-rz", "--full-tree", head], PATCH_LIMIT)).toString("utf8");
+  const tree = (await git(repo, ["ls-tree", "-rz", "-l", "--full-tree", head], PATCH_LIMIT)).toString("utf8");
   const used = new Map<string, string>();
-  const files: { rel: string; oid: string; mode: number }[] = [];
+  const files: { rel: string; oid: string; mode: number; size: number }[] = [];
   for (const row of tree.split("\0").filter(Boolean)) {
-    const match = /^(100644|100755|120000|160000) (?:blob|commit) ([a-f0-9]{40,64})\t([^\0]+)$/.exec(row);
+    const match = /^(100644|100755|120000|160000) (?:blob|commit) ([a-f0-9]{40,64}) +([0-9]+|-)\t([^\0]+)$/.exec(row);
     if (!match) throw httpError(409, "苦力工作副本无法识别 Git 树条目");
-    const [, mode, oid, rel] = match;
+    const [, mode, oid, bytes, rel] = match;
     if (excluded(rel)) continue;
     const parts = pathParts(rel);
     if (mode === "120000" || mode === "160000" || parts.some(isPureLaborExcludedSegment) || evaluateProjectSensitivity({ projectCwd: rel }).sensitive) continue;
@@ -110,27 +138,98 @@ async function writeCommittedFiles(repo: string, source: string, head: string, e
       if (used.has(key) && used.get(key) !== prefix) throw httpError(409, "苦力工作副本遇到重名的文件路径");
       used.set(key, prefix);
     }
-    files.push({ rel, oid, mode: mode === "100755" ? 0o755 : 0o644 });
+    const size = Number(bytes);
+    if (!Number.isSafeInteger(size) || size < 0) throw httpError(409, "苦力工作副本 ls-tree 文件大小无效");
+    files.push({ rel, oid, size, mode: mode === "100755" ? 0o755 : 0o644 });
   }
   if (!files.length) return;
-  const contents = await git(repo, ["cat-file", "--batch"], WORKSPACE_LIMIT, Buffer.from(files.map(file => file.oid).join("\n") + "\n"));
-  let start = 0;
-  for (const file of files) {
-    const headerEnd = contents.indexOf(10, start);
-    const header = headerEnd >= 0 ? contents.toString("ascii", start, headerEnd) : "";
-    const [oid, type, bytes] = header.split(" ");
-    const size = Number(bytes);
-    const end = headerEnd + 1 + size;
-    if (oid !== file.oid || type !== "blob" || !Number.isSafeInteger(size) || size < 0 || contents[end] !== 10) {
-      throw httpError(409, "苦力工作副本无法读取 Git 内容");
+  const total = files.reduce((sum, file) => sum + file.size, 0);
+  if (total > WORKSPACE_LIMIT) {
+    const dirs = new Map<string, number>();
+    for (const file of files) {
+      const parts = file.rel.split("/");
+      for (let i = 1; i < parts.length; i++) {
+        const dir = parts.slice(0, i).join("/");
+        dirs.set(dir, (dirs.get(dir) ?? 0) + file.size);
+      }
     }
-    const value = contents.subarray(headerEnd + 1, end);
-    start = end + 1;
-    const text = value.toString("utf8");
-    if (!checkSecrets(text).ok || redactExactAndInternalTokens(text) !== text) continue;
-    const target = path.join(source, file.rel);
-    await fs.promises.mkdir(path.dirname(target), { recursive: true });
-    await fs.promises.writeFile(target, value, { flag: "wx", mode: file.mode });
+    const largestDirs = [...dirs].sort((a, b) => b[1] - a[1]).slice(0, 3);
+    const largestFiles = [...files].sort((a, b) => b.size - a.size).slice(0, 3).map(file => [file.rel, file.size]);
+    const detail = redactDiagnosticText(JSON.stringify({ largestDirs, largestFiles })).slice(0, 2048);
+    throw httpError(409, `苦力工作副本 writeCommittedFiles/ls-tree 总大小超出审核上限，accumulatedBytes=${total} limitBytes=${WORKSPACE_LIMIT} ${detail}`);
+  }
+  const BATCH_LIMIT = 16 * 1024 * 1024;
+  for (let begin = 0; begin < files.length;) {
+    let end = begin, batchSize = 0;
+    do { batchSize += files[end++].size; }
+    while (end < files.length && batchSize + files[end].size <= BATCH_LIMIT);
+    const batch = files.slice(begin, end);
+    let index = 0, remaining = -1, header = "", awaitNewline = false, unsafe = false;
+    let handle: fs.promises.FileHandle | undefined;
+    let decoder = new TextDecoder();
+    let sanitizer = createBusinessStreamSanitizer();
+    let originalHash = createHash("sha256"), safeHash = createHash("sha256");
+    let tail = "";
+    const inspect = (text: string) => {
+      originalHash.update(text);
+      safeHash.update(sanitizer.push(text));
+      if (!checkSecrets(tail + text).ok) unsafe = true;
+      tail = (tail + text).slice(-1024);
+    };
+    try {
+      await git(repo, ["cat-file", "--batch"], batchSize + batch.length * 200,
+        Buffer.from(batch.map(file => file.oid).join("\n") + "\n"), [0], async chunk => {
+          let offset = 0;
+          while (offset < chunk.length) {
+            const file = batch[index];
+            if (!file) throw httpError(409, "苦力工作副本 cat-file 返回了多余内容");
+            if (awaitNewline) {
+              if (chunk[offset++] !== 10) throw httpError(409, "苦力工作副本 cat-file 内容边界无效");
+              await handle!.close(); handle = undefined;
+              inspect(decoder.decode());
+              safeHash.update(sanitizer.flush());
+              unsafe ||= originalHash.digest("hex") !== safeHash.digest("hex");
+              if (unsafe) {
+                const targetPath = path.join(source, file.rel);
+                await fs.promises.unlink(targetPath);
+                let dir = path.dirname(targetPath);
+                while (dir !== source && dir.startsWith(source + path.sep)) {
+                  try { await fs.promises.rmdir(dir); } catch (rmdirErr) { void rmdirErr; break; }
+                  dir = path.dirname(dir);
+                }
+              }
+              index++; remaining = -1; awaitNewline = false; header = ""; tail = ""; unsafe = false;
+              decoder = new TextDecoder(); sanitizer = createBusinessStreamSanitizer();
+              originalHash = createHash("sha256"); safeHash = createHash("sha256");
+              continue;
+            }
+            if (remaining < 0) {
+              const newline = chunk.indexOf(10, offset);
+              const stop = newline < 0 ? chunk.length : newline;
+              header += chunk.toString("ascii", offset, stop);
+              if (header.length > 180) throw httpError(409, "苦力工作副本 cat-file 头部超限");
+              offset = stop;
+              if (newline < 0) continue;
+              offset++;
+              if (header !== file.oid + " blob " + file.size) throw httpError(409, "苦力工作副本 cat-file 文件大小或对象不一致");
+              remaining = file.size;
+              const target = path.join(source, file.rel);
+              await fs.promises.mkdir(path.dirname(target), { recursive: true });
+              handle = await fs.promises.open(target, "wx", file.mode);
+              if (!remaining) awaitNewline = true;
+              continue;
+            }
+            const stop = Math.min(chunk.length, offset + remaining);
+            const bytes = chunk.subarray(offset, stop);
+            await handle!.writeFile(bytes);
+            inspect(decoder.decode(bytes, { stream: true }));
+            remaining -= bytes.length; offset = stop;
+            if (!remaining) awaitNewline = true;
+          }
+        });
+      if (index !== batch.length || handle) throw httpError(409, "苦力工作副本 cat-file 内容不完整");
+    } finally { await handle?.close(); }
+    begin = end;
   }
 }
 
@@ -179,15 +278,19 @@ export async function createPureLaborWorkspace(projectDir: string, runtimeDir: s
     );
   }
   const repoIdentity = repositoryIdentity(repo);
-  const excludedPrefixes = knowledgeBasePrefixes(projectDir, repo, kbDir);
   const compare = pathComparison(repo);
+  const excludedPrefixes = [...new Set([
+    ...DEFAULT_PURE_LABOR_EXCLUDED_PREFIXES.map(compare),
+    ...knowledgeBasePrefixes(projectDir, repo, kbDir),
+  ])];
   let gitRoot: string;
   try {
     gitRoot = (await git(repo, ["rev-parse", "--show-toplevel"], 65_536)).toString("utf8").trim();
-  } catch {
+  } catch (err) {
+    const diag = redactDiagnosticText(err instanceof Error ? err.message : String(err ?? "")).slice(0, 1024);
     throw httpError(
       409,
-      "当前项目不是 Git 仓库（或无提交记录），无法使用纯苦力隔离沙箱，请直接改用普通订阅入口或先初始化 Git 仓库",
+      `当前项目不是 Git 仓库（或无提交记录），无法使用纯苦力隔离沙箱，请直接改用普通订阅入口或先初始化 Git 仓库${diag ? `（Git 诊断：${diag}）` : ""}`,
       { code: PURE_LABOR_ERROR_CODES.PROJECT_INELIGIBLE, category: "project_ineligible", retryable: false },
     );
   }
@@ -201,10 +304,11 @@ export async function createPureLaborWorkspace(projectDir: string, runtimeDir: s
   let head: string;
   try {
     head = (await git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], 65_536)).toString("utf8").trim();
-  } catch {
+  } catch (err) {
+    const diag = redactDiagnosticText(err instanceof Error ? err.message : String(err ?? "")).slice(0, 1024);
     throw httpError(
       409,
-      "当前 Git 仓库还没有提交记录（无有效 HEAD 提交），无法使用纯苦力隔离沙箱，请先创建首次提交或改用普通订阅入口",
+      `当前 Git 仓库还没有提交记录（无有效 HEAD 提交），无法使用纯苦力隔离沙箱，请先创建首次提交或改用普通订阅入口${diag ? `（Git 诊断：${diag}）` : ""}`,
       { code: PURE_LABOR_ERROR_CODES.PROJECT_INELIGIBLE, category: "project_ineligible", retryable: false },
     );
   }

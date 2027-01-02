@@ -22,6 +22,10 @@ import { isBackupExcludedSegment } from "../backup";
 import { httpError } from "../db";
 import { localDay } from "../memory/ledger";
 import type { ApprovedRoomConclusionWriteInput, RoomBotMemoryWriter } from "../rooms/roomSubchannelTypes";
+import { isReboundBindingEpoch, matchesBindingEpoch } from "./botBindingEpoch";
+import { BotBindings } from "./bindings";
+import { extractReadableBotMemoryBody } from "./botMemoryValidation";
+import type { IndexDb } from "../db";
 
 const BOT_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
@@ -216,11 +220,46 @@ export class BotMemoryStore implements BotMemoryStoreApi, RoomBotMemoryWriter {
   readonly botsDir: string;
   readonly rootDir: string;
   private readonly writeQueues = new Map<string, Promise<unknown>>();
+  private readonly lastSavedMtimeMs = new Map<string, number>();
+  private bindingScopeResolver?: (botId: string) => { bindingEpoch?: string | null; projectId?: string | null } | undefined;
 
   constructor(dataDir: string) {
     this.dataDir = path.resolve(dataDir);
     this.botsDir = path.join(this.dataDir, "bots");
     this.rootDir = path.join(this.botsDir, "memory");
+  }
+
+  setBindingScopeResolver(
+    resolver: (botId: string) => { bindingEpoch?: string | null; projectId?: string | null } | undefined,
+  ): void {
+    this.bindingScopeResolver = resolver;
+  }
+
+  setBindingEpochResolver(resolver: (botId: string) => string | null | undefined): void {
+    this.bindingScopeResolver = (botId) => {
+      const bindingEpoch = resolver(botId);
+      return bindingEpoch !== undefined ? { bindingEpoch } : undefined;
+    };
+  }
+
+  hasBindingScopeResolver(): boolean {
+    return Boolean(this.bindingScopeResolver);
+  }
+
+  getBindingScope(botId: string): { bindingEpoch?: string | null; projectId?: string | null } | undefined {
+    return this.bindingScopeResolver?.(botId);
+  }
+
+  private resolveActiveEpochSegment(botId: string): string | null {
+    const epoch = this.bindingScopeResolver?.(botId)?.bindingEpoch?.trim();
+    if (!epoch || !isReboundBindingEpoch(epoch)) return null;
+    if (!BOT_ID_RE.test(epoch)) return null;
+    return epoch;
+  }
+
+  private scopeVersionKey(botId: string): string {
+    const epoch = this.resolveActiveEpochSegment(botId);
+    return epoch ? `${botId}:${epoch}` : botId;
   }
 
   private serializeBotWrite<T>(botId: string, fn: () => Promise<T> | T): Promise<T> {
@@ -261,7 +300,17 @@ export class BotMemoryStore implements BotMemoryStoreApi, RoomBotMemoryWriter {
         throw httpError(400, "非法路径：检测到符号链接目录逃逸");
       }
     }
-    return botDir;
+    const epochSeg = this.resolveActiveEpochSegment(botId);
+    if (!epochSeg) return botDir;
+    const epochsRoot = path.resolve(botDir, "epochs");
+    assertSafeDir(epochsRoot);
+    const scopedDir = path.resolve(epochsRoot, epochSeg);
+    const scopedRel = path.relative(epochsRoot, scopedDir);
+    if (!scopedRel || scopedRel === "." || scopedRel === ".." || scopedRel.includes(path.sep) || path.isAbsolute(scopedRel)) {
+      throw httpError(400, "非法路径：禁止届次目录逃逸");
+    }
+    assertSafeDir(scopedDir);
+    return scopedDir;
   }
 
   private resolveBotFile(botId: string, fileName: string): { botDir: string; filePath: string } {
@@ -329,30 +378,57 @@ export class BotMemoryStore implements BotMemoryStoreApi, RoomBotMemoryWriter {
     }
   }
 
-  writeMemory(botId: string, content: string, expectedUpdatedAt?: string | null): BotMemoryDoc {
+  writeMemory(
+    botId: string,
+    content: string,
+    expectedUpdatedAt?: string | null,
+    opts?: { desktopUiAuthorized?: boolean },
+  ): BotMemoryDoc {
     if (typeof content !== "string") throw httpError(400, "薄记忆本内容必须为字符串");
     if (Buffer.byteLength(content, "utf8") > BOT_MEMORY_MAX_BYTES) throw httpError(400, "薄记忆本超出 8KB 上限，请精简后再保存");
+    // 写前校验：非空更新必须按统一读取规则保留有效可读正文，防止误把全文包进旧自动标签导致读取变空。
+    if (content.trim().length > 0 && extractReadableBotMemoryBody(content).length === 0) {
+      throw httpError(
+        400,
+        "薄记忆本内容仅含将被忽略的旧自动交接标签，读取后有效正文为空，已拒绝写入以防吞空",
+      );
+    }
     return this.withMemoryLock(botId, () => {
       const current = this.readMemory(botId);
       if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== current.updatedAt) {
-        throw httpError(409, "记忆本已更新，请重新读取后合并修改");
+        throw Object.assign(httpError(409, "记忆本已更新，请重新读取后合并修改"), {
+          code: "MEMORY_CONFLICT",
+          currentUpdatedAt: current.updatedAt,
+        });
       }
       if (content !== current.content) {
-        const room = /<!-- auto:room-conclusion:([^ >]+) -->[\s\S]*?<!-- \/auto:room-conclusion:\1 -->/g;
-        const manual = content.replace(room, "").trim();
-        if (content.match(room)?.some((block) => !current.content.includes(block))) {
-          throw httpError(400, "讨论组拍板只能从讨论组确认后写入");
-        }
-        if (expectedUpdatedAt === undefined && current.content.match(room)?.some((block) => !content.includes(block))) {
-          throw httpError(409, "记忆本包含讨论组拍板，请重新读取并保留拍板内容");
-        }
-        if (manual && (!/\b\d{4}-\d{2}-\d{2}\b/.test(manual) ||
-          !/(?:来源|出处|参考|source|ref)\s*[:：]\s*\S|https?:\/\/\S+/i.test(manual))) {
-          throw httpError(400, "记忆本仅记录长期事实，请注明日期（YYYY-MM-DD）和来源或出处");
-        }
+        this.assertMemoryContentAllowed(current.content, content, expectedUpdatedAt, opts?.desktopUiAuthorized);
       }
       return this.saveMemory(botId, content);
     });
+  }
+
+  private assertMemoryContentAllowed(
+    currentContent: string,
+    nextContent: string,
+    expectedUpdatedAt?: string | null,
+    desktopUiAuthorized = false,
+  ): void {
+    const room = /<!-- auto:room-conclusion:([^ >]+) -->[\s\S]*?<!-- \/auto:room-conclusion:\1 -->/g;
+    const manual = extractReadableBotMemoryBody(nextContent.replace(room, ""));
+    if (nextContent.match(room)?.some((block) => !currentContent.includes(block))) {
+      throw httpError(400, "讨论组拍板只能从讨论组确认后写入");
+    }
+    // Automatic (non-desktop) writes MUST ALWAYS preserve existing room-conclusion blocks even when expectedUpdatedAt matches!
+    // Desktop owner edits still preserve them when expectedUpdatedAt is omitted, while explicit owner clear/edit with current expectedUpdatedAt is allowed.
+    const mustPreserveRooms = !desktopUiAuthorized || expectedUpdatedAt === undefined;
+    if (mustPreserveRooms && currentContent.match(room)?.some((block) => !nextContent.includes(block))) {
+      throw httpError(409, "记忆本包含讨论组拍板，请重新读取并保留拍板内容");
+    }
+    if (manual && (!/\b\d{4}-\d{2}-\d{2}\b/.test(manual) ||
+      !/(?:来源|出处|参考|source|ref)\s*[:：]\s*\S|https?:\/\/\S+/i.test(manual))) {
+      throw httpError(400, "记忆本仅记录长期事实，请注明日期（YYYY-MM-DD）和来源或出处");
+    }
   }
 
   private saveMemory(botId: string, content: string): BotMemoryDoc {
@@ -360,16 +436,69 @@ export class BotMemoryStore implements BotMemoryStoreApi, RoomBotMemoryWriter {
     if (bytes > BOT_MEMORY_MAX_BYTES) throw httpError(400, "薄记忆本超出 8KB 上限，请精简后再保存");
     const botDir = this.ensureBotDir(botId);
     const { filePath } = this.resolveBotFile(botId, "memory.md");
+    const prevStat = assertSafeFile(filePath);
+    const versionKey = this.scopeVersionKey(botId);
+    const prevFileMs = prevStat ? Math.floor(prevStat.mtimeMs) : 0;
+    const prevKnownMs = this.lastSavedMtimeMs.get(versionKey) ?? 0;
+    const prevFloorMs = Math.max(prevFileMs, prevKnownMs);
     writeAtomic(botDir, filePath, content);
-    const st = assertSafeFile(filePath);
-    return BotMemoryDocSchema.parse({
-      botId, content, bytes, maxBytes: BOT_MEMORY_MAX_BYTES, updatedAt: st ? st.mtime.toISOString() : new Date().toISOString(),
-    });
+    const afterStat = assertSafeFile(filePath);
+    const writtenMs = afterStat ? Math.floor(afterStat.mtimeMs) : Date.now();
+    // Guarantee strictly monotonic millisecond updatedAt so two writes in the exact same ms
+    // always produce distinct ISO8601 versions and reliably trigger 409 MEMORY_CONFLICT!
+    if (prevFloorMs > 0 && writtenMs <= prevFloorMs) {
+      const nextMs = prevFloorMs + 1;
+      const nextDate = new Date(nextMs);
+      fs.utimesSync(filePath, nextDate, nextDate);
+      this.lastSavedMtimeMs.set(versionKey, nextMs);
+    } else {
+      this.lastSavedMtimeMs.set(versionKey, writtenMs);
+    }
+    // 写后立即回读复验，确认落盘字节、正文与可读区完全一致。
+    const verified = this.readMemory(botId);
+    if (verified.content !== content || verified.bytes !== bytes) {
+      throw httpError(500, "薄记忆本写后回读校验不一致，请重试");
+    }
+    if (content.trim().length > 0 && extractReadableBotMemoryBody(verified.content).length === 0) {
+      throw httpError(500, "薄记忆本写后回读有效正文为空，请检查原文件");
+    }
+    return verified;
   }
 
-  async appendApprovedRoomConclusion(botId: string, input: ApprovedRoomConclusionWriteInput): Promise<void> {
-    await this.serializeBotWrite(botId, () => this.withMemoryLock(botId, () => {
-      const existing = this.readMemory(botId).content;
+  async appendApprovedRoomConclusion(
+    botId: string,
+    input: ApprovedRoomConclusionWriteInput & {
+      expectedBindingEpoch?: string | null;
+      expectedProjectId?: string | null;
+    },
+  ): Promise<void> {
+    const callScope = this.getBindingScope(botId);
+    const expectedEpoch =
+      input.expectedBindingEpoch !== undefined ? input.expectedBindingEpoch : callScope?.bindingEpoch;
+    const expectedProjectId =
+      input.expectedProjectId !== undefined ? input.expectedProjectId : callScope?.projectId;
+    const assertScopeUnchanged = () => {
+      const liveScope = this.getBindingScope(botId);
+      if (
+        expectedEpoch !== undefined &&
+        liveScope?.bindingEpoch &&
+        !matchesBindingEpoch(liveScope.bindingEpoch, expectedEpoch)
+      ) {
+        throw httpError(409, "助手已切换项目绑定届次，已阻断旧届次讨论组拍板写入当前记忆本", {
+          code: "BOT_BINDING_EPOCH_MISMATCH",
+        });
+      }
+      if (expectedProjectId && liveScope?.projectId && liveScope.projectId !== expectedProjectId) {
+        throw httpError(409, "助手已改绑其他项目，已阻断旧项目讨论组拍板写入当前记忆本", {
+          code: "BOT_BINDING_EPOCH_MISMATCH",
+        });
+      }
+    };
+    await this.serializeBotWrite(botId, () => {
+      assertScopeUnchanged();
+      return this.withMemoryLock(botId, () => {
+        assertScopeUnchanged();
+        const existing = this.readMemory(botId).content;
       const safeRoomId = input.roomId.replace(/[^a-zA-Z0-9._:-]/g, "_") || "room";
       const safeRoundId = input.roundId.replace(/[^a-zA-Z0-9._:-]/g, "_") || "round";
       const blockKey = `${safeRoomId}:${safeRoundId}`;
@@ -402,7 +531,8 @@ export class BotMemoryStore implements BotMemoryStoreApi, RoomBotMemoryWriter {
           : initialBlock;
 
       this.saveMemory(botId, nextContent);
-    }));
+      });
+    });
   }
 
   readDoneLog(botId: string, opts?: { limit?: number; day?: string }): BotDoneLog {
@@ -481,7 +611,7 @@ export class BotMemoryStore implements BotMemoryStoreApi, RoomBotMemoryWriter {
     if (!fs.existsSync(this.rootDir)) return [];
     return fs
       .readdirSync(this.rootDir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && isSafeBotId(entry.name))
+      .filter((entry) => entry.isDirectory() && isSafeBotId(entry.name) && !entry.name.includes("__rebind-"))
       .map((entry) => entry.name)
       .sort();
   }
@@ -500,8 +630,21 @@ function upsertDefinition<S extends CapabilityDefinition["inputSchema"], R>(
 export function registerBotMemoryCapabilities(deps: {
   definitions: CapabilityDefinition[];
   store: BotMemoryStoreApi;
+  db?: Pick<IndexDb, "bots" | "projects" | "threads">;
 }): void {
-  const { definitions, store } = deps;
+  const { definitions, store, db } = deps;
+
+  if (db && store instanceof BotMemoryStore && !store.hasBindingScopeResolver()) {
+    const bindings = new BotBindings(store.botsDir);
+    store.setBindingScopeResolver((botId) => {
+      const bot = db.bots().find((b) => b.botId === botId);
+      if (!bot) return undefined;
+      const binding = bindings.read()[botId];
+      const projectId =
+        binding && binding.projectId !== undefined ? (binding.projectId ?? null) : (bot.projectId ?? null);
+      return { bindingEpoch: bot.bindingEpoch ?? null, projectId };
+    });
+  }
 
   upsertDefinition(definitions, {
     id: "read_bot_memory",
@@ -518,11 +661,81 @@ export function registerBotMemoryCapabilities(deps: {
     id: "update_bot_memory",
     moduleId: "automation",
     title: "更新助手薄记忆本",
-    description: "仅明确写入长期事实，须含 YYYY-MM-DD 和来源或出处，保留讨论组拍板。memory.md 上限 8192 UTF-8 字节",
+    description: "仅明确写入长期事实，须含 YYYY-MM-DD 和来源或出处，保留讨论组拍板。须传绑定助手自身的 botId（严禁用 projectId 猜目录），memory.md 上限 8192 UTF-8 字节",
     inputSchema: UpdateBotMemoryInputSchema,
     permission: "normal",
     mutating: true,
-    handler: (input) => store.writeMemory(input.botId, input.content),
+    handler: (input, ctx) => {
+      if (db) {
+        const knownBot = db.bots().find((b) => b.botId === input.botId);
+        if (!knownBot) {
+          const isProject = db.projects().some((p) => p.projectId === input.botId);
+          if (isProject) {
+            throw httpError(
+              400,
+              `目标「${input.botId}」是项目编号（projectId）而非助手编号（botId），严禁用 projectId 猜记忆本目录`,
+            );
+          }
+          if (!ctx.desktopUiAuthorized) {
+            throw httpError(404, `未找到对应助手（botId=${input.botId}），禁止向未知目录写入记忆本`);
+          }
+        }
+        if (!ctx.desktopUiAuthorized) {
+          const originThreadId = ctx.originThreadId?.trim();
+          if (!originThreadId) {
+            throw httpError(403, "更新助手记忆本需要可信的助手活动会话来源（禁止无来源自动写入）");
+          }
+          const callerThread = db.threads().find((t) => t.threadId === originThreadId);
+          if (!callerThread) {
+            throw httpError(403, "未找到对应的来源会话，禁止写入助手记忆本");
+          }
+          if (callerThread.originKind === "sidechat") {
+            throw httpError(
+              403,
+              "侧边对话无权直接写入或覆写主助手记忆本；请调用 sidechat_handoff_change（kind=memory_proposal）将长期记忆建议转交所属主助手审定后统一写入",
+            );
+          }
+          if (callerThread.archived || callerThread.rolloverRetired) {
+            throw httpError(403, "已归档或已退休的助手旧窗禁止写入记忆本");
+          }
+          if (callerThread.originKind !== "bot" || !callerThread.botId) {
+            throw httpError(403, "普通对话禁止直接写入助手记忆本");
+          }
+          if (input.botId !== callerThread.botId) {
+            throw httpError(
+              403,
+              `当前助手会话已绑定 botId=${callerThread.botId}，禁止写入其他目录（${input.botId}）`,
+            );
+          }
+          if (knownBot?.archived) {
+            throw httpError(403, "已归档助手禁止自动写入记忆本");
+          }
+          if (knownBot && !matchesBindingEpoch(knownBot.bindingEpoch, callerThread.bindingEpoch)) {
+            throw httpError(403, "来源会话属于旧项目绑定届次，禁止写入当前记忆本");
+          }
+          if (knownBot?.mode === "persistent" && knownBot.activeThreadId !== callerThread.threadId) {
+            throw httpError(403, "仅当前活动助手会话允许自动写入本助手记忆本");
+          }
+        }
+      }
+      const current = store.readMemory(input.botId);
+      if (!ctx.desktopUiAuthorized) {
+        if (input.content.trim().length === 0 && extractReadableBotMemoryBody(current.content).length > 0) {
+          throw httpError(400, "禁止自动清空非空记忆本；如需清空请由用户在记忆本抽屉手动操作");
+        }
+        // B03: Automatic full-body overwrite of an existing non-empty memory MUST provide expectedUpdatedAt
+        // so concurrent side-chat deltas can never be silently clobbered!
+        if (current.updatedAt !== null && input.expectedUpdatedAt === undefined) {
+          throw Object.assign(
+            httpError(409, "更新已有记忆本须携带读取时的 expectedUpdatedAt 版本号，防止覆盖并发增量"),
+            { code: "MEMORY_CONFLICT", currentUpdatedAt: current.updatedAt },
+          );
+        }
+      }
+      return (store as BotMemoryStore).writeMemory(input.botId, input.content, input.expectedUpdatedAt, {
+        desktopUiAuthorized: ctx.desktopUiAuthorized === true,
+      });
+    },
   });
 
   upsertDefinition(definitions, {

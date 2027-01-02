@@ -104,7 +104,7 @@ export function createSystemDomain(deps: SystemDomainDeps): SystemDomain {
     },
   );
   const botMemoryStore = new BotMemoryStore(dir);
-  registerBotMemoryCapabilities({ definitions, store: botMemoryStore });
+  registerBotMemoryCapabilities({ definitions, store: botMemoryStore, db });
   const roomService = createRoomService({ dir, bus });
   definitions.push(
     {

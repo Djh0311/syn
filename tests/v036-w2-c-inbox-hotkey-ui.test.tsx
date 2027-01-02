@@ -730,9 +730,9 @@ describe("v0.3.6 W2-C: 验金石 #2 + 慢节点不阻塞 + 债 #5 热键回滚 +
     // FloatingActionCard comes BEFORE room-dock-slot / RoomMemberDock vertically inside the single right dock
     expect(floatingCard.compareDocumentPosition(memberDock) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    // Switching to another right mode (e.g. bot) via FloatingActionCard hides room-dock-slot & syncs aria-hidden!
-    const botModeBtn = floatingCard.querySelector<HTMLButtonElement>('[data-testid="top-right-mode-bot"]')!;
-    await act(async () => botModeBtn.click());
+    // Switching to another right mode (e.g. experts) via FloatingActionCard hides room-dock-slot & syncs aria-hidden!
+    const expertsModeBtn = floatingCard.querySelector<HTMLButtonElement>('[data-testid="top-right-mode-experts"]')!;
+    await act(async () => expertsModeBtn.click());
     expect(rightPanelBody.hidden).toBe(false);
     expect(slot.hidden).toBe(true);
     expect(memberDock.getAttribute("aria-hidden")).toBe("true");

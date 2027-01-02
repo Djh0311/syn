@@ -24,6 +24,7 @@ import type { ModuleHost } from "../moduleHost";
 import { TerminalManager } from "../terminalManager";
 import { TranscriptStore } from "../transcriptStore";
 import { isSameBaseModelId } from "../../shared/modelIdentity";
+import { matchesBindingEpoch } from "../bots/botBindingEpoch";
 import {
   BOT_THREAD_ARCHIVE_FORBIDDEN_MESSAGE,
   isBotOwnedThread,
@@ -486,6 +487,22 @@ export function createSessionsDomain(deps: SessionsDomainDeps): SessionsDomain {
       throw error;
     }
     if (parent.originKind === "room") throw httpError(403, "讨论组席位不能作为父对话");
+    if (parent.originKind === "sidechat") {
+      throw httpError(403, "侧边对话不能直接作为子代理父对话，请归口绑定至所属主助手的活动主窗");
+    }
+    if (parent.originKind === "bot" && parent.botId) {
+      if (parent.archived || parent.rolloverRetired) {
+        throw httpError(409, "已归档或旧窗助手会话不能作为新子代理的父对话");
+      }
+      try {
+        const ownerBot = db.bot(parent.botId);
+        if (!matchesBindingEpoch(ownerBot.bindingEpoch, parent.bindingEpoch)) {
+          throw httpError(409, "来源助手会话属于旧项目绑定届次，不能作为新子代理的父对话");
+        }
+      } catch (err) {
+        if ((err as { status?: number })?.status !== 404) throw err;
+      }
+    }
     const childProject = db.project(childProjectId);
     const parentProject = db.project(parent.projectId);
     const parentIsBot = parent.originKind === "bot" || Boolean(parent.botId);

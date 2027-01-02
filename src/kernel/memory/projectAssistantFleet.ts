@@ -1,6 +1,7 @@
 import { resolveProjectAssistantRoleConfig } from "../../shared/contracts/unifiedConfig";
 import { isUnifiedConfigInitialized, readCommittedUnifiedConfig } from "../../infra/config/unifiedConfigStore";
 import { screenMorningProject, type DailyScreen } from "./morningActivity";
+import { morningFailureKind } from "../../shared/morningMissingSource";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -26,6 +27,7 @@ import type { RemoteKernelClient } from "../../shared/remoteClient";
 import type { BotManager } from "../botManager";
 import type { IndexDb } from "../db";
 import { isProjectRecordArchived } from "../projectLifecycle";
+import { isExpertSubagentBot } from "../../shared/contracts/botLifecycle";
 import type { EventBus } from "../eventBus";
 import { getPeerBridge } from "../peerBridge";
 import { createRoomService } from "../rooms/roomService";
@@ -158,6 +160,8 @@ export interface NodeFleetFailure {
   nodeId: string;
   machineLabel: string;
   reason: string;
+  failureKind?: "unreachable" | "unauthorized" | "timeout" | "partial";
+  lastSuccessAt?: string | null;
 }
 
 export interface ProjectFleetProvisionResult {
@@ -178,6 +182,7 @@ export interface FleetNodeStatus {
   authorized?: boolean | null;
   failureKind?: string | null;
   failureDetail?: string | null;
+  lastSuccessAt?: string | null;
 }
 
 export interface FleetClientLike {
@@ -501,6 +506,7 @@ export function isDedicatedProjectAssistantBot(
   project?: ProjectRecord,
   defaults: AssistantDefaults = resolveProjectAssistantDefaults(),
 ): boolean {
+  if (isExpertSubagentBot(bot)) return false;
   if (bot.mode !== PROJECT_ASSISTANT_MODE) return false;
   if (isMasterControlBot(bot) || isMorningEditorBot(bot)) return false;
   if (bot.isProjectAssistant === true) return true;
@@ -535,13 +541,13 @@ export function findCachedProjectAssistantBot(
   const sig = bots
     .map(
       (b) =>
-        `${b.botId}:${b.updatedAt}:${b.projectId ?? ""}:${b.enabled !== false ? 1 : 0}:${b.archived ? 1 : 0}:${b.mode}:${b.entryId}:${b.isProjectAssistant ?? ""}:${b.recipeFile ?? ""}`,
+        `${b.botId}:${b.updatedAt}:${b.projectId ?? ""}:${b.parentBotId ?? ""}:${b.enabled !== false ? 1 : 0}:${b.archived ? 1 : 0}:${b.mode}:${b.entryId}:${b.isProjectAssistant ?? ""}:${b.recipeFile ?? ""}`,
     )
     .join("|");
   if (!cachedProjectAssistantIndex || cachedProjectAssistantIndex.sig !== sig) {
     const byProject = new Map<string, BotRecord>();
     for (const bot of bots) {
-      if (!bot.projectId || bot.enabled === false || bot.archived) continue;
+      if (!bot.projectId || bot.enabled === false || bot.archived || isExpertSubagentBot(bot)) continue;
       if (!byProject.has(bot.projectId) && isDedicatedProjectAssistantBot(bot)) {
         byProject.set(bot.projectId, bot);
       }
@@ -589,7 +595,7 @@ export async function selectActiveBusinessProjects(
 
   const botsByProject = new Map<string, Set<string>>();
   for (const bot of input.bots) {
-    if (!bot.projectId || bot.archived || isMasterControlBot(bot) || isMorningEditorBot(bot)) continue;
+    if (!bot.projectId || bot.archived || isMasterControlBot(bot) || isMorningEditorBot(bot) || isExpertSubagentBot(bot)) continue;
     const set = botsByProject.get(bot.projectId) ?? new Set<string>();
     set.add(bot.botId);
     botsByProject.set(bot.projectId, set);
@@ -620,7 +626,13 @@ export async function selectActiveBusinessProjects(
       }
     }
 
-    const projectThreads = input.threads.filter((t) => t.projectId === project.projectId && t.originKind !== "room");
+    const expertBotIds = new Set(input.bots.filter((b) => isExpertSubagentBot(b)).map((b) => b.botId));
+    const projectThreads = input.threads.filter((t) => {
+      if (t.projectId !== project.projectId || t.originKind === "room" || t.originKind === "sidechat") return false;
+      const tidBotId = t.botId ?? (t.originKind === "bot" ? t.originId : undefined);
+      if (tidBotId && expertBotIds.has(tidBotId)) return false;
+      return true;
+    });
     const daily = options.dailyScreen
       ? await screenMorningProject(options.dailyScreen, input.nodeId, project, projectThreads)
       : undefined;
@@ -1060,10 +1072,16 @@ export async function ensureActiveProjectAssistants(
     for (const remoteCfg of remoteConfigs) {
       const nodeStatus = statusById.get(remoteCfg.nodeId);
       if (!nodeStatus?.online || nodeStatus.authorized === false) {
+        const isAuthFailure =
+          nodeStatus?.failureKind === "auth_failed" ||
+          nodeStatus?.failureKind === "address_restricted" ||
+          (Boolean(nodeStatus?.online) && nodeStatus?.authorized === false);
         offlineNodes.push({
           nodeId: remoteCfg.nodeId,
           machineLabel: remoteCfg.label,
-          reason: nodeStatus?.failureDetail || (nodeStatus?.authorized === false ? "远程节点鉴权失败" : "远程节点离线或不可达"),
+          reason: nodeStatus?.failureDetail || (isAuthFailure ? "远程节点鉴权失败" : "远程节点离线或不可达"),
+          failureKind: isAuthFailure ? "unauthorized" : morningFailureKind(nodeStatus, false),
+          lastSuccessAt: nodeStatus?.lastSuccessAt ?? null,
         });
         continue;
       }
@@ -1112,7 +1130,13 @@ export async function ensureActiveProjectAssistants(
           assistants,
         });
       } catch (err) {
-        offlineNodes.push({ nodeId: remoteCfg.nodeId, machineLabel: remoteCfg.label, reason: err instanceof Error ? err.message : String(err) });
+        offlineNodes.push({
+          nodeId: remoteCfg.nodeId,
+          machineLabel: remoteCfg.label,
+          reason: err instanceof Error ? err.message : String(err),
+          failureKind: morningFailureKind(err, true),
+          lastSuccessAt: nodeStatus?.lastSuccessAt ?? null,
+        });
       }
     }
   }

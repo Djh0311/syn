@@ -17,6 +17,8 @@ import {
   type PendingCallback,
   type PendingCallbacksState,
 } from "./pendingCallbacksStore";
+import { matchesBindingEpoch, pendingCallbackScopeKey } from "./botBindingEpoch";
+import { extractReadableBotMemoryBody } from "./botMemoryValidation";
 
 export const BOT_MEMORY_MAX_BYTES = 8192;
 export const IDLE_MEM_START = "<!-- auto:idle-rollover -->";
@@ -29,9 +31,19 @@ const BOOTSTRAP_CHAR_BUDGET = 40_000;
 const ROOM_MEMORY_EXCERPT_LIMIT = 8_000;
 const MAX_CARRIED_COMPLETED_CALLBACKS = 12;
 const SUBAGENT_THREAD_ID_TAG_RE = /(?:\bsubagentThreadId|\bthreadId)\s*[:=]\s*([a-zA-Z0-9_-]+)/i;
+const SUBAGENT_RUN_ID_TAG_RE = /(?:运行编号[：:]\s*|\brunId\s*[:=]\s*)([a-zA-Z0-9_.:-]+)/i;
+const SUBAGENT_CB_ITEM_ID_RE = /^subagent-cb:([^:]+):(.+)$/;
+
+export function makeSubagentCallbackItemId(subagentThreadId: string, runId?: string): string {
+  const cleanRun = runId?.trim();
+  const cleanTid = subagentThreadId.trim();
+  if (cleanTid && cleanRun) return `subagent-cb:${cleanTid}:${cleanRun}`;
+  return randomUUID();
+}
 
 export interface NormalizedSubagentCallback {
   subagentThreadId?: string;
+  runId?: string;
   completedAt: string;
   body: string;
   text: string;
@@ -39,11 +51,13 @@ export interface NormalizedSubagentCallback {
   bodyKey: string;
 }
 
-export function formatPendingCallbackBody(cb: Pick<PendingCallback, "title" | "statusLabel" | "conclusion">): string {
+export function formatPendingCallbackBody(cb: Pick<PendingCallback, "title" | "statusLabel" | "conclusion" | "runId">): string {
   return `「${cb.title}」(${cb.statusLabel})：${cb.conclusion}`;
 }
 
-export function subagentCallbackPairKey(subagentThreadId: string, completedAt: string): string {
+export function subagentCallbackPairKey(subagentThreadId: string, completedAt: string, runId?: string): string {
+  const cleanRun = runId?.trim();
+  if (cleanRun) return `run:${subagentThreadId.trim()}|${cleanRun}`;
   return `${subagentThreadId.trim()}|${completedAt.trim()}`;
 }
 
@@ -73,11 +87,13 @@ export function extractCompletedSubagentCallbacks(
       item.sourceOrigin?.threadId && item.sourceOrigin.threadId !== (parentThreadId ?? item.threadId)
         ? item.sourceOrigin.threadId
         : undefined;
+    const itemIdMatch = SUBAGENT_CB_ITEM_ID_RE.exec(item.itemId ?? "");
     const tagTid = SUBAGENT_THREAD_ID_TAG_RE.exec(body)?.[1];
-    const subagentThreadId = originTid ?? tagTid;
+    const subagentThreadId = originTid ?? itemIdMatch?.[1] ?? tagTid;
+    const runId = itemIdMatch?.[2]?.trim() ?? SUBAGENT_RUN_ID_TAG_RE.exec(body)?.[1]?.trim();
     const completedAt = typeof item.createdAt === "string" ? item.createdAt.trim() : "";
-    const hasIdentity = Boolean(subagentThreadId || completedAt);
-    const pairKey = hasIdentity ? subagentCallbackPairKey(subagentThreadId ?? "", completedAt) : undefined;
+    const hasIdentity = Boolean(subagentThreadId || runId || completedAt);
+    const pairKey = hasIdentity ? subagentCallbackPairKey(subagentThreadId ?? "", completedAt, runId) : undefined;
     const bodyKey = normalizeCallbackBodyKey(body);
     if (pairKey) {
       if (seenPairs.has(pairKey)) continue;
@@ -88,6 +104,7 @@ export function extractCompletedSubagentCallbacks(
     }
     result.push({
       ...(subagentThreadId ? { subagentThreadId } : {}),
+      ...(runId ? { runId } : {}),
       completedAt,
       body,
       text: `${SUBAGENT_CALLBACK_PREFIX} ${body}`,
@@ -119,8 +136,9 @@ export function mergeSubagentCallbacksForHandoff(opts: {
   for (const cb of pendingState.items) {
     const subTid = cb.subagentThreadId.trim();
     const settledAt = cb.settledAt.trim();
-    const hasIdentity = Boolean(subTid || settledAt);
-    const pairKey = hasIdentity ? subagentCallbackPairKey(subTid, settledAt) : undefined;
+    const runId = cb.runId?.trim();
+    const hasIdentity = Boolean(subTid || runId || settledAt);
+    const pairKey = hasIdentity ? subagentCallbackPairKey(subTid, settledAt, runId) : undefined;
     const bodyKey = normalizeCallbackBodyKey(formatPendingCallbackBody(cb));
     if (pairKey) {
       if (seenPairs.has(pairKey)) continue;
@@ -281,7 +299,8 @@ export function collectRecentTurns(
   let cursor: ThreadRecord | undefined = first;
   while (cursor && result.length < 4 && !seen.has(cursor.threadId)) {
     if (cursor.originKind !== first.originKind || cursor.botId !== first.botId ||
-      cursor.projectId !== first.projectId || (first.originKind === "room" && cursor.originId !== first.originId)) break;
+      cursor.projectId !== first.projectId || !matchesBindingEpoch(first.bindingEpoch, cursor.bindingEpoch) ||
+      (first.originKind === "room" && cursor.originId !== first.originId)) break;
     seen.add(cursor.threadId);
     const turns = cursor === first && initial ? initial : lastTurns(store.read(cursor.threadId), first.originKind === "room");
     result.unshift(...turns.slice(result.length - 4));
@@ -309,6 +328,7 @@ export function buildFallbackHandoff(turns: string[]): string {
 
 export function buildPersistentBotCarryoverBlocks(opts: {
   botId: string;
+  bindingEpoch?: string | null;
   root: string;
   botMemory?: BotMemoryStoreApi;
   includePendingCallbacks?: boolean;
@@ -331,7 +351,8 @@ export function buildPersistentBotCarryoverBlocks(opts: {
       historyCallbacks: [],
     };
   }
-  const rawPendingState = opts.pendingStateOverride ?? readPendingCallbacks(opts.root, opts.botId);
+  const cbScope = pendingCallbackScopeKey(opts.botId, opts.bindingEpoch);
+  const rawPendingState = opts.pendingStateOverride ?? readPendingCallbacks(opts.root, cbScope);
   const merged = mergeSubagentCallbacksForHandoff({
     pendingState: rawPendingState,
     previousItems: opts.previousItems,
@@ -435,13 +456,15 @@ function validCallbackIsoTimestamp(raw: string): string {
 export function consumePersistentBotPendingCallbacks(opts: {
   root: string;
   botId: string;
+  bindingEpoch?: string | null;
   threadId: string;
   project: Pick<ProjectRecord, "machineId" | "projectId">;
   pendingState: PendingCallbacksState;
   store: TranscriptStore;
   bus: EventBus;
 }): void {
-  const { root, botId, threadId, project, pendingState, store, bus } = opts;
+  const { root, botId, bindingEpoch, threadId, project, pendingState, store, bus } = opts;
+  const cbScope = pendingCallbackScopeKey(botId, bindingEpoch);
   const deduped = mergeSubagentCallbacksForHandoff({ pendingState });
   if (!deduped.pendingItems.length && deduped.overflowCount <= 0) return;
 
@@ -458,8 +481,9 @@ export function consumePersistentBotPendingCallbacks(opts: {
   for (const cb of deduped.pendingItems) {
     const subTid = cb.subagentThreadId.trim();
     const settledAt = cb.settledAt.trim();
-    const hasIdentity = Boolean(subTid || settledAt);
-    const pairKey = hasIdentity ? subagentCallbackPairKey(subTid, settledAt) : undefined;
+    const runId = cb.runId?.trim();
+    const hasIdentity = Boolean(subTid || runId || settledAt);
+    const pairKey = hasIdentity ? subagentCallbackPairKey(subTid, settledAt, runId) : undefined;
     const text = `${SUBAGENT_CALLBACK_PREFIX} ${formatPendingCallbackBody(cb)}`;
     if (pairKey) {
       if (existingPairKeys.has(pairKey)) continue;
@@ -469,7 +493,7 @@ export function consumePersistentBotPendingCallbacks(opts: {
       existingLegacyTexts.add(text);
     }
     const callbackItem: TranscriptItem = {
-      itemId: randomUUID(),
+      itemId: makeSubagentCallbackItemId(cb.subagentThreadId, cb.runId),
       threadId,
       createdAt: validCallbackIsoTimestamp(cb.settledAt),
       type: "assistant",
@@ -502,40 +526,56 @@ export function consumePersistentBotPendingCallbacks(opts: {
     }
   }
 
-  const latest = readPendingCallbacks(root, botId);
+  const latest = readPendingCallbacks(root, cbScope);
   const consumedKeys = new Set(
-    deduped.pendingItems.map((cb) => subagentCallbackPairKey(cb.subagentThreadId, cb.settledAt)),
+    deduped.pendingItems.map((cb) => subagentCallbackPairKey(cb.subagentThreadId, cb.settledAt, cb.runId)),
   );
   const remainingItems = latest.items.filter(
-    (cb) => !consumedKeys.has(subagentCallbackPairKey(cb.subagentThreadId, cb.settledAt)),
+    (cb) => !consumedKeys.has(subagentCallbackPairKey(cb.subagentThreadId, cb.settledAt, cb.runId)),
   );
   const remainingOverflow = Math.max(0, latest.overflowCount - deduped.overflowCount);
-  writePendingCallbacks(root, botId, {
+  writePendingCallbacks(root, cbScope, {
     items: remainingItems,
     overflowCount: remainingOverflow,
   });
 }
 
-export function readBoundedBotMemoryBlock(botMemory: BotMemoryStoreApi | undefined, botId: string): string {
-  if (!botMemory) return "";
+export function readBoundedBotMemorySummary(
+  readMemory: ((botId: string) => { content: string; updatedAt: string | null }) | undefined,
+  botId: string,
+): { block: string; updatedAt: string | null; readError: string | null } {
+  if (!readMemory) return { block: "", updatedAt: null, readError: null };
   try {
-    const doc = botMemory.readMemory(botId);
+    const doc = readMemory(botId);
     // 仅在读取时剔除完整的旧自动块，不改写原文件或吞掉残缺标记后的手写内容。
-    const trimmed = doc?.content?.replace(/<!-- auto:idle-rollover -->(?:(?!<!-- auto:idle-rollover -->)[\s\S])*?<!-- \/auto:idle-rollover -->/g, "").trim();
-    if (!trimmed) return "";
+    const trimmed = extractReadableBotMemoryBody(doc?.content ?? "");
+    if (!trimmed) return { block: "", updatedAt: doc?.updatedAt ?? null, readError: null };
     const capNotice = "\n……（已按 8KB 上限裁剪）";
     const capped =
       Buffer.byteLength(trimmed, "utf8") > BOT_MEMORY_MAX_BYTES
         ? truncateUtf8Bytes(trimmed, BOT_MEMORY_MAX_BYTES - Buffer.byteLength(capNotice, "utf8")) + capNotice
         : trimmed;
-    return "\n\n# 机器人薄记忆本\n\n" + capped;
+    return {
+      block: "\n\n# 机器人薄记忆本\n\n" + capped,
+      updatedAt: doc?.updatedAt ?? null,
+      readError: null,
+    };
   } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
     console.warn(`[BotManager] readMemory failed for bot=${botId}:`, error);
-    return "";
+    return {
+      block: `\n\n# 机器人薄记忆本\n\n> [记忆本读取失败] 当前无法读取 memory.md（${detail}）；禁止凭空白猜测或自动覆盖原记忆本，请先排查原文件后再操作。`,
+      updatedAt: null,
+      readError: detail,
+    };
   }
 }
 
-function sanitizeRecipeForBootstrap(raw: string): string {
+export function readBoundedBotMemoryBlock(botMemory: BotMemoryStoreApi | undefined, botId: string): string {
+  return readBoundedBotMemorySummary(botMemory ? (id) => botMemory.readMemory(id) : undefined, botId).block;
+}
+
+export function sanitizeRecipeForBootstrap(raw: string): string {
   if (!raw.trim()) return "";
   const strippedGlobal = mergeManagedGlobalRulesContent(raw, "");
   const withoutGlobal = strippedGlobal.ok ? strippedGlobal.nextContent : raw;
@@ -560,6 +600,7 @@ export function buildPrimaryBotBootstrap(opts: {
   const previousItems = previous ? store.read(previous) : undefined;
   const { memoryBlock, pendingBlock, pendingState } = buildPersistentBotCarryoverBlocks({
     botId: bot.botId,
+    bindingEpoch: bot.bindingEpoch,
     root,
     botMemory,
     includePendingCallbacks: true,
@@ -567,6 +608,10 @@ export function buildPrimaryBotBootstrap(opts: {
     parentThreadId: previous,
     includeHistoryCallbacks: true,
   });
+  const identityBlock =
+    bot.mode === "persistent" && (memoryBlock || previous)
+      ? `\n\n# 助手身份与记忆分工\n\n- 当前助手标识：\`${bot.botId}\`（更新记忆本请显式传 \`botId: "${bot.botId}"\`，仅记录带日期与来源的长期事实，建议 4–6 KiB、上限 8 KiB；在跑进度留交接单，已完流水归 \`done.md\`）`
+      : "";
   const summaryHeading = previous ? "\n\n# 极简交接单\n\n" : "";
   const turnsHeading = previous ? "\n\n# 最近四轮原话\n\n" : "";
   const pointer = previous
@@ -575,6 +620,7 @@ export function buildPrimaryBotBootstrap(opts: {
   let budget =
     BOOTSTRAP_CHAR_BUDGET -
     heading.length -
+    identityBlock.length -
     memoryBlock.length -
     pendingBlock.length -
     summaryHeading.length -
@@ -584,7 +630,7 @@ export function buildPrimaryBotBootstrap(opts: {
   const recipeSource = recipe.length > recipeBudget ? "完整配方：" + recipeFile + "\n\n" : "";
   const recipeText = recipeSource + excerpt(recipe, Math.max(0, recipeBudget - recipeSource.length));
   budget = Math.max(0, budget - recipeText.length);
-  let context = heading + recipeText + memoryBlock + pendingBlock;
+  let context = heading + recipeText + memoryBlock + identityBlock + pendingBlock;
   if (previous) {
     const recent = turns ?? lastTurns(previousItems ?? []);
     const history = packRecentTurnsWithinBudget(recent, Math.min(8000, Math.max(0, budget)));

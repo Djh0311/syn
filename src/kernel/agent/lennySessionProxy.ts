@@ -1,7 +1,8 @@
+import { randomUUID } from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import { buildLennyTurnGatewayReceipt, type LennyTurnGatewayReceipt } from "./routeAttribution";
-import { generateSafeCorrelationId, sanitizeErrorText, sanitizePublicErrorEnvelope, type ErrorEnvelope } from "../../shared/protocol";
+import { generateSafeCorrelationId, isPublicSafeIdentifier, sanitizeErrorText, sanitizePublicErrorEnvelope, type ErrorEnvelope } from "../../shared/protocol";
 import { guardPureLaborProxyRequest, type PureLaborProxyPolicy } from "./pureLaborProxyPolicy";
 import { sanitizeTraceId } from "../../shared/contracts/trace";
 import {
@@ -29,6 +30,7 @@ export interface ActiveTurnTrace {
 export interface LennySessionProxy {
   readonly port: number;
   readonly origin: string;
+  readonly sessionId: string;
   getTurnReceipts(turnId: string): LennyTurnGatewayReceipt[];
   close(): Promise<void>;
 }
@@ -36,6 +38,7 @@ export interface LennySessionProxy {
 export async function startLennySessionProxy(
   ownGatewayUrl: string,
   opts: {
+    sessionId?: string;
     threadId?: string;
     threadAccount?: string;
     isSensitiveProject?: () => boolean;
@@ -47,10 +50,12 @@ export async function startLennySessionProxy(
   if (target.protocol !== "http:" && target.protocol !== "https:") {
     throw new Error("Invalid Lenny upstream gateway protocol");
   }
+  const sessionId = sanitizeTraceId(opts.sessionId) ?? `relay-${randomUUID()}`;
   const transport = target.protocol === "https:" ? https : http;
   const basePath = target.pathname === "/" ? "" : target.pathname.replace(/\/+$/, "");
   const receiptsByTurn = new Map<string, LennyTurnGatewayReceipt[]>();
   let callSeq = 0;
+  let sawGatewaySession = false;
 
   const pushReceipt = (turnId: string, receipt: LennyTurnGatewayReceipt) => {
     let list = receiptsByTurn.get(turnId);
@@ -115,7 +120,9 @@ export async function startLennySessionProxy(
         lower === "x-syn-sensitive-project" ||
         lower === MANUAL_SELECTED_TARGET_HEADER ||
         lower === "x-syn-desktop-ui" ||
-        lower === "x-syn-internal-capability"
+        lower === "x-syn-internal-capability" ||
+        lower === "x-syn-session-id" ||
+        lower === "x-lenny-session"
       ) {
         continue;
       }
@@ -156,13 +163,16 @@ export async function startLennySessionProxy(
       headers["X-Syn-Turn-Id"] = activeTurnId;
       if (!effectiveCallId) {
         callSeq += 1;
-        effectiveCallId = trace?.callId
-          ? (callSeq === 1 ? trace.callId : `${trace.callId}-r${callSeq}`)
-          : generateSafeCorrelationId("call");
+        const candidateCallId = callSeq === 1 ? sanitizeTraceId(trace?.callId) : undefined;
+        effectiveCallId =
+          candidateCallId && isPublicSafeIdentifier(candidateCallId, { maxLen: 128 })
+            ? candidateCallId
+            : generateSafeCorrelationId("call");
         headers["X-Syn-Call-Id"] = effectiveCallId;
       }
       trace?.recordCallId?.(effectiveCallId);
     }
+    headers["X-Syn-Session-Id"] = sessionId;
     if (trace?.runId) headers["X-Syn-Run-Id"] = trace.runId;
     if (opts.threadId) headers["X-Syn-Thread-Id"] = opts.threadId;
     if (!opts.pureLabor && opts.isSensitiveProject?.()) headers["X-Syn-Sensitive-Project"] = "1";
@@ -180,6 +190,7 @@ export async function startLennySessionProxy(
       { method: req.method, headers },
       (upstreamRes) => {
         upstreamResRef = upstreamRes;
+        if (upstreamRes.headers["x-syn-call-id"] || upstreamRes.headers["x-syn-request-id"]) sawGatewaySession = true;
         for (const name of ["x-syn-call-id", "x-syn-request-id"]) {
           const raw = upstreamRes.headers[name];
           const id = sanitizeTraceId(Array.isArray(raw) ? raw[0] : raw);
@@ -317,15 +328,29 @@ export async function startLennySessionProxy(
   return {
     port,
     origin,
+    sessionId,
     getTurnReceipts(turnId: string) {
       return [...(receiptsByTurn.get(turnId) ?? [])];
     },
     close() {
       if (!closePromise) {
-        closePromise = new Promise<void>((resolve) => {
-          server.close(() => resolve());
-          server.closeAllConnections?.();
+        const clearUpstreamSession = () => !sawGatewaySession ? Promise.resolve() : new Promise<void>((resolve) => {
+          const req = transport.request(
+            new URL("/v1/internal/reasoning-session", target.origin),
+            { method: "DELETE", headers: { host: target.host, "X-Syn-Session-Id": sessionId }, timeout: 500 },
+            (resp) => { resp.resume(); resp.once("end", resolve); },
+          );
+          req.once("error", () => resolve());
+          req.once("timeout", () => { req.destroy(); resolve(); });
+          req.end();
         });
+        closePromise = Promise.all([
+          new Promise<void>((resolve) => {
+            server.close(() => resolve());
+            server.closeAllConnections?.();
+          }),
+          clearUpstreamSession(),
+        ]).then(() => undefined);
       }
       return closePromise;
     },

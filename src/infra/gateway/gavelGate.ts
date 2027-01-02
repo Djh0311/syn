@@ -3,6 +3,11 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { redactSecrets, redactValue } from "../../shared/blackbox";
+import {
+  projectGavelTwoColumnStatus,
+  type GavelConfirmationStatus,
+  type GavelExecutionStatus,
+} from "../../shared/gavelStatus";
 import { NATIVE_RENEWABLE_PROVIDERS } from "../../shared/gatewayVaultProtocol";
 import { createModuleStorage, withBoundedFileLock, type SyncOnlyResult } from "./moduleStorage";
 
@@ -135,13 +140,20 @@ const storedTicketSchema = z.object({
   execution: gavelExecutionReceiptSchema.optional(),
 });
 type StoredGavelTicket = z.infer<typeof storedTicketSchema>;
-export type GavelTicket = Omit<StoredGavelTicket, "frozenInvocation"> & { hasFrozenCommand: boolean };
+export type GavelTicket = Omit<StoredGavelTicket, "frozenInvocation"> & {
+  hasFrozenCommand: boolean;
+  confirmationStatus: GavelConfirmationStatus;
+  executionStatus: GavelExecutionStatus;
+};
 
 export function toPublicGavelTicket(row: StoredGavelTicket): GavelTicket {
   const { frozenInvocation, ...ticket } = row;
+  const projected = projectGavelTwoColumnStatus(ticket);
   return {
     ...ticket,
     hasFrozenCommand: Boolean(frozenInvocation),
+    confirmationStatus: projected.confirmationStatus,
+    executionStatus: projected.executionStatus,
     ...(ticket.execution ? {
       execution: {
         ...ticket.execution,

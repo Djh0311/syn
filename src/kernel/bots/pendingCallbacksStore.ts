@@ -8,6 +8,7 @@ export const MAX_PENDING_CALLBACKS = 20;
 
 export const PendingCallbackSchema = z.object({
   subagentThreadId: z.string(),
+  runId: z.string().optional(),
   title: z.string(),
   statusLabel: z.string(),
   conclusion: z.string(),
@@ -91,7 +92,14 @@ export function writePendingCallbacks(root: string, botId: string, state: Pendin
 export function enqueuePendingCallback(root: string, botId: string, entry: PendingCallback): void {
   try {
     const cur = readPendingCallbacks(root, botId);
-    const next = [...cur.items.filter((c) => c.subagentThreadId !== entry.subagentThreadId), entry];
+    const entryIdentity = entry.runId ? `${entry.subagentThreadId}\0${entry.runId}` : `${entry.subagentThreadId}\0${entry.settledAt}`;
+    const next = [
+      ...cur.items.filter((c) => {
+        const curIdentity = c.runId ? `${c.subagentThreadId}\0${c.runId}` : `${c.subagentThreadId}\0${c.settledAt}`;
+        return curIdentity !== entryIdentity;
+      }),
+      entry,
+    ];
     writePendingCallbacks(root, botId, { items: next, overflowCount: cur.overflowCount });
   } catch (error) {
     console.warn(`[BotManager] enqueuePendingCallback failed for bot=${botId}:`, error);

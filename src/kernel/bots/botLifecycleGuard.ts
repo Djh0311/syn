@@ -5,6 +5,7 @@ import {
   BOT_THREAD_DELETE_FORBIDDEN_MESSAGE,
   PROTECTED_BOT_DELETE_FORBIDDEN_MESSAGE,
   isBotOwnedThread,
+  isExpertSubagentBot,
   isProjectAssistantGroupBot,
   isProtectedBotRecord,
   isRolloverRetiredThread,
@@ -27,6 +28,7 @@ export {
   BOT_THREAD_DELETE_FORBIDDEN_MESSAGE,
   PROTECTED_BOT_DELETE_FORBIDDEN_MESSAGE,
   isBotOwnedThread,
+  isExpertSubagentBot,
   isProjectAssistantGroupBot,
   isProtectedBotRecord,
   isRolloverRetiredThread,
@@ -180,6 +182,7 @@ export function isProtectedBuiltinOrProjectBot(
   recipeText?: string | null,
 ): boolean {
   if (!bot) return false;
+  if (isExpertSubagentBot(bot)) return false;
   if (bot.botId === MASTER_ASSISTANT_BOT_ID) return true;
   if (bot.isProjectAssistant === true) return true;
   const projectId = typeof bot.projectId === "string" ? bot.projectId.trim() : "";

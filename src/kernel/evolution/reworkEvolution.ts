@@ -34,6 +34,33 @@ const EvolutionAppliedArtifact2kSchema = EvolutionAppliedArtifactSchema.extend({
   summary: z.string().trim().min(1).max(2000),
 });
 
+const FrozenCrossProjectProposalSchema = z.object({
+  issueKey: z.string().trim().min(1).max(160),
+  baseKey: z.string().trim().min(1).max(160),
+  memberRecordIds: z.array(z.string().trim().min(1).max(160)).min(2).max(64),
+  memberIssueKeys: z.array(z.string().trim().min(1).max(160)).default([]),
+  projects: z.array(z.object({
+    projectId: z.string().trim().min(1).max(160),
+    projectName: z.string().trim().min(1).max(200),
+  })).default([]),
+  evidenceSnapshot: z.array(ReworkOccurrence2kSchema).max(64).default([]),
+  title: z.string().trim().min(1).max(240),
+  summary: z.string().trim().min(1).max(2000),
+  temporalKind: EvolutionEntrySchema.shape.temporalKind,
+  riskLevel: EvolutionEntrySchema.shape.riskLevel,
+  highRiskDomain: EvolutionEntrySchema.shape.highRiskDomain,
+  requiresOwnerGavel: z.boolean().default(false),
+  status: z.enum(["candidate", "approved", "archived", "expired"]),
+  proposedMondayDay: z.string().trim().min(1).max(32),
+  expiresAt: z.string().trim().min(1).max(64),
+  deliveredAt: z.string().trim().min(1).max(64),
+  updatedAt: z.string().trim().min(1).max(64),
+  archivedReason: z.string().max(400).optional(),
+  lastAppliedArtifactPath: z.string().min(1).optional(),
+  lastAppliedReceipt: z.string().min(1).optional(),
+});
+type FrozenCrossProjectProposal = z.infer<typeof FrozenCrossProjectProposalSchema>;
+
 const ledgerSchema = EvolutionLedgerDocSchema.extend({
   entries: z.array(z.preprocess(raw => {
     if (raw && typeof raw === "object" && "updatedAt" in raw && !("lastVerified" in raw)) {
@@ -41,6 +68,7 @@ const ledgerSchema = EvolutionLedgerDocSchema.extend({
     }
     return raw;
   }, EvolutionEntry2kSchema)).default([]),
+  crossProjectProposals: z.array(FrozenCrossProjectProposalSchema).default([]),
 });
 type Ledger = z.infer<typeof ledgerSchema>;
 
@@ -106,8 +134,27 @@ function archive(doc: Ledger, now: string, days: number) {
 
 function expire(doc: Ledger, now: string) {
   const expired: EvolutionEntry[] = [];
+  const nowMs = Date.parse(now);
+  const frozenExpiredMemberIds = new Set<string>();
+  for (const proposal of doc.crossProjectProposals) {
+    if (proposal.status !== "candidate" || !(Date.parse(proposal.expiresAt) <= nowMs)) continue;
+    proposal.status = "expired";
+    proposal.updatedAt = now;
+    const memberSet = new Set(proposal.memberRecordIds);
+    for (const entry of doc.entries) {
+      if (!memberSet.has(entry.id) || entry.status !== "candidate") continue;
+      frozenExpiredMemberIds.add(entry.id);
+      expired.push(changeStatus(entry, "expired", now));
+    }
+  }
+  const activeFrozenMemberIds = new Set(
+    doc.crossProjectProposals
+      .filter(p => p.status === "candidate" && Date.parse(p.expiresAt) > nowMs)
+      .flatMap(p => p.memberRecordIds),
+  );
   for (const entry of doc.entries) {
-    if (entry.status !== "candidate" || !entry.expiresAt || !(Date.parse(entry.expiresAt) <= Date.parse(now))) continue;
+    if (frozenExpiredMemberIds.has(entry.id) || activeFrozenMemberIds.has(entry.id)) continue;
+    if (entry.status !== "candidate" || !entry.expiresAt || !(Date.parse(entry.expiresAt) <= nowMs)) continue;
     expired.push(changeStatus(entry, "expired", now));
   }
   return expired;
@@ -332,11 +379,266 @@ function markDelivered(entry: EvolutionEntry, day: string, now: string) {
   entry.updatedAt = now;
 }
 
-export function markMondayEvolutionProposalsDelivered(dir: string, issueKeys: readonly string[], day: string, nowMs = Date.now()) {
+function baseIssueKey(entry: EvolutionEntry) {
+  const prefix = entry.projectId && entry.projectId + ":";
+  return (prefix && entry.issueKey.startsWith(prefix) ? entry.issueKey.slice(prefix.length) : entry.issueKey).trim();
+}
+
+function singleMondayCandidate(entry: EvolutionEntry, minCount: number) {
+  return entry.status === "candidate" && entry.occurrences.length >= minCount && entry.sourceKind !== "ai_inference";
+}
+
+type CrossProjectCandidate = {
+  entry: EvolutionEntry;
+  members: EvolutionEntry[];
+  baseKey: string;
+  proposal?: FrozenCrossProjectProposal;
+};
+
+function candidateFromFrozenProposal(doc: Ledger, proposal: FrozenCrossProjectProposal): CrossProjectCandidate | undefined {
+  const byId = new Map(doc.entries.map(e => [e.id, e]));
+  const members = proposal.memberRecordIds.map(id => byId.get(id)).filter((e): e is EvolutionEntry => !!e);
+  if (!members.length) return undefined;
+  const representative = members.find(m => m.issueKey === proposal.issueKey) ?? members[0]!;
+  return {
+    baseKey: proposal.baseKey,
+    members,
+    proposal,
+    entry: {
+      ...representative,
+      issueKey: proposal.issueKey,
+      title: proposal.title,
+      summary: proposal.summary,
+      temporalKind: proposal.temporalKind,
+      riskLevel: proposal.riskLevel,
+      highRiskDomain: proposal.highRiskDomain,
+      requiresOwnerGavel: proposal.requiresOwnerGavel,
+      status: proposal.status,
+      proposedMondayDay: proposal.proposedMondayDay,
+      expiresAt: proposal.expiresAt,
+      occurrences: proposal.evidenceSnapshot.length ? proposal.evidenceSnapshot : representative.occurrences,
+      archivedReason: proposal.archivedReason,
+      lastAppliedArtifactPath: proposal.lastAppliedArtifactPath,
+      lastAppliedReceipt: proposal.lastAppliedReceipt,
+    },
+  };
+}
+
+// Read-only aggregation view over the existing ledger (0 parallel ledgers).
+// Delivered proposals freeze memberRecordIds in crossProjectProposals; decisions strictly target frozen members.
+function crossProjectCandidates(doc: Ledger, minCount: number, nowMs?: number): CrossProjectCandidate[] {
+  const candidates: CrossProjectCandidate[] = [];
+  const frozenMemberIds = new Set<string>();
+  for (const proposal of doc.crossProjectProposals) {
+    if (proposal.status !== "candidate") continue;
+    if (nowMs !== undefined && Date.parse(proposal.expiresAt) <= nowMs) continue;
+    const frozen = candidateFromFrozenProposal(doc, proposal);
+    if (!frozen) continue;
+    for (const id of proposal.memberRecordIds) frozenMemberIds.add(id);
+    candidates.push(frozen);
+  }
+  const groups = new Map<string, EvolutionEntry[]>();
+  const singles = new Set(doc.entries.filter(e => singleMondayCandidate(e, minCount)).map(baseIssueKey));
+  // Track every (threadId, itemId) anchor across all ledger entries (including closed ones)
+  // so a reposted/quoted anchor from another project can never manufacture independent evidence.
+  const anchorProjects = new Map<string, Set<string>>();
+  for (const entry of doc.entries) {
+    for (const quote of entry.occurrences) {
+      const pid = quote.projectId ?? entry.projectId;
+      if (!pid) continue;
+      const anchor = JSON.stringify([quote.threadId, quote.itemId]);
+      let set = anchorProjects.get(anchor);
+      if (!set) { set = new Set(); anchorProjects.set(anchor, set); }
+      set.add(pid);
+    }
+  }
+  for (const entry of doc.entries) {
+    if (frozenMemberIds.has(entry.id)) continue;
+    if (!entry.projectId || entry.sourceKind !== "owner_quote" || !["active", "candidate"].includes(entry.status)) continue;
+    if (nowMs !== undefined && entry.status === "candidate" && entry.expiresAt && Date.parse(entry.expiresAt) <= nowMs) continue;
+    const key = baseIssueKey(entry);
+    if (!key || singles.has(key)) continue;
+    const group = groups.get(key) ?? [];
+    group.push(entry);
+    groups.set(key, group);
+  }
+  for (const [baseKey, group] of groups) {
+    const sources = new Map<string, { owner: EvolutionEntry; quote: EvolutionEntry["occurrences"][number] }>();
+    for (const owner of group) for (const quote of owner.occurrences) {
+      if (quote.projectId && quote.projectId !== owner.projectId) continue;
+      const anchor = JSON.stringify([quote.threadId, quote.itemId]);
+      const owners = anchorProjects.get(anchor);
+      if (owners && owners.size > 1) continue;
+      if (!sources.has(anchor)) sources.set(anchor, { owner, quote });
+    }
+    const evidence = [...sources.values()];
+    if (evidence.length < minCount || new Set(evidence.map(s => s.owner.projectId)).size < 2) continue;
+    const members = group.filter(e => evidence.some(s => s.owner === e)).sort((a, b) =>
+      Number(highRisk(b)) - Number(highRisk(a)) || a.issueKey.localeCompare(b.issueKey) || a.id.localeCompare(b.id));
+    const representative = members[0]!;
+    const expiresAt = members.map(e => e.expiresAt).filter((at): at is string => !!at).sort()[0];
+    const occurrences = evidence.map(({ owner, quote }) => ({
+      ...quote, projectId: owner.projectId, projectName: owner.projectName ?? quote.projectName ?? owner.projectId,
+    })).sort((a, b) => a.at.localeCompare(b.at) || a.threadId.localeCompare(b.threadId) || a.itemId.localeCompare(b.itemId));
+    candidates.push({
+      baseKey,
+      members,
+      entry: {
+        ...representative,
+        status: "candidate",
+        occurrences,
+        expiresAt,
+        temporalKind: members.some(e => e.temporalKind === "permanent_rule") ? "permanent_rule" : representative.temporalKind,
+      },
+    });
+  }
+  return candidates.sort((a, b) => a.baseKey.localeCompare(b.baseKey) || a.entry.issueKey.localeCompare(b.entry.issueKey));
+}
+
+function deliverCrossProjectCandidate(doc: Ledger, candidate: CrossProjectCandidate, day: string, now: string) {
+  if (candidate.proposal) {
+    for (const member of candidate.members) {
+      if (member.status === "active") changeStatus(member, "candidate", now);
+      if (!member.proposedMondayDay) member.proposedMondayDay = candidate.proposal.proposedMondayDay;
+      member.expiresAt = candidate.proposal.expiresAt;
+    }
+    return;
+  }
+  for (const member of candidate.members) {
+    if (member.status === "active") changeStatus(member, "candidate", now);
+    markDelivered(member, day, now);
+    // Later deliveries never extend a proposal's earliest deadline.
+    if (candidate.entry.expiresAt) member.expiresAt = candidate.entry.expiresAt;
+  }
+  const expiresAt =
+    candidate.entry.expiresAt ??
+    candidate.members.map(e => e.expiresAt).filter((at): at is string => !!at).sort()[0] ??
+    new Date(Date.parse(now) + proposalDays * dayMs).toISOString();
+  candidate.entry.expiresAt = expiresAt;
+  for (const member of candidate.members) member.expiresAt = expiresAt;
+  const projectMap = new Map<string, string>();
+  for (const member of candidate.members) {
+    if (member.projectId) projectMap.set(member.projectId, member.projectName ?? member.projectId);
+  }
+  const frozen = FrozenCrossProjectProposalSchema.parse({
+    issueKey: candidate.entry.issueKey,
+    baseKey: candidate.baseKey,
+    memberRecordIds: candidate.members.map(m => m.id),
+    memberIssueKeys: candidate.members.map(m => m.issueKey),
+    projects: [...projectMap.entries()].map(([projectId, projectName]) => ({ projectId, projectName })),
+    evidenceSnapshot: candidate.entry.occurrences,
+    title: candidate.entry.title,
+    summary: candidate.entry.summary,
+    temporalKind: candidate.entry.temporalKind,
+    riskLevel: candidate.entry.riskLevel,
+    highRiskDomain: candidate.entry.highRiskDomain,
+    requiresOwnerGavel: candidate.entry.requiresOwnerGavel,
+    status: "candidate",
+    proposedMondayDay: day,
+    expiresAt,
+    deliveredAt: now,
+    updatedAt: now,
+  });
+  doc.crossProjectProposals.push(frozen);
+  candidate.proposal = frozen;
+}
+
+export interface CrossProjectProposalSnapshot {
+  issueKey: string;
+  baseKey: string;
+  memberRecordIds: string[];
+  memberIssueKeys: string[];
+  projects: Array<{ projectId: string; projectName: string }>;
+  evidenceSnapshot: EvolutionEntry["occurrences"];
+  title: string;
+  summary: string;
+  temporalKind: EvolutionEntry["temporalKind"];
+  riskLevel: EvolutionEntry["riskLevel"];
+  highRiskDomain?: EvolutionEntry["highRiskDomain"];
+  requiresOwnerGavel: boolean;
+}
+
+function buildCrossProjectSnapshot(candidate: CrossProjectCandidate): CrossProjectProposalSnapshot {
+  const projectMap = new Map<string, string>();
+  for (const member of candidate.members) {
+    if (member.projectId) projectMap.set(member.projectId, member.projectName ?? member.projectId);
+  }
+  return {
+    issueKey: candidate.entry.issueKey,
+    baseKey: candidate.baseKey,
+    memberRecordIds: candidate.members.map(m => m.id),
+    memberIssueKeys: candidate.members.map(m => m.issueKey),
+    projects: [...projectMap.entries()].map(([projectId, projectName]) => ({ projectId, projectName })),
+    evidenceSnapshot: candidate.entry.occurrences,
+    title: candidate.entry.title,
+    summary: candidate.entry.summary,
+    temporalKind: candidate.entry.temporalKind,
+    riskLevel: candidate.entry.riskLevel,
+    highRiskDomain: candidate.entry.highRiskDomain,
+    requiresOwnerGavel: candidate.entry.requiresOwnerGavel,
+  };
+}
+
+function deliverCrossProjectSnapshot(doc: z.infer<typeof ledgerSchema>, snap: CrossProjectProposalSnapshot, day: string, now: string) {
+  const existing = doc.crossProjectProposals.find(p => p.issueKey === snap.issueKey && p.status === "candidate");
+  const members = snap.memberRecordIds
+    .map(id => doc.entries.find(e => e.id === id))
+    .filter((e): e is EvolutionEntry => Boolean(e));
+  if (!members.length) return;
+  if (existing) {
+    for (const member of members) {
+      if (member.status === "active") changeStatus(member, "candidate", now);
+      if (!member.proposedMondayDay) member.proposedMondayDay = existing.proposedMondayDay;
+      member.expiresAt = existing.expiresAt;
+    }
+    return;
+  }
+  for (const member of members) {
+    if (member.status === "active") changeStatus(member, "candidate", now);
+    markDelivered(member, day, now);
+  }
+  const expiresAt =
+    members.map(e => e.expiresAt).filter((at): at is string => !!at).sort()[0] ??
+    new Date(Date.parse(now) + proposalDays * dayMs).toISOString();
+  for (const member of members) member.expiresAt = expiresAt;
+  doc.crossProjectProposals.push(FrozenCrossProjectProposalSchema.parse({
+    ...snap,
+    status: "candidate",
+    proposedMondayDay: day,
+    expiresAt,
+    deliveredAt: now,
+    updatedAt: now,
+  }));
+}
+
+export function markMondayEvolutionProposalsDelivered(
+  dir: string,
+  issueKeys: readonly string[],
+  day: string,
+  nowMs = Date.now(),
+  crossProjectSnapshots?: readonly CrossProjectProposalSnapshot[],
+) {
   const keys = new Set(issueKeys);
   if (!keys.size) return;
+  const minCount = Math.max(2, readEvolutionHotConfig(dir).reworkMinCount);
+  const snapByKey = new Map((crossProjectSnapshots ?? []).map(s => [s.issueKey, s]));
   transact(dir, nowMs, (doc, now) => {
-    for (const entry of doc.entries) if (keys.has(entry.issueKey)) markDelivered(entry, day, now);
+    expire(doc, now);
+    const handledCross = new Set<string>();
+    for (const key of keys) {
+      const snap = snapByKey.get(key);
+      if (snap) {
+        deliverCrossProjectSnapshot(doc, snap, day, now);
+        handledCross.add(key);
+      }
+    }
+    const crossProject = crossProjectCandidates(doc, minCount, nowMs);
+    for (const candidate of crossProject) {
+      if (keys.has(candidate.entry.issueKey) && !handledCross.has(candidate.entry.issueKey)) {
+        deliverCrossProjectCandidate(doc, candidate, day, now);
+      }
+    }
+    for (const entry of doc.entries) if (keys.has(entry.issueKey) && !handledCross.has(entry.issueKey)) markDelivered(entry, day, now);
   });
 }
 
@@ -353,13 +655,14 @@ export function collectMondayEvolutionPromptLines(dir: string, options: {
     if (isMonday && !options.readOnly) advanceRetirablePatches(doc, now);
     const minCount = Math.max(2, config.reworkMinCount);
     const deliveredIssueKeys: string[] = [];
+    const crossProjectSnapshots: CrossProjectProposalSnapshot[] = [];
     const candidateLines: string[] = [];
     const pendingRetireLines: string[] = [];
     for (const entry of isMonday ? doc.entries : []) {
       if (entry.status === "pending_retire" && entry.temporalKind === "temporary_patch") {
         pendingRetireLines.push(`- 临时补丁待退役 [decisionId=evo:retire:${entry.issueKey}] [${entry.issueKey}] ${entry.title} ｜ ${entry.retireWhen} ｜ 固定选项：确认退役 / 继续保留`);
       }
-      if (entry.status !== "candidate" || entry.occurrences.length < minCount || entry.sourceKind === "ai_inference") continue;
+      if (!singleMondayCandidate(entry, minCount)) continue;
       deliveredIssueKeys.push(entry.issueKey);
       if (options.markDelivered && !options.readOnly) markDelivered(entry, day, now);
       const quotes = entry.occurrences.slice(-2).map(o =>
@@ -371,7 +674,24 @@ export function collectMondayEvolutionPromptLines(dir: string, options: {
         `  未回复即 ${proposalDays} 天后自然过期，不算同意${entry.expiresAt ? "（" + entry.expiresAt + "）" : ""}`,
       ].join("\n"));
     }
-    return { isMonday, candidateLines, recheckLines: recheckLines(dir, doc), pendingRetireLines, deliveredIssueKeys };
+    for (const candidate of isMonday ? crossProjectCandidates(doc, minCount, nowMs) : []) {
+      const { entry, members, baseKey } = candidate;
+      deliveredIssueKeys.push(entry.issueKey);
+      crossProjectSnapshots.push(buildCrossProjectSnapshot(candidate));
+      if (options.markDelivered && !options.readOnly) deliverCrossProjectCandidate(doc, candidate, day, now);
+      const projects = (candidate.proposal?.projects.length
+        ? candidate.proposal.projects.map(p => p.projectName || p.projectId)
+        : [...new Set(members.map(e => e.projectName ?? e.projectId))]).join("、");
+      const quotes = entry.occurrences.map(o =>
+        `项目「${o.projectName}」（${o.projectId}） ${o.at} ${o.threadId}#${o.itemId}「${o.ownerQuote.replace(/\s+/g, " ")}」`);
+      candidateLines.push([
+        `- [decisionId=evo:${entry.issueKey}] ${highRisk(entry) ? "【高风险·须本人落槌确认】" : ""}跨项目同类纠错候选 [${baseKey}] ${entry.title} — ${projects}（owner_quote）`,
+        `  独立本人原话：${quotes.join(" ｜ ")}`,
+        "  仅提议，批准前不写入全局规则或修改配置。固定选项：批准 / 驳回",
+        `  未回复即 ${proposalDays} 天后自然过期，不算同意${entry.expiresAt ? "（" + entry.expiresAt + "）" : ""}`,
+      ].join("\n"));
+    }
+    return { isMonday, candidateLines, recheckLines: recheckLines(dir, doc), pendingRetireLines, deliveredIssueKeys, crossProjectSnapshots };
   }, options.readOnly);
 }
 
@@ -498,7 +818,14 @@ export function resolveEvolutionDecision(dir: string, input: z.infer<typeof Evol
   const config = readEvolutionHotConfig(dir);
   const minCount = Math.max(2, config.reworkMinCount);
   return transact(dir, nowMs, (doc, now) => {
-    const entry = findEntry(doc, issueKey);
+    const frozenProposal = doc.crossProjectProposals.find(p => p.issueKey === issueKey && p.status === "candidate");
+    const anyFrozenForKey = frozenProposal ?? doc.crossProjectProposals.find(p => p.issueKey === issueKey);
+    const aggregate = frozenProposal
+      ? candidateFromFrozenProposal(doc, frozenProposal)
+      : anyFrozenForKey
+        ? undefined
+        : crossProjectCandidates(doc, minCount).find(candidate => candidate.entry.issueKey === issueKey);
+    const entry = aggregate?.entry ?? findEntry(doc, issueKey);
     switch (action) {
       case "approve": {
         if (entry.sourceKind === "ai_inference") throw httpError(400, "AI 推断不得直接批准为规则");
@@ -507,10 +834,17 @@ export function resolveEvolutionDecision(dir: string, input: z.infer<typeof Evol
             (entry.expiresAt && Date.parse(entry.expiresAt) <= nowMs)) throw httpError(409, "当前无有效候选可批准");
         entry.lastVerified = now;
         changeStatus(entry, "approved", now);
-        const appliedAction = buildAppliedArtifact(entry, now, input.gavelApproved === true, input.decisionText, input);
+        const appliedAction = buildAppliedArtifact(aggregate ? {
+          ...entry,
+          projectId: undefined,
+          projectName: (aggregate.proposal?.projects.length
+            ? aggregate.proposal.projects.map(p => p.projectName || p.projectId)
+            : [...new Set(aggregate.members.map(e => e.projectName ?? e.projectId))]).join("、").slice(0, 200),
+        } : entry, now, input.gavelApproved === true, input.decisionText, aggregate ? undefined : input);
         entry.lastAppliedArtifactPath = appliedAction.artifactRelPath;
         entry.lastAppliedReceipt = appliedAction.receiptMessage;
         persistAppliedArtifact(dir, appliedAction, persistDecision);
+        if (aggregate) applyCrossProjectDecision(aggregate, entry, now);
         return { ...entry, appliedAction };
       }
       case "reject":
@@ -539,15 +873,46 @@ export function resolveEvolutionDecision(dir: string, input: z.infer<typeof Evol
     }
     // Validate under the ledger lock before committing the morning receipt.
     persistDecision?.();
+    if (aggregate) applyCrossProjectDecision(aggregate, entry, now);
     return entry;
   });
+}
+
+function applyCrossProjectDecision(candidate: CrossProjectCandidate, result: EvolutionEntry, now: string) {
+  if (candidate.proposal) {
+    if (result.status === "approved" || result.status === "archived" || result.status === "expired") {
+      candidate.proposal.status = result.status;
+    }
+    candidate.proposal.updatedAt = now;
+    if (result.archivedReason !== undefined) candidate.proposal.archivedReason = result.archivedReason;
+    else delete candidate.proposal.archivedReason;
+    if (result.lastAppliedArtifactPath !== undefined) candidate.proposal.lastAppliedArtifactPath = result.lastAppliedArtifactPath;
+    else delete candidate.proposal.lastAppliedArtifactPath;
+    if (result.lastAppliedReceipt !== undefined) candidate.proposal.lastAppliedReceipt = result.lastAppliedReceipt;
+    else delete candidate.proposal.lastAppliedReceipt;
+  }
+  for (const member of candidate.members) {
+    changeStatus(member, result.status, now);
+    member.lastVerified = result.lastVerified;
+    if (result.archivedReason !== undefined) member.archivedReason = result.archivedReason;
+    else delete member.archivedReason;
+    if (result.lastAppliedArtifactPath !== undefined) member.lastAppliedArtifactPath = result.lastAppliedArtifactPath;
+    else delete member.lastAppliedArtifactPath;
+    if (result.lastAppliedReceipt !== undefined) member.lastAppliedReceipt = result.lastAppliedReceipt;
+    else delete member.lastAppliedReceipt;
+    const ref = "decision:evo:" + candidate.entry.issueKey;
+    if (!member.sourceRefs.includes(ref) && member.sourceRefs.length < 64) member.sourceRefs.push(ref);
+  }
 }
 
 export function isEvoDecisionStateOverride(dir: string, decisionId: string, text = "") {
   if (!decisionId.startsWith("evo:")) return false;
   const retire = decisionId.startsWith("evo:retire:");
   const key = decisionId.slice(retire ? "evo:retire:".length : 4);
-  return transact(dir, Date.now(), doc => {
+  const nowMs = Date.now();
+  return transact(dir, nowMs, doc => {
+    if (!retire && crossProjectCandidates(doc, Math.max(2, readEvolutionHotConfig(dir).reworkMinCount), nowMs)
+      .some(candidate => candidate.entry.issueKey === key)) return true;
     const status = doc.entries.find(e => e.issueKey === key)?.status;
     if (retire) return status === "pending_retire";
     // Older cards used the candidate id for explicit retirement as well.
@@ -644,8 +1009,40 @@ export function revertMorningDecisionOnEvolution(dir: string, decisionId: string
       }
       return;
     }
+    const frozenProposal = doc.crossProjectProposals.find(
+      p => p.issueKey === key && (p.status === "approved" || (p.status === "archived" && p.archivedReason === "本人驳回")),
+    );
+    if (frozenProposal) {
+      const prevArtifactPath = frozenProposal.lastAppliedArtifactPath ?? entry?.lastAppliedArtifactPath;
+      const memberSet = new Set(frozenProposal.memberRecordIds);
+      frozenProposal.status = "candidate";
+      frozenProposal.updatedAt = now;
+      delete frozenProposal.archivedReason;
+      delete frozenProposal.lastAppliedReceipt;
+      delete frozenProposal.lastAppliedArtifactPath;
+      for (const member of doc.entries) {
+        if (!memberSet.has(member.id) ||
+          !(member.status === "approved" || (member.status === "archived" && member.archivedReason === "本人驳回"))) continue;
+        delete member.archivedReason;
+        delete member.lastAppliedReceipt;
+        delete member.lastAppliedArtifactPath;
+        changeStatus(member, "candidate", now);
+        member.proposedMondayDay = frozenProposal.proposedMondayDay;
+        member.expiresAt = frozenProposal.expiresAt;
+      }
+      markAppliedArtifactsRevoked(dir, key, now, prevArtifactPath);
+      return;
+    }
     const prevArtifactPath = entry?.lastAppliedArtifactPath;
     if (entry && (entry.status === "approved" || (entry.status === "archived" && entry.archivedReason === "本人驳回"))) {
+      for (const member of doc.entries) {
+        if (!member.sourceRefs.includes("decision:evo:" + key) || member === entry ||
+          !(member.status === "approved" || (member.status === "archived" && member.archivedReason === "本人驳回"))) continue;
+        delete member.archivedReason;
+        delete member.lastAppliedReceipt;
+        delete member.lastAppliedArtifactPath;
+        changeStatus(member, "candidate", now);
+      }
       delete entry.archivedReason;
       delete entry.lastAppliedReceipt;
       delete entry.lastAppliedArtifactPath;

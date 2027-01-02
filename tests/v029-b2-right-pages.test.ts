@@ -169,8 +169,8 @@ describe("v0.2.9 B2 right dock, FileDrawer, BotsView, CapabilitiesView, and sche
       ),
     );
 
-    // 2026-12-16 #wave2-b 需求变更：旧预期顶排 4 钮为 files/bot/subagent/browser 且向下箭头(floating-drawer-toggle)开关右侧抽屉 → 本人新定顶排改为 files/bot/project/browser（「项目」占原子代理位），子代理移入向下箭头展开的“更多入口”(floating-more-entries-toggle)，抽屉改由再点当前激活顶排钮收起（出处：syn-evolution-2026-12-13.md#wave2-b）
-    for (const id of ["files", "bot", "project", "browser"]) {
+    // 2027-01-02 v0.3.28 W2-2 需求变更：顶排 4 钮改为 files/experts/project/browser（「专家」直接替换原「助理」），子代理留在向下箭头展开的“更多入口”
+    for (const id of ["files", "experts", "project", "browser"]) {
       expect(host.querySelector(`[data-testid="top-right-mode-${id}"]`)).toBeTruthy();
     }
     expect(host.querySelector('[data-testid="top-right-mode-subagent"]')).toBeNull();

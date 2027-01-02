@@ -17,6 +17,18 @@ export interface ProtectedBotLike {
   isProjectAssistant?: boolean | null;
   isProtected?: boolean | null;
   projectId?: string | null;
+  parentBotId?: string | null;
+}
+
+/**
+ * Single SSOT predicate for whether a bot is a persistent expert subagent attached under a parent bot.
+ * Experts never impersonate a project's unique primary assistant, never appear in sidebar/morning/room
+ * peer lists, and stay cleanly separated from one-off subagents.
+ */
+export function isExpertSubagentBot(
+  bot: { parentBotId?: string | null } | null | undefined,
+): boolean {
+  return Boolean(typeof bot?.parentBotId === "string" && bot.parentBotId.trim());
 }
 
 export interface ProjectFlagLike {
@@ -52,6 +64,7 @@ export function isProjectAssistantGroupBot(
   projectsById?: ReadonlyMap<string, ProjectFlagLike>,
 ): boolean {
   if (!bot) return false;
+  if (isExpertSubagentBot(bot)) return false;
   if (bot.botId === MASTER_ASSISTANT_BOT_ID) return false;
   if (bot.isProjectAssistant) return true;
   const projectId = typeof bot.projectId === "string" ? bot.projectId.trim() : "";
@@ -76,6 +89,7 @@ export function isProtectedBotRecord(
   projectsById?: ReadonlyMap<string, ProjectFlagLike>,
 ): boolean {
   if (!bot) return false;
+  if (isExpertSubagentBot(bot)) return false;
   if (bot.isProtected === true) return true;
   if (bot.botId === MASTER_ASSISTANT_BOT_ID) return true;
   if (bot.isProjectAssistant === true) return true;

@@ -254,8 +254,8 @@ describe("v0.2.6 shell structure, right rail, drawers & shortcuts", () => {
     expect(workPanel.querySelector<HTMLElement>('[data-testid="right-panel-body"]')?.hidden).toBe(false);
     expect(loadFiles).toHaveBeenCalledTimes(1);
 
-    // Switching to bot mode via FloatingActionCard keeps FileDrawer & BrowserPanel mounted (hidden) without losing state
-    await click(find('[data-testid="top-right-mode-bot"]'));
+    // Switching to experts mode via FloatingActionCard keeps FileDrawer & BrowserPanel mounted (hidden) without losing state
+    await click(find('[data-testid="top-right-mode-experts"]'));
     expect(workPanel.querySelector('[data-testid="browser-panel"]')?.closest("[hidden]")).toBeTruthy();
     expect(workPanel.querySelector('[aria-label="项目相对路径"]')?.closest("[hidden]")).toBeTruthy();
 

@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { CheckCircle2, History, ShieldCheck, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import type { AuditRecord } from "../../../shared/protocol";
+import { GavelHistorySection } from "./GavelHistorySection";
 import {
   errorLabel,
   listAudit,
+  listGavelTickets,
   listRedlines,
   listTrash,
   restoreTrashItem,
@@ -631,6 +633,7 @@ export default function AuditView({
 
   const audit = useNodeRead(nodeId, auditVersion + revision, useCallback(() => listAudit(nodeId), [nodeId]));
   const trash = useNodeRead(nodeId, trashVersion + revision, useCallback(() => listTrash(nodeId), [nodeId]));
+  const gavelTickets = useNodeRead(tab === "gavel" ? nodeId : "", revision, useCallback(() => listGavelTickets(nodeId), [nodeId]));
   const rules = useNodeRead(tab === "gavel" ? nodeId : "", revision, useCallback(() => listRedlines(nodeId), [nodeId]));
   const result = tab === "audit" ? audit : trash;
   const now = useClock(true, tab === "gavel" ? 1000 : 60000);
@@ -815,6 +818,13 @@ export default function AuditView({
                       />
                     ))
                   )}
+                  <GavelHistorySection
+                    tickets={gavelTickets?.data}
+                    loading={!gavelTickets}
+                    error={gavelTickets?.error}
+                    now={now}
+                    onRetry={() => refresh((v) => v + 1)}
+                  />
                   <details className="rounded-lg bg-secondary/40 px-3 py-2.5">
                     <summary className="cursor-pointer font-medium">AI 绝不会做的事（安全红线）</summary>
                     <ul className="mt-2.5 list-disc space-y-1 pl-5 text-xs text-foreground/90">

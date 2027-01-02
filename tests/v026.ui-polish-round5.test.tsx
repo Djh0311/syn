@@ -71,8 +71,8 @@ describe("Round 5 UI polish", () => {
     const openRightMode = vi.fn();
     await render(h(RightPanelContext.Provider, { value: { open: false, toggle: vi.fn(), rightMode: "browser", openRightMode, filesAvailable: true, runningCount: 2 } }, h(FloatingActionCard, { threadInfo: { touchedFiles: 4, modelLabel: "Neon", messageTurns: 6, onlineNodeCount: 2, totalNodeCount: 2 } })));
     const card = document.querySelector('[data-testid="floating-action-card"]')!;
-    // 2026-12-16 #wave2-b 需求变更：旧预期顶排 4 钮为 files/bot/subagent/browser → 本人新定顶排改为 files/bot/project/browser，子代理移入向下箭头展开的“更多入口”（出处：syn-evolution-2026-12-13.md#wave2-b）
-    for (const id of ["files", "bot", "project", "browser"]) expect(document.querySelector(`[data-testid="top-right-mode-${id}"]`)).toBeTruthy();
+    // 2027-01-02 v0.3.28 W2-2 需求变更：顶排 4 钮改为 files/experts/project/browser（「专家」替换「助理」），子代理留在展开行
+    for (const id of ["files", "experts", "project", "browser"]) expect(document.querySelector(`[data-testid="top-right-mode-${id}"]`)).toBeTruthy();
     expect(document.querySelector('[data-testid="top-right-mode-subagent"]')).toBeNull();
     await click(document.querySelector('[data-testid="floating-more-entries-toggle"]'));
     expect(document.querySelector('[data-testid="top-right-mode-subagent"]')).toBeTruthy();

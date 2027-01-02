@@ -354,7 +354,7 @@ function extractJsonRetryMs(obj: Record<string, any> | undefined): number | unde
   return undefined;
 }
 
-async function readUpstreamFailureCause(upstream: Response, httpStatus: number, reportUsage: (usage: ObservedUsage | "contradicted" | null, receiptId?: string) => void): Promise<ErrorCause> {
+async function readUpstreamFailureCause(upstream: Response, httpStatus: number, reportUsage: (usage: ObservedUsage | "contradicted" | null, receiptId?: string) => void, clientSignal?: AbortSignal): Promise<ErrorCause> {
   const HEAD_CAP = 12 * 1024, TAIL_CAP = 2 * 1024, STREAM_SCAN_CAP = 256 * 1024;
   const headerRetryAfterMs = parseRetryAfterHeaderMs(upstream.headers.get("retry-after"));
   let jsonRetryAfterMs: number | undefined, detail = "", upstreamCode: unknown, totalBytes = 0, rawLen = 0;
@@ -367,9 +367,12 @@ async function readUpstreamFailureCause(upstream: Response, httpStatus: number, 
   };
   const bodyReader = upstream.body?.getReader();
   const bodyDeadline = bodyReader && setTimeout(() => void bodyReader.cancel().catch(() => {}), 2500);
-  if (bodyReader) {
+  const onClientAbort = () => { void bodyReader?.cancel().catch((err) => console.debug("[proxyHandler] error body cancel ignored:", err)); };
+  clientSignal?.addEventListener("abort", onClientAbort, { once: true });
+  if (clientSignal?.aborted) onClientAbort();
+  if (bodyReader && !clientSignal?.aborted) {
     try {
-      while (totalBytes < STREAM_SCAN_CAP) {
+      while (totalBytes < STREAM_SCAN_CAP && !clientSignal?.aborted) {
         const chunk = await bodyReader.read();
         if (chunk.done) { streamComplete = true; break; }
         const buf = Buffer.from(chunk.value);
@@ -379,8 +382,8 @@ async function readUpstreamFailureCause(upstream: Response, httpStatus: number, 
         rememberSafe(sanitizer.push(decoder.decode(buf, { stream: true })));
       }
     } catch { streamInterrupted = true; }
-    finally { clearTimeout(bodyDeadline); void bodyReader.cancel().catch(() => {}); }
-  }
+    finally { clearTimeout(bodyDeadline); clientSignal?.removeEventListener("abort", onClientAbort); void bodyReader.cancel().catch(() => {}); }
+  } else { clearTimeout(bodyDeadline); clientSignal?.removeEventListener("abort", onClientAbort); void bodyReader?.cancel().catch((err) => console.debug("[proxyHandler] error body cleanup ignored:", err)); }
   if (streamComplete) { rememberSafe(sanitizer.push(decoder.decode())); rememberSafe(sanitizer.flush()); }
 
   const raw = Buffer.concat(rawChunks).toString("utf8");
@@ -469,7 +472,11 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
       (typeof reqHeader === "string" && callIdPattern.test(reqHeader) && publicField(reqHeader) === reqHeader
         ? sanitizeOptionalCorrelationId(reqHeader, maskAccountSecrets)
         : undefined) ?? randomUUID();
-    const session = incomingTrace.sessionId ?? req.headers["x-lenny-session"] ?? body.sessionId;
+    const rawSynSess = Array.isArray(req.headers["x-syn-session-id"]) ? req.headers["x-syn-session-id"][0] : req.headers["x-syn-session-id"];
+    const rawLegacySess = Array.isArray(req.headers["x-lenny-session"]) ? req.headers["x-lenny-session"][0] : req.headers["x-lenny-session"];
+    const controlledSession = typeof rawSynSess === "string" && rawSynSess.trim() ? sanitizeTraceId(rawSynSess) : sanitizeTraceId(rawLegacySess);
+    if (controlledSession) req.headers["x-syn-session-id"] = controlledSession;
+    const session = controlledSession ?? body.sessionId;
     const sessionId = typeof session === "string" && sessionIdPattern.test(session) ? session : undefined;
     const sessionKey = typeof session === "string" && session.length > 0 && session.length <= 512
       ? createHash("sha256").update(session).digest("hex") : undefined;
@@ -998,7 +1005,8 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
             const cause = await readUpstreamFailureCause(upstream, status, (meters, receiptId) => {
               if (usageAttempt && meters && meters !== "contradicted") usageAttempt.usage = meters;
               if (usageAttempt) Object.assign(usageAttempt, usageReceiptFields(receiptId, usageAttempt.upstreamReceiptIds));
-            });
+            }, abort.signal);
+            if (abort.signal.aborted) throw abort.signal.reason ?? new Error("client_aborted");
             if (isPureClientBadRequest(status, cause)) {
               failedAttempts.push(makeAttemptEntry(provider, account, targetAccountId, cause));
               terminalClientBadRequest = true;
@@ -1083,11 +1091,11 @@ export function createChatProxyHandler(deps: ProxyHandlerDeps) {
           res.end();
           return;
         } catch (error) {
-          if (usageAttempt) usageAttempt.status = deadline.signal.aborted ? 504 : abort.signal.aborted ? 499 : 502;
+          if (usageAttempt) usageAttempt.status = abort.signal.aborted ? 499 : deadline.signal.aborted ? 504 : 502;
           if (error instanceof RedlineBlockedError) { status = 403; throw error; }
           if (res.headersSent || abort.signal.aborted) {
-            const clientAborted = abort.signal.aborted && !deadline.signal.aborted;
-            const timedOut = (deadline.signal.aborted && !abort.signal.aborted) || error instanceof PluginTimeoutError;
+            const clientAborted = abort.signal.aborted;
+            const timedOut = !clientAborted && (deadline.signal.aborted || error instanceof PluginTimeoutError);
             status = clientAborted ? 499 : timedOut ? 504 : 502;
             const rawCode = isRow(error) && typeof error.code === "string" ? error.code : undefined;
             const rawMsg = error instanceof Error ? error.message : String(error ?? "Stream interrupted");
